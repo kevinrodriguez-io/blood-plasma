@@ -1,6 +1,6 @@
 namespace plasma.cli
 
-test "end-to-end 9-language bundle generation in MemFs" {
+test "end-to-end 9-language bundle generation in MemFs with layout proofs and derived wire codecs" {
     let src = """
         namespace ledger
 
@@ -59,18 +59,28 @@ test "end-to-end 9-language bundle generation in MemFs" {
         let files = write_bundle(c, "/out", ["all"], true)?
         assert files.len() >= 19
 
-        // Verify Blood scaffolding has zero std.Unsafe
+        // Verify Blood scaffolding delegates to compiler-derived plasma_rt.Data/Error codecs + LLVM layout proofs
         let blood_ffi = std.sys.Fs.read_text("/out/blood/ledger_plasma_ffi.blood")?
         assert blood_ffi.contains("@export(\"ledger_abi_hash\")")
-        assert blood_ffi.contains("@export(\"ledger_add_cents\")")
-        assert blood_ffi.contains("@export(\"ledger_sum_candles\")")
+        assert blood_ffi.contains("Candle.plasma_layout_info()")
+        assert blood_ffi.contains("Candle.plasma_is_repr_c()")
+        assert blood_ffi.contains("plasma_rt.Data.encode_wire")
+        assert blood_ffi.contains("plasma_rt.Error.encode_error_wire")
+        assert !blood_ffi.contains("_plasma_enc_")
         assert !blood_ffi.contains("std.Unsafe")
 
-        // Verify Flagship Swift 6 + SwiftUI
+        // Verify C11/C++11 compile-time layout proofs
+        let c_hdr = std.sys.Fs.read_text("/out/c/ledger.h")?
+        assert c_hdr.contains("PLASMA_STATIC_ASSERT(sizeof(ledger_Candle) == 24u")
+        assert c_hdr.contains("PLASMA_STATIC_ASSERT(PLASMA_ALIGNOF(ledger_Candle) == 8u")
+        assert c_hdr.contains("PLASMA_STATIC_ASSERT(offsetof(ledger_Candle, close) == 16u")
+
+        // Verify Flagship Swift 6 + SwiftUI + MemoryLayout checks
         let swift_code = std.sys.Fs.read_text("/out/swift/Sources/LedgerPlasma/Ledger.swift")?
         assert swift_code.contains("@Observable")
         assert swift_code.contains("throws(LedgerError)")
         assert swift_code.contains("LedgerStore")
+        assert swift_code.contains("MemoryLayout<ledger_Candle>.size == 24")
         assert swift_code.contains("0x${c.abi_hash_hex}")
 
         // Verify Flagship Kotlin + Compose + JNI C Bridge
@@ -94,6 +104,8 @@ test "end-to-end 9-language bundle generation in MemFs" {
 
         let rs_code = std.sys.Fs.read_text("/out/rust/lib.rs")?
         assert rs_code.contains("#[repr(C)]")
+        assert rs_code.contains("std::mem::size_of::<Candle>() == 24")
+        assert rs_code.contains("std::mem::offset_of!(Candle, close) == 16")
         assert rs_code.contains("Result<i64, LedgerError>")
 
         let cpp_code = std.sys.Fs.read_text("/out/cpp/ledger.hpp")?
@@ -102,9 +114,57 @@ test "end-to-end 9-language bundle generation in MemFs" {
         let cs_code = std.sys.Fs.read_text("/out/csharp/Ledger.cs")?
         assert cs_code.contains("[LibraryImport(LibName)]")
         assert cs_code.contains("readonly record struct Candle")
+        assert cs_code.contains("Unsafe.SizeOf<Candle>() != 24")
 
         let go_code = std.sys.Fs.read_text("/out/go/ledger.go")?
         assert go_code.contains("func VerifyABI() error")
+        assert go_code.contains("unsafe.Sizeof(Candle{}) - 24")
+        assert go_code.contains("unsafe.Offsetof(Candle{}.Close) - 16")
         assert go_code.contains("Close() error")
+    }
+}
+
+test "multi-file directory scanning in MemFs skips package/test/generated files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mypkg")?
+        std.sys.write_text("/mypkg/package.blood", "package mypkg\n")?
+        std.sys.write_text("/mypkg/a_types.blood", """
+            namespace demo.multi
+            pub type Score = u32
+            @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+            pub struct Vec2 {
+                pub x: f32
+                pub y: f32
+            }
+            """)?
+        std.sys.write_text("/mypkg/b_api.blood", """
+            namespace demo.multi
+            @derive(plasma_rt.Export)
+            pub fn dot2(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+            @derive(plasma_rt.Export)
+            pub fn rank(s: Score) -> Score { s }
+            """)?
+        std.sys.write_text("/mypkg/api_tests.blood", """
+            namespace demo.multi
+            @derive(plasma_rt.Export)
+            pub fn should_be_ignored() -> u32 { 0 }
+            """)?
+        std.sys.write_text("/mypkg/multi_plasma_ffi.blood", """
+            namespace demo.multi
+            @derive(plasma_rt.Export)
+            pub fn generated_should_be_ignored() -> u32 { 0 }
+            """)?
+
+        let c = parse_blood_path("/mypkg")?
+        assert c.blood_namespace == "demo.multi"
+        assert c.module_name == "multi"
+        assert c.records.len() == 1
+        assert c.records[0].c_size == 8
+        assert c.records[0].c_align == 4
+        assert c.functions.len() == 2
+        assert c.functions[0].name == "dot2"
+        assert c.functions[0].pass_mode == .Blittable
+        assert c.functions[1].name == "rank"
+        assert c.functions[1].pass_mode == .Direct
     }
 }

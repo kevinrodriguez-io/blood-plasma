@@ -20,7 +20,11 @@ pub fn gen_rust(c: Contract) -> str {
     // Records
     for r in c.records {
         if r.blittable {
-            out.push_line("#[repr(C)]")
+            if r.repr_align > 0 {
+                out.push_line("#[repr(C, align(${r.repr_align}))]")
+            } else {
+                out.push_line("#[repr(C)]")
+            }
             out.push_line("#[derive(Copy, Clone, Debug, PartialEq)]")
         } else {
             out.push_line("#[derive(Clone, Debug, PartialEq)]")
@@ -30,6 +34,15 @@ pub fn gen_rust(c: Contract) -> str {
             out.push_line("    pub ${f.name}: ${rust_type(f.ty)},")
         }
         out.push_line("}")
+        if r.blittable && r.c_size > 0 {
+            out.push_line("const _: () = {")
+            out.push_line("    assert!(std::mem::size_of::<${r.name}>() == ${r.c_size});")
+            out.push_line("    assert!(std::mem::align_of::<${r.name}>() == ${r.c_align});")
+            for f in r.fields {
+                out.push_line("    assert!(std::mem::offset_of!(${r.name}, ${f.name}) == ${f.offset});")
+            }
+            out.push_line("};")
+        }
         out.push_line("")
     }
 

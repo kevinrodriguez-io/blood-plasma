@@ -29,17 +29,26 @@ pub fn gen_swift(c: Contract) -> str {
     out.push_line("        guard actual == expectedAbiHash else {")
     out.push_line("            throw PlasmaRuntimeError.abiMismatch(expected: expectedAbiHash, actual: actual)")
     out.push_line("        }")
+    for r in c.records {
+        if r.blittable && r.c_size > 0 {
+            out.push_line("        guard MemoryLayout<${pfx}_${r.name}>.size == ${r.c_size}, MemoryLayout<${pfx}_${r.name}>.alignment == ${r.c_align} else {")
+            out.push_line("            throw PlasmaRuntimeError.layoutMismatch(typeName: \"${r.name}\", expectedSize: ${r.c_size}, actualSize: MemoryLayout<${pfx}_${r.name}>.size, expectedAlign: ${r.c_align}, actualAlign: MemoryLayout<${pfx}_${r.name}>.alignment)")
+            out.push_line("        }")
+        }
+    }
     out.push_line("    }")
     out.push_line("}")
     out.push_line("")
     out.push_line("public enum PlasmaRuntimeError: Error, Sendable, Equatable, LocalizedError {")
     out.push_line("    case abiMismatch(expected: UInt64, actual: UInt64)")
+    out.push_line("    case layoutMismatch(typeName: String, expectedSize: Int, actualSize: Int, expectedAlign: Int, actualAlign: Int)")
     out.push_line("    case ffiStatus(UInt32)")
     out.push_line("    case wireDecode(String)")
     out.push_line("    case handleClosed")
     out.push_line("    public var errorDescription: String? {")
     out.push_line("        switch self {")
     out.push_line("        case let .abiMismatch(e, a): return \"Plasma ABI mismatch: expected 0x\\(String(e, radix: 16)), got 0x\\(String(a, radix: 16))\"")
+    out.push_line("        case let .layoutMismatch(t, es, asz, ea, aal): return \"Plasma layout mismatch for \\(t): expected \\(es)B align \\(ea), got \\(asz)B align \\(aal)\"")
     out.push_line("        case let .ffiStatus(s): return \"Plasma FFI call failed with status \\(s)\"")
     out.push_line("        case let .wireDecode(m): return \"Plasma wire decode error: \\(m)\"")
     out.push_line("        case .handleClosed: return \"Blood object handle has been closed\"")

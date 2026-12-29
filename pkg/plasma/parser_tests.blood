@@ -74,10 +74,15 @@ test "parse native @derive(plasma_rt.*) Blood source into 3-tier Plasma IR, JSON
     assert c.abi_hash != 0
     assert c.abi_hash_hex.len() == 16
 
-    // Check Tier 1 blittable POD vs Tier 2 wire record
+    // Check Tier 1 blittable POD + exact C11 layout (size=24, align=8, offsets=0,8,16)
     assert c.records.len() == 2
     assert c.records[0].name == "Candle"
     assert c.records[0].blittable == true
+    assert c.records[0].c_size == 24
+    assert c.records[0].c_align == 8
+    assert c.records[0].fields[0].offset == 0
+    assert c.records[0].fields[1].offset == 8
+    assert c.records[0].fields[2].offset == 16
     assert c.records[1].name == "Snapshot"
     assert c.records[1].blittable == false
 
@@ -122,4 +127,143 @@ test "parse native @derive(plasma_rt.*) Blood source into 3-tier Plasma IR, JSON
     modified.finalize()
     let diff = diff_contracts(c, modified)
     assert has_breaking_changes(diff) == true
+}
+
+test "recursive-descent AST parser handles multi-line sigs, type aliases, C11 padding, nested generics, and multi-file merge" {
+    let types_file = """
+        namespace trading.core
+
+        /* Nested /* block comment */ check */
+        pub type Cents = i64
+        pub type TagMap = Map<str, Vec<Option<str>>>
+
+        @repr(C)
+        @derive(
+            Copy,
+            Eq,
+            plasma_rt.Data,
+        )
+        pub struct PaddedTick {
+            pub flag: u8 = 0
+            pub price: Cents = 100
+            pub side: u8 = 1
+        }
+
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct TickPair {
+            pub head: u8
+            pub tick: PaddedTick
+        }
+
+        @derive(plasma_rt.Data)
+        pub struct OrderMeta {
+            pub tags: TagMap
+            pub raw_bytes: [u8]
+        }
+
+        @derive(plasma_rt.Error)
+        pub enum TradeError {
+            Rejected {
+                code: u32
+                reason: str
+            }
+            PairErr(u64, str)
+        }
+        """
+
+    let api_file = """
+        namespace trading.core
+
+        @derive(plasma_rt.Object)
+        @plasma_rt.Object(
+            observable: true
+        )
+        pub struct Engine {
+            priv count: u64
+        }
+
+        /// Multi-line function signature with char literals '{' and '}' in body
+        @derive(plasma_rt.Export)
+        pub fn compute_spread(
+            bid: Cents,
+            ask: Cents = 0,
+        ) -> Cents {
+            let open_ch = '{'
+            let close_ch = '}'
+            let _ = (open_ch, close_ch)
+            ask - bid
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Engine.new(
+            initial: PaddedTick,
+        ) -> Engine {
+            Engine { count: 1 }
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Engine.submit(
+            mut e: Engine,
+            meta: OrderMeta,
+        ) -> Cents
+            fails { TradeError }
+        {
+            0
+        }
+        """
+
+    let c = parse_blood_sources([types_file, api_file], "fallback")?
+    assert c.blood_namespace == "trading.core"
+    assert c.module_name == "core"
+    assert c.aliases.len() == 2
+
+    // C11 layout proof for PaddedTick: u8@0 + 7pad + i64@8 + u8@16 + 7pad = 24B, align 8
+    let .Some(pt) = c.find_record("PaddedTick") else { assert false; return }
+    assert pt.blittable == true
+    assert pt.c_size == 24
+    assert pt.c_align == 8
+    assert pt.fields[0].offset == 0
+    assert pt.fields[1].ty.kind == .I64 // resolved from `type Cents = i64`
+    assert pt.fields[1].offset == 8
+    assert pt.fields[2].offset == 16
+
+    // Nested blittable @repr(C) struct: u8@0 + 7pad + PaddedTick(24B, align 8)@8 = 32B, align 8
+    let .Some(pair) = c.find_record("TickPair") else { assert false; return }
+    assert pair.blittable == true
+    assert pair.c_size == 32
+    assert pair.c_align == 8
+    assert pair.fields[0].offset == 0
+    assert pair.fields[1].offset == 8
+
+    // Nested generic alias `Map<str, Vec<Option<str>>>` + `[u8]` -> `Bytes`
+    let .Some(om) = c.find_record("OrderMeta") else { assert false; return }
+    assert om.blittable == false
+    assert om.fields[0].ty.signature_key() == "Map<str,Vec<Option<str>>>"
+    assert om.fields[1].ty.kind == .Bytes
+
+    // Multi-line braced + tuple error variants
+    assert c.errors.len() == 1
+    assert c.errors[0].variants.len() == 2
+    assert c.errors[0].variants[0].fields.len() == 2
+    assert c.errors[0].variants[1].name == "PairErr"
+    assert c.errors[0].variants[1].fields.len() == 2
+    assert c.errors[0].variants[1].fields[0].ty.kind == .U64
+
+    // Multi-line function with type alias resolves to Tier-0 Direct!
+    assert c.functions.len() == 1
+    assert c.functions[0].name == "compute_spread"
+    assert c.functions[0].pass_mode == .Direct
+    assert c.functions[0].ret.kind == .I64
+    assert c.functions[0].params.len() == 2
+    assert c.functions[0].params[0].ty.kind == .I64
+
+    // Object merged across files with constructor (Blittable) + mut method (Wire)
+    assert c.objects.len() == 1
+    assert c.objects[0].observable == true
+    assert c.objects[0].methods.len() == 2
+    assert c.objects[0].methods[0].kind == .Constructor
+    assert c.objects[0].methods[0].pass_mode == .Blittable
+    assert c.objects[0].methods[1].kind == .MutMethod
+    assert c.objects[0].methods[1].error_type == "TradeError"
+    assert c.objects[0].methods[1].pass_mode == .Wire
 }

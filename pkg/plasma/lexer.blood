@@ -1,0 +1,321 @@
+namespace plasma
+
+/// Token kind produced by the Blood Plasma lexical scanner.
+@derive(Copy, Eq, Show)
+pub enum TokKind {
+    Ident
+    IntLit
+    StrLit
+    DocComment
+    At
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    LAngle
+    RAngle
+    Colon
+    Comma
+    Dot
+    Semi
+    Eq
+    Arrow
+    Other
+    Eof
+}
+
+/// One lexical token with exact 1-based source line and column coordinates.
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokKind
+    pub text: str
+    pub line: u64
+    pub col: u64
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Tokenizes Blood source text into a stream of `Token`s ending with `TokKind.Eof`.
+/// Properly handles `///` doc comments, `//` line comments, nested `/* ... */` block
+/// comments, `"..."` strings with escapes, `"""..."""` raw/multiline strings,
+/// `'...'` byte/char literals, raw identifiers (`r#ident`), and `->`.
+pub fn lex_blood(source: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let n = source.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+
+    while i < n {
+        let b = source.byte(i)
+
+        // Whitespace
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            col += 1
+            continue
+        }
+        if b == '\n' {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+
+        // Line comments (`///` doc comment vs `//` regular comment)
+        if b == '/' && i + 1 < n && source.byte(i + 1) == '/' {
+            let start_line = line
+            let start_col = col
+            if i + 2 < n && source.byte(i + 2) == '/' && !(i + 3 < n && source.byte(i + 3) == '/') {
+                i += 3
+                col += 3
+                let doc_start = i
+                while i < n && source.byte(i) != '\n' {
+                    i += 1
+                    col += 1
+                }
+                let doc_text = source[doc_start..i].trim()
+                out.push(Token { kind: .DocComment, text: doc_text, line: start_line, col: start_col })
+            } else {
+                while i < n && source.byte(i) != '\n' {
+                    i += 1
+                    col += 1
+                }
+            }
+            continue
+        }
+
+        // Nested block comments `/* ... */`
+        if b == '/' && i + 1 < n && source.byte(i + 1) == '*' {
+            i += 2
+            col += 2
+            let depth: u64 = 1
+            while i < n && depth > 0 {
+                let c = source.byte(i)
+                if c == '/' && i + 1 < n && source.byte(i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                    col += 2
+                } else if c == '*' && i + 1 < n && source.byte(i + 1) == '/' {
+                    depth -= 1
+                    i += 2
+                    col += 2
+                } else if c == '\n' {
+                    i += 1
+                    line += 1
+                    col = 1
+                } else {
+                    i += 1
+                    col += 1
+                }
+            }
+            continue
+        }
+
+        // Triple-quoted string literal `"""..."""`
+        if b == '"' && i + 2 < n && source.byte(i + 1) == '"' && source.byte(i + 2) == '"' {
+            let start_line = line
+            let start_col = col
+            i += 3
+            col += 3
+            let s_start = i
+            while i < n {
+                if source.byte(i) == '"' && i + 2 < n && source.byte(i + 1) == '"' && source.byte(i + 2) == '"' {
+                    let s_end = i
+                    i += 3
+                    col += 3
+                    out.push(Token { kind: .StrLit, text: source[s_start..s_end].clone(), line: start_line, col: start_col })
+                    break
+                }
+                if source.byte(i) == '\n' {
+                    i += 1
+                    line += 1
+                    col = 1
+                } else {
+                    i += 1
+                    col += 1
+                }
+            }
+            continue
+        }
+
+        // Regular string literal `"..."`
+        if b == '"' {
+            let start_line = line
+            let start_col = col
+            i += 1
+            col += 1
+            let sb = std.text.Builder.new()
+            while i < n {
+                let c = source.byte(i)
+                if c == '\\' && i + 1 < n {
+                    let esc = source.byte(i + 1)
+                    if esc == 'n' {
+                        sb.push_str("\n")
+                    } else if esc == 'r' {
+                        sb.push_str("\r")
+                    } else if esc == 't' {
+                        sb.push_str("\t")
+                    } else if esc == '"' {
+                        sb.push_str("\"")
+                    } else if esc == '\\' {
+                        sb.push_str("\\")
+                    } else {
+                        sb.push_str(source[i + 1..i + 2])
+                    }
+                    i += 2
+                    col += 2
+                } else if c == '"' {
+                    i += 1
+                    col += 1
+                    break
+                } else if c == '\n' {
+                    sb.push_str("\n")
+                    i += 1
+                    line += 1
+                    col = 1
+                } else {
+                    sb.push_str(source[i..i + 1])
+                    i += 1
+                    col += 1
+                }
+            }
+            out.push(Token { kind: .StrLit, text: sb.finish(), line: start_line, col: start_col })
+            continue
+        }
+
+        // Char / byte literal `'x'` or `'\''` (prevents `'{'` / `'"'` in bodies from confusing parser)
+        if b == 39 {
+            let start_line = line
+            let start_col = col
+            let lit_start = i
+            i += 1
+            col += 1
+            while i < n {
+                let c = source.byte(i)
+                if c == '\\' && i + 1 < n {
+                    i += 2
+                    col += 2
+                } else if c == 39 {
+                    i += 1
+                    col += 1
+                    break
+                } else if c == '\n' {
+                    break
+                } else {
+                    i += 1
+                    col += 1
+                }
+            }
+            out.push(Token { kind: .Other, text: source[lit_start..i].clone(), line: start_line, col: start_col })
+            continue
+        }
+
+        // Raw identifier `r#ident`
+        if b == 'r' && i + 2 < n && source.byte(i + 1) == '#' && is_ident_start(source.byte(i + 2)) {
+            let start_line = line
+            let start_col = col
+            i += 2
+            col += 2
+            let id_start = i
+            while i < n && is_ident_cont(source.byte(i)) {
+                i += 1
+                col += 1
+            }
+            out.push(Token { kind: .Ident, text: source[id_start..i].clone(), line: start_line, col: start_col })
+            continue
+        }
+
+        // Identifier or keyword
+        if is_ident_start(b) {
+            let start_line = line
+            let start_col = col
+            let id_start = i
+            while i < n && is_ident_cont(source.byte(i)) {
+                i += 1
+                col += 1
+            }
+            out.push(Token { kind: .Ident, text: source[id_start..i].clone(), line: start_line, col: start_col })
+            continue
+        }
+
+        // Integer literal (decimal or 0x hex)
+        if is_digit(b) {
+            let start_line = line
+            let start_col = col
+            let num_start = i
+            if b == '0' && i + 1 < n && (source.byte(i + 1) == 'x' || source.byte(i + 1) == 'X') {
+                i += 2
+                col += 2
+                while i < n && (is_hex_digit(source.byte(i)) || source.byte(i) == '_') {
+                    i += 1
+                    col += 1
+                }
+            } else {
+                while i < n && (is_digit(source.byte(i)) || source.byte(i) == '_') {
+                    i += 1
+                    col += 1
+                }
+            }
+            let num_end = i
+            // Skip optional numeric type suffix (e.g. `u64`, `i32`)
+            if i < n && (source.byte(i) == 'u' || source.byte(i) == 'i' || source.byte(i) == 'f') {
+                while i < n && is_ident_cont(source.byte(i)) {
+                    i += 1
+                    col += 1
+                }
+            }
+            out.push(Token { kind: .IntLit, text: source[num_start..num_end].clone(), line: start_line, col: start_col })
+            continue
+        }
+
+        // Two-character arrow `->`
+        if b == '-' && i + 1 < n && source.byte(i + 1) == '>' {
+            out.push(Token { kind: .Arrow, text: "->", line, col })
+            i += 2
+            col += 2
+            continue
+        }
+
+        // Single-character punctuation
+        let kind = match b {
+            '@' => TokKind.At
+            '(' => TokKind.LParen
+            ')' => TokKind.RParen
+            '{' => TokKind.LBrace
+            '}' => TokKind.RBrace
+            '[' => TokKind.LBracket
+            ']' => TokKind.RBracket
+            '<' => TokKind.LAngle
+            '>' => TokKind.RAngle
+            ':' => TokKind.Colon
+            ',' => TokKind.Comma
+            '.' => TokKind.Dot
+            ';' => TokKind.Semi
+            '=' => TokKind.Eq
+            _ => TokKind.Other
+        }
+        out.push(Token { kind, text: source[i..i + 1].clone(), line, col })
+        i += 1
+        col += 1
+    }
+
+    out.push(Token { kind: .Eof, text: "", line, col })
+    out
+}

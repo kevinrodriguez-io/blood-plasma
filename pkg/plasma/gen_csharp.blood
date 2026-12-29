@@ -16,6 +16,7 @@ pub fn gen_csharp(c: Contract) -> str {
     out.push_line("using System;")
     out.push_line("using System.Buffers.Binary;")
     out.push_line("using System.Collections.Generic;")
+    out.push_line("using System.Runtime.CompilerServices;")
     out.push_line("using System.Runtime.InteropServices;")
     out.push_line("using System.Text;")
     out.push_line("using System.Threading;")
@@ -33,6 +34,12 @@ pub fn gen_csharp(c: Contract) -> str {
     out.push_line("        ulong actual = Native.${pfx}_abi_hash();")
     out.push_line("        if (actual != ExpectedAbiHash)")
     out.push_line("            throw new InvalidOperationException($$\"Blood Plasma ABI mismatch: expected 0x{ExpectedAbiHash:x16}, got 0x{actual:x16}\");")
+    for r in c.records {
+        if r.blittable && r.c_size > 0 {
+            out.push_line("        if (Unsafe.SizeOf<${r.name}>() != ${r.c_size})")
+            out.push_line("            throw new InvalidOperationException($$\"Blood Plasma layout mismatch for ${r.name}: expected ${r.c_size}B, got {Unsafe.SizeOf<${r.name}>()}B\");")
+        }
+    }
     out.push_line("    }")
     out.push_line("")
 

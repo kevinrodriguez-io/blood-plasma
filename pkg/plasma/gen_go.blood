@@ -39,13 +39,26 @@ pub fn gen_go(c: Contract) -> str {
 
     emit_go_wire_runtime(mut out, pfx)
 
-    // Records
+    // Records (+ compile-time layout proofs for Tier-1 blittable structs)
     for r in c.records {
         out.push_line("type ${r.name} struct {")
         for f in r.fields {
             out.push_line("\t${to_pascal(f.name)} ${go_type(f.ty)}")
         }
         out.push_line("}")
+        if r.blittable && r.c_size > 0 {
+            out.push_line("var (")
+            out.push_line("\t_ [0]struct{} = [unsafe.Sizeof(${r.name}{}) - ${r.c_size}]struct{}{}")
+            out.push_line("\t_ [0]struct{} = [${r.c_size} - unsafe.Sizeof(${r.name}{})]struct{}{}")
+            out.push_line("\t_ [0]struct{} = [unsafe.Alignof(${r.name}{}) - ${r.c_align}]struct{}{}")
+            out.push_line("\t_ [0]struct{} = [${r.c_align} - unsafe.Alignof(${r.name}{})]struct{}{}")
+            for f in r.fields {
+                let gf = to_pascal(f.name)
+                out.push_line("\t_ [0]struct{} = [unsafe.Offsetof(${r.name}{}.${gf}) - ${f.offset}]struct{}{}")
+                out.push_line("\t_ [0]struct{} = [${f.offset} - unsafe.Offsetof(${r.name}{}.${gf})]struct{}{}")
+            }
+            out.push_line(")")
+        }
         out.push_line("")
     }
 

@@ -1,14 +1,13 @@
 namespace plasma
 
-/// Error reported when parsing a `.blood` source file for Plasma FFI annotations.
+/// Error reported when parsing a `.blood` source file for Plasma FFI declarations.
 @derive(Eq, Show)
 pub struct ParseError {
     pub line: u64
     pub message: str
 }
 
-/// Flags accumulated from `/// @plasma.*` directives and `@repr`/`@derive` attributes
-/// immediately preceding a Blood item declaration.
+/// Attributes accumulated immediately before a Blood item declaration.
 priv struct PendingAttrs {
     doc_lines: Vec<str>
     is_data: bool
@@ -21,6 +20,7 @@ priv struct PendingAttrs {
     is_stream: bool
     is_service: bool
     repr_c: bool
+    repr_align: u64
     custom_symbol: str
 }
 
@@ -37,6 +37,7 @@ priv fn empty_attrs() -> PendingAttrs {
         is_stream: false
         is_service: false
         repr_c: false
+        repr_align: 0
         custom_symbol: ""
     }
 }
@@ -50,249 +51,360 @@ priv fn join_docs(lines: Vec<str>) -> str {
     std.text.join(lines, "\n")
 }
 
-/// Parses a Blood type expression string (e.g. `i64`, `Vec<Candle>`, `[f64]`, `Option<str>`, `Map<str, i64>`).
-pub fn parse_type_expr(raw: str) -> TypeRef {
-    let s = raw.trim()
-    if s.is_empty() || s == "()" { return TypeRef.prim(.Unit) }
-    if s.starts_with("view ") {
-        return parse_type_expr(s[5..])
-    }
-    if s == "bool" { return TypeRef.prim(.Bool) }
-    if s == "i8" { return TypeRef.prim(.I8) }
-    if s == "i16" { return TypeRef.prim(.I16) }
-    if s == "i32" { return TypeRef.prim(.I32) }
-    if s == "i64" { return TypeRef.prim(.I64) }
-    if s == "u8" { return TypeRef.prim(.U8) }
-    if s == "u16" { return TypeRef.prim(.U16) }
-    if s == "u32" { return TypeRef.prim(.U32) }
-    if s == "u64" { return TypeRef.prim(.U64) }
-    if s == "f32" { return TypeRef.prim(.F32) }
-    if s == "f64" { return TypeRef.prim(.F64) }
-    if s == "str" { return TypeRef.prim(.Str) }
-
-    if s.starts_with("[") && s.ends_with("]") && s.len() >= 2 {
-        let inner = s[1..s.len() - 1].trim()
-        if inner == "u8" { return TypeRef.prim(.Bytes) }
-        return TypeRef.unary(.Slice, parse_type_expr(inner))
-    }
-    if (s.starts_with("Vec<") || s.starts_with("std.Vec<")) && s.ends_with(">") {
-        let open = s.find("<") ?? 0
-        let inner = s[open + 1..s.len() - 1].trim()
-        if inner == "u8" { return TypeRef.prim(.Bytes) }
-        return TypeRef.unary(.VecOf, parse_type_expr(inner))
-    }
-    if (s.starts_with("Option<") || s.starts_with("std.Option<")) && s.ends_with(">") {
-        let open = s.find("<") ?? 0
-        let inner = s[open + 1..s.len() - 1].trim()
-        return TypeRef.unary(.Opt, parse_type_expr(inner))
-    }
-    if (s.starts_with("Map<") || s.starts_with("std.Map<")) && s.ends_with(">") {
-        let open = s.find("<") ?? 0
-        let inner = s[open + 1..s.len() - 1].trim()
-        let parts = split_top_level(inner, ',')
-        if parts.len() >= 2 {
-            return TypeRef.map_of(parse_type_expr(parts[0]), parse_type_expr(parts[1]))
+priv fn parse_u64_lit(raw: str) -> u64 {
+    let acc: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= '0' && b <= '9' {
+            acc = acc * 10 + (b - '0').to_u64()
         }
     }
-    TypeRef.named(.Record, leaf_name(s))
+    acc
 }
 
-/// Splits a comma/delimiter-separated list at nesting depth 0 (respecting `<...>`, `(...)`, `[...]`, `{...}`).
-priv fn split_top_level(s: str, sep: u8) -> Vec<str> {
-    let out: Vec<str> = []
-    let depth: u64 = 0
-    let start: u64 = 0
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '<' || b == '(' || b == '[' || b == '{' {
+/// Recursive-descent token stream parser for Blood FFI declarations.
+priv struct Parser {
+    tokens: Vec<Token>
+    pos: u64
+}
+
+priv fn Parser.new(move tokens: Vec<Token>) -> Parser {
+    Parser { tokens, pos: 0 }
+}
+
+priv fn Parser.peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].clone()
+    } else {
+        Token { kind: .Eof, text: "", line: 0, col: 0 }
+    }
+}
+
+priv fn Parser.peek_at(p: Parser, offset: u64) -> Token {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx].clone()
+    } else {
+        Token { kind: .Eof, text: "", line: 0, col: 0 }
+    }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let tok = p.peek()
+    if p.pos < p.tokens.len() && tok.kind != .Eof {
+        p.pos += 1
+    }
+    tok
+}
+
+priv fn Parser.at_eof(p: Parser) -> bool {
+    p.peek().kind == .Eof
+}
+
+priv fn Parser.check(p: Parser, kind: TokKind) -> bool {
+    p.peek().kind == kind
+}
+
+priv fn Parser.check_kw(p: Parser, kw: str) -> bool {
+    let t = p.peek()
+    t.kind == .Ident && t.text == kw
+}
+
+priv fn Parser.eat(mut p: Parser, kind: TokKind) -> bool {
+    if p.check(kind) {
+        let _ = p.advance()
+        return true
+    }
+    false
+}
+
+priv fn Parser.eat_kw(mut p: Parser, kw: str) -> bool {
+    if p.check_kw(kw) {
+        let _ = p.advance()
+        return true
+    }
+    false
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokKind, msg: str) -> Token fails { ParseError } {
+    let t = p.peek()
+    if t.kind == kind {
+        return p.advance()
+    }
+    fail ParseError { line: t.line, message: msg.clone() }
+}
+
+priv fn Parser.expect_ident(mut p: Parser, msg: str) -> str fails { ParseError } {
+    let t = p.peek()
+    if t.kind == .Ident {
+        let _ = p.advance()
+        return t.text
+    }
+    fail ParseError { line: t.line, message: msg.clone() }
+}
+
+/// Parses a dotted path such as `std.Vec` or `plasma_rt.Data`.
+priv fn Parser.parse_dotted_path(mut p: Parser) -> str fails { ParseError } {
+    let first = p.expect_ident("expected identifier in path")?
+    let b = std.text.Builder.new()
+    b.push_str(first)
+    while p.eat(.Dot) {
+        b.push_str(".")
+        b.push_str(p.expect_ident("expected identifier after '.'")?)
+    }
+    b.finish()
+}
+
+/// Skips tokens starting at an opening delimiter (`{`, `(`, `[`) through its matching closer.
+priv fn Parser.skip_balanced(mut p: Parser, open: TokKind, close: TokKind) {
+    if !p.eat(open) { return }
+    let depth: u64 = 1
+    while !p.at_eof() && depth > 0 {
+        let k = p.advance().kind
+        if k == open {
             depth += 1
-        } else if b == '>' || b == ')' || b == ']' || b == '}' {
-            if depth > 0 { depth -= 1 }
-        } else if b == sep && depth == 0 {
-            let piece = s[start..i].trim()
-            if !piece.is_empty() { out.push(piece) }
-            start = i + 1
+        } else if k == close {
+            depth -= 1
         }
     }
-    let tail = s[start..].trim()
-    if !tail.is_empty() { out.push(tail) }
-    out
 }
 
-priv fn strip_line_comment(line: str) -> str {
-    let in_str = false
-    let i: u64 = 0
-    while i < line.len() {
-        let b = line.byte(i)
-        if b == '"' && (i == 0 || line.byte(i - 1) != '\\') {
-            in_str = !in_str
-        } else if !in_str && b == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' {
-            return line[0..i]
-        }
-        i += 1
-    }
-    line.clone()
-}
-
-priv fn parse_directive(mut attrs: PendingAttrs, raw: str) {
-    let d = raw.trim()
-    if d.starts_with("@plasma.data") {
-        attrs.is_data = true
-    } else if d.starts_with("@plasma.enum") {
-        attrs.is_enum = true
-    } else if d.starts_with("@plasma.error") {
-        attrs.is_error = true
-    } else if d.starts_with("@plasma.object") {
-        attrs.is_object = true
-        if d.contains("observable") { attrs.is_observable = true }
-    } else if d.starts_with("@plasma.observable") {
-        attrs.is_object = true
-        attrs.is_observable = true
-    } else if d.starts_with("@plasma.export") {
-        attrs.is_export = true
-        if (try d.find("\"")) is .Ok(q1) {
-            let rest = d[q1 + 1..]
-            if (try rest.find("\"")) is .Ok(q2) {
-                attrs.custom_symbol = rest[0..q2].clone()
+/// Skips a default value expression (`= expr`) inside a struct field or parameter list.
+priv fn Parser.skip_default_expr(mut p: Parser, in_params: bool) {
+    let depth: u64 = 0
+    while !p.at_eof() {
+        let cur = p.peek()
+        if depth == 0 {
+            if cur.kind == .Comma || cur.kind == .Semi { return }
+            if in_params && cur.kind == .RParen { return }
+            if !in_params && cur.kind == .RBrace { return }
+            // In struct bodies (no mandatory commas), a new field starts on a new line
+            // with `///`, `pub`, `priv`, `@`, or `ident :`.
+            if !in_params && p.pos > 0 && cur.line > p.tokens[p.pos - 1].line {
+                if cur.kind == .DocComment || cur.kind == .At { return }
+                if cur.kind == .Ident && (cur.text == "pub" || cur.text == "priv") { return }
+                if cur.kind == .Ident && p.peek_at(1).kind == .Colon { return }
             }
         }
-    } else if d.starts_with("@plasma.async") {
-        attrs.is_export = true
-        attrs.is_async = true
-    } else if d.starts_with("@plasma.stream") {
-        attrs.is_export = true
-        attrs.is_stream = true
-    } else if d.starts_with("@plasma.service") {
-        attrs.is_service = true
+        if cur.kind == .LParen || cur.kind == .LBrace || cur.kind == .LBracket {
+            depth += 1
+        } else if (cur.kind == .RParen || cur.kind == .RBrace || cur.kind == .RBracket) && depth > 0 {
+            depth -= 1
+        }
+        let _ = p.advance()
     }
 }
 
-priv fn parse_derive_token(mut attrs: PendingAttrs, tok: str) {
-    let t = tok.trim()
-    if t == "abi.C" {
+/// Parses a Blood type expression recursively from the token stream.
+priv fn Parser.parse_type(mut p: Parser) -> TypeRef fails { ParseError } {
+    // Optional `view` qualifier
+    let _ = p.eat_kw("view")
+
+    // Unit type `()`
+    if p.eat(.LParen) {
+        let _ = p.expect(.RParen, "expected ')' for unit type '()'")?
+        return TypeRef.prim(.Unit)
+    }
+
+    // Slice `[T]` (with `[u8]` normalized to `Bytes`)
+    if p.eat(.LBracket) {
+        let inner = p.parse_type()?
+        let _ = p.expect(.RBracket, "expected ']' closing slice type")?
+        if inner.kind == .U8 { return TypeRef.prim(.Bytes) }
+        return TypeRef.unary(.Slice, move inner)
+    }
+
+    let full_name = p.parse_dotted_path()?
+    let leaf = leaf_name(full_name)
+
+    // Generic arguments `<T1, T2, ...>`
+    let type_args: Vec<TypeRef> = []
+    if p.eat(.LAngle) {
+        while !p.at_eof() && !p.check(.RAngle) {
+            type_args.push(p.parse_type()?)
+            if !p.eat(.Comma) { break }
+        }
+        let _ = p.expect(.RAngle, "expected '>' closing generic type arguments")?
+    }
+
+    if type_args.is_empty() {
+        if leaf == "bool" { return TypeRef.prim(.Bool) }
+        if leaf == "i8" { return TypeRef.prim(.I8) }
+        if leaf == "i16" { return TypeRef.prim(.I16) }
+        if leaf == "i32" { return TypeRef.prim(.I32) }
+        if leaf == "i64" { return TypeRef.prim(.I64) }
+        if leaf == "u8" { return TypeRef.prim(.U8) }
+        if leaf == "u16" { return TypeRef.prim(.U16) }
+        if leaf == "u32" { return TypeRef.prim(.U32) }
+        if leaf == "u64" { return TypeRef.prim(.U64) }
+        if leaf == "f32" { return TypeRef.prim(.F32) }
+        if leaf == "f64" { return TypeRef.prim(.F64) }
+        if leaf == "str" { return TypeRef.prim(.Str) }
+        return TypeRef.named(.Record, leaf)
+    }
+
+    if leaf == "Vec" && type_args.len() >= 1 {
+        if type_args[0].kind == .U8 { return TypeRef.prim(.Bytes) }
+        return TypeRef.unary(.VecOf, type_args[0].clone())
+    }
+    if leaf == "Option" && type_args.len() >= 1 {
+        return TypeRef.unary(.Opt, type_args[0].clone())
+    }
+    if leaf == "Map" && type_args.len() >= 2 {
+        return TypeRef.map_of(type_args[0].clone(), type_args[1].clone())
+    }
+    TypeRef.named(.Record, leaf)
+}
+
+/// Parses a Blood type expression string (e.g. `i64`, `Vec<Candle>`, `[f64]`, `Option<str>`, `Map<str, Vec<Option<i64>>>`).
+pub fn parse_type_expr(raw: str) -> TypeRef {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return TypeRef.prim(.Unit) }
+    let p = Parser.new(lex_blood(trimmed))
+    p.parse_type() catch {
+        ParseError { .. } => TypeRef.named(.Record, leaf_name(trimmed))
+    }
+}
+
+priv fn apply_derive_path(mut attrs: PendingAttrs, path: str) {
+    if path == "abi.C" {
         attrs.repr_c = true
-    } else if t == "plasma_rt.Data" || t == "plasma.Data" {
+    } else if path == "plasma_rt.Data" || path == "plasma.Data" {
         attrs.is_data = true
         attrs.is_enum = true
-    } else if t == "plasma_rt.Error" || t == "plasma.Error" {
+    } else if path == "plasma_rt.Error" || path == "plasma.Error" {
         attrs.is_error = true
-    } else if t == "plasma_rt.Object" || t == "plasma.Object" {
+    } else if path == "plasma_rt.Object" || path == "plasma.Object" {
         attrs.is_object = true
-    } else if t == "plasma_rt.Observable" || t == "plasma.Observable" {
+    } else if path == "plasma_rt.Observable" || path == "plasma.Observable" {
         attrs.is_object = true
         attrs.is_observable = true
-    } else if t == "plasma_rt.Service" || t == "plasma.Service" {
+    } else if path == "plasma_rt.Service" || path == "plasma.Service" {
         attrs.is_service = true
-    } else if t == "plasma_rt.Export" || t == "plasma.Export" {
+    } else if path == "plasma_rt.Export" || path == "plasma.Export" {
         attrs.is_export = true
-    } else if t == "plasma_rt.Async" || t == "plasma.Async" {
+    } else if path == "plasma_rt.Async" || path == "plasma.Async" {
         attrs.is_export = true
         attrs.is_async = true
-    } else if t == "plasma_rt.Stream" || t == "plasma.Stream" {
+    } else if path == "plasma_rt.Stream" || path == "plasma.Stream" {
         attrs.is_export = true
         attrs.is_stream = true
     }
 }
 
-priv fn parse_attr_line(mut attrs: PendingAttrs, trimmed: str) {
-    if trimmed.contains("@repr(C)") || trimmed.contains("@repr(C,") || trimmed.contains("abi.C") {
-        attrs.repr_c = true
+/// Parses one `@attr` or `@path(args...)` attribute and updates `attrs`.
+priv fn Parser.parse_attribute(mut p: Parser, mut attrs: PendingAttrs) fails { ParseError } {
+    let _ = p.expect(.At, "expected '@'")?
+    let attr_path = p.parse_dotted_path()?
+
+    if !p.check(.LParen) {
+        return
     }
-    if (try trimmed.find("@derive(")) is .Ok(start) {
-        let rest = trimmed[start + 8..]
-        if (try rest.find(")")) is .Ok(end) {
-            let list = split_top_level(rest[0..end], ',')
-            for item in list {
-                parse_derive_token(mut attrs, item)
+
+    if attr_path == "repr" {
+        let _ = p.advance() // '('
+        while !p.at_eof() && !p.check(.RParen) {
+            let tok = p.advance()
+            if tok.kind == .Ident && tok.text == "C" {
+                attrs.repr_c = true
             }
         }
+        let _ = p.eat(.RParen)
+        return
     }
-    if trimmed.contains("@plasma_rt.Object(") || trimmed.contains("@plasma.Object(") {
+
+    if attr_path == "align" {
+        let _ = p.advance() // '('
+        if p.check(.IntLit) {
+            attrs.repr_align = parse_u64_lit(p.advance().text)
+        }
+        while !p.at_eof() && !p.check(.RParen) {
+            let _ = p.advance()
+        }
+        let _ = p.eat(.RParen)
+        return
+    }
+
+    if attr_path == "derive" {
+        let _ = p.advance() // '('
+        while !p.at_eof() && !p.check(.RParen) {
+            if p.check(.Ident) {
+                let dp = p.parse_dotted_path()?
+                apply_derive_path(mut attrs, dp)
+            } else {
+                let _ = p.advance()
+            }
+            let _ = p.eat(.Comma)
+        }
+        let _ = p.eat(.RParen)
+        return
+    }
+
+    if attr_path == "plasma_rt.Object" || attr_path == "plasma.Object" {
         attrs.is_object = true
-        if trimmed.contains("observable: true") || trimmed.contains("(observable)") {
-            attrs.is_observable = true
+        let _ = p.advance() // '('
+        while !p.at_eof() && !p.check(.RParen) {
+            let key = p.advance()
+            if key.kind == .Ident && key.text == "observable" {
+                if p.eat(.Colon) {
+                    let val = p.advance()
+                    if val.kind == .Ident && val.text == "true" {
+                        attrs.is_observable = true
+                    }
+                } else {
+                    attrs.is_observable = true
+                }
+            }
+            let _ = p.eat(.Comma)
         }
+        let _ = p.eat(.RParen)
+        return
     }
-    if trimmed.contains("@plasma.") {
-        let idx = trimmed.find("@plasma.") ?? 0
-        parse_directive(mut attrs, trimmed[idx..])
-    }
+
+    // Any other attribute (`@budget(...)`, `@export(...)`, `@deriver(...)`, etc.)
+    p.skip_balanced(.LParen, .RParen)
 }
 
-/// Counts net brace balance `{` - `}` on a single line (ignoring strings and `//` comments).
-priv fn line_brace_delta(line: str) -> i64 {
-    let clean = strip_line_comment(line)
-    let in_str = false
-    let delta: i64 = 0
-    for i in 0..clean.len() {
-        let b = clean.byte(i)
-        if b == '"' && (i == 0 || clean.byte(i - 1) != '\\') {
-            in_str = !in_str
-        } else if !in_str {
-            if b == '{' { delta += 1 }
-            if b == '}' { delta -= 1 }
-        }
-    }
-    delta
-}
-
-priv fn parse_field_line(raw: str, doc: str) -> Option<FieldDef> {
-    let s = strip_line_comment(raw).trim()
-    if s.is_empty() || s == "{" || s == "}" { return .None }
-    let clean = s
-    if clean.ends_with(",") { clean = clean[0..clean.len() - 1].trim() }
-    if clean.starts_with("pub ") { clean = clean[4..].trim() }
-    if clean.starts_with("priv ") { return .None }
-    let .Ok(colon) = try clean.find(":") else { return .None }
-    let fname = clean[0..colon].trim()
-    let rest = clean[colon + 1..].trim()
-    // Strip optional `= default_value`
-    let type_str = match try rest.find("=") {
-        .Ok(eq) => rest[0..eq].trim()
-        .Err(_) => rest
-    }
-    if fname.is_empty() || type_str.is_empty() { return .None }
-    .Some(FieldDef { name: fname, ty: parse_type_expr(type_str), doc: doc.clone() })
-}
-
-priv fn parse_param_list(raw: str) -> Vec<ParamDef> {
-    let params: Vec<ParamDef> = []
-    let items = split_top_level(raw, ',')
-    for item in items {
-        let s = item.trim()
-        if s.is_empty() { continue }
-        let is_mut = false
-        if s.starts_with("mut ") {
-            is_mut = true
-            s = s[4..].trim()
-        } else if s.starts_with("move ") {
-            s = s[5..].trim()
-        }
-        let .Ok(colon) = try s.find(":") else { continue }
-        let pname = s[0..colon].trim()
-        let ptype_raw = s[colon + 1..].trim()
-        let ptype = match try ptype_raw.find("=") {
-            .Ok(eq) => ptype_raw[0..eq].trim()
-            .Err(_) => ptype_raw
-        }
-        params.push(ParamDef { name: pname, ty: parse_type_expr(ptype), is_mut })
-    }
-    params
-}
-
-priv fn extract_braced_list(sig: str, kw: str) -> Vec<str> {
+/// Parses a braced list of dotted type/service names, e.g. `{ LedgerError }` or `{ AuditSink, Clock }`.
+priv fn Parser.parse_braced_name_list(mut p: Parser) -> Vec<str> fails { ParseError } {
     let out: Vec<str> = []
-    let .Ok(pos) = try sig.find(kw) else { return out }
-    let rest = sig[pos + kw.len()..].trim()
-    if !rest.starts_with("{") { return out }
-    let .Ok(close) = try rest.find("}") else { return out }
-    let inner = rest[1..close].trim()
-    let parts = split_top_level(inner, ',')
-    for p in parts {
-        let t = p.trim()
-        if !t.is_empty() { out.push(t) }
+    if !p.eat(.LBrace) { return out }
+    while !p.at_eof() && !p.check(.RBrace) {
+        if p.check(.Ident) {
+            out.push(p.parse_dotted_path()?)
+        } else {
+            let _ = p.advance()
+        }
+        let _ = p.eat(.Comma)
     }
+    let _ = p.eat(.RBrace)
     out
+}
+
+/// Parses a parenthesized parameter list `(mut x: i64, y: str = "a", ...)`.
+priv fn Parser.parse_param_list(mut p: Parser) -> Vec<ParamDef> fails { ParseError } {
+    let params: Vec<ParamDef> = []
+    let _ = p.expect(.LParen, "expected '(' starting parameter list")?
+    while !p.at_eof() && !p.check(.RParen) {
+        let is_mut = false
+        if p.eat_kw("mut") {
+            is_mut = true
+        } else if p.eat_kw("move") {
+            let _ = false
+        } else if p.eat_kw("view") {
+            let _ = false
+        }
+        let pname = p.expect_ident("expected parameter name")?
+        let _ = p.expect(.Colon, "expected ':' after parameter '${pname}'")?
+        let pty = p.parse_type()?
+        if p.eat(.Eq) {
+            p.skip_default_expr(true)
+        }
+        params.push(ParamDef { name: pname, ty: pty, is_mut })
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.RParen, "expected ')' closing parameter list")?
+    params
 }
 
 priv struct ParsedSig {
@@ -304,62 +416,94 @@ priv struct ParsedSig {
     needs_services: Vec<str>
 }
 
-priv fn parse_fn_header(header: str, line_no: u64) -> ParsedSig fails { ParseError } {
-    let s = header.trim()
-    if s.starts_with("pub ") { s = s[4..].trim() }
-    if !s.starts_with("fn ") {
-        fail ParseError { line: line_no, message: "expected 'fn' declaration" }
-    }
-    s = s[3..].trim()
-    let .Ok(lparen) = try s.find("(") else {
-        fail ParseError { line: line_no, message: "missing '(' in function signature" }
-    }
-    let full_name = s[0..lparen].trim()
+/// Parses a function or method header starting right after `fn`.
+priv fn Parser.parse_fn_sig(mut p: Parser) -> ParsedSig fails { ParseError } {
+    let first = p.expect_ident("expected function name after 'fn'")?
     let owner = ""
-    let fn_name = full_name.clone()
-    if (try full_name.find(".")) is .Ok(dot) {
-        owner = full_name[0..dot].trim()
-        fn_name = full_name[dot + 1..].trim()
+    let fn_name = first.clone()
+    if p.eat(.Dot) {
+        owner = first
+        fn_name = p.expect_ident("expected method name after '${owner}.'")?
     }
-    // Find matching ')'
-    let depth: u64 = 0
-    let rparen: u64 = 0
-    let found_rparen = false
-    for i in lparen..s.len() {
-        let b = s.byte(i)
-        if b == '(' { depth += 1 }
-        if b == ')' {
-            depth -= 1
-            if depth == 0 {
-                rparen = i
-                found_rparen = true
-                break
-            }
-        }
-    }
-    if !found_rparen {
-        fail ParseError { line: line_no, message: "unclosed '(' in function signature" }
-    }
-    let params = parse_param_list(s[lparen + 1..rparen])
-    let after = s[rparen + 1..].trim()
 
-    let needs_services = extract_braced_list(after, "needs")
-    let fails_list = extract_braced_list(after, "fails")
-    let error_type = if !fails_list.is_empty() { leaf_name(fails_list[0]) } else { "" }
+    // Optional generic parameters `<T: ...>`
+    if p.check(.LAngle) {
+        p.skip_balanced(.LAngle, .RAngle)
+    }
 
-    // Return type sits between `->` and `needs` / `fails` / `{` / end
+    let params = p.parse_param_list()?
+
     let ret = TypeRef.prim(.Unit)
-    if after.starts_with("->") {
-        let r_part = after[2..].trim()
-        let end_idx = r_part.len()
-        if (try r_part.find("needs")) is .Ok(k) && k < end_idx { end_idx = k }
-        if (try r_part.find("fails")) is .Ok(k) && k < end_idx { end_idx = k }
-        if (try r_part.find("{")) is .Ok(k) && k < end_idx { end_idx = k }
-        let ret_str = r_part[0..end_idx].trim()
-        ret = parse_type_expr(ret_str)
+    if p.eat(.Arrow) {
+        ret = p.parse_type()?
+    }
+
+    // Effect clauses in any order: `from { ... }`, `needs { ... }`, `fails { ... }`
+    let needs_services: Vec<str> = []
+    let error_type = ""
+    while !p.at_eof() {
+        if p.eat_kw("from") {
+            if p.check(.LBrace) { p.skip_balanced(.LBrace, .RBrace) }
+        } else if p.eat_kw("needs") {
+            let svcs = p.parse_braced_name_list()?
+            for s in svcs { needs_services.push(s.clone()) }
+        } else if p.eat_kw("fails") {
+            let errs = p.parse_braced_name_list()?
+            if !errs.is_empty() && error_type.is_empty() {
+                error_type = leaf_name(errs[0])
+            }
+        } else {
+            break
+        }
     }
 
     ParsedSig { owner, name: fn_name, params, ret, error_type, needs_services }
+}
+
+/// Parses struct fields inside `{ ... }` (used for both `struct` bodies and named-field enum variants).
+priv fn Parser.parse_braced_fields(mut p: Parser) -> Vec<FieldDef> fails { ParseError } {
+    let fields: Vec<FieldDef> = []
+    let _ = p.expect(.LBrace, "expected '{' opening field list")?
+    let fdocs: Vec<str> = []
+
+    while !p.at_eof() && !p.check(.RBrace) {
+        if p.check(.DocComment) {
+            fdocs.push(p.advance().text.clone())
+            continue
+        }
+        if p.check(.At) {
+            let dummy = empty_attrs()
+            p.parse_attribute(mut dummy)?
+            continue
+        }
+        if p.eat(.Comma) || p.eat(.Semi) {
+            continue
+        }
+        let is_priv = false
+        if p.eat_kw("pub") {
+            is_priv = false
+        } else if p.eat_kw("priv") {
+            is_priv = true
+        }
+        if !p.check(.Ident) {
+            let _ = p.advance()
+            continue
+        }
+        let fname = p.advance().text
+        let _ = p.expect(.Colon, "expected ':' after field '${fname}'")?
+        let fty = p.parse_type()?
+        if p.eat(.Eq) {
+            p.skip_default_expr(false)
+        }
+        let _ = p.eat(.Comma)
+        let _ = p.eat(.Semi)
+        if !is_priv {
+            fields.push(FieldDef { name: fname, ty: fty, doc: join_docs(fdocs) })
+        }
+        fdocs = []
+    }
+    let _ = p.expect(.RBrace, "expected '}' closing field list")?
+    fields
 }
 
 priv fn ensure_object(mut c: Contract, name: str) -> u64 {
@@ -370,157 +514,144 @@ priv fn ensure_object(mut c: Contract, name: str) -> u64 {
     c.objects.len() - 1
 }
 
-/// Parses a `.blood` source file into a finalized Plasma `Contract`.
-pub fn parse_blood_source(source: str, fallback_module: str) -> Contract fails { ParseError } {
-    let lines = source.lines()
-    let ns = fallback_module.clone()
-    let mod_name = leaf_name(fallback_module)
-    let c = Contract { module_name: mod_name, blood_namespace: ns }
-
+/// Parses one Blood source file and merges its declarations into `c` (without finalizing).
+priv fn parse_into_contract(source: str, mut c: Contract, mut has_ns: bool) fails { ParseError } {
+    let p = Parser.new(lex_blood(source))
     let attrs = empty_attrs()
-    let i: u64 = 0
-    while i < lines.len() {
-        let raw = lines[i]
-        let trimmed = raw.trim()
-        let line_no = i + 1
 
-        if trimmed.is_empty() {
-            i += 1
+    while !p.at_eof() {
+        // Doc comments
+        if p.check(.DocComment) {
+            attrs.doc_lines.push(p.advance().text.clone())
             continue
         }
-        if trimmed.starts_with("namespace ") {
-            let n = trimmed[10..].trim()
-            if n.ends_with(";") { n = n[0..n.len() - 1].trim() }
-            c.blood_namespace = n.clone()
-            c.module_name = leaf_name(n)
+
+        // Attributes (`@repr(C)`, `@align(16)`, `@derive(...)`, `@plasma_rt.Object(...)`, etc.)
+        if p.check(.At) {
+            p.parse_attribute(mut attrs)?
+            continue
+        }
+
+        // `namespace a.b.c`
+        if p.eat_kw("namespace") {
+            let ns = p.parse_dotted_path()?
+            let _ = p.eat(.Semi)
+            if !has_ns {
+                c.blood_namespace = ns.clone()
+                c.module_name = leaf_name(ns)
+                has_ns = true
+            }
             attrs = empty_attrs()
-            i += 1
             continue
         }
-        if trimmed.starts_with("///") {
-            attrs.doc_lines.push(trimmed[3..].trim())
-            i += 1
-            continue
+
+        // Optional visibility / modifiers before an item
+        let is_priv = false
+        if p.eat_kw("pub") {
+            is_priv = false
+        } else if p.eat_kw("priv") {
+            is_priv = true
         }
-        if trimmed.starts_with("//") {
-            i += 1
-            continue
-        }
-        if trimmed.starts_with("@") {
-            parse_attr_line(mut attrs, trimmed)
-            i += 1
+        let _ = p.eat_kw("shareable")
+        let _ = p.eat_kw("linear")
+
+        // Type alias: `pub type Cents = i64`
+        if p.eat_kw("type") {
+            let aname = p.expect_ident("expected alias name after 'type'")?
+            if p.check(.LAngle) { p.skip_balanced(.LAngle, .RAngle) }
+            if p.eat(.Eq) {
+                let target = p.parse_type()?
+                let _ = p.eat(.Semi)
+                if !is_priv {
+                    c.aliases.push(AliasDef { name: aname, target, doc: join_docs(attrs.doc_lines) })
+                }
+            }
+            attrs = empty_attrs()
             continue
         }
 
         // Struct declaration
-        if trimmed.starts_with("pub struct ") || trimmed.starts_with("struct ") {
-            let rest = if trimmed.starts_with("pub struct ") { trimmed[11..].trim() } else { trimmed[7..].trim() }
-            let name_end = rest.find("{") ?? rest.len()
-            let sname = rest[0..name_end].trim()
-            let doc = join_docs(attrs.doc_lines)
-            let is_obj = attrs.is_object || attrs.is_observable
-            let is_obs = attrs.is_observable
-            let is_data = attrs.is_data
-            let repr_c = attrs.repr_c
-
+        if p.eat_kw("struct") {
+            let sname = p.expect_ident("expected struct name")?
+            if p.check(.LAngle) { p.skip_balanced(.LAngle, .RAngle) }
             let fields: Vec<FieldDef> = []
-            let field_docs: Vec<str> = []
-            let depth = line_brace_delta(raw)
-            i += 1
-            while i < lines.len() && depth > 0 {
-                let fl = lines[i]
-                let ft = fl.trim()
-                if ft.starts_with("///") {
-                    field_docs.push(ft[3..].trim())
-                } else if depth == 1 && !ft.starts_with("}") {
-                    if parse_field_line(fl, join_docs(field_docs)) is .Some(fd) {
-                        fields.push(move fd)
-                    }
-                    field_docs = []
-                }
-                depth += line_brace_delta(fl)
-                i += 1
+            if p.check(.LBrace) {
+                fields = p.parse_braced_fields()?
+            } else if p.check(.LParen) {
+                p.skip_balanced(.LParen, .RParen)
             }
-
-            if is_obj {
+            let doc = join_docs(attrs.doc_lines)
+            if attrs.is_object || attrs.is_observable {
                 let idx = ensure_object(mut c, sname)
-                c.objects[idx].observable = is_obs
-                c.objects[idx].doc = doc
-            } else if is_data {
-                c.records.push(RecordDef { name: sname, fields, repr_c, doc })
+                if attrs.is_observable { c.objects[idx].observable = true }
+                if !doc.is_empty() { c.objects[idx].doc = doc }
+            } else if attrs.is_data {
+                c.records.push(RecordDef {
+                    name: sname
+                    fields
+                    repr_c: attrs.repr_c
+                    repr_align: attrs.repr_align
+                    doc
+                })
             }
             attrs = empty_attrs()
             continue
         }
 
         // Enum declaration (data enum or error enum)
-        if trimmed.starts_with("pub enum ") || trimmed.starts_with("enum ") {
-            let rest = if trimmed.starts_with("pub enum ") { trimmed[9..].trim() } else { trimmed[5..].trim() }
-            let name_end = rest.find("{") ?? rest.len()
-            let ename = rest[0..name_end].trim()
-            let doc = join_docs(attrs.doc_lines)
-            let is_err = attrs.is_error
-            let is_en = attrs.is_enum || is_err
-
+        if p.eat_kw("enum") {
+            let ename = p.expect_ident("expected enum name")?
+            if p.check(.LAngle) { p.skip_balanced(.LAngle, .RAngle) }
             let variants: Vec<VariantDef> = []
-            let v_docs: Vec<str> = []
-            let tag: u32 = 0
-            let depth = line_brace_delta(raw)
-            i += 1
-            while i < lines.len() && depth > 0 {
-                let vl = lines[i]
-                let vt = vl.trim()
-                if vt.starts_with("///") {
-                    v_docs.push(vt[3..].trim())
-                } else if depth == 1 && !vt.starts_with("}") && !vt.starts_with("//") && !vt.is_empty() {
-                    let clean = strip_line_comment(vl).trim()
-                    if clean.ends_with(",") { clean = clean[0..clean.len() - 1].trim() }
-                    if !clean.is_empty() && clean != "}" {
-                        let vfields: Vec<FieldDef> = []
-                        let vname = clean.clone()
-                        if (try clean.find("{")) is .Ok(lb) {
-                            vname = clean[0..lb].trim()
-                            if (try clean.find("}")) is .Ok(rb) {
-                                let inner = clean[lb + 1..rb].trim()
-                                let fparts = split_top_level(inner, ',')
-                                for fp in fparts {
-                                    if parse_field_line(fp, "") is .Some(fd) {
-                                        vfields.push(move fd)
-                                    }
-                                }
-                            }
-                        } else if (try clean.find("(")) is .Ok(lp) {
-                            vname = clean[0..lp].trim()
-                            if (try clean.find(")")) is .Ok(rp) {
-                                let inner = clean[lp + 1..rp].trim()
-                                let tparts = split_top_level(inner, ',')
-                                for idx in 0..tparts.len() {
-                                    vfields.push(FieldDef {
-                                        name: "v${idx}"
-                                        ty: parse_type_expr(tparts[idx])
-                                    })
-                                }
-                            }
-                        }
-                        if !vname.is_empty() {
-                            variants.push(VariantDef {
-                                name: vname
-                                tag
-                                fields: vfields
-                                doc: join_docs(v_docs)
-                            })
-                            tag += 1
-                            v_docs = []
-                        }
+            if p.eat(.LBrace) {
+                let vdocs: Vec<str> = []
+                let tag: u32 = 0
+                while !p.at_eof() && !p.check(.RBrace) {
+                    if p.check(.DocComment) {
+                        vdocs.push(p.advance().text.clone())
+                        continue
                     }
+                    if p.check(.At) {
+                        let dummy = empty_attrs()
+                        p.parse_attribute(mut dummy)?
+                        continue
+                    }
+                    if p.eat(.Comma) || p.eat(.Semi) { continue }
+                    let _ = p.eat_kw("priv")
+                    if !p.check(.Ident) {
+                        let _ = p.advance()
+                        continue
+                    }
+                    let vname = p.advance().text
+                    let vfields: Vec<FieldDef> = []
+                    if p.check(.LBrace) {
+                        vfields = p.parse_braced_fields()?
+                    } else if p.eat(.LParen) {
+                        let idx: u64 = 0
+                        while !p.at_eof() && !p.check(.RParen) {
+                            let fty = p.parse_type()?
+                            vfields.push(FieldDef { name: "v${idx}", ty: fty })
+                            idx += 1
+                            if !p.eat(.Comma) { break }
+                        }
+                        let _ = p.expect(.RParen, "expected ')' closing tuple variant")?
+                    }
+                    let _ = p.eat(.Comma)
+                    variants.push(VariantDef {
+                        name: vname
+                        tag
+                        fields: vfields
+                        doc: join_docs(vdocs)
+                    })
+                    tag += 1
+                    vdocs = []
                 }
-                depth += line_brace_delta(vl)
-                i += 1
+                let _ = p.expect(.RBrace, "expected '}' closing enum '${ename}'")?
             }
-
-            if is_err {
+            let doc = join_docs(attrs.doc_lines)
+            if attrs.is_error {
                 c.errors.push(EnumDef { name: ename, variants, is_error: true, doc })
-            } else if is_en {
+            } else if attrs.is_enum || attrs.is_data {
                 c.enums.push(EnumDef { name: ename, variants, is_error: false, doc })
             }
             attrs = empty_attrs()
@@ -528,76 +659,73 @@ pub fn parse_blood_source(source: str, fallback_module: str) -> Contract fails {
         }
 
         // Service declaration (`needs { Service }` -> foreign callback protocol)
-        if trimmed.starts_with("pub service ") || trimmed.starts_with("service ") {
-            let rest = if trimmed.starts_with("pub service ") { trimmed[12..].trim() } else { trimmed[8..].trim() }
-            let name_end = rest.find("{") ?? rest.len()
-            let sname_part = rest[0..name_end].trim()
-            let sname = match try sname_part.find(" ") {
-                .Ok(sp) => sname_part[0..sp].trim()
-                .Err(_) => sname_part
+        if p.eat_kw("service") {
+            let sname = p.expect_ident("expected service name")?
+            // Skip optional `default ImplName`
+            if p.eat_kw("default") {
+                let _ = p.parse_dotted_path()?
             }
-            let doc = join_docs(attrs.doc_lines)
-            let is_svc = attrs.is_service
             let ops: Vec<ServiceOpDef> = []
-            let op_docs: Vec<str> = []
-            let depth = line_brace_delta(raw)
-            i += 1
-            while i < lines.len() && depth > 0 {
-                let sl = lines[i]
-                let st = sl.trim()
-                if st.starts_with("///") {
-                    op_docs.push(st[3..].trim())
-                } else if depth == 1 && (st.starts_with("fn ") || st.starts_with("pub fn ")) {
-                    let sig = parse_fn_header(strip_line_comment(sl), i + 1)?
-                    ops.push(ServiceOpDef {
-                        name: sig.name
-                        params: sig.params
-                        ret: sig.ret
-                        error_type: sig.error_type
-                        doc: join_docs(op_docs)
-                    })
-                    op_docs = []
+            if p.eat(.LBrace) {
+                let op_docs: Vec<str> = []
+                while !p.at_eof() && !p.check(.RBrace) {
+                    if p.check(.DocComment) {
+                        op_docs.push(p.advance().text.clone())
+                        continue
+                    }
+                    if p.check(.At) {
+                        let dummy = empty_attrs()
+                        p.parse_attribute(mut dummy)?
+                        continue
+                    }
+                    if p.eat(.Semi) { continue }
+                    let op_priv = false
+                    if p.eat_kw("pub") {
+                        op_priv = false
+                    } else if p.eat_kw("priv") {
+                        op_priv = true
+                    }
+                    if p.eat_kw("fn") {
+                        let sig = p.parse_fn_sig()?
+                        if p.check(.LBrace) {
+                            p.skip_balanced(.LBrace, .RBrace)
+                        } else {
+                            let _ = p.eat(.Semi)
+                        }
+                        if !op_priv {
+                            ops.push(ServiceOpDef {
+                                name: sig.name
+                                params: sig.params
+                                ret: sig.ret
+                                error_type: sig.error_type
+                                doc: join_docs(op_docs)
+                            })
+                        }
+                        op_docs = []
+                    } else {
+                        let _ = p.advance()
+                    }
                 }
-                depth += line_brace_delta(sl)
-                i += 1
+                let _ = p.expect(.RBrace, "expected '}' closing service '${sname}'")?
             }
-            if is_svc {
-                c.services.push(ServiceDef { name: sname, ops, doc })
+            if attrs.is_service {
+                c.services.push(ServiceDef { name: sname, ops, doc: join_docs(attrs.doc_lines) })
             }
             attrs = empty_attrs()
             continue
         }
 
         // Function / Object method declaration
-        if trimmed.starts_with("pub fn ") || trimmed.starts_with("fn ") {
-            // Collect header lines up to the opening `{` of the function body
-            let header_buf = std.text.Builder.new()
-            let depth: i64 = 0
-            let header_done = false
-            let start_line = line_no
-            while i < lines.len() {
-                let fl = lines[i]
-                let clean = strip_line_comment(fl)
-                if !header_done {
-                    // Check if `{` opens the function body (not inside `needs { ... }` / `fails { ... }`)
-                    let line_trim = clean.trim()
-                    header_buf.push_str(" ")
-                    header_buf.push_str(line_trim)
-                }
-                depth += line_brace_delta(fl)
-                if depth > 0 { header_done = true }
-                i += 1
-                if header_done && depth <= 0 { break }
-                if !header_done && line_trim_ends_body(clean) { break }
+        if p.eat_kw("fn") {
+            let sig = p.parse_fn_sig()?
+            if p.check(.LBrace) {
+                p.skip_balanced(.LBrace, .RBrace)
+            } else {
+                let _ = p.eat(.Semi)
             }
 
             if has_any_plasma_tag(attrs) {
-                let full_header = header_buf.finish()
-                // Strip trailing body `{ ... }` if it was on the same line
-                let sig_str = trim_fn_body(full_header)
-                let sig = parse_fn_header(sig_str, start_line)?
                 let doc = join_docs(attrs.doc_lines)
-
                 if !sig.owner.is_empty() {
                     let obj_idx = ensure_object(mut c, sig.owner)
                     let kind = MethodKind.Method
@@ -605,9 +733,9 @@ pub fn parse_blood_source(source: str, fallback_module: str) -> Contract fails {
 
                     if attrs.is_stream {
                         kind = .Stream
-                        for p in sig.params {
-                            if leaf_name(p.ty.name) != sig.owner {
-                                method_params.push(p.clone())
+                        for prm in sig.params {
+                            if leaf_name(prm.ty.name) != sig.owner {
+                                method_params.push(prm.clone())
                             }
                         }
                     } else if sig.params.is_empty() || leaf_name(sig.params[0].ty.name) != sig.owner {
@@ -648,41 +776,39 @@ pub fn parse_blood_source(source: str, fallback_module: str) -> Contract fails {
             continue
         }
 
-        // Any other top-level item resets pending attributes
+        // Skip any other top-level construct (`test "..." { ... }`, `impl ... { ... }`, `trait ... { ... }`, `layer ... { ... }`, `const ...`)
+        let cur = p.advance()
+        if cur.kind == .LBrace {
+            p.pos -= 1
+            p.skip_balanced(.LBrace, .RBrace)
+        } else if cur.kind == .Ident && (cur.text == "impl" || cur.text == "trait" || cur.text == "layer" || cur.text == "test") {
+            while !p.at_eof() && !p.check(.LBrace) && !p.check(.Semi) {
+                let _ = p.advance()
+            }
+            if p.check(.LBrace) {
+                p.skip_balanced(.LBrace, .RBrace)
+            } else {
+                let _ = p.eat(.Semi)
+            }
+        }
         attrs = empty_attrs()
-        i += 1
     }
+}
 
+/// Parses one or more `.blood` source texts from a package into a single finalized Plasma `Contract`.
+pub fn parse_blood_sources(sources: Vec<str>, fallback_module: str) -> Contract fails { ParseError } {
+    let ns = fallback_module.clone()
+    let mod_name = leaf_name(fallback_module)
+    let c = Contract { module_name: mod_name, blood_namespace: ns }
+    let has_ns = false
+    for src in sources {
+        parse_into_contract(src, mut c, mut has_ns)?
+    }
     c.finalize()
     c
 }
 
-priv fn line_trim_ends_body(clean: str) -> bool {
-    let t = clean.trim()
-    t.ends_with("}")
-}
-
-/// Strips the function body `{ ... }` from a single-line signature while preserving `needs { ... }` and `fails { ... }`.
-priv fn trim_fn_body(s: str) -> str {
-    let i: u64 = 0
-    let paren_depth: u64 = 0
-    let last_kw_brace = false
-    while i < s.len() {
-        let b = s.byte(i)
-        if b == '(' { paren_depth += 1 }
-        if b == ')' && paren_depth > 0 { paren_depth -= 1 }
-        if b == '{' && paren_depth == 0 {
-            let prefix = s[0..i].trim()
-            if prefix.ends_with("needs") || prefix.ends_with("fails") {
-                last_kw_brace = true
-            } else {
-                return prefix
-            }
-        }
-        if b == '}' && last_kw_brace {
-            last_kw_brace = false
-        }
-        i += 1
-    }
-    s.trim()
+/// Parses a single `.blood` source file into a finalized Plasma `Contract`.
+pub fn parse_blood_source(source: str, fallback_module: str) -> Contract fails { ParseError } {
+    parse_blood_sources([source.clone()], fallback_module)?
 }

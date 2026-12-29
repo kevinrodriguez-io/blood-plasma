@@ -3,8 +3,9 @@
   "module_name": "ledger",
   "blood_namespace": "ledger",
   "version": "0.1.0",
-  "abi_hash": 15620373786980390840,
-  "abi_hash_hex": "d8c6b732efca17b8",
+  "abi_hash": 3863347298897619056,
+  "abi_hash_hex": "359d5de642c1e870",
+  "aliases": [],
   "records": [
     {
       "name": "Candle",
@@ -16,6 +17,7 @@
             "name": "",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -25,6 +27,7 @@
             "name": "",
             "args": []
           },
+          "offset": 8,
           "doc": ""
         },
         {
@@ -34,11 +37,15 @@
             "name": "",
             "args": []
           },
+          "offset": 16,
           "doc": ""
         }
       ],
       "repr_c": true,
+      "repr_align": 0,
       "blittable": true,
+      "c_size": 24,
+      "c_align": 8,
       "doc": "Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`)."
     },
     {
@@ -51,6 +58,7 @@
             "name": "",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -60,6 +68,7 @@
             "name": "",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -75,6 +84,7 @@
               }
             ]
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -90,11 +100,15 @@
               }
             ]
           },
+          "offset": 0,
           "doc": ""
         }
       ],
       "repr_c": false,
+      "repr_align": 0,
       "blittable": false,
+      "c_size": 0,
+      "c_align": 0,
       "doc": "Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2)."
     }
   ],
@@ -114,6 +128,7 @@
                 "name": "",
                 "args": []
               },
+              "offset": 0,
               "doc": ""
             },
             {
@@ -123,6 +138,7 @@
                 "name": "",
                 "args": []
               },
+              "offset": 0,
               "doc": ""
             }
           ],

@@ -3,8 +3,9 @@
   "module_name": "pulse",
   "blood_namespace": "pulse",
   "version": "0.1.0",
-  "abi_hash": 6981481066783831538,
-  "abi_hash_hex": "60e3340a6fc3f5f2",
+  "abi_hash": 13958552733431503818,
+  "abi_hash_hex": "c1b6bdc166be1bca",
+  "aliases": [],
   "records": [
     {
       "name": "MetricSample",
@@ -16,6 +17,7 @@
             "name": "",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -25,6 +27,7 @@
             "name": "",
             "args": []
           },
+          "offset": 8,
           "doc": ""
         },
         {
@@ -34,11 +37,15 @@
             "name": "",
             "args": []
           },
+          "offset": 16,
           "doc": ""
         }
       ],
       "repr_c": true,
+      "repr_align": 0,
       "blittable": true,
+      "c_size": 24,
+      "c_align": 8,
       "doc": "Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1)."
     },
     {
@@ -51,6 +58,7 @@
             "name": "",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -60,6 +68,7 @@
             "name": "",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -69,6 +78,7 @@
             "name": "TaskStatus",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -78,6 +88,7 @@
             "name": "",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -93,6 +104,7 @@
               }
             ]
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -102,11 +114,15 @@
             "name": "",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         }
       ],
       "repr_c": false,
+      "repr_align": 0,
       "blittable": false,
+      "c_size": 0,
+      "c_align": 0,
       "doc": "Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire)."
     },
     {
@@ -119,6 +135,7 @@
             "name": "",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -128,6 +145,7 @@
             "name": "",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -143,6 +161,7 @@
               }
             ]
           },
+          "offset": 0,
           "doc": ""
         },
         {
@@ -152,11 +171,15 @@
             "name": "",
             "args": []
           },
+          "offset": 0,
           "doc": ""
         }
       ],
       "repr_c": false,
+      "repr_align": 0,
       "blittable": false,
+      "c_size": 0,
+      "c_align": 0,
       "doc": "Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync."
     }
   ],
@@ -209,6 +232,7 @@
                 "name": "",
                 "args": []
               },
+              "offset": 0,
               "doc": ""
             }
           ],
@@ -225,6 +249,7 @@
                 "name": "",
                 "args": []
               },
+              "offset": 0,
               "doc": ""
             },
             {
@@ -234,6 +259,7 @@
                 "name": "",
                 "args": []
               },
+              "offset": 0,
               "doc": ""
             }
           ],

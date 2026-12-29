@@ -89,6 +89,10 @@ pub fn WireWriter.write_tag(mut w: WireWriter, tag: u32) {
     w.buf.push_u32_le(tag)
 }
 
+pub fn WireWriter.write_tag_u64(mut w: WireWriter, tag: u64) {
+    w.buf.push_u32_le(tag.to_u32())
+}
+
 pub fn WireWriter.write_opt_none(mut w: WireWriter) {
     w.buf.push_byte(0)
 }
@@ -202,6 +206,10 @@ pub fn WireCursor.read_len(mut c: WireCursor, data: [u8]) -> u64 fails { WireErr
 
 pub fn WireCursor.read_tag(mut c: WireCursor, data: [u8]) -> u32 fails { WireError } {
     c.read_u32(data)?
+}
+
+pub fn WireCursor.read_tag_u64(mut c: WireCursor, data: [u8]) -> u64 fails { WireError } {
+    c.read_u32(data)?.to_u64()
 }
 
 pub fn WireCursor.read_opt_some(mut c: WireCursor, data: [u8]) -> bool fails { WireError } {

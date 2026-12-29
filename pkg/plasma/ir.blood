@@ -106,9 +106,17 @@ pub fn TypeRef.signature_key(t: TypeRef) -> str {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct AliasDef {
+    pub name: str
+    pub target: TypeRef
+    pub doc: str = ""
+}
+
+@derive(Eq, Show, std.Json)
 pub struct FieldDef {
     pub name: str
     pub ty: TypeRef
+    pub offset: u64 = 0
     pub doc: str = ""
 }
 
@@ -117,7 +125,10 @@ pub struct RecordDef {
     pub name: str
     pub fields: Vec<FieldDef> = []
     pub repr_c: bool = false
+    pub repr_align: u64 = 0
     pub blittable: bool = false
+    pub c_size: u64 = 0
+    pub c_align: u64 = 0
     pub doc: str = ""
 }
 
@@ -213,12 +224,21 @@ pub struct Contract {
     pub version: str = "0.1.0"
     pub abi_hash: u64 = 0
     pub abi_hash_hex: str = ""
+    pub aliases: Vec<AliasDef> = []
     pub records: Vec<RecordDef> = []
     pub enums: Vec<EnumDef> = []
     pub errors: Vec<EnumDef> = []
     pub objects: Vec<ObjectDef> = []
     pub services: Vec<ServiceDef> = []
     pub functions: Vec<FnDef> = []
+}
+
+/// Looks up a type alias definition by name.
+pub fn Contract.find_alias(c: Contract, name: str) -> Option<view AliasDef> {
+    for i in 0..c.aliases.len() {
+        if c.aliases[i].name == name { return c.aliases.get_view(i) }
+    }
+    .None
 }
 
 /// Looks up a record definition by name.
@@ -270,6 +290,30 @@ pub fn Contract.is_blittable_type(c: Contract, t: TypeRef) -> bool {
     false
 }
 
+/// Computes C11 ABI `(size, align)` in bytes for a scalar, C-style enum, or blittable `@repr(C)` record.
+/// Returns `(0, 0)` if the type is not C-blittable.
+pub fn Contract.c_type_layout(c: Contract, t: TypeRef) -> (u64, u64) {
+    match t.kind {
+        .Bool | .I8 | .U8 => (1, 1)
+        .I16 | .U16 => (2, 2)
+        .I32 | .U32 | .F32 => (4, 4)
+        .I64 | .U64 | .F64 => (8, 8)
+        .Enum => {
+            if c.find_enum(t.name) is .Some(e) && e.is_c_style { (4, 4) } else { (0, 0) }
+        }
+        .Record => {
+            if c.find_record(t.name) is .Some(r) && r.blittable { (r.c_size, r.c_align) } else { (0, 0) }
+        }
+        _ => (0, 0)
+    }
+}
+
+priv fn align_up(offset: u64, align: u64) -> u64 {
+    if align <= 1 { return offset }
+    let rem = offset % align
+    if rem == 0 { offset } else { offset + (align - rem) }
+}
+
 /// Classifies the lowest safe pass mode for a single type in parameter/return position.
 pub fn Contract.type_pass_mode(c: Contract, t: TypeRef, is_return: bool) -> PassMode {
     if t.is_primitive() { return .Direct }
@@ -307,9 +351,16 @@ priv fn classify_sig(c: Contract, params: Vec<ParamDef>, ret: TypeRef, err: str)
     mode
 }
 
-priv fn resolve_type_ref(c: Contract, mut t: TypeRef) {
+priv fn resolve_type_ref(c: Contract, mut t: TypeRef, depth: u64) {
+    if depth >= 16 { return }
     if t.kind == .Record || t.kind == .Enum || t.kind == .Object || t.kind == .Error {
         let leaf = leaf_name(t.name)
+        if c.find_alias(leaf) is .Some(al) {
+            let expanded = al.target.clone()
+            resolve_type_ref(c, mut expanded, depth + 1)
+            t = expanded
+            return
+        }
         t.name = leaf.clone()
         if c.find_object(leaf) is .Some(_) {
             t.kind = .Object
@@ -322,18 +373,27 @@ priv fn resolve_type_ref(c: Contract, mut t: TypeRef) {
         }
     }
     for i in 0..t.args.len() {
-        resolve_type_ref(c, mut t.args[i])
+        resolve_type_ref(c, mut t.args[i], depth + 1)
+    }
+    // Normalize `[u8]` / `Vec<u8>` after alias expansion (e.g. `type Byte = u8; [Byte]`)
+    if (t.kind == .Slice || t.kind == .VecOf) && t.args.len() == 1 && t.args[0].kind == .U8 {
+        t = TypeRef.prim(.Bytes)
     }
 }
 
-/// Resolves user type references, computes blittability & 3-tier pass modes,
-/// assigns canonical C symbols, and calculates the deterministic 64-bit ABI hash.
+/// Resolves type aliases and user type references, computes blittability & exact C11 layout
+/// (`c_size`, `c_align`, per-field `offset`), assigns canonical C symbols & 3-tier pass modes,
+/// and calculates the deterministic 64-bit ABI hash.
 pub fn Contract.finalize(mut c: Contract) {
-    // 1. Resolve named types across records, enums, errors, functions, objects, services
+    // 1. Expand aliases and resolve named types across all items
     let snap = c.clone()
+    for i in 0..c.aliases.len() {
+        resolve_type_ref(snap, mut c.aliases[i].target, 0)
+    }
+    let snap2 = c.clone()
     for i in 0..c.records.len() {
         for j in 0..c.records[i].fields.len() {
-            resolve_type_ref(snap, mut c.records[i].fields[j].ty)
+            resolve_type_ref(snap2, mut c.records[i].fields[j].ty, 0)
         }
     }
     for i in 0..c.enums.len() {
@@ -341,7 +401,7 @@ pub fn Contract.finalize(mut c: Contract) {
         for j in 0..c.enums[i].variants.len() {
             if !c.enums[i].variants[j].fields.is_empty() { c_style = false }
             for k in 0..c.enums[i].variants[j].fields.len() {
-                resolve_type_ref(snap, mut c.enums[i].variants[j].fields[k].ty)
+                resolve_type_ref(snap2, mut c.enums[i].variants[j].fields[k].ty, 0)
             }
         }
         c.enums[i].is_c_style = c_style
@@ -351,7 +411,7 @@ pub fn Contract.finalize(mut c: Contract) {
         for j in 0..c.errors[i].variants.len() {
             if !c.errors[i].variants[j].fields.is_empty() { c_style = false }
             for k in 0..c.errors[i].variants[j].fields.len() {
-                resolve_type_ref(snap, mut c.errors[i].variants[j].fields[k].ty)
+                resolve_type_ref(snap2, mut c.errors[i].variants[j].fields[k].ty, 0)
             }
         }
         c.errors[i].is_c_style = c_style
@@ -359,9 +419,9 @@ pub fn Contract.finalize(mut c: Contract) {
     }
     for i in 0..c.functions.len() {
         for j in 0..c.functions[i].params.len() {
-            resolve_type_ref(snap, mut c.functions[i].params[j].ty)
+            resolve_type_ref(snap2, mut c.functions[i].params[j].ty, 0)
         }
-        resolve_type_ref(snap, mut c.functions[i].ret)
+        resolve_type_ref(snap2, mut c.functions[i].ret, 0)
         if !c.functions[i].error_type.is_empty() {
             c.functions[i].error_type = leaf_name(c.functions[i].error_type)
         }
@@ -369,9 +429,9 @@ pub fn Contract.finalize(mut c: Contract) {
     for i in 0..c.objects.len() {
         for j in 0..c.objects[i].methods.len() {
             for k in 0..c.objects[i].methods[j].params.len() {
-                resolve_type_ref(snap, mut c.objects[i].methods[j].params[k].ty)
+                resolve_type_ref(snap2, mut c.objects[i].methods[j].params[k].ty, 0)
             }
-            resolve_type_ref(snap, mut c.objects[i].methods[j].ret)
+            resolve_type_ref(snap2, mut c.objects[i].methods[j].ret, 0)
             if !c.objects[i].methods[j].error_type.is_empty() {
                 c.objects[i].methods[j].error_type = leaf_name(c.objects[i].methods[j].error_type)
             }
@@ -380,29 +440,55 @@ pub fn Contract.finalize(mut c: Contract) {
     for i in 0..c.services.len() {
         for j in 0..c.services[i].ops.len() {
             for k in 0..c.services[i].ops[j].params.len() {
-                resolve_type_ref(snap, mut c.services[i].ops[j].params[k].ty)
+                resolve_type_ref(snap2, mut c.services[i].ops[j].params[k].ty, 0)
             }
-            resolve_type_ref(snap, mut c.services[i].ops[j].ret)
+            resolve_type_ref(snap2, mut c.services[i].ops[j].ret, 0)
         }
     }
 
-    // 2. Fixed-point blittability computation for `@repr(C)` POD structs
+    // 2. Fixed-point blittability + exact C11 layout (`c_size`, `c_align`, field `offset`)
     for i in 0..c.records.len() {
         c.records[i].blittable = false
+        c.records[i].c_size = 0
+        c.records[i].c_align = 0
+        for j in 0..c.records[i].fields.len() {
+            c.records[i].fields[j].offset = 0
+        }
     }
     for _pass in 0..8 {
         let cur = c.clone()
         for i in 0..c.records.len() {
             if !c.records[i].repr_c || c.records[i].fields.is_empty() {
                 c.records[i].blittable = false
+                c.records[i].c_size = 0
+                c.records[i].c_align = 0
             } else {
                 let all_ok = true
+                let cur_off: u64 = 0
+                let max_align: u64 = 1
                 for j in 0..c.records[i].fields.len() {
-                    if !cur.is_blittable_type(c.records[i].fields[j].ty) {
+                    let (fsz, fal) = cur.c_type_layout(c.records[i].fields[j].ty)
+                    if fsz == 0 || fal == 0 {
                         all_ok = false
+                    } else {
+                        cur_off = align_up(cur_off, fal)
+                        c.records[i].fields[j].offset = cur_off
+                        cur_off += fsz
+                        if fal > max_align { max_align = fal }
                     }
                 }
-                c.records[i].blittable = all_ok
+                if all_ok {
+                    if c.records[i].repr_align > max_align {
+                        max_align = c.records[i].repr_align
+                    }
+                    c.records[i].blittable = true
+                    c.records[i].c_align = max_align
+                    c.records[i].c_size = align_up(cur_off, max_align)
+                } else {
+                    c.records[i].blittable = false
+                    c.records[i].c_size = 0
+                    c.records[i].c_align = 0
+                }
             }
         }
     }
@@ -442,7 +528,7 @@ pub fn Contract.finalize(mut c: Contract) {
         }
     }
 
-    // 4. Deterministic 64-bit ABI hash
+    // 4. Deterministic 64-bit ABI hash (includes exact C11 layout size/align/offsets)
     c.abi_hash = compute_abi_hash(c)
     c.abi_hash_hex = std.text.fmt_hex_u64(c.abi_hash, 16)
 }
@@ -458,9 +544,12 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
         h.write_str("R")
         h.write_str(r.name)
         h.write_byte(if r.blittable { 1 } else { 0 })
+        h.write_u64(r.c_size)
+        h.write_u64(r.c_align)
         for f in r.fields {
             h.write_str(f.name)
             h.write_str(f.ty.signature_key())
+            h.write_u64(f.offset)
         }
     }
     for e in c.enums {
@@ -585,8 +674,8 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
             changes.push(AbiChange { kind: .Breaking, symbol: r.name.clone(), detail: "record removed" })
             continue
         }
-        if nr.fields != r.fields || nr.blittable != r.blittable {
-            changes.push(AbiChange { kind: .Breaking, symbol: r.name.clone(), detail: "record fields or ABI layout changed" })
+        if nr.fields != r.fields || nr.blittable != r.blittable || nr.c_size != r.c_size || nr.c_align != r.c_align {
+            changes.push(AbiChange { kind: .Breaking, symbol: r.name.clone(), detail: "record fields or C11 ABI layout changed" })
         }
     }
     for o in old.objects {

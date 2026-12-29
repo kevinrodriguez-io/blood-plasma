@@ -16,6 +16,22 @@ pub fn gen_c_header(c: Contract) -> str {
     out.push_line("#include <stddef.h>")
     out.push_line("#include <stdint.h>")
     out.push_line("")
+    out.push_line("#ifndef PLASMA_STATIC_ASSERT")
+    out.push_line("#if defined(__cplusplus) && __cplusplus >= 201103L")
+    out.push_line("#define PLASMA_STATIC_ASSERT(cond, msg) static_assert(cond, msg)")
+    out.push_line("#define PLASMA_ALIGNOF(T) alignof(T)")
+    out.push_line("#define PLASMA_ALIGNAS(n) alignas(n)")
+    out.push_line("#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L")
+    out.push_line("#define PLASMA_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)")
+    out.push_line("#define PLASMA_ALIGNOF(T) _Alignof(T)")
+    out.push_line("#define PLASMA_ALIGNAS(n) _Alignas(n)")
+    out.push_line("#else")
+    out.push_line("#define PLASMA_STATIC_ASSERT(cond, msg)")
+    out.push_line("#define PLASMA_ALIGNOF(T) 0")
+    out.push_line("#define PLASMA_ALIGNAS(n)")
+    out.push_line("#endif")
+    out.push_line("#endif")
+    out.push_line("")
     out.push_line("#ifdef __cplusplus")
     out.push_line("extern \"C\" {")
     out.push_line("#endif")
@@ -28,14 +44,23 @@ pub fn gen_c_header(c: Contract) -> str {
     out.push_line("#define PLASMA_STATUS_ALLOC_FAILED 3u")
     out.push_line("")
 
-    // Tier 1 Blittable POD structs
+    // Tier 1 Blittable POD structs + compile-time C11/C++11 layout proofs
     for r in c.records {
         if r.blittable {
             out.push_line("typedef struct ${pfx}_${r.name} {")
-            for f in r.fields {
-                out.push_line("    ${c_scalar_type(pfx, f.ty)} ${f.name};")
+            for idx in 0..r.fields.len() {
+                let f = r.fields[idx]
+                let align_pfx = if idx == 0 && r.repr_align > 0 { "PLASMA_ALIGNAS(${r.repr_align}) " } else { "" }
+                out.push_line("    ${align_pfx}${c_scalar_type(pfx, f.ty)} ${f.name};")
             }
             out.push_line("} ${pfx}_${r.name};")
+            if r.c_size > 0 {
+                out.push_line("PLASMA_STATIC_ASSERT(sizeof(${pfx}_${r.name}) == ${r.c_size}u, \"Blood Plasma size mismatch for ${pfx}_${r.name}\");")
+                out.push_line("PLASMA_STATIC_ASSERT(PLASMA_ALIGNOF(${pfx}_${r.name}) == ${r.c_align}u, \"Blood Plasma align mismatch for ${pfx}_${r.name}\");")
+                for f in r.fields {
+                    out.push_line("PLASMA_STATIC_ASSERT(offsetof(${pfx}_${r.name}, ${f.name}) == ${f.offset}u, \"Blood Plasma offset mismatch for ${pfx}_${r.name}.${f.name}\");")
+                }
+            }
             out.push_line("")
         }
     }
