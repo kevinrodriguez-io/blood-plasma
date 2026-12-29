@@ -1,0 +1,8 @@
+Workspace {
+    members: [
+        "pkg/plasma_rt"
+        "pkg/plasma"
+        "examples/ledger"
+        "apps/pulse/core"
+    ]
+}

@@ -1,0 +1,141 @@
+namespace plasma_rt
+
+/// Companion attribute options for `@plasma_rt.Object(...)`.
+pub struct ObjectAttrs {
+    pub observable: bool = false
+}
+
+/// Marks a Blood `struct` or `enum` as a Plasma FFI value type (`@derive(plasma_rt.Data)`).
+/// Checked at compile time by `blood check`.
+@deriver(plasma_rt.derive_data)
+pub trait Data {
+    fn plasma_type_name(x: Self) -> str from {}
+}
+
+/// Marks a Blood `enum` as a Plasma FFI typed error (`@derive(plasma_rt.Error)`).
+/// Maps directly to Swift 6 `throws(E)`, Kotlin `sealed class`, Rust `Result<T, E>`, etc.
+@deriver(plasma_rt.derive_error)
+pub trait Error {
+    fn plasma_error_name(x: Self) -> str from {}
+}
+
+/// Marks a Blood `struct` as a stateful Plasma FFI object handle (`@derive(plasma_rt.Object)`).
+/// Add `@plasma_rt.Object(observable: true)` (or `@derive(plasma_rt.Observable)`) for SwiftUI `@Observable` and Compose stores.
+@deriver(plasma_rt.derive_object, attrs: plasma_rt.ObjectAttrs)
+pub trait Object {
+    fn plasma_is_observable(x: Self) -> bool
+}
+
+/// Shorthand for an observable Plasma object (`@derive(plasma_rt.Observable)`),
+/// automatically emitting SwiftUI `@Observable @MainActor` and Jetpack Compose stores.
+@deriver(plasma_rt.derive_observable)
+pub trait Observable {
+    fn plasma_observable_name(x: Self) -> str from {}
+}
+
+/// Marks a Blood `service` as a Plasma foreign host capability (`@derive(plasma_rt.Service)`).
+@deriver(plasma_rt.derive_service, outputs: ["const {T}_PLASMA_SERVICE"])
+pub trait Service {}
+
+/// Marks a Blood function or companion method for Plasma FFI export (`@derive(plasma_rt.Export)`).
+@deriver(plasma_rt.derive_export)
+pub trait Export {}
+
+/// Marks a Blood function or method as async across FFI (`@derive(plasma_rt.Async)`).
+@deriver(plasma_rt.derive_export)
+pub trait Async {}
+
+/// Marks a Blood method as a reactive stream across FFI (`@derive(plasma_rt.Stream)`).
+@deriver(plasma_rt.derive_export)
+pub trait Stream {}
+
+@budget(max_steps: 200000)
+pub fn derive_data(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        .Struct { linear: false, .. } | .Enum { linear: false, .. } => {
+            let b = std.meta.builder(s)
+            let lit = std.meta.str_lit(mut b, info.name)
+            std.meta.emit_one(b, "plasma_type_name", .Default, lit)
+        }
+        _ => .Refuse { field: "", reason: "plasma_rt.Data requires a non-linear struct or enum" }
+    }
+}
+
+@budget(max_steps: 200000)
+pub fn derive_error(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        .Enum { linear: false, .. } => {
+            let b = std.meta.builder(s)
+            let lit = std.meta.str_lit(mut b, info.name)
+            std.meta.emit_one(b, "plasma_error_name", .Default, lit)
+        }
+        _ => .Refuse { field: "", reason: "plasma_rt.Error requires a non-linear enum" }
+    }
+}
+
+@budget(max_steps: 200000)
+pub fn derive_object(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        .Struct { linear: false, .. } => try {
+            let attrs = std.meta.def_attrs(s, s.target)
+            let obs = std.meta.attr_bool(attrs, "observable")?
+            let b = std.meta.builder(s)
+            let lit = std.meta.bool_lit(mut b, obs)
+            std.meta.emit_one(b, "plasma_is_observable", .Default, lit)
+        } catch {
+            std.meta.Refused { field, reason } => .Refuse { field, reason }
+        }
+        _ => .Refuse { field: "", reason: "plasma_rt.Object requires a non-linear struct" }
+    }
+}
+
+@budget(max_steps: 200000)
+pub fn derive_observable(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        .Struct { linear: false, .. } => {
+            let b = std.meta.builder(s)
+            let lit = std.meta.str_lit(mut b, info.name)
+            std.meta.emit_one(b, "plasma_observable_name", .Default, lit)
+        }
+        _ => .Refuse { field: "", reason: "plasma_rt.Observable requires a non-linear struct" }
+    }
+}
+
+@budget(max_steps: 200000)
+pub fn derive_service(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        .Service { .. } => {
+            let b = std.meta.builder(s)
+            let str_ty = std.meta.push_ty(mut b, .Str)
+            let lit = std.meta.str_lit(mut b, info.name)
+            let items: Vec<std.meta.Item> = []
+            items.push(std.meta.Item.Const {
+                name: "${info.name}_PLASMA_SERVICE"
+                ty: str_ty
+                value: lit
+            })
+            std.meta.items(b, items)
+        }
+        _ => .Refuse { field: "", reason: "plasma_rt.Service requires a service declaration" }
+    }
+}
+
+@budget(max_steps: 200000)
+pub fn derive_export(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        .Fn { .. } => {
+            let b = std.meta.builder(s)
+            let ret_ty = std.meta.push_ty(mut b, .Str)
+            let lit = std.meta.str_lit(mut b, info.name)
+            let params: Vec<std.meta.ParamSig> = []
+            std.meta.define(b, params, ret_ty, lit)
+        }
+        _ => .Refuse { field: "", reason: "plasma_rt.Export requires a function or method" }
+    }
+}

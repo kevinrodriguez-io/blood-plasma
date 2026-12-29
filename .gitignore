@@ -1,0 +1,13 @@
+target/
+.blood/
+.build/
+.swiftpm/
+*.dylib
+*.so
+*.dll
+*.a
+*.rlib
+*.wasm
+*.class
+__pycache__/
+.DS_Store

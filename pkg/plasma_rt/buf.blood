@@ -1,0 +1,57 @@
+namespace plasma_rt
+
+/// Dual-path zero-Unsafe return helper for Tier 2 wire payloads.
+///
+/// Fast path: if `bytes` fits in caller's scratch `out_buf`, copy directly into
+/// `out_buf`, set `out_written = bytes.len()`, `out_handle = 0`, and return `STATUS_OK`
+/// with a single FFI crossing and zero spill handle.
+///
+/// Spill path: if `bytes` exceeds `out_buf.len()`, park `bytes` in a cross-thread
+/// `std.hot` opaque handle, set `out_written = bytes.len()`, `out_handle = handle`,
+/// and let the caller allocate exact capacity and call `drain_spill(handle, mut dst)`.
+pub fn finish_out(
+    move bytes: Vec<u8>,
+    mut out_buf: [u8],
+    mut out_written: u64,
+    mut out_handle: u64,
+) -> u32 {
+    let n = bytes.len()
+    out_written = n
+    if n <= out_buf.len() {
+        for i in 0..n {
+            out_buf[i] = bytes[i]
+        }
+        out_handle = 0
+        return STATUS_OK
+    }
+    match std.hot.try_box_new_shared(move bytes) {
+        .Ok(h) => {
+            out_handle = h
+            STATUS_OK
+        }
+        .Err(_) => {
+            out_handle = 0
+            out_written = 0
+            STATUS_ALLOC_FAILED
+        }
+    }
+}
+
+/// Copies a spilled payload into `dst` and releases the handle in one call.
+/// Returns the byte count written, or `0` if the handle is invalid or `dst` is too small.
+pub fn drain_spill(handle: u64, mut dst: [u8]) -> u64 {
+    if handle == 0 { return 0 }
+    let .Some(bytes) = std.hot.try_box_into_inner<Vec<u8>>(handle) else { return 0 }
+    let n = bytes.len()
+    if dst.len() < n { return 0 }
+    for i in 0..n {
+        dst[i] = bytes[i]
+    }
+    n
+}
+
+/// Frees a spilled payload handle without copying (e.g., if the caller cancels or OOMs).
+pub fn free_spill(handle: u64) -> bool {
+    if handle == 0 { return false }
+    std.hot.try_box_drop<Vec<u8>>(handle)
+}

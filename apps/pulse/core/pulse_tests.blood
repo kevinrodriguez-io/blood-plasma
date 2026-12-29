@@ -1,0 +1,35 @@
+namespace pulse
+
+test "pulse core priority, samples, task workflow, and json" {
+    assert priority_score(10, 10) == 100
+    assert priority_score(8, 5) == 68
+    assert format_badge("  Ship Plasma  ", 9, 9)? == "[P0:90] Ship Plasma"
+    assert (try format_badge("   ", 5, 5)) is .Err(.EmptyTitle)
+    assert (try format_badge("bad", 11, 5)) is .Err(.InvalidPriority { urgency: 11, impact: 5 })
+
+    let samples: [MetricSample; 2] = [
+        MetricSample { ts_ms: 1, latency_us: 100.0, load: 1.0 },
+        MetricSample { ts_ms: 2, latency_us: 200.0, load: 3.0 },
+    ]
+    assert summarize_samples(samples) == 175.0
+
+    let b = PulseBoard.new("Pulse Live")
+    assert b.revision() == 1
+    let t1 = b.add_task("Low prio", 2, 2)?
+    let t2 = b.add_task("Urgent fix", 10, 9)?
+    assert t1.id == 1 && t2.id == 2
+    assert b.task_count() == 2
+
+    let claimed = b.claim_next("rust-worker-1")
+    assert claimed is .Some(item) && item.id == 2 && item.status == .Running
+
+    let done = b.complete_task(2, 142.5)?
+    assert done.status == .Done
+    assert done.latency_us == 142.5
+
+    let snap = b.snapshot()
+    assert snap.avg_latency_us == 142.5
+    assert snap.tasks.len() == 2
+    let j = b.snapshot_json()
+    assert j.contains("Urgent fix")
+}

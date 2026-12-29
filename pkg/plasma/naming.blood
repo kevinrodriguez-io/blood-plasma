@@ -1,0 +1,93 @@
+namespace plasma
+
+/// Converts `snake_case` or `PascalCase` into `lowerCamelCase`.
+pub fn to_camel(s: str) -> str {
+    let p = to_pascal(s)
+    if p.is_empty() { return "" }
+    let out = std.text.Builder.new()
+    let b0 = p.byte(0)
+    if b0 >= 'A' && b0 <= 'Z' {
+        let lower: u8 = b0 + 32
+        out.push_byte(lower)
+    } else {
+        out.push_byte(b0)
+    }
+    if p.len() > 1 {
+        out.push_str(p[1..])
+    }
+    out.finish()
+}
+
+/// Converts `snake_case`, `kebab-case`, or `camelCase` into `UpperCamelCase`.
+pub fn to_pascal(s: str) -> str {
+    let out = std.text.Builder.new()
+    let cap_next = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '_' || b == '-' || b == '.' || b == ' ' {
+            cap_next = true
+        } else if cap_next {
+            if b >= 'a' && b <= 'z' {
+                let upper: u8 = b - 32
+                out.push_byte(upper)
+            } else {
+                out.push_byte(b)
+            }
+            cap_next = false
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.finish()
+}
+
+/// Converts `UpperCamelCase` or `kebab-case` into `snake_case`.
+pub fn to_snake(s: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '-' || b == '.' || b == ' ' {
+            out.push_byte('_')
+        } else if b >= 'A' && b <= 'Z' {
+            if i > 0 {
+                let prev = s.byte(i - 1)
+                if prev != '_' && prev != '-' && prev != '.' && !(prev >= 'A' && prev <= 'Z') {
+                    out.push_byte('_')
+                }
+            }
+            let lower: u8 = b + 32
+            out.push_byte(lower)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.finish()
+}
+
+/// Converts `snake_case` or `UpperCamelCase` into `kebab-case` (for WIT / npm / SwiftPM).
+pub fn to_kebab(s: str) -> str {
+    to_snake(s).replace("_", "-")
+}
+
+/// Converts `snake_case` or `UpperCamelCase` into `SCREAMING_SNAKE_CASE`.
+pub fn to_screaming(s: str) -> str {
+    let sn = to_snake(s)
+    let out = std.text.Builder.new()
+    for i in 0..sn.len() {
+        let b = sn.byte(i)
+        if b >= 'a' && b <= 'z' {
+            let upper: u8 = b - 32
+            out.push_byte(upper)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.finish()
+}
+
+/// Extracts the final dot-separated segment of a qualified Blood name.
+pub fn leaf_name(q: str) -> str {
+    let parts = q.split(".")
+    if parts.is_empty() { return q.clone() }
+    parts[parts.len() - 1].clone()
+}

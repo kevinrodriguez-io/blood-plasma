@@ -1,0 +1,151 @@
+namespace plasma_rt
+
+test "wire roundtrip all scalars and strings" {
+    let w = WireWriter.new()
+    w.write_bool(true)
+    w.write_bool(false)
+    w.write_u8(255)
+    w.write_i8(-42)
+    w.write_u16(65530)
+    w.write_i16(-12345)
+    w.write_u32(305419896)
+    w.write_i32(-987654321)
+    w.write_u64(1311768467294899695)
+    w.write_i64(-1234567890123456789)
+    w.write_f32(3.5)
+    w.write_f64(-12345.6789)
+    w.write_str("blood-plasma 🚀")
+    w.write_bytes(b"RAW\x00BIN")
+
+    let data = w.into_vec()
+    let c = WireCursor.new()
+    assert c.read_bool(data)? == true
+    assert c.read_bool(data)? == false
+    assert c.read_u8(data)? == 255
+    assert c.read_i8(data)? == -42
+    assert c.read_u16(data)? == 65530
+    assert c.read_i16(data)? == -12345
+    assert c.read_u32(data)? == 305419896
+    assert c.read_i32(data)? == -987654321
+    assert c.read_u64(data)? == 1311768467294899695
+    assert c.read_i64(data)? == -1234567890123456789
+    assert c.read_f32(data)? == 3.5
+    assert c.read_f64(data)? == -12345.6789
+    assert c.read_str(data)? == "blood-plasma 🚀"
+    let raw = c.read_bytes(data)?
+    assert raw.len() == 7
+    assert raw[0] == 'R'
+    assert raw[3] == 0
+    c.expect_eof(data)?
+}
+
+test "wire rejects invalid bool, utf8, truncation, and trailing bytes" {
+    let bad_bool: [u8; 1] = [2]
+    let c1 = WireCursor.new()
+    let r1 = try c1.read_bool(bad_bool)
+    assert r1 is .Err(.InvalidBool)
+
+    let trunc: [u8; 3] = [1, 2, 3]
+    let c2 = WireCursor.new()
+    let r2 = try c2.read_u32(trunc)
+    assert r2 is .Err(.Truncated)
+
+    let bad_utf8: [u8; 6] = [2, 0, 0, 0, 255, 254]
+    let c3 = WireCursor.new()
+    let r3 = try c3.read_str(bad_utf8)
+    assert r3 is .Err(.InvalidUtf8)
+
+    let extra: [u8; 2] = [1, 99]
+    let c4 = WireCursor.new()
+    assert c4.read_bool(extra)? == true
+    let r4 = try c4.expect_eof(extra)
+    assert r4 is .Err(.TrailingBytes)
+}
+
+test "finish_out fast path copies inline without spill handle" {
+    let w = WireWriter.new()
+    w.write_str("hello plasma")
+    let payload = w.into_vec()
+    let expected_len = payload.len()
+
+    let scratch: [u8; 64] = [0; 64]
+    let written: u64 = 0
+    let handle: u64 = 999
+    let st = finish_out(move payload, mut scratch, mut written, mut handle)
+    assert st == STATUS_OK
+    assert written == expected_len
+    assert handle == 0
+
+    let c = WireCursor.new()
+    assert c.read_str(scratch[0..written])? == "hello plasma"
+}
+
+test "finish_out spill path parks in std.hot and drains once" {
+    let w = WireWriter.new()
+    w.write_str("this string definitely exceeds an 8-byte scratch buffer")
+    let payload = w.into_vec()
+    let expected_len = payload.len()
+
+    let tiny: [u8; 8] = [0; 8]
+    let written: u64 = 0
+    let handle: u64 = 0
+    let st = finish_out(move payload, mut tiny, mut written, mut handle)
+    assert st == STATUS_OK
+    assert written == expected_len
+    assert handle != 0
+
+    let big: Vec<u8> = Vec.filled(written, 0)
+    let copied = drain_spill(handle, mut big.items.slice_mut(0, written))
+    assert copied == expected_len
+
+    let c = WireCursor.new()
+    assert c.read_str(big)? == "this string definitely exceeds an 8-byte scratch buffer"
+    assert free_spill(handle) == false
+}
+
+test "event stream fifo push, poll, and close" {
+    let s = EventStream.new()
+    let w1 = WireWriter.new()
+    w1.write_u64(10)
+    let w2 = WireWriter.new()
+    w2.write_u64(20)
+    assert s.push_frame(w1.into_vec()) == true
+    assert s.push_frame(w2.into_vec()) == true
+    assert s.pending() == 2
+
+    let (st1, f1) = s.poll_next()
+    assert st1 == .Item
+    let c1 = WireCursor.new()
+    assert c1.read_u64(f1)? == 10
+
+    let (st2, f2) = s.poll_next()
+    assert st2 == .Item
+    let c2 = WireCursor.new()
+    assert c2.read_u64(f2)? == 20
+
+    let (st3, _) = s.poll_next()
+    assert st3 == .Empty
+
+    s.close()
+    assert s.push_frame([]) == false
+    let (st4, _) = s.poll_next()
+    assert st4 == .Closed
+}
+
+test "abi hasher is deterministic and sensitive to changes" {
+    let h1 = AbiHasher.new()
+    h1.write_str("ledger")
+    h1.write_u64(1)
+
+    let h2 = AbiHasher.new()
+    h2.write_str("ledger")
+    h2.write_u64(1)
+
+    let h3 = AbiHasher.new()
+    h3.write_str("ledger")
+    h3.write_u64(2)
+
+    assert h1.finish() == h2.finish()
+    assert h1.finish() != h3.finish()
+    assert h1.finish() != 0
+}

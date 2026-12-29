@@ -1,0 +1,125 @@
+namespace plasma
+
+test "parse native @derive(plasma_rt.*) Blood source into 3-tier Plasma IR, JSON, WIT, and ABI diff" {
+    let src = """
+        namespace demo.ledger
+
+        /// A blittable OHLC candle passed zero-copy across FFI.
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct Candle {
+            pub ts: i64
+            pub open: f64
+            pub close: f64
+        }
+
+        @derive(plasma_rt.Data)
+        pub struct Snapshot {
+            pub owner: str
+            pub balance_cents: i64
+            pub tags: Vec<str>
+        }
+
+        @derive(Eq, Show, plasma_rt.Error)
+        pub enum LedgerError {
+            InsufficientFunds { available: i64, requested: i64 }
+            InvalidAmount
+        }
+
+        @derive(plasma_rt.Service)
+        pub service AuditSink {
+            fn record(event: str, amount: i64)
+        }
+
+        /// Reactive ledger account for SwiftUI and Jetpack Compose.
+        @derive(plasma_rt.Object)
+        @plasma_rt.Object(observable: true)
+        pub struct Ledger {
+            priv balance: i64
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn add_cents(a: i64, b: i64) -> i64 {
+            a + b
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn sum_candles(candles: [Candle]) -> f64 {
+            0.0
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Ledger.new(owner: str, initial_cents: i64) -> Ledger {
+            Ledger { balance: initial_cents }
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Ledger.deposit(mut l: Ledger, amount: i64) -> i64 fails { LedgerError } {
+            amount
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Ledger.snapshot(l: Ledger) -> Snapshot {
+            Snapshot { owner: "", balance_cents: 0, tags: [] }
+        }
+
+        @derive(plasma_rt.Stream)
+        pub fn Ledger.events(l: Ledger) -> Snapshot {
+            Snapshot { owner: "", balance_cents: 0, tags: [] }
+        }
+        """
+
+    let c = parse_blood_source(src, "ledger")?
+    assert c.module_name == "ledger"
+    assert c.blood_namespace == "demo.ledger"
+    assert c.abi_hash != 0
+    assert c.abi_hash_hex.len() == 16
+
+    // Check Tier 1 blittable POD vs Tier 2 wire record
+    assert c.records.len() == 2
+    assert c.records[0].name == "Candle"
+    assert c.records[0].blittable == true
+    assert c.records[1].name == "Snapshot"
+    assert c.records[1].blittable == false
+
+    // Check 3-tier pass-mode classification
+    assert c.functions.len() == 2
+    assert c.functions[0].name == "add_cents"
+    assert c.functions[0].pass_mode == .Direct
+    assert c.functions[1].name == "sum_candles"
+    assert c.functions[1].pass_mode == .Blittable
+
+    // Check error enum, service, and observable object
+    assert c.errors.len() == 1
+    assert c.errors[0].name == "LedgerError"
+    assert c.errors[0].is_c_style == false
+    assert c.services.len() == 1
+    assert c.services[0].name == "AuditSink"
+    assert c.objects.len() == 1
+    assert c.objects[0].observable == true
+    assert c.objects[0].methods.len() == 4
+    assert c.objects[0].methods[0].kind == .Constructor
+    assert c.objects[0].methods[1].kind == .MutMethod
+    assert c.objects[0].methods[1].error_type == "LedgerError"
+    assert c.objects[0].methods[1].pass_mode == .Wire
+    assert c.objects[0].methods[3].kind == .Stream
+
+    // JSON roundtrip of canonical IR
+    let json_text = std.json.encode(c)
+    let decoded = std.json.decode<Contract>(json_text)?
+    assert decoded == c
+
+    // WIT emission
+    let wit = emit_wit(c)
+    assert wit.contains("package blood:ledger@0.1.0;")
+    assert wit.contains("record candle {")
+    assert wit.contains("variant ledger-error {")
+    assert wit.contains("resource ledger {")
+    assert wit.contains("import audit-sink;")
+
+    // ABI breaking change detection
+    let modified = c.clone()
+    modified.functions[0].ret = TypeRef.prim(.U64)
+    modified.finalize()
+    let diff = diff_contracts(c, modified)
+    assert has_breaking_changes(diff) == true
+}

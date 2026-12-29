@@ -1,0 +1,7 @@
+{
+  "name": "@blood/pulse-plasma",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./pulse.mjs",
+  "types": "./pulse.ts"
+}

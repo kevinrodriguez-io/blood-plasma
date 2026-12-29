@@ -1,0 +1,621 @@
+namespace plasma
+
+/// Canonical Plasma IR schema version.
+pub const IR_SCHEMA_VERSION: u32 = 1
+
+/// FFI transport tier for a type, function, or method (BoltFFI-inspired 3-tier ABI).
+@derive(Copy, Eq, Show, std.Json)
+pub enum PassMode {
+    /// Tier 0: passed directly in CPU registers (primitives, bool, unit enums, opaque u64 handles).
+    Direct
+    /// Tier 1: zero-copy C-layout POD structs (`@repr(C)`) and contiguous slices `[T]`.
+    Blittable
+    /// Tier 2: compact little-endian Plasma Wire Format (`PWF v1`) for strings, Vecs, Options, Maps, rich enums, `fails`.
+    Wire
+}
+
+/// Discriminator for a Plasma IR type expression.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TypeKind {
+    Unit
+    Bool
+    I8
+    I16
+    I32
+    I64
+    U8
+    U16
+    U32
+    U64
+    F32
+    F64
+    Str
+    Bytes
+    Slice
+    VecOf
+    Opt
+    MapOf
+    Record
+    Enum
+    Object
+    Error
+}
+
+/// Structured type reference used across all Plasma IR definitions.
+@derive(Eq, Show, std.Json)
+pub struct TypeRef {
+    pub kind: TypeKind
+    pub name: str = ""
+    pub args: Vec<TypeRef> = []
+}
+
+pub fn TypeRef.prim(k: TypeKind) -> TypeRef {
+    TypeRef { kind: k }
+}
+
+pub fn TypeRef.named(k: TypeKind, name: str) -> TypeRef {
+    TypeRef { kind: k, name: name.clone() }
+}
+
+pub fn TypeRef.unary(k: TypeKind, move inner: TypeRef) -> TypeRef {
+    let args: Vec<TypeRef> = []
+    args.push(move inner)
+    TypeRef { kind: k, args }
+}
+
+pub fn TypeRef.map_of(move key: TypeRef, move val: TypeRef) -> TypeRef {
+    let args: Vec<TypeRef> = []
+    args.push(move key)
+    args.push(move val)
+    TypeRef { kind: .MapOf, args }
+}
+
+pub fn TypeRef.is_primitive(t: TypeRef) -> bool {
+    t.kind is .Unit | .Bool | .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 | .F32 | .F64
+}
+
+pub fn TypeRef.is_scalar_value(t: TypeRef) -> bool {
+    t.kind is .Bool | .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 | .F32 | .F64
+}
+
+pub fn TypeRef.signature_key(t: TypeRef) -> str {
+    match t.kind {
+        .Unit => "()"
+        .Bool => "bool"
+        .I8 => "i8"
+        .I16 => "i16"
+        .I32 => "i32"
+        .I64 => "i64"
+        .U8 => "u8"
+        .U16 => "u16"
+        .U32 => "u32"
+        .U64 => "u64"
+        .F32 => "f32"
+        .F64 => "f64"
+        .Str => "str"
+        .Bytes => "bytes"
+        .Slice => if t.args.len() > 0 { "[${t.args[0].signature_key()}]" } else { "[?]" }
+        .VecOf => if t.args.len() > 0 { "Vec<${t.args[0].signature_key()}>" } else { "Vec<?>" }
+        .Opt => if t.args.len() > 0 { "Option<${t.args[0].signature_key()}>" } else { "Option<?>" }
+        .MapOf => if t.args.len() >= 2 { "Map<${t.args[0].signature_key()},${t.args[1].signature_key()}>" } else { "Map<?,?>" }
+        .Record => "record:${t.name}"
+        .Enum => "enum:${t.name}"
+        .Object => "object:${t.name}"
+        .Error => "error:${t.name}"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FieldDef {
+    pub name: str
+    pub ty: TypeRef
+    pub doc: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RecordDef {
+    pub name: str
+    pub fields: Vec<FieldDef> = []
+    pub repr_c: bool = false
+    pub blittable: bool = false
+    pub doc: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VariantDef {
+    pub name: str
+    pub tag: u32
+    pub fields: Vec<FieldDef> = []
+    pub doc: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EnumDef {
+    pub name: str
+    pub variants: Vec<VariantDef> = []
+    pub is_c_style: bool = true
+    pub is_error: bool = false
+    pub doc: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParamDef {
+    pub name: str
+    pub ty: TypeRef
+    pub is_mut: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MethodKind {
+    Constructor
+    Method
+    MutMethod
+    Stream
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FnDef {
+    pub name: str
+    pub c_symbol: str = ""
+    pub params: Vec<ParamDef> = []
+    pub ret: TypeRef
+    pub error_type: str = ""
+    pub needs_services: Vec<str> = []
+    pub is_async: bool = false
+    pub pass_mode: PassMode = .Direct
+    pub doc: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MethodDef {
+    pub name: str
+    pub c_symbol: str = ""
+    pub kind: MethodKind = .Method
+    pub params: Vec<ParamDef> = []
+    pub ret: TypeRef
+    pub error_type: str = ""
+    pub needs_services: Vec<str> = []
+    pub is_async: bool = false
+    pub pass_mode: PassMode = .Direct
+    pub doc: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObjectDef {
+    pub name: str
+    pub observable: bool = false
+    pub methods: Vec<MethodDef> = []
+    pub doc: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServiceOpDef {
+    pub name: str
+    pub params: Vec<ParamDef> = []
+    pub ret: TypeRef
+    pub error_type: str = ""
+    pub doc: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServiceDef {
+    pub name: str
+    pub ops: Vec<ServiceOpDef> = []
+    pub doc: str = ""
+}
+
+/// Complete, canonical, diffable FFI contract extracted from Blood source files.
+@derive(Eq, Show, std.Json)
+pub struct Contract {
+    pub schema_version: u32 = IR_SCHEMA_VERSION
+    pub module_name: str
+    pub blood_namespace: str
+    pub version: str = "0.1.0"
+    pub abi_hash: u64 = 0
+    pub abi_hash_hex: str = ""
+    pub records: Vec<RecordDef> = []
+    pub enums: Vec<EnumDef> = []
+    pub errors: Vec<EnumDef> = []
+    pub objects: Vec<ObjectDef> = []
+    pub services: Vec<ServiceDef> = []
+    pub functions: Vec<FnDef> = []
+}
+
+/// Looks up a record definition by name.
+pub fn Contract.find_record(c: Contract, name: str) -> Option<view RecordDef> {
+    for i in 0..c.records.len() {
+        if c.records[i].name == name { return c.records.get_view(i) }
+    }
+    .None
+}
+
+/// Looks up an enum definition (non-error or error) by name.
+pub fn Contract.find_enum(c: Contract, name: str) -> Option<view EnumDef> {
+    for i in 0..c.enums.len() {
+        if c.enums[i].name == name { return c.enums.get_view(i) }
+    }
+    for i in 0..c.errors.len() {
+        if c.errors[i].name == name { return c.errors.get_view(i) }
+    }
+    .None
+}
+
+/// Looks up an error enum definition by name.
+pub fn Contract.find_error(c: Contract, name: str) -> Option<view EnumDef> {
+    for i in 0..c.errors.len() {
+        if c.errors[i].name == name { return c.errors.get_view(i) }
+    }
+    .None
+}
+
+/// Looks up an object definition by name.
+pub fn Contract.find_object(c: Contract, name: str) -> Option<view ObjectDef> {
+    for i in 0..c.objects.len() {
+        if c.objects[i].name == name { return c.objects.get_view(i) }
+    }
+    .None
+}
+
+/// Checks if a type is a flat C-blittable scalar or POD record.
+pub fn Contract.is_blittable_type(c: Contract, t: TypeRef) -> bool {
+    if t.is_scalar_value() { return true }
+    if t.kind == .Record {
+        if c.find_record(t.name) is .Some(r) { return r.blittable }
+        return false
+    }
+    if t.kind == .Enum {
+        if c.find_enum(t.name) is .Some(e) { return e.is_c_style }
+        return false
+    }
+    false
+}
+
+/// Classifies the lowest safe pass mode for a single type in parameter/return position.
+pub fn Contract.type_pass_mode(c: Contract, t: TypeRef, is_return: bool) -> PassMode {
+    if t.is_primitive() { return .Direct }
+    match t.kind {
+        .Object => .Direct
+        .Enum => {
+            if c.find_enum(t.name) is .Some(e) && e.is_c_style { return .Direct }
+            .Wire
+        }
+        .Record => {
+            if c.find_record(t.name) is .Some(r) && r.blittable { return .Blittable }
+            .Wire
+        }
+        .Slice => {
+            if is_return { return .Wire }
+            if t.args.len() > 0 && c.is_blittable_type(t.args[0]) { return .Blittable }
+            .Wire
+        }
+        _ => .Wire
+    }
+}
+
+priv fn merge_pass(a: PassMode, b: PassMode) -> PassMode {
+    if a == .Wire || b == .Wire { return .Wire }
+    if a == .Blittable || b == .Blittable { return .Blittable }
+    .Direct
+}
+
+priv fn classify_sig(c: Contract, params: Vec<ParamDef>, ret: TypeRef, err: str) -> PassMode {
+    if !err.is_empty() { return .Wire }
+    let mode = c.type_pass_mode(ret, true)
+    for i in 0..params.len() {
+        mode = merge_pass(mode, c.type_pass_mode(params[i].ty, false))
+    }
+    mode
+}
+
+priv fn resolve_type_ref(c: Contract, mut t: TypeRef) {
+    if t.kind == .Record || t.kind == .Enum || t.kind == .Object || t.kind == .Error {
+        let leaf = leaf_name(t.name)
+        t.name = leaf.clone()
+        if c.find_object(leaf) is .Some(_) {
+            t.kind = .Object
+        } else if c.find_error(leaf) is .Some(_) {
+            t.kind = .Error
+        } else if c.find_enum(leaf) is .Some(_) {
+            t.kind = .Enum
+        } else if c.find_record(leaf) is .Some(_) {
+            t.kind = .Record
+        }
+    }
+    for i in 0..t.args.len() {
+        resolve_type_ref(c, mut t.args[i])
+    }
+}
+
+/// Resolves user type references, computes blittability & 3-tier pass modes,
+/// assigns canonical C symbols, and calculates the deterministic 64-bit ABI hash.
+pub fn Contract.finalize(mut c: Contract) {
+    // 1. Resolve named types across records, enums, errors, functions, objects, services
+    let snap = c.clone()
+    for i in 0..c.records.len() {
+        for j in 0..c.records[i].fields.len() {
+            resolve_type_ref(snap, mut c.records[i].fields[j].ty)
+        }
+    }
+    for i in 0..c.enums.len() {
+        let c_style = true
+        for j in 0..c.enums[i].variants.len() {
+            if !c.enums[i].variants[j].fields.is_empty() { c_style = false }
+            for k in 0..c.enums[i].variants[j].fields.len() {
+                resolve_type_ref(snap, mut c.enums[i].variants[j].fields[k].ty)
+            }
+        }
+        c.enums[i].is_c_style = c_style
+    }
+    for i in 0..c.errors.len() {
+        let c_style = true
+        for j in 0..c.errors[i].variants.len() {
+            if !c.errors[i].variants[j].fields.is_empty() { c_style = false }
+            for k in 0..c.errors[i].variants[j].fields.len() {
+                resolve_type_ref(snap, mut c.errors[i].variants[j].fields[k].ty)
+            }
+        }
+        c.errors[i].is_c_style = c_style
+        c.errors[i].is_error = true
+    }
+    for i in 0..c.functions.len() {
+        for j in 0..c.functions[i].params.len() {
+            resolve_type_ref(snap, mut c.functions[i].params[j].ty)
+        }
+        resolve_type_ref(snap, mut c.functions[i].ret)
+        if !c.functions[i].error_type.is_empty() {
+            c.functions[i].error_type = leaf_name(c.functions[i].error_type)
+        }
+    }
+    for i in 0..c.objects.len() {
+        for j in 0..c.objects[i].methods.len() {
+            for k in 0..c.objects[i].methods[j].params.len() {
+                resolve_type_ref(snap, mut c.objects[i].methods[j].params[k].ty)
+            }
+            resolve_type_ref(snap, mut c.objects[i].methods[j].ret)
+            if !c.objects[i].methods[j].error_type.is_empty() {
+                c.objects[i].methods[j].error_type = leaf_name(c.objects[i].methods[j].error_type)
+            }
+        }
+    }
+    for i in 0..c.services.len() {
+        for j in 0..c.services[i].ops.len() {
+            for k in 0..c.services[i].ops[j].params.len() {
+                resolve_type_ref(snap, mut c.services[i].ops[j].params[k].ty)
+            }
+            resolve_type_ref(snap, mut c.services[i].ops[j].ret)
+        }
+    }
+
+    // 2. Fixed-point blittability computation for `@repr(C)` POD structs
+    for i in 0..c.records.len() {
+        c.records[i].blittable = false
+    }
+    for _pass in 0..8 {
+        let cur = c.clone()
+        for i in 0..c.records.len() {
+            if !c.records[i].repr_c || c.records[i].fields.is_empty() {
+                c.records[i].blittable = false
+            } else {
+                let all_ok = true
+                for j in 0..c.records[i].fields.len() {
+                    if !cur.is_blittable_type(c.records[i].fields[j].ty) {
+                        all_ok = false
+                    }
+                }
+                c.records[i].blittable = all_ok
+            }
+        }
+    }
+
+    // 3. Assign C export symbol names & 3-tier pass modes
+    let prefix = to_snake(c.module_name)
+    let resolved = c.clone()
+    for i in 0..c.functions.len() {
+        if c.functions[i].c_symbol.is_empty() {
+            let fn_sn = to_snake(c.functions[i].name)
+            c.functions[i].c_symbol = "${prefix}_${fn_sn}"
+        }
+        c.functions[i].pass_mode = classify_sig(
+            resolved,
+            c.functions[i].params,
+            c.functions[i].ret,
+            c.functions[i].error_type,
+        )
+    }
+    for i in 0..c.objects.len() {
+        let obj_sn = to_snake(c.objects[i].name)
+        for j in 0..c.objects[i].methods.len() {
+            if c.objects[i].methods[j].c_symbol.is_empty() {
+                let m_sn = to_snake(c.objects[i].methods[j].name)
+                c.objects[i].methods[j].c_symbol = "${prefix}_${obj_sn}_${m_sn}"
+            }
+            if c.objects[i].methods[j].kind == .Stream {
+                c.objects[i].methods[j].pass_mode = .Wire
+            } else {
+                c.objects[i].methods[j].pass_mode = classify_sig(
+                    resolved,
+                    c.objects[i].methods[j].params,
+                    c.objects[i].methods[j].ret,
+                    c.objects[i].methods[j].error_type,
+                )
+            }
+        }
+    }
+
+    // 4. Deterministic 64-bit ABI hash
+    c.abi_hash = compute_abi_hash(c)
+    c.abi_hash_hex = std.text.fmt_hex_u64(c.abi_hash, 16)
+}
+
+/// Computes the canonical 64-bit FNV-1a ABI fingerprint of a finalized Contract.
+pub fn compute_abi_hash(c: Contract) -> u64 {
+    let h = plasma_rt.AbiHasher.new()
+    h.write_u64(IR_SCHEMA_VERSION.to_u64())
+    h.write_u64(plasma_rt.WIRE_VERSION.to_u64())
+    h.write_str(c.module_name)
+    h.write_str(c.blood_namespace)
+    for r in c.records {
+        h.write_str("R")
+        h.write_str(r.name)
+        h.write_byte(if r.blittable { 1 } else { 0 })
+        for f in r.fields {
+            h.write_str(f.name)
+            h.write_str(f.ty.signature_key())
+        }
+    }
+    for e in c.enums {
+        h.write_str("E")
+        h.write_str(e.name)
+        for v in e.variants {
+            h.write_str(v.name)
+            h.write_u64(v.tag.to_u64())
+            for f in v.fields {
+                h.write_str(f.name)
+                h.write_str(f.ty.signature_key())
+            }
+        }
+    }
+    for e in c.errors {
+        h.write_str("ERR")
+        h.write_str(e.name)
+        for v in e.variants {
+            h.write_str(v.name)
+            h.write_u64(v.tag.to_u64())
+            for f in v.fields {
+                h.write_str(f.name)
+                h.write_str(f.ty.signature_key())
+            }
+        }
+    }
+    for f in c.functions {
+        h.write_str("F")
+        h.write_str(f.c_symbol)
+        h.write_str(f.ret.signature_key())
+        h.write_str(f.error_type)
+        for p in f.params {
+            h.write_str(p.name)
+            h.write_str(p.ty.signature_key())
+        }
+    }
+    for o in c.objects {
+        h.write_str("O")
+        h.write_str(o.name)
+        for m in o.methods {
+            h.write_str("M")
+            h.write_str(m.c_symbol)
+            h.write_str(m.ret.signature_key())
+            h.write_str(m.error_type)
+            for p in m.params {
+                h.write_str(p.name)
+                h.write_str(p.ty.signature_key())
+            }
+        }
+    }
+    for s in c.services {
+        h.write_str("S")
+        h.write_str(s.name)
+        for op in s.ops {
+            h.write_str(op.name)
+            h.write_str(op.ret.signature_key())
+            for p in op.params {
+                h.write_str(p.name)
+                h.write_str(p.ty.signature_key())
+            }
+        }
+    }
+    h.finish()
+}
+
+/// Severity of an ABI diff entry between two `plasma.ir.json` snapshots.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChangeKind {
+    Breaking
+    Compatible
+}
+
+/// One detected ABI difference between an old and new `Contract`.
+@derive(Eq, Show, std.Json)
+pub struct AbiChange {
+    pub kind: ChangeKind
+    pub symbol: str
+    pub detail: str
+}
+
+/// Compares two canonical `Contract` snapshots for CI breaking-change detection.
+pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
+    let changes: Vec<AbiChange> = []
+
+    for f in old.functions {
+        let found = false
+        for nf in new.functions {
+            if nf.c_symbol == f.c_symbol {
+                found = true
+                if nf.ret != f.ret || nf.params != f.params || nf.error_type != f.error_type || nf.pass_mode != f.pass_mode {
+                    changes.push(AbiChange {
+                        kind: .Breaking
+                        symbol: f.c_symbol.clone()
+                        detail: "function signature or pass mode changed"
+                    })
+                }
+            }
+        }
+        if !found {
+            changes.push(AbiChange {
+                kind: .Breaking
+                symbol: f.c_symbol.clone()
+                detail: "exported function removed"
+            })
+        }
+    }
+    for nf in new.functions {
+        let existed = false
+        for f in old.functions {
+            if f.c_symbol == nf.c_symbol { existed = true }
+        }
+        if !existed {
+            changes.push(AbiChange {
+                kind: .Compatible
+                symbol: nf.c_symbol.clone()
+                detail: "exported function added"
+            })
+        }
+    }
+    for r in old.records {
+        let .Some(nr) = new.find_record(r.name) else {
+            changes.push(AbiChange { kind: .Breaking, symbol: r.name.clone(), detail: "record removed" })
+            continue
+        }
+        if nr.fields != r.fields || nr.blittable != r.blittable {
+            changes.push(AbiChange { kind: .Breaking, symbol: r.name.clone(), detail: "record fields or ABI layout changed" })
+        }
+    }
+    for o in old.objects {
+        let .Some(no) = new.find_object(o.name) else {
+            changes.push(AbiChange { kind: .Breaking, symbol: o.name.clone(), detail: "object removed" })
+            continue
+        }
+        for m in o.methods {
+            let found = false
+            for nm in no.methods {
+                if nm.c_symbol == m.c_symbol {
+                    found = true
+                    if nm.params != m.params || nm.ret != m.ret || nm.error_type != m.error_type {
+                        changes.push(AbiChange { kind: .Breaking, symbol: m.c_symbol.clone(), detail: "method signature changed" })
+                    }
+                }
+            }
+            if !found {
+                changes.push(AbiChange { kind: .Breaking, symbol: m.c_symbol.clone(), detail: "object method removed" })
+            }
+        }
+    }
+    changes
+}
+
+/// Checks if any ABI change is breaking.
+pub fn has_breaking_changes(changes: Vec<AbiChange>) -> bool {
+    for c in changes {
+        if c.kind == .Breaking { return true }
+    }
+    false
+}

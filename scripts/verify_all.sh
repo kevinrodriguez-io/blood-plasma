@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+TARGET="$ROOT/target"
+BINDINGS="$ROOT/examples/ledger/bindings"
+TESTS="$ROOT/examples/ledger/tests"
+
+echo "==> 1. C11 (-Wall -Wextra -Werror)"
+clang -std=c11 -Wall -Wextra -Werror -I"$BINDINGS/c" "$TESTS/test_c.c" \
+  -L"$TARGET" -lledger_plasma -Wl,-rpath,"$TARGET" -o "$TARGET/test_c"
+"$TARGET/test_c"
+
+echo "==> 2. C++23"
+clang++ -std=c++23 -Wall -Wextra -I"$BINDINGS/cpp" "$TESTS/test_cpp.cpp" \
+  -L"$TARGET" -lledger_plasma -Wl,-rpath,"$TARGET" -o "$TARGET/test_cpp"
+"$TARGET/test_cpp"
+
+echo "==> 3. Rust"
+rustc --edition 2021 --crate-type lib --crate-name ledger_plasma "$BINDINGS/rust/lib.rs" \
+  -L native="$TARGET" -l dylib=ledger_plasma -o "$TARGET/libledger_plasma.rlib"
+rustc --edition 2021 "$TESTS/test_rust.rs" \
+  --extern ledger_plasma="$TARGET/libledger_plasma.rlib" \
+  -L native="$TARGET" -C link-arg=-Wl,-rpath,"$TARGET" -o "$TARGET/test_rust"
+"$TARGET/test_rust"
+
+echo "==> 4. Swift 6 + SwiftUI @Observable"
+mkdir -p /tmp/swift-module-cache
+swiftc -swift-version 6 -disable-sandbox -module-cache-path /tmp/swift-module-cache \
+  -I "$BINDINGS/swift/Sources/CLedgerPlasma" \
+  "$BINDINGS/swift/Sources/LedgerPlasma/Ledger.swift" "$TESTS/test_swift.swift" \
+  -L "$TARGET" -lledger_plasma -Xlinker -rpath -Xlinker "$TARGET" -o "$TARGET/test_swift"
+"$TARGET/test_swift"
+
+echo "==> 5. Python 3 (ctypes)"
+python3 "$TESTS/test_python.py"
+
+echo "==> 6. Go (cgo)"
+(cd "$BINDINGS/go" && CGO_LDFLAGS="-L$TARGET -lledger_plasma -Wl,-rpath,$TARGET" go test -v .)
+
+echo "==> 7. JVM / Kotlin JNI Native Bridge"
+JAVA_HOME_DIR="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}"
+clang -shared -fPIC -I"$JAVA_HOME_DIR/include" -I"$JAVA_HOME_DIR/include/darwin" \
+  -I"$BINDINGS/kotlin/jni" "$BINDINGS/kotlin/jni/ledger_jni.c" \
+  -L"$TARGET" -lledger_plasma -Wl,-rpath,"$TARGET" -o "$TARGET/libledger_jni.dylib"
+mkdir -p "$TARGET/jni_classes"
+"$JAVA_HOME_DIR/bin/javac" -d "$TARGET/jni_classes" "$TESTS/LedgerNative.java"
+"$JAVA_HOME_DIR/bin/java" -cp "$TARGET/jni_classes" blood.ledger.LedgerNative "$TARGET/libledger_jni.dylib"
+
+echo "==> 8. TypeScript / Node (Erasable TS Wire Codec)"
+node "$TESTS/test_ts_wire.ts"
+
+echo ""
+echo "ALL LIVE CROSS-LANGUAGE INTEGRATION TESTS PASSED!"

@@ -1,0 +1,504 @@
+{
+  "schema_version": 1,
+  "module_name": "ledger",
+  "blood_namespace": "ledger",
+  "version": "0.1.0",
+  "abi_hash": 15620373786980390840,
+  "abi_hash_hex": "d8c6b732efca17b8",
+  "records": [
+    {
+      "name": "Candle",
+      "fields": [
+        {
+          "name": "ts",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "open",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "close",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": true,
+      "blittable": true,
+      "doc": "Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`)."
+    },
+    {
+      "name": "AccountSnapshot",
+      "fields": [
+        {
+          "name": "owner",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "balance_cents",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "notes",
+          "ty": {
+            "kind": "VecOf",
+            "name": "",
+            "args": [
+              {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "doc": ""
+        },
+        {
+          "name": "last_memo",
+          "ty": {
+            "kind": "Opt",
+            "name": "",
+            "args": [
+              {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": false,
+      "blittable": false,
+      "doc": "Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2)."
+    }
+  ],
+  "enums": [],
+  "errors": [
+    {
+      "name": "LedgerError",
+      "variants": [
+        {
+          "name": "InsufficientFunds",
+          "tag": 0,
+          "fields": [
+            {
+              "name": "available",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "doc": ""
+            },
+            {
+              "name": "requested",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "doc": ""
+            }
+          ],
+          "doc": ""
+        },
+        {
+          "name": "InvalidAmount",
+          "tag": 1,
+          "fields": [],
+          "doc": ""
+        }
+      ],
+      "is_c_style": false,
+      "is_error": true,
+      "doc": "Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,\nKotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc."
+    }
+  ],
+  "objects": [
+    {
+      "name": "Ledger",
+      "observable": true,
+      "methods": [
+        {
+          "name": "new",
+          "c_symbol": "ledger_ledger_new",
+          "kind": "Constructor",
+          "params": [
+            {
+              "name": "owner",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            },
+            {
+              "name": "initial_cents",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            }
+          ],
+          "ret": {
+            "kind": "Object",
+            "name": "Ledger",
+            "args": []
+          },
+          "error_type": "LedgerError",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Constructs a new `Ledger` handle (validates initial balance >= 0)."
+        },
+        {
+          "name": "balance",
+          "c_symbol": "ledger_ledger_balance",
+          "kind": "Method",
+          "params": [],
+          "ret": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Direct",
+          "doc": "Tier 0 direct handle read: returns current balance in cents."
+        },
+        {
+          "name": "deposit",
+          "c_symbol": "ledger_ledger_deposit",
+          "kind": "MutMethod",
+          "params": [
+            {
+              "name": "amount",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            },
+            {
+              "name": "memo",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            }
+          ],
+          "ret": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "error_type": "LedgerError",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Deposits positive cents and records a memo note."
+        },
+        {
+          "name": "withdraw",
+          "c_symbol": "ledger_ledger_withdraw",
+          "kind": "MutMethod",
+          "params": [
+            {
+              "name": "amount",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            },
+            {
+              "name": "memo",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            }
+          ],
+          "ret": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "error_type": "LedgerError",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`."
+        },
+        {
+          "name": "snapshot",
+          "c_symbol": "ledger_ledger_snapshot",
+          "kind": "Method",
+          "params": [],
+          "ret": {
+            "kind": "Record",
+            "name": "AccountSnapshot",
+            "args": []
+          },
+          "error_type": "",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding."
+        },
+        {
+          "name": "large_report",
+          "c_symbol": "ledger_ledger_large_report",
+          "kind": "Method",
+          "params": [
+            {
+              "name": "repeats",
+              "ty": {
+                "kind": "U32",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            }
+          ],
+          "ret": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB)."
+        }
+      ],
+      "doc": "Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`\n`LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc."
+    }
+  ],
+  "services": [
+    {
+      "name": "AuditSink",
+      "ops": [
+        {
+          "name": "on_tx",
+          "params": [
+            {
+              "name": "owner",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            },
+            {
+              "name": "delta_cents",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            }
+          ],
+          "ret": {
+            "kind": "Unit",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "doc": ""
+        }
+      ],
+      "doc": "Foreign host audit capability (`needs { AuditSink }`)."
+    }
+  ],
+  "functions": [
+    {
+      "name": "add_cents",
+      "c_symbol": "ledger_add_cents",
+      "params": [
+        {
+          "name": "a",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false
+        },
+        {
+          "name": "b",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false
+        }
+      ],
+      "ret": {
+        "kind": "I64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "needs_services": [],
+      "is_async": false,
+      "pass_mode": "Direct",
+      "doc": "Tier 0 direct register call: adds two cent amounts."
+    },
+    {
+      "name": "fee_bps",
+      "c_symbol": "ledger_fee_bps",
+      "params": [
+        {
+          "name": "amount_cents",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false
+        },
+        {
+          "name": "bps",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false
+        }
+      ],
+      "ret": {
+        "kind": "I64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "needs_services": [],
+      "is_async": false,
+      "pass_mode": "Direct",
+      "doc": "Tier 0 direct register call: computes basis-point fee."
+    },
+    {
+      "name": "candle_mid",
+      "c_symbol": "ledger_candle_mid",
+      "params": [
+        {
+          "name": "c",
+          "ty": {
+            "kind": "Record",
+            "name": "Candle",
+            "args": []
+          },
+          "is_mut": false
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "needs_services": [],
+      "is_async": false,
+      "pass_mode": "Blittable",
+      "doc": "Tier 1 blittable POD struct by value."
+    },
+    {
+      "name": "sum_candles",
+      "c_symbol": "ledger_sum_candles",
+      "params": [
+        {
+          "name": "candles",
+          "ty": {
+            "kind": "Slice",
+            "name": "",
+            "args": [
+              {
+                "kind": "Record",
+                "name": "Candle",
+                "args": []
+              }
+            ]
+          },
+          "is_mut": false
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "needs_services": [],
+      "is_async": false,
+      "pass_mode": "Blittable",
+      "doc": "Tier 1 zero-copy contiguous `[Candle]` slice summation."
+    },
+    {
+      "name": "greet_owner",
+      "c_symbol": "ledger_greet_owner",
+      "params": [
+        {
+          "name": "name",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false
+        }
+      ],
+      "ret": {
+        "kind": "Str",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "needs_services": [],
+      "is_async": false,
+      "pass_mode": "Wire",
+      "doc": "Tier 2 string roundtrip."
+    }
+  ]
+}

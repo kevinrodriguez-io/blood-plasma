@@ -1,0 +1,67 @@
+namespace plasma_rt
+
+@repr(C) @derive(Copy, Eq, plasma_rt.Data)
+priv struct TestPoint {
+    x: f64
+    y: f64
+}
+
+@derive(Copy, Eq, plasma_rt.Data)
+priv enum TestState {
+    Idle
+    Active
+}
+
+@derive(Copy, Eq, plasma_rt.Error)
+priv enum TestErr {
+    Boom
+}
+
+@derive(plasma_rt.Object)
+@plasma_rt.Object(observable: true)
+priv struct TestStore {
+    count: u64
+}
+
+@derive(plasma_rt.Observable)
+priv struct TestQuickStore {
+    count: u64
+}
+
+@derive(plasma_rt.Service)
+priv service TestSink {
+    fn ping(v: u64)
+}
+
+@derive(plasma_rt.Export)
+priv fn test_add(a: i64, b: i64) -> i64 { a + b }
+
+@derive(plasma_rt.Export)
+priv fn TestStore.bump(mut s: TestStore) -> u64 {
+    s.count += 1
+    s.count
+}
+
+@derive(plasma_rt.Stream)
+priv fn TestStore.updates(s: TestStore) -> u64 { s.count }
+
+test "native Blood @derive(plasma_rt.*) traits compile and execute" {
+    let p = TestPoint { x: 1.0, y: 2.0 }
+    assert p.plasma_type_name() == "TestPoint"
+
+    let st = TestState.Active
+    assert st.plasma_type_name() == "TestState"
+
+    let err = TestErr.Boom
+    assert err.plasma_error_name() == "TestErr"
+
+    let store = TestStore { count: 0 }
+    assert store.plasma_is_observable() == true
+    assert store.bump() == 1
+    assert store.updates() == 1
+
+    let quick = TestQuickStore { count: 42 }
+    assert quick.plasma_observable_name() == "TestQuickStore"
+    assert TestSink_PLASMA_SERVICE == "TestSink"
+    assert test_add(2, 3) == 5
+}

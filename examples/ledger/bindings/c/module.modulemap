@@ -1,0 +1,4 @@
+module CLedgerPlasma {
+    header "ledger.h"
+    export *
+}

@@ -1,0 +1,7 @@
+{
+  "name": "@blood/ledger-plasma",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./ledger.mjs",
+  "types": "./ledger.ts"
+}

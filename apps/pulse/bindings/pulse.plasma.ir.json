@@ -1,0 +1,569 @@
+{
+  "schema_version": 1,
+  "module_name": "pulse",
+  "blood_namespace": "pulse",
+  "version": "0.1.0",
+  "abi_hash": 6981481066783831538,
+  "abi_hash_hex": "60e3340a6fc3f5f2",
+  "records": [
+    {
+      "name": "MetricSample",
+      "fields": [
+        {
+          "name": "ts_ms",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "latency_us",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "load",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": true,
+      "blittable": true,
+      "doc": "Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1)."
+    },
+    {
+      "name": "TaskItem",
+      "fields": [
+        {
+          "name": "id",
+          "ty": {
+            "kind": "U64",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "title",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "status",
+          "ty": {
+            "kind": "Enum",
+            "name": "TaskStatus",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "priority",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "assignee",
+          "ty": {
+            "kind": "Opt",
+            "name": "",
+            "args": [
+              {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "doc": ""
+        },
+        {
+          "name": "latency_us",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": false,
+      "blittable": false,
+      "doc": "Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire)."
+    },
+    {
+      "name": "BoardSnapshot",
+      "fields": [
+        {
+          "name": "board_name",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "revision",
+          "ty": {
+            "kind": "U64",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        },
+        {
+          "name": "tasks",
+          "ty": {
+            "kind": "VecOf",
+            "name": "",
+            "args": [
+              {
+                "kind": "Record",
+                "name": "TaskItem",
+                "args": []
+              }
+            ]
+          },
+          "doc": ""
+        },
+        {
+          "name": "avg_latency_us",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": false,
+      "blittable": false,
+      "doc": "Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync."
+    }
+  ],
+  "enums": [
+    {
+      "name": "TaskStatus",
+      "variants": [
+        {
+          "name": "Todo",
+          "tag": 0,
+          "fields": [],
+          "doc": ""
+        },
+        {
+          "name": "Running",
+          "tag": 1,
+          "fields": [],
+          "doc": ""
+        },
+        {
+          "name": "Done",
+          "tag": 2,
+          "fields": [],
+          "doc": ""
+        }
+      ],
+      "is_c_style": true,
+      "is_error": false,
+      "doc": "Lifecycle state of a Pulse task."
+    }
+  ],
+  "errors": [
+    {
+      "name": "PulseError",
+      "variants": [
+        {
+          "name": "EmptyTitle",
+          "tag": 0,
+          "fields": [],
+          "doc": ""
+        },
+        {
+          "name": "TaskNotFound",
+          "tag": 1,
+          "fields": [
+            {
+              "name": "id",
+              "ty": {
+                "kind": "U64",
+                "name": "",
+                "args": []
+              },
+              "doc": ""
+            }
+          ],
+          "doc": ""
+        },
+        {
+          "name": "InvalidPriority",
+          "tag": 2,
+          "fields": [
+            {
+              "name": "urgency",
+              "ty": {
+                "kind": "U32",
+                "name": "",
+                "args": []
+              },
+              "doc": ""
+            },
+            {
+              "name": "impact",
+              "ty": {
+                "kind": "U32",
+                "name": "",
+                "args": []
+              },
+              "doc": ""
+            }
+          ],
+          "doc": ""
+        }
+      ],
+      "is_c_style": false,
+      "is_error": true,
+      "doc": "Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc."
+    }
+  ],
+  "objects": [
+    {
+      "name": "PulseBoard",
+      "observable": true,
+      "methods": [
+        {
+          "name": "new",
+          "c_symbol": "pulse_pulse_board_new",
+          "kind": "Constructor",
+          "params": [
+            {
+              "name": "name",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            }
+          ],
+          "ret": {
+            "kind": "Object",
+            "name": "PulseBoard",
+            "args": []
+          },
+          "error_type": "",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Creates a new `PulseBoard` handle."
+        },
+        {
+          "name": "revision",
+          "c_symbol": "pulse_pulse_board_revision",
+          "kind": "Method",
+          "params": [],
+          "ret": {
+            "kind": "U64",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Direct",
+          "doc": "Tier 0 direct handle read: returns current board revision."
+        },
+        {
+          "name": "task_count",
+          "c_symbol": "pulse_pulse_board_task_count",
+          "kind": "Method",
+          "params": [],
+          "ret": {
+            "kind": "U64",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Direct",
+          "doc": "Tier 0 direct handle read: returns total task count."
+        },
+        {
+          "name": "add_task",
+          "c_symbol": "pulse_pulse_board_add_task",
+          "kind": "MutMethod",
+          "params": [
+            {
+              "name": "title",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            },
+            {
+              "name": "urgency",
+              "ty": {
+                "kind": "U32",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            },
+            {
+              "name": "impact",
+              "ty": {
+                "kind": "U32",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            }
+          ],
+          "ret": {
+            "kind": "Record",
+            "name": "TaskItem",
+            "args": []
+          },
+          "error_type": "PulseError",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Adds a validated task to the board and returns the created `TaskItem`."
+        },
+        {
+          "name": "claim_next",
+          "c_symbol": "pulse_pulse_board_claim_next",
+          "kind": "MutMethod",
+          "params": [
+            {
+              "name": "worker_name",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            }
+          ],
+          "ret": {
+            "kind": "Opt",
+            "name": "",
+            "args": [
+              {
+                "kind": "Record",
+                "name": "TaskItem",
+                "args": []
+              }
+            ]
+          },
+          "error_type": "",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server)."
+        },
+        {
+          "name": "complete_task",
+          "c_symbol": "pulse_pulse_board_complete_task",
+          "kind": "MutMethod",
+          "params": [
+            {
+              "name": "id",
+              "ty": {
+                "kind": "U64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            },
+            {
+              "name": "latency_us",
+              "ty": {
+                "kind": "F64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false
+            }
+          ],
+          "ret": {
+            "kind": "Record",
+            "name": "TaskItem",
+            "args": []
+          },
+          "error_type": "PulseError",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Marks a task `Done` with measured execution latency (in microseconds)."
+        },
+        {
+          "name": "snapshot",
+          "c_symbol": "pulse_pulse_board_snapshot",
+          "kind": "Method",
+          "params": [],
+          "ret": {
+            "kind": "Record",
+            "name": "BoardSnapshot",
+            "args": []
+          },
+          "error_type": "",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`)."
+        },
+        {
+          "name": "snapshot_json",
+          "c_symbol": "pulse_pulse_board_snapshot_json",
+          "kind": "Method",
+          "params": [],
+          "ret": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "needs_services": [],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport."
+        }
+      ],
+      "doc": "Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,\nSwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker."
+    }
+  ],
+  "services": [],
+  "functions": [
+    {
+      "name": "priority_score",
+      "c_symbol": "pulse_priority_score",
+      "params": [
+        {
+          "name": "urgency",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false
+        },
+        {
+          "name": "impact",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false
+        }
+      ],
+      "ret": {
+        "kind": "U32",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "needs_services": [],
+      "is_async": false,
+      "pass_mode": "Direct",
+      "doc": "Tier 0 direct register call: computes weighted priority score (0..100)."
+    },
+    {
+      "name": "summarize_samples",
+      "c_symbol": "pulse_summarize_samples",
+      "params": [
+        {
+          "name": "samples",
+          "ty": {
+            "kind": "Slice",
+            "name": "",
+            "args": [
+              {
+                "kind": "Record",
+                "name": "MetricSample",
+                "args": []
+              }
+            ]
+          },
+          "is_mut": false
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "needs_services": [],
+      "is_async": false,
+      "pass_mode": "Blittable",
+      "doc": "Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds."
+    },
+    {
+      "name": "format_badge",
+      "c_symbol": "pulse_format_badge",
+      "params": [
+        {
+          "name": "title",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false
+        },
+        {
+          "name": "urgency",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false
+        },
+        {
+          "name": "impact",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false
+        }
+      ],
+      "ret": {
+        "kind": "Str",
+        "name": "",
+        "args": []
+      },
+      "error_type": "PulseError",
+      "needs_services": [],
+      "is_async": false,
+      "pass_mode": "Wire",
+      "doc": "Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust."
+    }
+  ]
+}

@@ -1,0 +1,110 @@
+namespace plasma.cli
+
+test "end-to-end 9-language bundle generation in MemFs" {
+    let src = """
+        namespace ledger
+
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct Candle {
+            pub ts: i64
+            pub open: f64
+            pub close: f64
+        }
+
+        @derive(plasma_rt.Data)
+        pub struct AccountSnapshot {
+            pub owner: str
+            pub balance_cents: i64
+            pub notes: Vec<str>
+        }
+
+        @derive(Eq, Show, plasma_rt.Error)
+        pub enum LedgerError {
+            InsufficientFunds { available: i64, requested: i64 }
+            InvalidAmount
+        }
+
+        @derive(plasma_rt.Observable)
+        pub struct Ledger {
+            priv owner: str
+            priv balance_cents: i64
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn add_cents(a: i64, b: i64) -> i64 { a + b }
+
+        @derive(plasma_rt.Export)
+        pub fn sum_candles(candles: [Candle]) -> f64 { 0.0 }
+
+        @derive(plasma_rt.Export)
+        pub fn Ledger.new(owner: str, initial_cents: i64) -> Ledger {
+            Ledger { owner, balance_cents: initial_cents }
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Ledger.balance(l: Ledger) -> i64 { l.balance_cents }
+
+        @derive(plasma_rt.Export)
+        pub fn Ledger.deposit(mut l: Ledger, amount: i64) -> i64 fails { LedgerError } { amount }
+
+        @derive(plasma_rt.Export)
+        pub fn Ledger.snapshot(l: Ledger) -> AccountSnapshot {
+            AccountSnapshot { owner: l.owner.clone(), balance_cents: l.balance_cents, notes: [] }
+        }
+        """
+
+    let c = plasma.parse_blood_source(src, "ledger")?
+
+    provide { std.sys.MemFs } {
+        let files = write_bundle(c, "/out", ["all"], true)?
+        assert files.len() >= 19
+
+        // Verify Blood scaffolding has zero std.Unsafe
+        let blood_ffi = std.sys.Fs.read_text("/out/blood/ledger_plasma_ffi.blood")?
+        assert blood_ffi.contains("@export(\"ledger_abi_hash\")")
+        assert blood_ffi.contains("@export(\"ledger_add_cents\")")
+        assert blood_ffi.contains("@export(\"ledger_sum_candles\")")
+        assert !blood_ffi.contains("std.Unsafe")
+
+        // Verify Flagship Swift 6 + SwiftUI
+        let swift_code = std.sys.Fs.read_text("/out/swift/Sources/LedgerPlasma/Ledger.swift")?
+        assert swift_code.contains("@Observable")
+        assert swift_code.contains("throws(LedgerError)")
+        assert swift_code.contains("LedgerStore")
+        assert swift_code.contains("0x${c.abi_hash_hex}")
+
+        // Verify Flagship Kotlin + Compose + JNI C Bridge
+        let kt_code = std.sys.Fs.read_text("/out/kotlin/src/main/kotlin/blood/ledger/Ledger.kt")?
+        assert kt_code.contains("sealed class LedgerError")
+        assert kt_code.contains("class LedgerStore")
+        assert kt_code.contains("AutoCloseable")
+        let jni_c = std.sys.Fs.read_text("/out/kotlin/jni/ledger_jni.c")?
+        assert jni_c.contains("Java_blood_ledger_LedgerNative_abiHash")
+
+        // Verify TypeScript + Browser ESM JS (WASM), Python, Rust, C, C++23, C#, Go
+        let ts_code = std.sys.Fs.read_text("/out/ts/ledger.ts")?
+        assert ts_code.contains("[Symbol.dispose]()")
+        assert ts_code.contains("0x${c.abi_hash_hex}n")
+        let js_code = std.sys.Fs.read_text("/out/ts/ledger.mjs")?
+        assert js_code.contains("static async loadUrl")
+
+        let py_code = std.sys.Fs.read_text("/out/python/ledger.py")?
+        assert py_code.contains("class _C_Candle(ctypes.Structure)")
+        assert py_code.contains("class LedgerError_InsufficientFunds(LedgerError)")
+
+        let rs_code = std.sys.Fs.read_text("/out/rust/lib.rs")?
+        assert rs_code.contains("#[repr(C)]")
+        assert rs_code.contains("Result<i64, LedgerError>")
+
+        let cpp_code = std.sys.Fs.read_text("/out/cpp/ledger.hpp")?
+        assert cpp_code.contains("using Candle = ::ledger_Candle;")
+
+        let cs_code = std.sys.Fs.read_text("/out/csharp/Ledger.cs")?
+        assert cs_code.contains("[LibraryImport(LibName)]")
+        assert cs_code.contains("readonly record struct Candle")
+
+        let go_code = std.sys.Fs.read_text("/out/go/ledger.go")?
+        assert go_code.contains("func VerifyABI() error")
+        assert go_code.contains("Close() error")
+    }
+}

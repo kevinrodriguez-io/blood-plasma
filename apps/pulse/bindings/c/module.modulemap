@@ -1,0 +1,4 @@
+module CPulsePlasma {
+    header "pulse.h"
+    export *
+}

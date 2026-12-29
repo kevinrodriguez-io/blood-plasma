@@ -1,0 +1,10 @@
+Package {
+    name: "pulse_core"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "plasma_rt" }
+    ]
+    ffi: Ffi {
+        symbols: ["pulse_*", "plasma_*"]
+    }
+}

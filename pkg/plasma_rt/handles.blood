@@ -1,0 +1,114 @@
+namespace plasma_rt
+
+/// Allocates a cross-thread opaque `u64` handle for an exported Blood object using `std.hot`.
+/// Returns `0` only if allocation failed.
+pub fn handle_new<T: std.Storable + std.Portable>(move value: T) -> u64 {
+    match std.hot.try_box_new_shared(move value) {
+        .Ok(h) => h
+        .Err(_) => 0
+    }
+}
+
+/// Drops an opaque `u64` object handle safely. Returns `true` if the handle was live.
+pub fn handle_drop<T: std.Storable>(handle: u64) -> bool {
+    if handle == 0 { return false }
+    std.hot.try_box_drop<T>(handle)
+}
+
+/// Status returned by `EventStream.poll`.
+@derive(Copy, Eq, Show)
+pub enum PollStatus {
+    Empty
+    Item
+    Closed
+}
+
+/// Bounded in-memory event queue for pushing reactive wire-encoded frames from Blood
+/// into SwiftUI (`AsyncStream` / `@Observable`), Kotlin (`Flow` / `StateFlow`),
+/// TypeScript (`AsyncIterable`), C# (`IAsyncEnumerable`), and Python (`AsyncIterator`).
+pub struct EventStream {
+    priv queue: Vec<Vec<u8>>
+    priv closed: bool
+}
+
+pub fn EventStream.new() -> EventStream {
+    EventStream { queue: [], closed: false }
+}
+
+pub fn EventStream.push_frame(mut s: EventStream, move frame: Vec<u8>) -> bool {
+    if s.closed { return false }
+    s.queue.push(move frame)
+    true
+}
+
+pub fn EventStream.close(mut s: EventStream) {
+    s.closed = true
+}
+
+pub fn EventStream.is_closed(s: EventStream) -> bool {
+    s.closed
+}
+
+pub fn EventStream.pending(s: EventStream) -> u64 {
+    s.queue.len()
+}
+
+/// Pops the oldest pending frame (FIFO) or reports Empty / Closed.
+pub fn EventStream.poll_next(mut s: EventStream) -> (PollStatus, Vec<u8>) {
+    if s.queue.is_empty() {
+        if s.closed { return (.Closed, []) }
+        return (.Empty, [])
+    }
+    s.queue.reverse()
+    let item = s.queue.pop() ?? []
+    s.queue.reverse()
+    (.Item, item)
+}
+
+/// Deterministic 64-bit FNV-1a streaming hasher used for ABI contract verification
+/// across Blood and all 9 target language bindings.
+@derive(Copy, Eq, Show)
+pub struct AbiHasher {
+    pub state: u64
+}
+
+pub const FNV_OFFSET_BASIS: u64 = 14695981039346656037
+pub const FNV_PRIME: u64 = 1099511628211
+
+pub fn AbiHasher.new() -> AbiHasher {
+    AbiHasher { state: FNV_OFFSET_BASIS }
+}
+
+@overflow(wrap)
+pub fn AbiHasher.write_byte(mut h: AbiHasher, b: u8) {
+    let x = h.state ^ b.to_u64()
+    h.state = x * FNV_PRIME
+}
+
+@overflow(wrap)
+pub fn AbiHasher.write_bytes(mut h: AbiHasher, xs: [u8]) {
+    for i in 0..xs.len() {
+        let x = h.state ^ xs[i].to_u64()
+        h.state = x * FNV_PRIME
+    }
+}
+
+pub fn AbiHasher.write_str(mut h: AbiHasher, s: str) {
+    h.write_bytes(s)
+    h.write_byte(0)
+}
+
+pub fn AbiHasher.write_u64(mut h: AbiHasher, v: u64) {
+    h.write_byte((v & 255).to_u8())
+    h.write_byte(((v >> 8) & 255).to_u8())
+    h.write_byte(((v >> 16) & 255).to_u8())
+    h.write_byte(((v >> 24) & 255).to_u8())
+    h.write_byte(((v >> 32) & 255).to_u8())
+    h.write_byte(((v >> 40) & 255).to_u8())
+    h.write_byte(((v >> 48) & 255).to_u8())
+    h.write_byte(((v >> 56) & 255).to_u8())
+}
+
+pub fn AbiHasher.finish(h: AbiHasher) -> u64 {
+    h.state
+}

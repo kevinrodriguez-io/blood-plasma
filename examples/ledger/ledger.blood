@@ -1,0 +1,136 @@
+namespace ledger
+
+/// Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`).
+@repr(C) @derive(Copy, Eq, Show, plasma_rt.Data)
+pub struct Candle {
+    pub ts: i64
+    pub open: f64
+    pub close: f64
+}
+
+/// Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2).
+@derive(Eq, Show, plasma_rt.Data)
+pub struct AccountSnapshot {
+    pub owner: str
+    pub balance_cents: i64
+    pub notes: Vec<str>
+    pub last_memo: Option<str>
+}
+
+/// Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+/// Kotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc.
+@derive(Copy, Eq, Show, plasma_rt.Error)
+pub enum LedgerError {
+    InsufficientFunds { available: i64, requested: i64 }
+    InvalidAmount
+}
+
+/// Foreign host audit capability (`needs { AuditSink }`).
+@derive(plasma_rt.Service)
+pub service AuditSink {
+    fn on_tx(owner: str, delta_cents: i64)
+}
+
+/// Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+/// `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
+@derive(plasma_rt.Object)
+@plasma_rt.Object(observable: true)
+pub struct Ledger {
+    priv owner: str
+    priv balance_cents: i64
+    priv notes: Vec<str>
+}
+
+/// Tier 0 direct register call: adds two cent amounts.
+@derive(plasma_rt.Export)
+pub fn add_cents(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+/// Tier 0 direct register call: computes basis-point fee.
+@derive(plasma_rt.Export)
+pub fn fee_bps(amount_cents: i64, bps: u32) -> i64 {
+    (amount_cents * bps.to_i64()) / 10000
+}
+
+/// Tier 1 blittable POD struct by value.
+@derive(plasma_rt.Export)
+pub fn candle_mid(c: Candle) -> f64 {
+    (c.open + c.close) * 0.5
+}
+
+/// Tier 1 zero-copy contiguous `[Candle]` slice summation.
+@derive(plasma_rt.Export)
+pub fn sum_candles(candles: [Candle]) -> f64 {
+    let total: f64 = 0.0
+    for c in candles {
+        total = total + (c.close - c.open)
+    }
+    total
+}
+
+/// Tier 2 string roundtrip.
+@derive(plasma_rt.Export)
+pub fn greet_owner(name: str) -> str {
+    "Blood Plasma welcomes ${name}!"
+}
+
+/// Constructs a new `Ledger` handle (validates initial balance >= 0).
+@derive(plasma_rt.Export)
+pub fn Ledger.new(owner: str, initial_cents: i64) -> Ledger fails { LedgerError } {
+    if initial_cents < 0 { fail .InvalidAmount }
+    Ledger { owner: owner.clone(), balance_cents: initial_cents, notes: [] }
+}
+
+/// Tier 0 direct handle read: returns current balance in cents.
+@derive(plasma_rt.Export)
+pub fn Ledger.balance(l: Ledger) -> i64 {
+    l.balance_cents
+}
+
+/// Deposits positive cents and records a memo note.
+@derive(plasma_rt.Export)
+pub fn Ledger.deposit(mut l: Ledger, amount: i64, memo: str) -> i64 fails { LedgerError } {
+    if amount <= 0 { fail .InvalidAmount }
+    l.balance_cents += amount
+    l.notes.push(memo.clone())
+    l.balance_cents
+}
+
+/// Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`.
+@derive(plasma_rt.Export)
+pub fn Ledger.withdraw(mut l: Ledger, amount: i64, memo: str) -> i64 fails { LedgerError } {
+    if amount <= 0 { fail .InvalidAmount }
+    if amount > l.balance_cents {
+        fail .InsufficientFunds { available: l.balance_cents, requested: amount }
+    }
+    l.balance_cents -= amount
+    l.notes.push(memo.clone())
+    l.balance_cents
+}
+
+/// Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding.
+@derive(plasma_rt.Export)
+pub fn Ledger.snapshot(l: Ledger) -> AccountSnapshot {
+    let last: Option<str> = if l.notes.is_empty() {
+        .None
+    } else {
+        .Some(l.notes[l.notes.len() - 1].clone())
+    }
+    AccountSnapshot {
+        owner: l.owner.clone()
+        balance_cents: l.balance_cents
+        notes: l.notes.clone()
+        last_memo: last
+    }
+}
+
+/// Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB).
+@derive(plasma_rt.Export)
+pub fn Ledger.large_report(l: Ledger, repeats: u32) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..repeats.to_u64() {
+        b.push_str("[${i}] owner=${l.owner} balance=${l.balance_cents}\n")
+    }
+    b.finish()
+}

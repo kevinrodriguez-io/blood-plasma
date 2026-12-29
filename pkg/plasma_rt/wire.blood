@@ -1,0 +1,234 @@
+namespace plasma_rt
+
+/// Errors raised when decoding Plasma Wire Format (PWF v1) buffers.
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    Truncated
+    InvalidBool
+    InvalidUtf8
+    InvalidTag
+    TrailingBytes
+}
+
+/// Compact little-endian binary writer for Tier 2 FFI payloads (PWF v1).
+/// Backed by a single growable `std.bytes.Bytes` buffer with zero per-field allocations.
+pub struct WireWriter {
+    priv buf: std.bytes.Bytes
+}
+
+pub fn WireWriter.new() -> WireWriter {
+    WireWriter { buf: std.bytes.Bytes.new() }
+}
+
+pub fn WireWriter.with_capacity(cap: u64) -> WireWriter {
+    WireWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn WireWriter.len(w: WireWriter) -> u64 {
+    w.buf.len()
+}
+
+pub fn WireWriter.view_of(w: WireWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+pub fn WireWriter.into_vec(move w: WireWriter) -> Vec<u8> {
+    w.buf.into_vec()
+}
+
+pub fn WireWriter.write_bool(mut w: WireWriter, v: bool) {
+    let b: u8 = if v { 1 } else { 0 }
+    w.buf.push_byte(b)
+}
+
+pub fn WireWriter.write_u8(mut w: WireWriter, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn WireWriter.write_i8(mut w: WireWriter, v: i8) {
+    w.buf.push_byte(v.to_u8())
+}
+
+pub fn WireWriter.write_u16(mut w: WireWriter, v: u16) {
+    w.buf.push_u16_le(v)
+}
+
+pub fn WireWriter.write_i16(mut w: WireWriter, v: i16) {
+    w.buf.push_u16_le(v.to_u16())
+}
+
+pub fn WireWriter.write_u32(mut w: WireWriter, v: u32) {
+    w.buf.push_u32_le(v)
+}
+
+pub fn WireWriter.write_i32(mut w: WireWriter, v: i32) {
+    w.buf.push_u32_le(v.to_u32())
+}
+
+pub fn WireWriter.write_u64(mut w: WireWriter, v: u64) {
+    w.buf.push_u64_le(v)
+}
+
+pub fn WireWriter.write_i64(mut w: WireWriter, v: i64) {
+    w.buf.push_u64_le(v.to_u64())
+}
+
+pub fn WireWriter.write_f32(mut w: WireWriter, v: f32) {
+    w.buf.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn WireWriter.write_f64(mut w: WireWriter, v: f64) {
+    w.buf.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn WireWriter.write_len(mut w: WireWriter, n: u64) {
+    w.buf.push_u32_le(n.to_u32())
+}
+
+pub fn WireWriter.write_tag(mut w: WireWriter, tag: u32) {
+    w.buf.push_u32_le(tag)
+}
+
+pub fn WireWriter.write_opt_none(mut w: WireWriter) {
+    w.buf.push_byte(0)
+}
+
+pub fn WireWriter.write_opt_some(mut w: WireWriter) {
+    w.buf.push_byte(1)
+}
+
+pub fn WireWriter.write_ok(mut w: WireWriter) {
+    w.buf.push_byte(0)
+}
+
+pub fn WireWriter.write_err(mut w: WireWriter) {
+    w.buf.push_byte(1)
+}
+
+pub fn WireWriter.write_bytes(mut w: WireWriter, xs: [u8]) {
+    w.buf.push_u32_le(xs.len().to_u32())
+    w.buf.push_bytes(xs)
+}
+
+pub fn WireWriter.write_str(mut w: WireWriter, s: str) {
+    w.buf.push_u32_le(s.len().to_u32())
+    w.buf.push_str(s)
+}
+
+/// Zero-copy cursor over a borrowed `[u8]` slice for PWF v1 decoding.
+@derive(Copy, Eq, Show)
+pub struct WireCursor {
+    pub pos: u64
+}
+
+pub fn WireCursor.new() -> WireCursor {
+    WireCursor { pos: 0 }
+}
+
+pub fn WireCursor.remaining(c: WireCursor, data: [u8]) -> u64 {
+    if c.pos >= data.len() { 0 } else { data.len() - c.pos }
+}
+
+pub fn WireCursor.expect_eof(c: WireCursor, data: [u8]) fails { WireError } {
+    if c.pos != data.len() { fail .TrailingBytes }
+}
+
+pub fn WireCursor.read_u8(mut c: WireCursor, data: [u8]) -> u8 fails { WireError } {
+    if c.remaining(data) < 1 { fail .Truncated }
+    let v = data[c.pos]
+    c.pos += 1
+    v
+}
+
+pub fn WireCursor.read_i8(mut c: WireCursor, data: [u8]) -> i8 fails { WireError } {
+    c.read_u8(data)?.to_i8()
+}
+
+pub fn WireCursor.read_bool(mut c: WireCursor, data: [u8]) -> bool fails { WireError } {
+    let b = c.read_u8(data)?
+    if b == 0 { false } else if b == 1 { true } else { fail .InvalidBool }
+}
+
+pub fn WireCursor.read_u16(mut c: WireCursor, data: [u8]) -> u16 fails { WireError } {
+    if c.remaining(data) < 2 { fail .Truncated }
+    let b0 = data[c.pos].to_u16()
+    let b1 = data[c.pos + 1].to_u16()
+    c.pos += 2
+    b0 | (b1 << 8)
+}
+
+pub fn WireCursor.read_i16(mut c: WireCursor, data: [u8]) -> i16 fails { WireError } {
+    c.read_u16(data)?.to_i16()
+}
+
+pub fn WireCursor.read_u32(mut c: WireCursor, data: [u8]) -> u32 fails { WireError } {
+    if c.remaining(data) < 4 { fail .Truncated }
+    let b0 = data[c.pos].to_u32()
+    let b1 = data[c.pos + 1].to_u32()
+    let b2 = data[c.pos + 2].to_u32()
+    let b3 = data[c.pos + 3].to_u32()
+    c.pos += 4
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn WireCursor.read_i32(mut c: WireCursor, data: [u8]) -> i32 fails { WireError } {
+    c.read_u32(data)?.to_i32()
+}
+
+pub fn WireCursor.read_u64(mut c: WireCursor, data: [u8]) -> u64 fails { WireError } {
+    if c.remaining(data) < 8 { fail .Truncated }
+    let lo = c.read_u32(data)?.to_u64()
+    let hi = c.read_u32(data)?.to_u64()
+    lo | (hi << 32)
+}
+
+pub fn WireCursor.read_i64(mut c: WireCursor, data: [u8]) -> i64 fails { WireError } {
+    c.read_u64(data)?.to_i64()
+}
+
+pub fn WireCursor.read_f32(mut c: WireCursor, data: [u8]) -> f32 fails { WireError } {
+    let bits = c.read_u32(data)?
+    std.f32.from_bits(bits)
+}
+
+pub fn WireCursor.read_f64(mut c: WireCursor, data: [u8]) -> f64 fails { WireError } {
+    let bits = c.read_u64(data)?
+    std.f64.from_bits(bits)
+}
+
+pub fn WireCursor.read_len(mut c: WireCursor, data: [u8]) -> u64 fails { WireError } {
+    c.read_u32(data)?.to_u64()
+}
+
+pub fn WireCursor.read_tag(mut c: WireCursor, data: [u8]) -> u32 fails { WireError } {
+    c.read_u32(data)?
+}
+
+pub fn WireCursor.read_opt_some(mut c: WireCursor, data: [u8]) -> bool fails { WireError } {
+    let b = c.read_u8(data)?
+    if b == 0 { false } else if b == 1 { true } else { fail .InvalidTag }
+}
+
+pub fn WireCursor.read_bytes(mut c: WireCursor, data: [u8]) -> Vec<u8> fails { WireError } {
+    let n = c.read_len(data)?
+    if c.remaining(data) < n { fail .Truncated }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let start = c.pos
+    for i in 0..n {
+        out.push(data[start + i])
+    }
+    c.pos += n
+    out
+}
+
+pub fn WireCursor.read_str(mut c: WireCursor, data: [u8]) -> str fails { WireError } {
+    let n = c.read_len(data)?
+    if c.remaining(data) < n { fail .Truncated }
+    let start = c.pos
+    let end = start + n
+    let s = std.text.from_utf8_slice(data[start..end]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+    c.pos = end
+    s
+}

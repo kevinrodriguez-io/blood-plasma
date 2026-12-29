@@ -1,0 +1,26 @@
+namespace ledger
+
+test "ledger core logic and errors" {
+    assert add_cents(150, 275) == 425
+    assert fee_bps(10000, 25) == 25
+
+    let candles: [Candle; 2] = [
+        Candle { ts: 1, open: 10.0, close: 12.5 },
+        Candle { ts: 2, open: 12.5, close: 15.0 },
+    ]
+    assert candle_mid(candles[0]) == 11.25
+    assert sum_candles(candles) == 5.0
+
+    let acct = Ledger.new("Alice", 1000)?
+    assert acct.balance() == 1000
+    assert acct.deposit(500, "payroll")? == 1500
+    assert acct.withdraw(200, "coffee")? == 1300
+    let over = try acct.withdraw(5000, "yacht")
+    assert over is .Err(.InsufficientFunds { available: 1300, requested: 5000 })
+
+    let snap = acct.snapshot()
+    assert snap.owner == "Alice"
+    assert snap.balance_cents == 1300
+    assert snap.notes.len() == 2
+    assert snap.last_memo == .Some("coffee")
+}

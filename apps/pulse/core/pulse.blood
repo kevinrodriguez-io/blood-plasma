@@ -1,0 +1,201 @@
+namespace pulse
+
+/// Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1).
+@repr(C) @derive(Copy, Eq, Show, plasma_rt.Data)
+pub struct MetricSample {
+    pub ts_ms: i64
+    pub latency_us: f64
+    pub load: f64
+}
+
+/// Lifecycle state of a Pulse task.
+@derive(Copy, Eq, Show, std.Json, plasma_rt.Data)
+pub enum TaskStatus {
+    Todo
+    Running
+    Done
+}
+
+/// Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire).
+@derive(Eq, Show, std.Json, plasma_rt.Data)
+pub struct TaskItem {
+    pub id: u64
+    pub title: str
+    pub status: TaskStatus
+    pub priority: u32
+    pub assignee: Option<str>
+    pub latency_us: f64
+}
+
+/// Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync.
+@derive(Eq, Show, std.Json, plasma_rt.Data)
+pub struct BoardSnapshot {
+    pub board_name: str
+    pub revision: u64
+    pub tasks: Vec<TaskItem>
+    pub avg_latency_us: f64
+}
+
+/// Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc.
+@derive(Copy, Eq, Show, plasma_rt.Error)
+pub enum PulseError {
+    EmptyTitle
+    TaskNotFound { id: u64 }
+    InvalidPriority { urgency: u32, impact: u32 }
+}
+
+/// Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+/// SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
+@derive(plasma_rt.Object)
+@plasma_rt.Object(observable: true)
+pub struct PulseBoard {
+    priv name: str
+    priv revision: u64
+    priv next_id: u64
+    priv tasks: Vec<TaskItem>
+    priv total_latency_us: f64
+    priv completed_count: u64
+}
+
+/// Tier 0 direct register call: computes weighted priority score (0..100).
+@derive(plasma_rt.Export)
+pub fn priority_score(urgency: u32, impact: u32) -> u32 {
+    let u = if urgency > 10 { 10 } else { urgency }
+    let imp = if impact > 10 { 10 } else { impact }
+    (u * 6) + (imp * 4)
+}
+
+/// Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds.
+@derive(plasma_rt.Export)
+pub fn summarize_samples(samples: [MetricSample]) -> f64 {
+    if samples.is_empty() { return 0.0 }
+    let weighted_sum: f64 = 0.0
+    let weight_total: f64 = 0.0
+    for s in samples {
+        let w = if s.load > 0.0 { s.load } else { 1.0 }
+        weighted_sum = weighted_sum + (s.latency_us * w)
+        weight_total = weight_total + w
+    }
+    if weight_total <= 0.0 { 0.0 } else { weighted_sum / weight_total }
+}
+
+/// Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust.
+@derive(plasma_rt.Export)
+pub fn format_badge(title: str, urgency: u32, impact: u32) -> str fails { PulseError } {
+    let clean = title.trim()
+    if clean.is_empty() { fail .EmptyTitle }
+    if urgency == 0 || urgency > 10 || impact == 0 || impact > 10 {
+        fail .InvalidPriority { urgency, impact }
+    }
+    let score = priority_score(urgency, impact)
+    let tier = if score >= 80 { "P0" } else if score >= 50 { "P1" } else { "P2" }
+    "[${tier}:${score}] ${clean}"
+}
+
+/// Creates a new `PulseBoard` handle.
+@derive(plasma_rt.Export)
+pub fn PulseBoard.new(name: str) -> PulseBoard {
+    let clean = name.trim()
+    let final_name = if clean.is_empty() { "Pulse" } else { clean }
+    PulseBoard {
+        name: final_name
+        revision: 1
+        next_id: 1
+        tasks: []
+        total_latency_us: 0.0
+        completed_count: 0
+    }
+}
+
+/// Tier 0 direct handle read: returns current board revision.
+@derive(plasma_rt.Export)
+pub fn PulseBoard.revision(b: PulseBoard) -> u64 {
+    b.revision
+}
+
+/// Tier 0 direct handle read: returns total task count.
+@derive(plasma_rt.Export)
+pub fn PulseBoard.task_count(b: PulseBoard) -> u64 {
+    b.tasks.len()
+}
+
+/// Adds a validated task to the board and returns the created `TaskItem`.
+@derive(plasma_rt.Export)
+pub fn PulseBoard.add_task(mut b: PulseBoard, title: str, urgency: u32, impact: u32) -> TaskItem fails { PulseError } {
+    let clean = title.trim()
+    if clean.is_empty() { fail .EmptyTitle }
+    if urgency == 0 || urgency > 10 || impact == 0 || impact > 10 {
+        fail .InvalidPriority { urgency, impact }
+    }
+    let item = TaskItem {
+        id: b.next_id
+        title: clean
+        status: .Todo
+        priority: priority_score(urgency, impact)
+        assignee: .None
+        latency_us: 0.0
+    }
+    b.next_id += 1
+    b.revision += 1
+    b.tasks.push(item.clone())
+    item
+}
+
+/// Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server).
+@derive(plasma_rt.Export)
+pub fn PulseBoard.claim_next(mut b: PulseBoard, worker_name: str) -> Option<TaskItem> {
+    let best_idx: i64 = -1
+    let best_prio: u32 = 0
+    for i in 0..b.tasks.len() {
+        if b.tasks[i].status == .Todo {
+            if best_idx < 0 || b.tasks[i].priority > best_prio {
+                best_idx = i.to_i64()
+                best_prio = b.tasks[i].priority
+            }
+        }
+    }
+    if best_idx < 0 { return .None }
+    let idx = best_idx.to_u64()
+    b.tasks[idx].status = .Running
+    b.tasks[idx].assignee = .Some(worker_name.clone())
+    b.revision += 1
+    .Some(b.tasks[idx].clone())
+}
+
+/// Marks a task `Done` with measured execution latency (in microseconds).
+@derive(plasma_rt.Export)
+pub fn PulseBoard.complete_task(mut b: PulseBoard, id: u64, latency_us: f64) -> TaskItem fails { PulseError } {
+    for i in 0..b.tasks.len() {
+        if b.tasks[i].id == id {
+            b.tasks[i].status = .Done
+            b.tasks[i].latency_us = latency_us
+            b.total_latency_us = b.total_latency_us + latency_us
+            b.completed_count += 1
+            b.revision += 1
+            return b.tasks[i].clone()
+        }
+    }
+    fail .TaskNotFound { id }
+}
+
+/// Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`).
+@derive(plasma_rt.Export)
+pub fn PulseBoard.snapshot(b: PulseBoard) -> BoardSnapshot {
+    let avg = if b.completed_count == 0 {
+        0.0
+    } else {
+        b.total_latency_us / b.completed_count.to_f64()
+    }
+    BoardSnapshot {
+        board_name: b.name.clone()
+        revision: b.revision
+        tasks: b.tasks.clone()
+        avg_latency_us: avg
+    }
+}
+
+/// Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport.
+@derive(plasma_rt.Export)
+pub fn PulseBoard.snapshot_json(b: PulseBoard) -> str {
+    std.json.encode(b.snapshot())
+}

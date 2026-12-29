@@ -1,0 +1,10 @@
+Package {
+    name: "ledger"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "plasma_rt" }
+    ]
+    ffi: Ffi {
+        symbols: ["ledger_*", "plasma_*"]
+    }
+}

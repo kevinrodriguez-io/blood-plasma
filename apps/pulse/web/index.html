@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pulse — Blood Plasma Proof of Fire</title>
+  <style>
+    :root {
+      --bg: #0b0d12; --card: #141821; --border: #252b3b;
+      --text: #e8ecf5; --muted: #8b95ab; --accent: #ef4444;
+      --green: #22c55e; --amber: #f59e0b; --blue: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg); color: var(--text); padding: 2rem; max-width: 960px; margin-inline: auto;
+    }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; margin-bottom: 1.5rem; }
+    h1 { margin: 0; font-size: 1.6rem; letter-spacing: -0.02em; }
+    .pill { font-family: ui-monospace, monospace; font-size: 0.78rem; padding: 0.35rem 0.65rem; border-radius: 999px; background: #1c2230; border: 1px solid var(--border); color: var(--blue); }
+    .grid { display: grid; grid-template-columns: 1fr 1.4fr; gap: 1.25rem; }
+    @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 1.25rem; }
+    .card h2 { margin: 0 0 1rem; font-size: 1rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+    label { display: block; font-size: 0.85rem; color: var(--muted); margin-top: 0.75rem; }
+    input[type="text"] { width: 100%; margin-top: 0.35rem; padding: 0.6rem 0.75rem; border-radius: 8px; border: 1px solid var(--border); background: #0e1118; color: var(--text); font-size: 0.95rem; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+    .preview { margin-top: 1rem; padding: 0.65rem 0.8rem; border-radius: 8px; background: #0e1118; border: 1px dashed var(--border); font-family: ui-monospace, monospace; font-size: 0.85rem; }
+    .preview.err { color: #f87171; border-color: #7f1d1d; }
+    .preview.ok { color: var(--green); }
+    button { margin-top: 1rem; width: 100%; padding: 0.7rem; border: 0; border-radius: 8px; background: var(--accent); color: white; font-weight: 600; cursor: pointer; }
+    button:hover { filter: brightness(1.08); }
+    .stats { display: flex; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
+    .stat { flex: 1; min-width: 110px; background: #0e1118; border: 1px solid var(--border); border-radius: 10px; padding: 0.65rem 0.8rem; }
+    .stat span { display: block; font-size: 0.72rem; color: var(--muted); text-transform: uppercase; }
+    .stat strong { font-size: 1.2rem; font-family: ui-monospace, monospace; }
+    .task { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; padding: 0.75rem; border-radius: 10px; background: #0e1118; border: 1px solid var(--border); margin-bottom: 0.5rem; }
+    .badge { font-family: ui-monospace, monospace; font-size: 0.75rem; padding: 0.2rem 0.5rem; border-radius: 6px; font-weight: 600; }
+    .Todo { background: #1e293b; color: #94a3b8; }
+    .Running { background: #451a03; color: var(--amber); }
+    .Done { background: #052e16; color: var(--green); }
+    .meta { font-size: 0.78rem; color: var(--muted); margin-top: 0.2rem; font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Pulse · Blood Plasma Proof of Fire</h1>
+      <div class="meta">One Blood Core → Native SwiftUI + Kotlin/JNI + Rust Worker + Node WASM + Browser WASM</div>
+    </div>
+    <div id="abi-pill" class="pill">Loading pulse_plasma.wasm...</div>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h2>New Task (Live Browser Blood WASM)</h2>
+      <label>Task Title
+        <input id="title" type="text" value="Verify WebAssembly zero-copy slice" />
+      </label>
+      <label>Urgency: <strong id="u-val">8</strong>
+        <input id="urgency" type="range" min="1" max="10" value="8" />
+      </label>
+      <label>Impact: <strong id="i-val">9</strong>
+        <input id="impact" type="range" min="1" max="10" value="9" />
+      </label>
+      <div id="wasm-preview" class="preview">Waiting for Blood WASM...</div>
+      <button id="submit-btn">Dispatch to Node WASM Server</button>
+      <div id="tier1-bench" class="meta" style="margin-top:0.85rem;"></div>
+    </section>
+
+    <section class="card">
+      <h2>Live Shared Board (SSE from Node WASM)</h2>
+      <div class="stats">
+        <div class="stat"><span>Revision</span><strong id="rev">-</strong></div>
+        <div class="stat"><span>Tasks</span><strong id="count">-</strong></div>
+        <div class="stat"><span>Avg Latency</span><strong id="avg-lat">-</strong></div>
+      </div>
+      <div id="tasks"></div>
+    </section>
+  </div>
+
+  <script type="module">
+    import { PulseModule, PLASMA_ABI_HASH, PulseError } from "/pulse.mjs";
+
+    const abiPill = document.getElementById("abi-pill");
+    const titleEl = document.getElementById("title");
+    const urgencyEl = document.getElementById("urgency");
+    const impactEl = document.getElementById("impact");
+    const previewEl = document.getElementById("wasm-preview");
+    const benchEl = document.getElementById("tier1-bench");
+
+    const pulse = await PulseModule.loadUrl("/pulse_plasma.wasm");
+    abiPill.textContent = `Browser Blood WASM · ABI 0x${PLASMA_ABI_HASH.toString(16)}`;
+
+    // Run Tier-1 zero-copy POD slice reducer right in the browser!
+    const localAvg = pulse.summarizeSamples([
+      { tsMs: 1n, latencyUs: 92.0, load: 1.0 },
+      { tsMs: 2n, latencyUs: 148.0, load: 3.0 },
+    ]);
+    benchEl.textContent = `Local Browser WASM Tier-1 summarizeSamples(): ${localAvg.toFixed(1)} µs`;
+
+    function updatePreview() {
+      const u = Number(urgencyEl.value);
+      const im = Number(impactEl.value);
+      document.getElementById("u-val").textContent = String(u);
+      document.getElementById("i-val").textContent = String(im);
+      try {
+        const badge = pulse.formatBadge(titleEl.value, u, im);
+        previewEl.className = "preview ok";
+        previewEl.textContent = `Blood WASM OK → ${badge}`;
+      } catch (e) {
+        previewEl.className = "preview err";
+        previewEl.textContent = e instanceof PulseError
+          ? `Blood WASM PulseError → ${e.detail.kind}`
+          : String(e);
+      }
+    }
+    titleEl.addEventListener("input", updatePreview);
+    urgencyEl.addEventListener("input", updatePreview);
+    impactEl.addEventListener("input", updatePreview);
+    updatePreview();
+
+    document.getElementById("submit-btn").addEventListener("click", async () => {
+      const resp = await fetch("/api/tasks", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: titleEl.value,
+          urgency: Number(urgencyEl.value),
+          impact: Number(impactEl.value),
+        }),
+      });
+      if (resp.ok) {
+        titleEl.value = "";
+        updatePreview();
+      }
+    });
+
+    function renderSnapshot(snap) {
+      document.getElementById("rev").textContent = String(snap.revision);
+      document.getElementById("count").textContent = String(snap.tasks.length);
+      document.getElementById("avg-lat").textContent = `${Number(snap.avg_latency_us).toFixed(1)} µs`;
+      const list = document.getElementById("tasks");
+      list.innerHTML = "";
+      for (const t of snap.tasks) {
+        const row = document.createElement("div");
+        row.className = "task";
+        const who = t.assignee ? ` · ${t.assignee}` : "";
+        const lat = t.latency_us > 0 ? ` · ${Number(t.latency_us).toFixed(1)} µs` : "";
+        row.innerHTML = `
+          <div>
+            <strong>#${t.id} ${t.title}</strong>
+            <div class="meta">priority ${t.priority}${who}${lat}</div>
+          </div>
+          <span class="badge ${t.status}">${t.status}</span>
+        `;
+        list.appendChild(row);
+      }
+    }
+
+    const es = new EventSource("/api/events");
+    es.addEventListener("snapshot", (ev) => renderSnapshot(JSON.parse(ev.data)));
+  </script>
+</body>
+</html>

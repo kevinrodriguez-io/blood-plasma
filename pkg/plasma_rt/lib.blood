@@ -1,0 +1,19 @@
+namespace plasma_rt
+
+/// Protocol version for Plasma Wire Format (PWF v1).
+pub const WIRE_VERSION: u32 = 1
+
+/// Status code: call succeeded (result in out_buf or out_handle).
+pub const STATUS_OK: u32 = 0
+
+/// Status code: wire decode failed on input arguments.
+pub const STATUS_BAD_INPUT: u32 = 1
+
+/// Status code: invalid or already-dropped object handle.
+pub const STATUS_BAD_HANDLE: u32 = 2
+
+/// Status code: spill buffer allocation failed.
+pub const STATUS_ALLOC_FAILED: u32 = 3
+
+/// Plasma runtime version.
+pub fn version() -> str { "0.1.0" }

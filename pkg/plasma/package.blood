@@ -1,0 +1,8 @@
+Package {
+    name: "plasma"
+    version: "0.1.0"
+    entry: "plasma.cli.main"
+    deps: [
+        Dep { name: "plasma_rt" }
+    ]
+}
