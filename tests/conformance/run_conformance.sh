@@ -18,10 +18,12 @@ if [ "$OS_NAME" = "Darwin" ]; then
     LIB_EXT="dylib"
     JNI_OS_INC="darwin"
     SWIFT_SANDBOX_FLAG="-disable-sandbox"
+    CXX_BIN="clang++"
 else
     LIB_EXT="so"
     JNI_OS_INC="linux"
     SWIFT_SANDBOX_FLAG=""
+    CXX_BIN="$(command -v g++ || command -v clang++)"
 fi
 RPATH_FLAG="-Wl,-rpath,$TARGET"
 SWIFT_RPATH_ARGS="-Xlinker -rpath -Xlinker $TARGET"
@@ -57,8 +59,8 @@ clang -std=c11 -Wall -Wextra -Werror -pthread -I"$BINDINGS/c" \
 "$TARGET/test_conformance_c"
 
 echo ""
-echo "==> [2/10] C++23 (-std=c++23 -Wall -Wextra -Werror -pthread)"
-clang++ -std=c++23 -Wall -Wextra -Werror -pthread -I"$BINDINGS/cpp" \
+echo "==> [2/10] C++23 ($CXX_BIN -std=c++23 -Wall -Wextra -Werror -pthread)"
+"$CXX_BIN" -std=c++23 -Wall -Wextra -Werror -pthread -I"$BINDINGS/cpp" \
     "$RUNNERS/cpp/test_conformance.cpp" \
     -L"$TARGET" -lconformance_plasma "$RPATH_FLAG" \
     -o "$TARGET/test_conformance_cpp"

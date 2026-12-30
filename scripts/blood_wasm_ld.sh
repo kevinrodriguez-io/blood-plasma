@@ -7,7 +7,7 @@
 set -euo pipefail
 
 WASM_LD=""
-EXTRA_FLAVOR=()
+IS_RUST_LLD=0
 
 if [ -n "${BLOOD_REAL_WASM_LD:-}" ]; then
     WASM_LD="$BLOOD_REAL_WASM_LD"
@@ -24,7 +24,7 @@ else
     RUST_LLD="$(find "${HOME}/.rustup/toolchains" -name 'rust-lld' -type f 2>/dev/null | head -n 1 || true)"
     if [ -n "$RUST_LLD" ]; then
         WASM_LD="$RUST_LLD"
-        EXTRA_FLAVOR=(-flavor wasm)
+        IS_RUST_LLD=1
     else
         echo "blood_wasm_ld.sh: could not find wasm-ld or rust-lld" >&2
         exit 1
@@ -34,7 +34,11 @@ fi
 # Verify LLD major version >= BLOOD_CC major version when BLOOD_CC is set (LLVM bitcode requires reader >= producer).
 if [ -n "${BLOOD_CC:-}" ] && [ -x "${BLOOD_CC}" ]; then
     cc_ver="$("$BLOOD_CC" --version 2>/dev/null | head -n 1 || true)"
-    ld_ver="$("$WASM_LD" "${EXTRA_FLAVOR[@]}" --version 2>/dev/null | head -n 1 || true)"
+    if [ "$IS_RUST_LLD" -eq 1 ]; then
+        ld_ver="$("$WASM_LD" -flavor wasm --version 2>/dev/null | head -n 1 || true)"
+    else
+        ld_ver="$("$WASM_LD" --version 2>/dev/null | head -n 1 || true)"
+    fi
     cc_maj="$(printf '%s\n' "$cc_ver" | sed -nE 's/.*clang version ([0-9]+)\..*/\1/p')"
     ld_maj="$(printf '%s\n' "$ld_ver" | sed -nE 's/.*LLD ([0-9]+)\..*/\1/p')"
     if [ -n "$cc_maj" ] && [ -n "$ld_maj" ] && [ "$ld_maj" -lt "$cc_maj" ]; then
@@ -43,4 +47,7 @@ if [ -n "${BLOOD_CC:-}" ] && [ -x "${BLOOD_CC}" ]; then
     fi
 fi
 
-exec "$WASM_LD" "${EXTRA_FLAVOR[@]}" --allow-undefined "$@"
+if [ "$IS_RUST_LLD" -eq 1 ]; then
+    exec "$WASM_LD" -flavor wasm --allow-undefined "$@"
+fi
+exec "$WASM_LD" --allow-undefined "$@"

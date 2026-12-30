@@ -11,10 +11,12 @@ if [ "$OS_NAME" = "Darwin" ]; then
     LIB_EXT="dylib"
     JNI_OS_INC="darwin"
     SWIFT_SANDBOX_FLAG="-disable-sandbox"
+    CXX_BIN="clang++"
 else
     LIB_EXT="so"
     JNI_OS_INC="linux"
     SWIFT_SANDBOX_FLAG=""
+    CXX_BIN="$(command -v g++ || command -v clang++)"
 fi
 
 if [ -n "${JAVA_HOME:-}" ] && [ -d "$JAVA_HOME/include" ]; then
@@ -30,8 +32,8 @@ clang -std=c11 -Wall -Wextra -Werror -pthread -I"$BINDINGS/c" "$TESTS/test_c.c" 
   -L"$TARGET" -lledger_plasma -Wl,-rpath,"$TARGET" -lm -o "$TARGET/test_c"
 "$TARGET/test_c"
 
-echo "==> 2. C++23"
-clang++ -std=c++23 -Wall -Wextra -Werror -pthread -I"$BINDINGS/cpp" "$TESTS/test_cpp.cpp" \
+echo "==> 2. C++23 ($CXX_BIN)"
+"$CXX_BIN" -std=c++23 -Wall -Wextra -Werror -pthread -I"$BINDINGS/cpp" "$TESTS/test_cpp.cpp" \
   -L"$TARGET" -lledger_plasma -Wl,-rpath,"$TARGET" -o "$TARGET/test_cpp"
 "$TARGET/test_cpp"
 

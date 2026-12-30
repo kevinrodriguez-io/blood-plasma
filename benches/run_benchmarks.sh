@@ -162,7 +162,7 @@ if [ "$UPDATE_README" -eq 1 ]; then
         --md-out "$ROOT/benches/RESULTS.md" \
         --blood-version "$BLOOD_VER" \
         --update-readme "$ROOT/README.md" \
-        "${EXTRA_ARGS[@]}"
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 elif [ "$CHECK_REGRESSION" -eq 1 ]; then
     python3 "$ROOT/benches/report.py" \
         --jsonl "$JSONL_OUT" \
@@ -171,7 +171,7 @@ elif [ "$CHECK_REGRESSION" -eq 1 ]; then
         --blood-version "$BLOOD_VER" \
         --check-regression "$ROOT/benches/results.json" \
         --max-ratio "$MAX_RATIO" \
-        "${EXTRA_ARGS[@]}"
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 elif [ "$CHECK_INVARIANTS" -eq 1 ]; then
     python3 "$ROOT/benches/report.py" \
         --jsonl "$JSONL_OUT" \
@@ -179,12 +179,12 @@ elif [ "$CHECK_INVARIANTS" -eq 1 ]; then
         --md-out "$TARGET/bench_results_ci.md" \
         --blood-version "$BLOOD_VER" \
         --check-invariants "$ROOT/benches/results.json" \
-        "${EXTRA_ARGS[@]}"
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 else
     python3 "$ROOT/benches/report.py" \
         --jsonl "$JSONL_OUT" \
         --json-out "$ROOT/benches/results.json" \
         --md-out "$ROOT/benches/RESULTS.md" \
         --blood-version "$BLOOD_VER" \
-        "${EXTRA_ARGS[@]}"
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 fi
