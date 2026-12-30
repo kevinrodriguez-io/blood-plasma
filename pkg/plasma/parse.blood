@@ -224,7 +224,9 @@ priv fn Parser.skip_unexported_item(mut p: Parser) {
             p.skip_balanced(.LBracket, .RBracket)
             continue
         }
-        if t.kind == .Ident && (t.text == "from" || t.text == "needs" || t.text == "fails") {
+        if t.kind == .Ident && (t.text == "from" || t.text == "needs" || t.text == "fails"
+            || t.text == "requires" || t.text == "ensures")
+        {
             let _ = p.advance()
             if p.check(.LBrace) { p.skip_balanced(.LBrace, .RBrace) }
             continue
@@ -617,6 +619,43 @@ priv struct ParsedSig {
     bare_cancelled_fail: bool
 }
 
+/// Skips an unbraced contract predicate (`requires expr`, `ensures expr`) or `where` clause
+/// without stopping on contextual identifiers (`from`, `needs`, `fails`, `where`, `requires`,
+/// `ensures`) when used as expression operands or field names (e.g. `requires from <= to`,
+/// `requires x.from > 0`).
+priv fn Parser.skip_unbraced_clause_expr(mut p: Parser) {
+    let depth: u64 = 0
+    let tok_count: u64 = 0
+    let prev_kind = TokKind.Eof
+    while !p.at_eof() {
+        let cur = p.peek()
+        if depth == 0 {
+            if cur.kind == .LBrace || cur.kind == .Semi { break }
+            if tok_count > 0 && cur.kind == .Ident {
+                let after_op_or_dot = prev_kind is .Dot | .Other | .Eq | .LAngle | .RAngle | .Comma | .Colon | .Arrow
+                if !after_op_or_dot {
+                    if (cur.text == "needs" || cur.text == "fails" || cur.text == "from")
+                        && p.peek_at(1).kind == .LBrace
+                    {
+                        break
+                    }
+                    if cur.text == "requires" || cur.text == "ensures" || cur.text == "where" {
+                        break
+                    }
+                }
+            }
+        }
+        if cur.kind == .LParen || cur.kind == .LBracket {
+            depth += 1
+        } else if (cur.kind == .RParen || cur.kind == .RBracket) && depth > 0 {
+            depth -= 1
+        }
+        prev_kind = cur.kind
+        let _ = p.advance()
+        tok_count += 1
+    }
+}
+
 /// Parses a function or method header starting right after `fn`.
 priv fn Parser.parse_fn_sig(mut p: Parser) -> ParsedSig fails { ParseError } {
     let first = p.expect_ident("expected function name after 'fn'")?
@@ -668,6 +707,16 @@ priv fn Parser.parse_fn_sig(mut p: Parser) -> ParsedSig fails { ParseError } {
                     error_type = leaf
                 }
             }
+        } else if p.eat_kw("requires") || p.eat_kw("ensures") {
+            // Blood supports both canonical braced contracts (`requires { ... }`,
+            // `ensures { r => r > 0 }`) and unbraced expressions (`requires n > 0`).
+            if p.check(.LBrace) {
+                p.skip_balanced(.LBrace, .RBrace)
+            } else {
+                p.skip_unbraced_clause_expr()
+            }
+        } else if p.eat_kw("where") {
+            p.skip_unbraced_clause_expr()
         } else {
             break
         }

@@ -11,9 +11,10 @@ import {
   dec_ledger_error,
   LedgerError,
   LedgerModule,
+  PlasmaTrapError,
   type AuditSink,
 } from "../bindings/ts/ledger.ts";
-import { LedgerModule as LedgerModuleEsm } from "../bindings/ts/ledger.mjs";
+import { LedgerModule as LedgerModuleEsm, PlasmaTrapError as PlasmaTrapErrorEsm } from "../bindings/ts/ledger.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const wasmPath = resolve(__dirname, "../../../target/ledger_plasma.wasm");
@@ -215,9 +216,68 @@ assert.equal(acct.watchTryNext(wh), 0n);
 assert.equal(acct.deposit(50n, "wasm-watch"), 1750n);
 assert.ok(acct.watchTryNext(wh) > 0n);
 acct.unwatch(wh);
+
+// 4b. Intentional Blood traps in WASM32 surface as catchable PlasmaTrapError via __blood_last_trap_ptr
+assert.throws(
+  () => mod.addCents(0x7fffffffffffffffn, 1n),
+  (e: unknown) =>
+    e instanceof PlasmaTrapError &&
+    e.code === 1 &&
+    e.trapMessage.includes("integer_overflow"),
+);
+assert.throws(
+  () => mod.checkedPositive(0n),
+  (e: unknown) =>
+    e instanceof PlasmaTrapError &&
+    e.code === 5 &&
+    e.trapMessage.includes("requires_violation"),
+);
+assert.equal(mod.checkedPositive(23n), 23n);
+assert.throws(
+  () => acct.noteAt(999n),
+  (e: unknown) =>
+    e instanceof PlasmaTrapError &&
+    e.code === 4 &&
+    e.trapMessage.includes("bounds_check"),
+);
+assert.equal(acct.noteAt(0n), "payroll");
+assert.equal(mod.lastTrap(), null);
+
+// Async and stream producer traps on WASM32 surface as catchable PlasmaTrapError
+await assert.rejects(
+  () => mod.fetchQuoteAsync("__TRAP__", 0n),
+  (e: unknown) =>
+    e instanceof PlasmaTrapError &&
+    e.code === 1 &&
+    e.trapMessage.includes("integer_overflow"),
+);
+await assert.rejects(
+  async () => {
+    for await (const _c of mod.streamTicks("__TRAP__", 2, 0n, { capacity: 4 })) {
+      // drains until trap
+    }
+  },
+  (e: unknown) =>
+    e instanceof PlasmaTrapError &&
+    e.code === 1 &&
+    e.trapMessage.includes("integer_overflow"),
+);
+
+// Mutating service-method trap poisons handle -> Plasma FFI error 8 + clean close()
+const doomed = mod.createLedger("DoomedSvc", 100n);
+assert.throws(
+  () => doomed.depositAudited(0x7fffffffffffffffn, "ov"),
+  (e: unknown) =>
+    e instanceof PlasmaTrapError &&
+    e.code === 1 &&
+    e.trapMessage.includes("integer_overflow"),
+);
+assert.throws(() => doomed.noteAt(0n), /Plasma FFI error 8/);
+doomed.close();
+
 acct.close();
 
-// 5. Verify zero-bundler Browser ESM (`ledger.mjs`) executes live WASM32 bidirectional services + async + streams!
+// 5. Verify zero-bundler Browser ESM (`ledger.mjs`) executes live WASM32 bidirectional services + async + streams + traps!
 const esmMod = await LedgerModuleEsm.load(wasmBytes, {
   auditSink: {
     feeOverride: (a: bigint) => a / 10n,
@@ -231,7 +291,14 @@ for await (const c of esmMod.streamTicks("ESM", 3, 0n, { capacity: 8 })) {
   esmTicks.push(c);
 }
 assert.equal(esmTicks.length, 3);
+assert.throws(
+  () => esmMod.addCents(0x7fffffffffffffffn, 1n),
+  (e: unknown) =>
+    e instanceof PlasmaTrapErrorEsm &&
+    e.code === 1 &&
+    e.trapMessage.includes("integer_overflow"),
+);
 
 console.log(
-  "PASS: TypeScript + Browser ESM live WASM32 test (with services, async/AbortSignal, push streams & watch)!",
+  "PASS: TypeScript + Browser ESM live WASM32 test (with services, async/AbortSignal, push streams, watch & trap firewall)!",
 );

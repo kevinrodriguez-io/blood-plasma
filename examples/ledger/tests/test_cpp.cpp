@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -221,6 +222,101 @@ int main() {
         watcher.close();
     }
 
-    std::cout << "PASS: C++23 live test (with services, zero-polling async, cancel, push streams & watch)!\n";
+    // Intentional Blood traps propagate as catchable ledger::PlasmaTrapError (zero host crash)
+    {
+        ledger::ThreadGuard guard;
+        bool caught_ov = false;
+        try {
+            (void)ledger::add_cents(std::numeric_limits<int64_t>::max(), 1);
+        } catch (const ledger::PlasmaTrapError &e) {
+            assert(e.code() != 0);
+            assert(e.trap_message().find("integer_overflow") != std::string::npos);
+            caught_ov = true;
+        }
+        assert(caught_ov);
+
+        bool caught_req = false;
+        try {
+            (void)ledger::checked_positive(0);
+        } catch (const ledger::PlasmaTrapError &e) {
+            assert(e.code() != 0);
+            assert(e.trap_message().find("requires_violation") != std::string::npos);
+            caught_req = true;
+        }
+        assert(caught_req);
+        assert(ledger::checked_positive(7) == 7);
+
+        bool caught_bc = false;
+        try {
+            (void)acct.note_at(999);
+        } catch (const ledger::PlasmaTrapError &e) {
+            assert(e.code() != 0);
+            assert(e.trap_message().find("bounds_check") != std::string::npos);
+            caught_bc = true;
+        }
+        assert(caught_bc);
+        // Handle survives read-only trap cleanly
+        assert(acct.note_at(0) == "payroll");
+        assert(!ledger::last_trap().has_value());
+
+        // Cross-thread async worker trap propagates cleanly as PlasmaTrapError (no hang!)
+        bool caught_async_trap = false;
+        try {
+            (void)ledger::fetch_quote_async("__TRAP__", 0).get();
+        } catch (const ledger::PlasmaTrapError &e) {
+            assert(e.code() == 1);
+            assert(e.trap_message().find("integer_overflow") != std::string::npos);
+            caught_async_trap = true;
+        }
+        assert(caught_async_trap);
+
+        // Cross-thread StreamSink worker trap delivers buffered frames first, then throws PlasmaTrapError
+        auto trap_stream = ledger::stream_ticks("__TRAP__", 2, 0, 4);
+        std::vector<int64_t> seen_ts;
+        bool caught_stream_trap = false;
+        try {
+            while (auto item = trap_stream.next()) {
+                seen_ts.push_back(item->ts);
+            }
+        } catch (const ledger::PlasmaTrapError &e) {
+            assert(e.code() == 1);
+            assert(e.trap_message().find("integer_overflow") != std::string::npos);
+            caught_stream_trap = true;
+        }
+        assert(seen_ts.size() == 2 && seen_ts[0] == 1 && seen_ts[1] == 2);
+        assert(caught_stream_trap);
+
+        // Service-method mutating trap poisons handle -> status 8 (NOT status 4) + clean RAII drop
+        {
+            auto doomed = ledger::Ledger::create("DoomedSvc", 100);
+            bool caught_svc_trap = false;
+            try {
+                (void)doomed.deposit_audited(std::numeric_limits<int64_t>::max(), "ov", sink);
+            } catch (const ledger::PlasmaTrapError &e) {
+                assert(e.code() == 1 && e.trap_message().find("integer_overflow") != std::string::npos);
+                caught_svc_trap = true;
+            }
+            assert(caught_svc_trap);
+
+            bool caught_poison = false;
+            try {
+                (void)doomed.deposit(1, "after");
+            } catch (const std::runtime_error &e) {
+                std::string msg = e.what();
+                if (msg.find("status 8") != std::string::npos) caught_poison = true;
+            }
+            assert(caught_poison);
+        }
+
+        // Nested ThreadGuard + explicit unregister + re-entry must never double-leave
+        {
+            ledger::ThreadGuard nested;
+            assert(ledger::checked_positive(3) == 3);
+        }
+        ledger::unregister_current_thread();
+        assert(ledger::checked_positive(4) == 4);
+    }
+
+    std::cout << "PASS: C++23 live test (with services, zero-polling async, cancel, push streams, watch & trap firewall)!\n";
     return 0;
 }
