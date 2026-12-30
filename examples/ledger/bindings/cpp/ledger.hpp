@@ -56,7 +56,14 @@ struct WireWriter {
     }
 };
 struct WireReader {
-    const uint8_t *data; size_t len; size_t pos = 0;
+    const uint8_t *data; size_t len; size_t pos = 0; uint32_t depth = 0;
+    struct DepthGuard {
+        WireReader &r;
+        explicit DepthGuard(WireReader &r_) : r(r_) {
+            if (++r.depth > 64u) throw std::runtime_error("plasma wire max depth exceeded");
+        }
+        ~DepthGuard() { --r.depth; }
+    };
     void need(size_t n) { if (len - pos < n) throw std::runtime_error("plasma wire truncated"); }
     uint8_t read_u8() { need(1); return data[pos++]; }
     int8_t read_i8() { return static_cast<int8_t>(read_u8()); }
@@ -324,7 +331,8 @@ inline AccountSnapshot decode_account_snapshot(WireReader &r) {
     out.owner = r.read_str();
     out.balance_cents = r.read_le<int64_t>();
     {
-        uint32_t n_0 = r.read_le<uint32_t>(); out.notes.reserve(n_0);
+        WireReader::DepthGuard _dg_0(r);
+        uint32_t n_0 = r.read_le<uint32_t>(); out.notes.reserve(std::min<size_t>(n_0, 4096));
         for (uint32_t i_0 = 0; i_0 < n_0; ++i_0) {
             std::string el_0{};
             el_0 = r.read_str();
@@ -332,6 +340,7 @@ inline AccountSnapshot decode_account_snapshot(WireReader &r) {
         }
     }
     if (r.read_u8() != 0) {
+        WireReader::DepthGuard _dg_0(r);
         std::string ov_0{};
         ov_0 = r.read_str();
         out.last_memo = std::move(ov_0);

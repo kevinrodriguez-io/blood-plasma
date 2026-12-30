@@ -1,4 +1,6 @@
+import gc
 import math
+import struct
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -8,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "examples/rich_ffi/bindings/python"))
 
 from rich import (  # noqa: E402
+    EntitySoAView,
     EventRecord,
     Expr_Add,
     Expr_Lit,
@@ -20,10 +23,13 @@ from rich import (  # noqa: E402
     ParseErr_Empty,
     ParseErr_Invalid,
     ParticleSoAView,
+    PlasmaWireReader,
     Port,
     Ratio,
     RichLibrary,
     Severity,
+    Vec2,
+    _dec_expr,
 )
 
 lib = RichLibrary(ROOT / "target/librich_plasma.dylib")
@@ -107,26 +113,80 @@ try:
 except IoErrOrParseErr_IoErr as e:
     assert isinstance(e.error, IoErr_Closed)
 
-# 5. Zero-copy OwnedSlice -> memoryview (NumPy-compatible buffer protocol)
+# 5. Zero-copy OwnedSlice -> read-only memoryview with owner retention (no temporary UAF!)
 with lib.make_f64_ramp() as ramp:
     mv = ramp.memoryview()
-    assert isinstance(mv, memoryview)
+    assert isinstance(mv, memoryview) and mv.readonly
     assert len(ramp) == 4
     assert math.isclose(mv[0], 0.0) and math.isclose(mv[3], 4.5)
+    try:
+        mv[0] = 99.0
+        raise AssertionError("OwnedSlice memoryview must be read-only")
+    except TypeError:
+        pass
+
+# Temporary owner retention across gc.collect()!
+temp_mv = lib.make_f64_ramp(4).memoryview()
+gc.collect()
+assert temp_mv.readonly and math.isclose(temp_mv[3], 4.5)
+temp_mv.release()
+gc.collect()
+
+with lib.make_f64_ramp(0) as empty_ramp:
+    assert len(empty_ramp) == 0 and len(empty_ramp.memoryview()) == 0
 
 with lib.make_u8_pattern() as pat:
     mv = pat.memoryview()
-    assert isinstance(mv, memoryview)
+    assert isinstance(mv, memoryview) and mv.readonly
     assert list(mv) == [0, 3, 6, 9, 12, 15, 18, 21]
 
-# 6. Zero-copy Particle.SoA -> per-column memoryviews + Particle.SoA.View round-trip
+# 6. Zero-copy Particle.SoA -> read-only per-column memoryviews + temporary retention + mismatch guard
+temp_x = lib.make_particles(4).x
+gc.collect()
+assert temp_x.readonly and math.isclose(temp_x[3], 7.0)
+temp_x.release()
+gc.collect()
+
 with lib.make_particles() as batch:
     assert len(batch) == 4
-    assert isinstance(batch.x, memoryview) and isinstance(batch.y, memoryview) and isinstance(batch.mass, memoryview)
+    assert isinstance(batch.x, memoryview) and batch.x.readonly
     assert math.isclose(batch.x[3], 7.0)
     assert math.isclose(batch.y[1], -2.5)
     assert math.isclose(batch.mass[2], 3.0, rel_tol=1e-6)
     view = ParticleSoAView(x=list(batch.x), y=list(batch.y), mass=list(batch.mass))
     assert math.isclose(lib.weighted_x_sum(view), 50.0)
 
-print("PASS: Python 3 Issue #6 live test (docstrings, all rich types, memoryview OwnedSlice & std.SoA, multi-fails, refinements, defaults)!")
+try:
+    lib.weighted_x_sum(ParticleSoAView(x=[1.0, 2.0], y=[1.0], mass=[1.0, 1.0]))
+    raise AssertionError("mismatched SoAView must raise ValueError")
+except ValueError:
+    pass
+
+# 7. Non-scalar OwnedSlice<Vec2>, Entity.SoA (Vec2 + Severity), and multi-param blittable
+with lib.make_vec2_slice() as vecs:
+    assert len(vecs) == 3
+    vmv = vecs.memoryview()
+    assert vmv.readonly and len(vmv) == 3
+
+with lib.make_entities() as ents:
+    assert len(ents) == 3
+    assert list(ents.severity) == [Severity.INFO, Severity.WARN, Severity.FATAL]
+    assert list(ents.id) == [100, 101, 102]
+    eview = EntitySoAView(
+        pos=[Vec2(x=1.0, y=0.0), Vec2(x=11.0, y=2.0), Vec2(x=21.0, y=4.0)],
+        severity=[Severity.INFO, Severity.WARN, Severity.FATAL],
+        id=[100, 101, 102],
+    )
+    assert math.isclose(lib.sum_active_entity_x(eview), 12.0)
+
+assert math.isclose(lib.scale_vec2_and_sum(Vec2(x=3.0, y=4.0), [10.0, 20.0]), 37.0)
+
+# 8. Hostile wire depth > 64 rejected cleanly by PlasmaWireReader
+deep_payload = b"".join(struct.pack("<I", 1) for _ in range(70)) + struct.pack("<Iq", 0, 42)
+try:
+    _dec_expr(PlasmaWireReader(deep_payload))
+    raise AssertionError("expected max wire depth error")
+except ValueError as e:
+    assert "depth" in str(e).lower()
+
+print("PASS: Python 3 Issue #6 live test (docstrings, all rich types, read-only owner-retaining memoryview, non-scalar SoA & depth guard)!")

@@ -61,9 +61,15 @@ private struct PlasmaWireWriter {
 private struct PlasmaWireReader {
     let bytes: [UInt8]
     var pos: Int = 0
+    var depth: Int = 0
     @inline(__always) private func ensure(_ n: Int) throws {
         guard n >= 0, n <= bytes.count - pos else { throw PlasmaRuntimeError.wireDecode("truncated wire buffer") }
     }
+    mutating func enterDepth() throws {
+        depth += 1
+        if depth > 64 { throw PlasmaRuntimeError.wireDecode("max wire depth exceeded") }
+    }
+    mutating func leaveDepth() { if depth > 0 { depth -= 1 } }
     mutating func readU8() throws -> UInt8 { try ensure(1); defer { pos += 1 }; return bytes[pos] }
     mutating func readI8() throws -> Int8 { Int8(bitPattern: try readU8()) }
     mutating func readBool() throws -> Bool { try readU8() != 0 }
@@ -88,10 +94,12 @@ private struct PlasmaWireReader {
         let n = Int(try readU32()); try ensure(n); let d = Data(bytes[pos..<(pos + n)]); pos += n; return d
     }
     mutating func readList<T>(_ elem: (inout PlasmaWireReader) throws -> T) throws -> [T] {
+        try enterDepth(); defer { leaveDepth() }
         let n = Int(try readU32()); var a: [T] = []; a.reserveCapacity(min(n, bytes.count - pos))
         for _ in 0..<n { a.append(try elem(&self)) }; return a
     }
     mutating func readMap<K: Hashable, V>(key: (inout PlasmaWireReader) throws -> K, val: (inout PlasmaWireReader) throws -> V) throws -> [K: V] {
+        try enterDepth(); defer { leaveDepth() }
         let n = Int(try readU32()); var m: [K: V] = [:]
         for _ in 0..<n { let k = try key(&self); m[k] = try val(&self) }; return m
     }
@@ -321,7 +329,7 @@ private func dec_account_snapshot(_ r: inout PlasmaWireReader) throws -> Account
     let f_owner: String = try r.readStr()
     let f_balanceCents: Int64 = try r.readI64()
     let f_notes: [String] = try r.readList { r in try r.readStr() }
-    let f_lastMemo: String? = (try r.readU8() != 0 ? try r.readStr() : nil)
+    let f_lastMemo: String? = try { (r: inout PlasmaWireReader) throws -> String? in guard try r.readU8() != 0 else { return nil }; try r.enterDepth(); defer { r.leaveDepth() }; return try r.readStr() }(&r)
     return AccountSnapshot(owner: f_owner, balanceCents: f_balanceCents, notes: f_notes, lastMemo: f_lastMemo)
 }
 

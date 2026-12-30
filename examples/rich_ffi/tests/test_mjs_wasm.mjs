@@ -44,6 +44,19 @@ ramp.close();
 const batch = mod.makeParticles(4);
 assert.equal(batch.x.buffer, mod.exports.memory.buffer);
 assert.ok(Math.abs(mod.weightedXSum({ x: batch.x, y: batch.y, mass: batch.mass }) - 50.0) < 1e-9);
+assert.equal(batch.copy().x[3], 7.0);
 batch.close();
 
-console.log("PASS: Browser ESM (.mjs) WASM32 Issue #6 live test (zero-transpile JS, live memory.buffer OwnedSlice & std.SoA)!");
+// Non-scalar Entity.SoA + multi-param blittable Record packing in zero-transpile ESM!
+const ents = mod.makeEntities(3);
+assert.equal(ents.pos.byteLength, 3 * 16);
+assert.ok(Math.abs(mod.sumActiveEntityX({
+  pos: [{ x: 1, y: 0 }, { x: 11, y: 2 }, { x: 21, y: 4 }],
+  severity: ents.severity,
+  id: ents.id,
+}) - 12.0) < 1e-9);
+ents.close();
+assert.ok(Math.abs(mod.scaleVec2AndSum({ x: 3.0, y: 4.0 }, [10.0, 20.0]) - 37.0) < 1e-9);
+assert.throws(() => mod.weightedXSum({ x: [1, 2], y: [1], mass: [1, 1] }), RangeError);
+
+console.log("PASS: Browser ESM (.mjs) WASM32 Issue #6 live test (zero-transpile JS, live memory.buffer OwnedSlice, non-scalar std.SoA & Record packing)!");

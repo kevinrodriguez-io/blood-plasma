@@ -217,8 +217,9 @@ pub fn elem_type_key(t: TypeRef) -> str {
         .U64 => "u64"
         .F32 => "f32"
         .F64 => "f64"
-        .Record | .Enum => to_snake(t.name)
-        _ => "u8"
+        .Record => "rec_${to_snake(t.name)}"
+        .Enum => "enum_${to_snake(t.name)}"
+        _ => "unsupported"
     }
 }
 

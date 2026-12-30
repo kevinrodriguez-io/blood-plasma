@@ -8,14 +8,56 @@ priv fn escape_block_doc(s: str) -> str {
     s.replace("*/", "* /")
 }
 
-/// Escapes XML special characters for C# `/// <summary>` documentation comments.
-priv fn escape_xml_doc(s: str) -> str {
+/// Escapes XML special characters for C# `/// <summary>` and `<param>` documentation comments.
+pub fn escape_xml_doc(s: str) -> str {
     s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 }
 
-/// Escapes backslashes and triple quotes inside Python `"""..."""` docstrings.
+/// Escapes backslashes, triple quotes, and trailing quotes inside Python `"""..."""` docstrings
+/// so strings ending in `"` never produce `""""` SyntaxErrors.
 priv fn escape_py_docstring(s: str) -> str {
-    s.replace("\\", "\\\\").replace("\"\"\"", "\\\"\\\"\\\"")
+    let escaped = s.replace("\\", "\\\\").replace("\"\"\"", "\\\"\\\"\\\"")
+    if escaped.ends_with("\"") {
+        let n = escaped.len()
+        let end = n
+        while end > 0 && escaped.byte(end - 1) == '"' {
+            end -= 1
+        }
+        let b = std.text.Builder.new()
+        b.push_str(escaped[0..end])
+        for _k in end..n {
+            b.push_str("\\\"")
+        }
+        return b.finish()
+    }
+    escaped
+}
+
+/// Escapes backslashes, backticks, and `${` interpolations for JS/TS template literals.
+pub fn escape_js_template_lit(s: str) -> str {
+    let b = std.text.Builder.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\\' {
+            b.push_str("\\\\")
+        } else if ch == '`' {
+            b.push_str("\\`")
+        } else if ch == '$' && i + 1 < n && s.byte(i + 1) == '{' {
+            b.push_str("\\$${")
+            i += 2
+            continue
+        } else if ch == '\n' {
+            b.push_str("\\n")
+        } else if ch == '\r' {
+            b.push_str("\\r")
+        } else {
+            b.push_byte(ch)
+        }
+        i += 1
+    }
+    b.finish()
 }
 
 /// Escapes a string literal for double-quoted languages (Swift, Kotlin, C#, TS, C++, Python).
@@ -52,6 +94,32 @@ pub fn escape_kt_string_lit(s: str) -> str {
 pub fn emit_doc_slash3(mut w: CodeWriter, doc: str) {
     if doc.is_empty() { return }
     for ln in doc.split("\n") {
+        if ln.is_empty() {
+            w.line("///")
+        } else {
+            w.line("/// ${ln}")
+        }
+    }
+}
+
+/// Emits Rustdoc `/// ...` lines, marking bare triple-backtick fences as ```` ```text ````
+/// so prose or Blood snippets inside Blood doc comments are never executed as Rust doctests.
+pub fn emit_doc_rust(mut w: CodeWriter, doc: str) {
+    if doc.is_empty() { return }
+    let in_fence = false
+    for ln in doc.split("\n") {
+        let tr = ln.trim()
+        if tr.starts_with("```") {
+            if !in_fence {
+                in_fence = true
+                if tr == "```" {
+                    w.line("/// ```text")
+                    continue
+                }
+            } else {
+                in_fence = false
+            }
+        }
         if ln.is_empty() {
             w.line("///")
         } else {
@@ -195,9 +263,28 @@ priv fn lex_pred(src: str) -> Option<Vec<PredToken>> {
             i += 1
             continue
         }
-        // Numbers (int or float, optional Blood type suffix stripped)
+        // Numbers: hex (`0x..`), binary (`0b..`), octal (`0o..`), decimal int, or float (with optional exponent)
         if b >= '0' && b <= '9' {
             let start = i
+            if b == '0' && i + 1 < n && (src.byte(i + 1) == 'x' || src.byte(i + 1) == 'X' || src.byte(i + 1) == 'b' || src.byte(i + 1) == 'B' || src.byte(i + 1) == 'o' || src.byte(i + 1) == 'O') {
+                i += 2
+                while i < n {
+                    let c = src.byte(i)
+                    if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '_' {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                let val_u64 = parse_u64_lit(src[start..i])
+                if i < n && (src.byte(i) == 'u' || src.byte(i) == 'i') {
+                    while i < n && ((src.byte(i) >= 'a' && src.byte(i) <= 'z') || (src.byte(i) >= '0' && src.byte(i) <= '9')) {
+                        i += 1
+                    }
+                }
+                out.push(PredToken { kind: "int", text: "${val_u64}" })
+                continue
+            }
             let is_float = false
             while i < n && ((src.byte(i) >= '0' && src.byte(i) <= '9') || src.byte(i) == '_') {
                 i += 1
@@ -207,6 +294,20 @@ priv fn lex_pred(src: str) -> Option<Vec<PredToken>> {
                 i += 1
                 while i < n && ((src.byte(i) >= '0' && src.byte(i) <= '9') || src.byte(i) == '_') {
                     i += 1
+                }
+            }
+            if i < n && (src.byte(i) == 'e' || src.byte(i) == 'E') {
+                let save = i
+                i += 1
+                if i < n && (src.byte(i) == '+' || src.byte(i) == '-') { i += 1 }
+                let exp_start = i
+                while i < n && ((src.byte(i) >= '0' && src.byte(i) <= '9') || src.byte(i) == '_') {
+                    i += 1
+                }
+                if i > exp_start {
+                    is_float = true
+                } else {
+                    i = save
                 }
             }
             let nb = std.text.Builder.new()
@@ -255,6 +356,7 @@ pub fn translate_refinement_pred(
     base: TypeRef,
     lang: PredLang,
     int_suffix: str = "",
+    float_suffix: str = "",
 ) -> str {
     let fallback = if lang == .Python { "True" } else { "true" }
     let .Some(toks) = lex_pred(pred) else { return fallback }
@@ -267,8 +369,9 @@ pub fn translate_refinement_pred(
     }
     if depth != 0 { return fallback }
 
-    let is_bigint_js = lang == .Js && (base.kind == .I64 || base.kind == .U64)
+    let is_bigint_js = lang == .Js && (base.kind == .I64 || base.kind == .U64 || base.kind == .Instant)
     let is_float_base = base.kind == .F32 || base.kind == .F64
+    let is_int_base = base.kind is .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64
     let b = std.text.Builder.new()
     for i in 0..toks.len() {
         let t = toks[i]
@@ -288,13 +391,13 @@ pub fn translate_refinement_pred(
         } else if t.kind == "int" {
             if is_bigint_js {
                 b.push_str("${t.text}n")
-            } else if is_float_base && !int_suffix.is_empty() {
-                b.push_str("${t.text}.0${int_suffix}")
+            } else if is_float_base {
+                b.push_str("${t.text}.0${float_suffix}")
             } else {
                 b.push_str("${t.text}${int_suffix}")
             }
         } else if t.kind == "float" {
-            b.push_str("${t.text}${int_suffix}")
+            b.push_str("${t.text}${float_suffix}")
         } else if t.kind == "op" {
             if lang == .Python {
                 if t.text == "&&" {
@@ -303,6 +406,8 @@ pub fn translate_refinement_pred(
                     b.push_str("or")
                 } else if t.text == "!" {
                     b.push_str("not ")
+                } else if t.text == "/" && is_int_base {
+                    b.push_str("//")
                 } else {
                     b.push_str(t.text)
                 }
@@ -388,7 +493,15 @@ pub fn format_kotlin_default(c: Contract, d: DefaultVal, ty: TypeRef) -> Option<
         }
         .EmptyMap => .Some("emptyMap()")
         .EmptySet => .Some("emptySet()")
-        .EnumVariant => if ty.kind == .Enum { .Some("${ty.name}.${to_screaming(d.raw)}") } else { .None }
+        .EnumVariant => {
+            if ty.kind == .Enum {
+                if c.find_enum(ty.name) is .Some(e) && !e.is_c_style {
+                    return .Some("${ty.name}.${d.raw}")
+                }
+                return .Some("${ty.name}.${to_screaming(d.raw)}")
+            }
+            .None
+        }
     }
 }
 
@@ -417,7 +530,15 @@ pub fn format_ts_default(c: Contract, d: DefaultVal, ty: TypeRef) -> Option<str>
         }
         .EmptyMap => .Some("new Map()")
         .EmptySet => .Some("new Set()")
-        .EnumVariant => if ty.kind == .Enum { .Some("${ty.name}.${d.raw}") } else { .None }
+        .EnumVariant => {
+            if ty.kind == .Enum {
+                if c.find_enum(ty.name) is .Some(e) && !e.is_c_style {
+                    return .Some("{ tag: \"${d.raw}\" }")
+                }
+                return .Some("${ty.name}.${d.raw}")
+            }
+            .None
+        }
     }
 }
 
@@ -442,16 +563,23 @@ pub fn format_py_default(c: Contract, d: DefaultVal, ty: TypeRef, in_dataclass: 
             if ty.kind == .MapOf {
                 return if in_dataclass { .Some("field(default_factory=dict)") } else { .None }
             }
-            if in_dataclass { .Some("field(default_factory=list)") } else { .Some("()") }
+            if in_dataclass { .Some("field(default_factory=list)") } else { .None }
         }
         .EmptyMap => if in_dataclass { .Some("field(default_factory=dict)") } else { .None }
         .EmptySet => if in_dataclass { .Some("field(default_factory=set)") } else { .None }
-        .EnumVariant => if ty.kind == .Enum { .Some("${ty.name}.${to_screaming(d.raw)}") } else { .None }
+        .EnumVariant => {
+            if ty.kind == .Enum {
+                if c.find_enum(ty.name) is .Some(e) && !e.is_c_style {
+                    return .Some("${ty.name}_${d.raw}()")
+                }
+                return .Some("${ty.name}.${to_screaming(d.raw)}")
+            }
+            .None
+        }
     }
 }
 
 pub fn format_cs_default(c: Contract, d: DefaultVal, ty: TypeRef) -> Option<str> {
-    let _ = c
     if ty.kind == .Refined { return .None } // C# default params require compile-time constants
     match d.kind {
         .None => .None
@@ -471,8 +599,43 @@ pub fn format_cs_default(c: Contract, d: DefaultVal, ty: TypeRef) -> Option<str>
         .Float => if ty.kind == .F32 { .Some("${d.raw}f") } else { .Some("${d.raw}d") }
         .Str => .Some("\"${escape_string_lit(d.raw)}\"")
         .OptNone => .Some("null")
-        .EnumVariant => if ty.kind == .Enum { .Some("${ty.name}.${d.raw}") } else { .None }
-        _ => .None // C# default params require compile-time constants
+        .EnumVariant => {
+            if ty.kind == .Enum {
+                if c.find_enum(ty.name) is .Some(e) && e.is_c_style {
+                    return .Some("${ty.name}.${d.raw}")
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Formats a C# non-constant runtime expression for defaults (used in helper overloads / factories).
+pub fn format_cs_runtime_default(c: Contract, d: DefaultVal, ty: TypeRef) -> Option<str> {
+    if format_cs_default(c, d, ty) is .Some(lit) { return .Some(lit) }
+    if ty.kind == .Refined {
+        let .Some(rf) = c.find_refined(ty.name) else { return .None }
+        let .Some(inner) = format_cs_default(c, d, rf.base) else { return .None }
+        return .Some("new ${ty.name}(${inner})")
+    }
+    match d.kind {
+        .EmptyList => {
+            if ty.kind == .Bytes { return .Some("Array.Empty<byte>()") }
+            if ty.kind == .SetOf { return .Some("new()") }
+            if ty.kind == .MapOf { return .Some("new()") }
+            .Some("new()")
+        }
+        .EmptyMap | .EmptySet => .Some("new()")
+        .EnumVariant => {
+            if ty.kind == .Enum {
+                if c.find_enum(ty.name) is .Some(e) && !e.is_c_style {
+                    return .Some("new ${ty.name}_${d.raw}()")
+                }
+            }
+            .None
+        }
+        _ => .None
     }
 }
 
@@ -488,7 +651,11 @@ pub fn format_cpp_default(c: Contract, d: DefaultVal, ty: TypeRef) -> Option<str
         .Int => match ty.kind {
             .U32 => .Some("${d.raw}u")
             .U64 | .Instant => .Some("${d.raw}ULL")
-            .I64 => .Some("${d.raw}LL")
+            .I64 => if d.raw == "-9223372036854775808" {
+                .Some("(-9223372036854775807LL - 1LL)")
+            } else {
+                .Some("${d.raw}LL")
+            }
             .F32 => .Some("${d.raw}.0f")
             .F64 => .Some("${d.raw}.0")
             _ => .Some(d.raw.clone())
@@ -497,6 +664,14 @@ pub fn format_cpp_default(c: Contract, d: DefaultVal, ty: TypeRef) -> Option<str
         .Str => .Some("\"${escape_string_lit(d.raw)}\"")
         .OptNone => .Some("std::nullopt")
         .EmptyList | .EmptyMap | .EmptySet => .Some("{}")
-        .EnumVariant => if ty.kind == .Enum { .Some("${ty.name}::${d.raw}") } else { .None }
+        .EnumVariant => {
+            if ty.kind == .Enum {
+                if c.find_enum(ty.name) is .Some(e) && !e.is_c_style {
+                    return .Some("${ty.name}(${ty.name}_${d.raw}{})")
+                }
+                return .Some("${ty.name}::${d.raw}")
+            }
+            .None
+        }
     }
 }

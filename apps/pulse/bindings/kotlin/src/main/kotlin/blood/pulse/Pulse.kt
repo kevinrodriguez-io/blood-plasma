@@ -73,6 +73,9 @@ internal class PlasmaWireWriter(initialCap: Int = 256) {
 
 internal class PlasmaWireReader(data: ByteArray) {
     private val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    private var depth = 0
+    fun enterDepth() { if (++depth > 64) throw IllegalStateException("plasma wire max depth exceeded") }
+    fun leaveDepth() { if (depth > 0) depth-- }
     fun readU8(): Int = bb.get().toInt() and 0xFF
     fun readI8(): Byte = bb.get()
     fun readBool(): Boolean = readU8() != 0
@@ -156,7 +159,7 @@ internal fun dec_task_item(r: PlasmaWireReader): TaskItem = TaskItem(
     title = r.readStr(),
     status = dec_task_status(r),
     priority = r.readI32().toUInt(),
-    assignee = if (r.readU8() != 0) r.readStr() else null,
+    assignee = if (r.readU8() != 0) run { r.enterDepth(); try { r.readStr() } finally { r.leaveDepth() } } else null,
     latencyUs = r.readF64()
 )
 
@@ -172,7 +175,7 @@ internal fun enc_board_snapshot(w: PlasmaWireWriter, v: BoardSnapshot) {
 internal fun dec_board_snapshot(r: PlasmaWireReader): BoardSnapshot = BoardSnapshot(
     boardName = r.readStr(),
     revision = r.readI64().toULong(),
-    tasks = List(r.readI32()) { dec_task_item(r) },
+    tasks = run { r.enterDepth(); try { List(r.readI32()) { dec_task_item(r) } } finally { r.leaveDepth() } },
     avgLatencyUs = r.readF64()
 )
 
@@ -285,7 +288,7 @@ class PulseBoard internal constructor(internal val rawHandle: Long) : AutoClosea
         w.writeStr(workerName)
         val outBytes = PulseNative.pulse_pulse_board_claim_next(rawHandle, w.toByteArray())
         val r = PlasmaWireReader(outBytes)
-        return if (r.readU8() != 0) dec_task_item(r) else null
+        return if (r.readU8() != 0) run { r.enterDepth(); try { dec_task_item(r) } finally { r.leaveDepth() } } else null
     }
 
     /** Marks a task `Done` with measured execution latency (in microseconds). */

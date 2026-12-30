@@ -989,6 +989,7 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                             name: aname
                             base: target
                             predicate: pred
+                            has_derive_data: attrs.is_data
                             doc: join_docs(attrs.doc_lines)
                         })
                     }
@@ -1378,7 +1379,176 @@ pub fn parse_blood_files(files: Vec<SourceFile>, fallback_module: str) -> Contra
     c.finalize()
     validate_service_ops(c)?
     validate_async_and_streams(c)?
+    validate_issue6_contract(c)?
     c
+}
+
+priv fn is_portable_key_type(c: Contract, t: TypeRef, depth: u64) -> bool {
+    if depth > 8 { return false }
+    match t.kind {
+        .Bool | .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 | .Str | .Uuid | .Instant | .Duration => true
+        .Enum => c.find_enum(t.name) is .Some(e) && e.is_c_style
+        .Refined => {
+            if c.find_refined(t.name) is .Some(rf) {
+                is_portable_key_type(c, rf.base, depth + 1)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn validate_soa_record_eligible(c: Contract, name: str, ctx: str) fails { ParseError } {
+    let .Some(r) = c.find_record(name) else {
+        fail ParseError { file: "", line: 0, message: "${ctx}: `${name}.SoA` references unknown struct `${name}`" }
+    }
+    if !r.has_soa || !r.blittable {
+        fail ParseError { file: "", line: 0, message: "${ctx}: `${name}.SoA` requires `@repr(C) @derive(Copy, std.SoA, plasma_rt.Data)` with C-blittable fields" }
+    }
+    for f in r.fields {
+        let (fsz, _) = c.c_type_layout(f.ty)
+        if fsz == 0 {
+            fail ParseError { file: "", line: 0, message: "${ctx}: `@derive(std.SoA)` struct `${name}` field `${f.name}` has non-C-blittable type `${f.ty.signature_key()}`" }
+        }
+    }
+}
+
+priv fn validate_type_tree(
+    c: Contract,
+    t: TypeRef,
+    ctx: str,
+    allow_zc_return: bool,
+    allow_soa_view_param: bool,
+    at_top: bool,
+) fails { ParseError } {
+    match t.kind {
+        .Tuple => {
+            if t.args.len() > 4 {
+                fail ParseError {
+                    file: ""
+                    line: 0
+                    message: "${ctx}: tuple arity ${t.args.len()} exceeds maximum supported FFI tuple arity (4); use a `@derive(plasma_rt.Data) struct` instead"
+                }
+            }
+        }
+        .OwnedSlice => {
+            if !allow_zc_return || !at_top {
+                fail ParseError {
+                    file: ""
+                    line: 0
+                    message: "${ctx}: `plasma_rt.OwnedSlice<T>` is only supported as a top-level sync return (`-> OwnedSlice<T>` or `-> Option<OwnedSlice<T>>`); use `[T]` for parameters and `Vec<T>` inside records/async/streams"
+                }
+            }
+            if t.args.is_empty() {
+                fail ParseError { file: "", line: 0, message: "${ctx}: `OwnedSlice<T>` requires a C-blittable element type" }
+            }
+            let (esz, _) = c.c_type_layout(t.args[0])
+            if esz == 0 {
+                fail ParseError {
+                    file: ""
+                    line: 0
+                    message: "${ctx}: `OwnedSlice<${t.args[0].signature_key()}>` element type is not C-blittable (must be a primitive scalar, `@repr(u32)` enum, or `@repr(C)` blittable struct)"
+                }
+            }
+        }
+        .SoA => {
+            if !allow_zc_return || !at_top {
+                fail ParseError {
+                    file: ""
+                    line: 0
+                    message: "${ctx}: `${t.name}.SoA` is only supported as a top-level sync return (`-> ${t.name}.SoA` or `-> Option<${t.name}.SoA>`); use `${t.name}.SoA.View` for parameters"
+                }
+            }
+            validate_soa_record_eligible(c, t.name, ctx)?
+        }
+        .SoAView => {
+            if !allow_soa_view_param || !at_top {
+                fail ParseError {
+                    file: ""
+                    line: 0
+                    message: "${ctx}: `${t.name}.SoA.View` is only supported as a top-level sync function/method parameter"
+                }
+            }
+            validate_soa_record_eligible(c, t.name, ctx)?
+        }
+        .SetOf => {
+            if !t.args.is_empty() && !is_portable_key_type(c, t.args[0], 0) {
+                fail ParseError {
+                    file: ""
+                    line: 0
+                    message: "${ctx}: `Set<${t.args[0].signature_key()}>` requires a portable hashable/orderable element type (bool, integers, str, Uuid, Instant, Duration, C-style enum, or refined wrapper thereof)"
+                }
+            }
+        }
+        .MapOf => {
+            if t.args.len() >= 1 && !is_portable_key_type(c, t.args[0], 0) {
+                fail ParseError {
+                    file: ""
+                    line: 0
+                    message: "${ctx}: `Map<${t.args[0].signature_key()}, ...>` requires a portable hashable/orderable key type (bool, integers, str, Uuid, Instant, Duration, C-style enum, or refined wrapper thereof)"
+                }
+            }
+        }
+        _ => {}
+    }
+    let child_allow_zc = allow_zc_return && at_top && t.kind == .Opt
+    for a in t.args {
+        validate_type_tree(c, a, ctx, child_allow_zc, false, child_allow_zc)?
+    }
+}
+
+priv fn validate_issue6_contract(c: Contract) fails { ParseError } {
+    for rf in c.refined_types {
+        validate_type_tree(c, rf.base, "refined type '${rf.name}'", false, false, false)?
+    }
+    for r in c.records {
+        if r.has_soa {
+            validate_soa_record_eligible(c, r.name, "struct '${r.name}'")?
+        }
+        for f in r.fields {
+            validate_type_tree(c, f.ty, "struct '${r.name}.${f.name}'", false, false, false)?
+        }
+    }
+    for e in c.enums {
+        for v in e.variants {
+            for f in v.fields {
+                validate_type_tree(c, f.ty, "enum '${e.name}.${v.name}.${f.name}'", false, false, false)?
+            }
+        }
+    }
+    for e in c.errors {
+        if e.is_synthetic_union { continue }
+        for v in e.variants {
+            for f in v.fields {
+                validate_type_tree(c, f.ty, "error '${e.name}.${v.name}.${f.name}'", false, false, false)?
+            }
+        }
+    }
+    for s in c.services {
+        for op in s.ops {
+            for p in op.params {
+                validate_type_tree(c, p.ty, "service '${s.name}.${op.name}' param '${p.name}'", false, false, false)?
+            }
+            validate_type_tree(c, op.ret, "service '${s.name}.${op.name}' return", false, false, false)?
+        }
+    }
+    for f in c.functions {
+        let sync_ok = !f.is_async && !f.is_stream && !f.uses_stream_sink
+        for p in f.params {
+            validate_type_tree(c, p.ty, "function '${f.name}' param '${p.name}'", false, sync_ok, true)?
+        }
+        validate_type_tree(c, f.ret, "function '${f.name}' return", sync_ok, false, true)?
+    }
+    for o in c.objects {
+        for md in o.methods {
+            let sync_ok = !md.is_async && md.kind != .Stream && !md.uses_stream_sink
+            for p in md.params {
+                validate_type_tree(c, p.ty, "method '${o.name}.${md.name}' param '${p.name}'", false, sync_ok, true)?
+            }
+            validate_type_tree(c, md.ret, "method '${o.name}.${md.name}' return", sync_ok, false, true)?
+        }
+    }
 }
 
 priv fn validate_async_and_streams(c: Contract) fails { ParseError } {

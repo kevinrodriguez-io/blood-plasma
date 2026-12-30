@@ -135,8 +135,66 @@ int main() {
         expect_near(batch.y()[2], -5.5);
         expect_near(batch.mass()[2], 3.0);
         expect_near(rich::weighted_x_sum(batch.view()), 50.0);
+
+        // Empty OwnedSlice & SoA
+        auto empty_ramp = rich::make_f64_ramp(0);
+        assert(empty_ramp.empty() && empty_ramp.span().empty());
+        auto empty_parts = rich::make_particles(0);
+        assert(empty_parts.empty() && empty_parts.x().empty());
+
+        // Mismatched SoAView column lengths must throw std::invalid_argument
+        bool threw_mismatch = false;
+        try {
+            double bad_x[2] = { 1.0, 2.0 };
+            double bad_y[1] = { 1.0 };
+            float bad_m[2] = { 1.0f, 1.0f };
+            (void)rich::weighted_x_sum(rich::ParticleSoAView{ bad_x, bad_y, bad_m });
+        } catch (const std::invalid_argument&) {
+            threw_mismatch = true;
+        }
+        assert(threw_mismatch);
     }
 
-    std::cout << "PASS: C++23 Issue #6 live test (all rich types, Box<Expr>, multi-fails, refinements, defaults, OwnedSlice & std.SoA)!\n";
+    // 7. Non-scalar OwnedSlice<Vec2>, Entity.SoA (nested Vec2 + Severity), and multi-param blittable Vec2 + slice
+    {
+        auto vecs = rich::make_vec2_slice();
+        assert(vecs.size() == 3);
+        expect_near(vecs.span()[2].x, 3.0);
+        expect_near(vecs.span()[2].y, -4.0);
+
+        auto ents = rich::make_entities();
+        assert(ents.size() == 3);
+        expect_near(ents.pos()[1].x, 11.0);
+        assert(ents.severity()[0] == rich::Severity::Info && ents.severity()[2] == rich::Severity::Fatal);
+        assert(ents.id()[2] == 102u);
+        expect_near(rich::sum_active_entity_x(ents.view()), 12.0);
+
+        double xs[2] = { 10.0, 20.0 };
+        expect_near(rich::scale_vec2_and_sum(rich::Vec2{ 3.0, 4.0 }, xs), 37.0);
+    }
+
+    // 8. Hostile wire depth > 64 rejected by C++ WireReader::DepthGuard
+    {
+        std::vector<uint8_t> deep;
+        for (int i = 0; i < 70; ++i) {
+            uint32_t neg_tag = 1u;
+            uint8_t b[4];
+            std::memcpy(b, &neg_tag, 4);
+            deep.insert(deep.end(), b, b + 4);
+        }
+        uint32_t lit_tag = 0u;
+        int64_t lit_val = 42;
+        uint8_t b4[4], b8[8];
+        std::memcpy(b4, &lit_tag, 4);
+        std::memcpy(b8, &lit_val, 8);
+        deep.insert(deep.end(), b4, b4 + 4);
+        deep.insert(deep.end(), b8, b8 + 8);
+        rich::detail::WireReader r{ deep.data(), deep.size(), 0 };
+        bool threw_depth = false;
+        try { (void)rich::detail::decode_expr(r); } catch (const std::runtime_error&) { threw_depth = true; }
+        assert(threw_depth);
+    }
+
+    std::cout << "PASS: C++23 Issue #6 live test (all rich types, Box<Expr>, multi-fails, refinements, defaults, non-scalar SoA & depth guard)!\n";
     return 0;
 }

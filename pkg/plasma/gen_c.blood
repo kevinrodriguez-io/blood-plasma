@@ -129,7 +129,14 @@ pub fn gen_c_header(c: Contract) -> str {
         let base_c = c_scalar_type(m.pfx, rf.base)
         emit_doc_block(mut w, append_doc_note(rf.doc, "Refinement invariant: ${rf.predicate}"))
         w.line("typedef ${base_c} ${m.pfx}_${rf.name};")
-        let pred_c = translate_refinement_pred(rf.predicate, "v", rf.base, .CLike)
+        let isuf = match rf.base.kind {
+            .U64 => "ULL"
+            .I64 => "LL"
+            .U32 => "u"
+            _ => ""
+        }
+        let fsuf = if rf.base.kind == .F32 { "f" } else { "" }
+        let pred_c = translate_refinement_pred(rf.predicate, "v", rf.base, .CLike, isuf, fsuf)
         w.line("static inline bool ${m.pfx}_${rf.name}_check(${base_c} v) { return ${pred_c}; }")
         w.blank()
     }

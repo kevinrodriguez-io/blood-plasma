@@ -38,7 +38,7 @@ export class PlasmaWireWriter {
   writeBytes(b: Uint8Array): void { this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeUuid(s: string): void {
     const hex = s.replace(/-/g, "");
-    if (hex.length !== 32) throw new Error(`Invalid UUID: ${s}`);
+    if (!/^[0-9a-fA-F]{32}$/.test(hex)) throw new RangeError(`Invalid UUID: ${s}`);
     this.ensure(16);
     for (let i = 0; i < 16; i++) this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
@@ -49,7 +49,10 @@ export class PlasmaWireReader {
   private readonly data: Uint8Array;
   private readonly view: DataView;
   private pos = 0;
+  private depth = 0;
   constructor(data: Uint8Array) { this.data = data; this.view = new DataView(data.buffer, data.byteOffset, data.byteLength); }
+  enterDepth(): void { if (++this.depth > 64) throw new Error("plasma wire max depth exceeded"); }
+  leaveDepth(): void { if (this.depth > 0) this.depth--; }
   readU8(): number { return this.data[this.pos++]; }
   readI8(): number { return this.view.getInt8(this.pos++); }
   readBool(): boolean { return this.readU8() !== 0; }
@@ -139,8 +142,8 @@ export function dec_account_snapshot(r: PlasmaWireReader): AccountSnapshot {
   return {
     owner: r.readStr(),
     balanceCents: r.readI64(),
-    notes: Array.from({ length: r.readU32() }, () => r.readStr()),
-    lastMemo: (r.readU8() !== 0 ? r.readStr() : null),
+    notes: (() => { r.enterDepth(); try { return Array.from({ length: r.readU32() }, () => r.readStr()); } finally { r.leaveDepth(); } })(),
+    lastMemo: (r.readU8() !== 0 ? (() => { r.enterDepth(); try { return r.readStr(); } finally { r.leaveDepth(); } })() : null),
   };
 }
 
@@ -168,6 +171,7 @@ export interface LedgerWasmExports {
   __wasm_call_ctors?: () => void;
   blood_alloc(size: number, align: number): number;
   blood_free(ptr: number, size: number): void;
+  blood_last_trap_code?: () => number;
   ledger_abi_hash(): bigint;
   ledger_wire_version(): number;
   ledger_buf_drain(handle: bigint, dstPtr: number, dstLen: number): bigint;
@@ -321,6 +325,10 @@ export class LedgerModule {
       const written = Number(dv.getBigUint64(metaPtr, true));
       const spill = dv.getBigUint64(metaPtr + 8, true);
       if (st !== 0) { if (spill !== 0n) e.ledger_buf_free(spill); throw new Error(`Plasma FFI error ${st}`); }
+      if (typeof e.blood_last_trap_code === "function" && e.blood_last_trap_code() !== 0) {
+        if (spill !== 0n) e.ledger_buf_free(spill);
+        throw new Error(`Plasma Blood trap in ${sym} (code ${e.blood_last_trap_code()})`);
+      }
       if (spill === 0n) return new Uint8Array(e.memory.buffer, outPtr, written).slice();
       let bigPtr = 0;
       try {

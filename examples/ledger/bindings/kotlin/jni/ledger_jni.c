@@ -216,15 +216,22 @@ JNIEXPORT jdouble JNICALL Java_blood_ledger_LedgerNative_ledger_1candle_1mid(JNI
 
 JNIEXPORT jdouble JNICALL Java_blood_ledger_LedgerNative_ledger_1sum_1candles(JNIEnv *env, jclass cls, jbyteArray candles) {
     (void)cls;
-    jbyte *candles_raw = NULL;
+    void *candles_buf = NULL;
     jsize candles_blen = candles ? (*env)->GetArrayLength(env, candles) : 0;
-    candles_raw = (candles && candles_blen > 0) ? (*env)->GetByteArrayElements(env, candles, NULL) : NULL;
-    if (candles_blen > 0 && !candles_raw) {
-        if (candles_raw) (*env)->ReleaseByteArrayElements(env, candles, candles_raw, JNI_ABORT);
-        return (jdouble)0;
+    if (candles_blen > 0) {
+        candles_buf = malloc((size_t)candles_blen);
+        if (!candles_buf) {
+            free(candles_buf);
+            return (jdouble)0;
+        }
+        (*env)->GetByteArrayRegion(env, candles, 0, candles_blen, (jbyte *)candles_buf);
+        if ((*env)->ExceptionCheck(env)) {
+            free(candles_buf);
+            return (jdouble)0;
+        }
     }
-    jdouble res = (jdouble)ledger_sum_candles((const ledger_Candle *)candles_raw, (size_t)candles_blen / sizeof(ledger_Candle));
-    if (candles_raw) (*env)->ReleaseByteArrayElements(env, candles, candles_raw, JNI_ABORT);
+    jdouble res = (jdouble)ledger_sum_candles((const ledger_Candle *)candles_buf, (size_t)candles_blen / sizeof(ledger_Candle));
+    free(candles_buf);
     return res;
 }
 

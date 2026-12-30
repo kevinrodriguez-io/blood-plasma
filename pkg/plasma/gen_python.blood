@@ -64,8 +64,34 @@ class PlasmaWireWriter:
     def finish(self) -> bytes: return bytes(self.buf)
 
 class PlasmaWireReader:
-    __slots__ = ("data", "pos")
-    def __init__(self, data: bytes) -> None: self.data = data; self.pos = 0
+    __slots__ = ("data", "pos", "_depth")
+    def __init__(self, data: bytes) -> None: self.data = data; self.pos = 0; self._depth = 0
+    def _enter_depth(self) -> None:
+        self._depth += 1
+        if self._depth > 64: raise ValueError("plasma wire max depth exceeded")
+    def _leave_depth(self) -> None:
+        if self._depth > 0: self._depth -= 1
+    def read_list(self, read_elem: Any) -> list[Any]:
+        self._enter_depth()
+        try: return [read_elem(self) for _ in range(self.read_u32())]
+        finally: self._leave_depth()
+    def read_set(self, read_elem: Any) -> set[Any]:
+        self._enter_depth()
+        try: return {read_elem(self) for _ in range(self.read_u32())}
+        finally: self._leave_depth()
+    def read_map(self, read_key: Any, read_val: Any) -> dict[Any, Any]:
+        self._enter_depth()
+        try: return {read_key(self): read_val(self) for _ in range(self.read_u32())}
+        finally: self._leave_depth()
+    def read_opt(self, read_elem: Any) -> Any:
+        if self.read_u8() == 0: return None
+        self._enter_depth()
+        try: return read_elem(self)
+        finally: self._leave_depth()
+    def read_box(self, read_elem: Any) -> Any:
+        self._enter_depth()
+        try: return read_elem(self)
+        finally: self._leave_depth()
     def _take(self, fmt: str, n: int) -> Any:
         v = struct.unpack_from(fmt, self.data, self.pos)[0]; self.pos += n; return v
     def read_u8(self) -> int: return self._take("<B", 1)
@@ -107,9 +133,11 @@ class OwnedSlice:
     def memoryview(self) -> memoryview:
         fmt = getattr(self._ctype, "_type_", None)
         if self._length == 0 or self._ptr == 0 or self._handle == 0:
-            return memoryview(b"").cast(fmt) if fmt else memoryview((self._ctype * 0)())
-        mv = memoryview((self._ctype * self._length).from_address(self._ptr))
-        return mv.cast("B").cast(fmt) if fmt else mv
+            return (memoryview(b"").cast(fmt) if fmt else memoryview((self._ctype * 0)())).toreadonly()
+        arr = (self._ctype * self._length).from_address(self._ptr)
+        arr._plasma_owner = self
+        mv = memoryview(arr)
+        return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     def to_list(self) -> list[Any]: return list(self.memoryview())
     def close(self) -> None:
         if self._handle != 0 and self._drop_fn is not None:
@@ -589,6 +617,7 @@ pub fn gen_python(c: Contract) -> str {
             }
             w.open("def ${ctor_fn}(self${ps}) -> ${lo.name}:")
             emit_doc_py_docstring(mut w, md.doc)
+            emit_py_soa_view_checks(mut w, m.c, md.params)
             emit_py_svc_setup(mut w, "self._lib", lm.svcs)
             if md.pass_mode != .Wire {
                 w.line("h = int(self._lib.${md.c_symbol}(${py_direct_args_with_svcs(m.c, md.params, lm.svcs)}))")
@@ -610,10 +639,22 @@ pub fn gen_python(c: Contract) -> str {
 
     // Object classes with context manager (`with`) + `__del__`
     for lo in m.objects {
-        w.emit_template(PY_OBJECT_HEADER_TMPL, tmpl_vars([tmpl_kv("obj", lo.name), tmpl_kv("mod_pascal", m.mod_pascal), tmpl_kv("drop_sym", lo.drop_sym)]))
+        w.open("class ${lo.name}:")
+        emit_doc_py_docstring(mut w, lo.def.doc)
+        w.line("__slots__ = (\"_lib\", \"_handle\")")
+        w.open("def __init__(self, lib: ${m.mod_pascal}Library, handle: int) -> None:")
+        w.line("self._lib = lib; self._handle = handle")
+        w.dedent()
+        w.open("def close(self) -> None:")
+        w.open("if self._handle != 0:")
+        w.line("self._lib._lib.${lo.drop_sym}(self._handle)")
+        w.line("self._handle = 0")
+        w.dedent()
+        w.dedent()
+        w.line("def __enter__(self) -> ${lo.name}: return self")
+        w.line("def __exit__(self, *_: object) -> None: self.close()")
+        w.line("def __del__(self) -> None: self.close()")
         w.blank()
-        w.indent()
-        emit_doc_py_comment(mut w, lo.def.doc)
         if lo.has_watch {
             w.line("def watch(self) -> int: return int(self._lib._lib.${lo.watch_sym}(self._handle))")
             w.line("def watch_next(self, watch_handle: int) -> int: return int(self._lib._lib.${m.sym_watch_next}(watch_handle))")
@@ -667,6 +708,7 @@ pub fn gen_python(c: Contract) -> str {
             }
             w.open("def ${md.name}(self${ps}) -> ${py_type(md.ret)}:")
             emit_doc_py_docstring(mut w, md.doc)
+            emit_py_soa_view_checks(mut w, m.c, md.params)
             emit_py_svc_setup(mut w, "self._lib._lib", lm.svcs)
             if md.pass_mode != .Wire {
                 let args = py_direct_args_with_svcs(m.c, md.params, lm.svcs)
@@ -797,10 +839,12 @@ priv fn emit_py_soa_types(mut w: CodeWriter, lsoa: LoweredSoA) {
         emit_doc_py_docstring(mut w, f.doc)
         w.line("fmt = getattr(${ct}, \"_type_\", None)")
         w.open("if self._length == 0 or self._col_${f.name} == 0 or self._handle == 0:")
-        w.line("return memoryview(b\"\").cast(fmt) if fmt else memoryview((${ct} * 0)())")
+        w.line("return (memoryview(b\"\").cast(fmt) if fmt else memoryview((${ct} * 0)())).toreadonly()")
         w.dedent()
-        w.line("mv = memoryview((${ct} * self._length).from_address(self._col_${f.name}))")
-        w.line("return mv.cast(\"B\").cast(fmt) if fmt else mv")
+        w.line("arr = (${ct} * self._length).from_address(self._col_${f.name})")
+        w.line("arr._plasma_owner = self")
+        w.line("mv = memoryview(arr)")
+        w.line("return (mv.cast(\"B\").cast(fmt) if fmt else mv).toreadonly()")
         w.dedent()
     }
     w.open("def close(self) -> None:")
@@ -1158,6 +1202,24 @@ priv fn py_direct_args(c: Contract, params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
+priv fn emit_py_soa_view_checks(mut w: CodeWriter, c: Contract, params: Vec<ParamDef>) {
+    for p in params {
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) && r.fields.len() >= 2 {
+                let f0 = r.fields[0].name
+                let cond = std.text.Builder.new()
+                for fi in 1..r.fields.len() {
+                    if fi > 1 { cond.push_str(" or ") }
+                    cond.push_str("len(${p.name}.${r.fields[fi].name}) != len(${p.name}.${f0})")
+                }
+                w.open("if ${cond.finish()}:")
+                w.line("raise ValueError(\"${r.name}SoAView column length mismatch\")")
+                w.dedent()
+            }
+        }
+    }
+}
+
 priv fn emit_py_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let f = lf.def
     if lf.is_async {
@@ -1203,6 +1265,7 @@ priv fn emit_py_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     }
     w.open("def ${f.name}(self${py_param_sig_with_svcs(m.c, f.params, lf.svcs, true)}) -> ${py_type(f.ret)}:")
     emit_doc_py_docstring(mut w, f.doc)
+    emit_py_soa_view_checks(mut w, m.c, f.params)
     emit_py_svc_setup(mut w, "self._lib", lf.svcs)
     if f.pass_mode != .Wire {
         let args = py_direct_args_with_svcs(m.c, f.params, lf.svcs)
@@ -1394,9 +1457,9 @@ priv fn py_read_expr(m: LoweredModule, t: TypeRef, lib_expr: str) -> str {
         .Timestamp => "r.read_timestamp()"
         .Uuid => "r.read_uuid()"
         .Record | .Enum | .Error | .Refined => "_dec_${to_snake(t.name)}(r)"
-        .VecOf | .Slice => if t.args.len() > 0 { "[${py_read_expr(m, t.args[0], lib_expr)} for _ in range(r.read_u32())]" } else { "[]" }
-        .SetOf => if t.args.len() > 0 { "{${py_read_expr(m, t.args[0], lib_expr)} for _ in range(r.read_u32())}" } else { "set()" }
-        .BoxOf => if t.args.len() > 0 { py_read_expr(m, t.args[0], lib_expr) } else { "0" }
+        .VecOf | .Slice => if t.args.len() > 0 { "r.read_list(lambda r: ${py_read_expr(m, t.args[0], lib_expr)})" } else { "[]" }
+        .SetOf => if t.args.len() > 0 { "r.read_set(lambda r: ${py_read_expr(m, t.args[0], lib_expr)})" } else { "set()" }
+        .BoxOf => if t.args.len() > 0 { "r.read_box(lambda r: ${py_read_expr(m, t.args[0], lib_expr)})" } else { "0" }
         .Tuple => {
             let b = std.text.Builder.new()
             b.push_str("(")
@@ -1426,8 +1489,8 @@ priv fn py_read_expr(m: LoweredModule, t: TypeRef, lib_expr: str) -> str {
                 b.finish()
             } else { "None" }
         }
-        .Opt => if t.args.len() > 0 { "(${py_read_expr(m, t.args[0], lib_expr)} if r.read_u8() != 0 else None)" } else { "None" }
-        .MapOf => if t.args.len() >= 2 { "{${py_read_expr(m, t.args[0], lib_expr)}: ${py_read_expr(m, t.args[1], lib_expr)} for _ in range(r.read_u32())}" } else { "{}" }
+        .Opt => if t.args.len() > 0 { "r.read_opt(lambda r: ${py_read_expr(m, t.args[0], lib_expr)})" } else { "None" }
+        .MapOf => if t.args.len() >= 2 { "r.read_map(lambda r: ${py_read_expr(m, t.args[0], lib_expr)}, lambda r: ${py_read_expr(m, t.args[1], lib_expr)})" } else { "{}" }
         .Object | .SoAView => "None"
     }
 }

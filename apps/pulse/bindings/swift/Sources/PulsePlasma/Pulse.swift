@@ -61,9 +61,15 @@ private struct PlasmaWireWriter {
 private struct PlasmaWireReader {
     let bytes: [UInt8]
     var pos: Int = 0
+    var depth: Int = 0
     @inline(__always) private func ensure(_ n: Int) throws {
         guard n >= 0, n <= bytes.count - pos else { throw PlasmaRuntimeError.wireDecode("truncated wire buffer") }
     }
+    mutating func enterDepth() throws {
+        depth += 1
+        if depth > 64 { throw PlasmaRuntimeError.wireDecode("max wire depth exceeded") }
+    }
+    mutating func leaveDepth() { if depth > 0 { depth -= 1 } }
     mutating func readU8() throws -> UInt8 { try ensure(1); defer { pos += 1 }; return bytes[pos] }
     mutating func readI8() throws -> Int8 { Int8(bitPattern: try readU8()) }
     mutating func readBool() throws -> Bool { try readU8() != 0 }
@@ -88,10 +94,12 @@ private struct PlasmaWireReader {
         let n = Int(try readU32()); try ensure(n); let d = Data(bytes[pos..<(pos + n)]); pos += n; return d
     }
     mutating func readList<T>(_ elem: (inout PlasmaWireReader) throws -> T) throws -> [T] {
+        try enterDepth(); defer { leaveDepth() }
         let n = Int(try readU32()); var a: [T] = []; a.reserveCapacity(min(n, bytes.count - pos))
         for _ in 0..<n { a.append(try elem(&self)) }; return a
     }
     mutating func readMap<K: Hashable, V>(key: (inout PlasmaWireReader) throws -> K, val: (inout PlasmaWireReader) throws -> V) throws -> [K: V] {
+        try enterDepth(); defer { leaveDepth() }
         let n = Int(try readU32()); var m: [K: V] = [:]
         for _ in 0..<n { let k = try key(&self); m[k] = try val(&self) }; return m
     }
@@ -237,7 +245,7 @@ private func dec_task_item(_ r: inout PlasmaWireReader) throws -> TaskItem {
     let f_title: String = try r.readStr()
     let f_status: TaskStatus = try dec_task_status(&r)
     let f_priority: UInt32 = try r.readU32()
-    let f_assignee: String? = (try r.readU8() != 0 ? try r.readStr() : nil)
+    let f_assignee: String? = try { (r: inout PlasmaWireReader) throws -> String? in guard try r.readU8() != 0 else { return nil }; try r.enterDepth(); defer { r.leaveDepth() }; return try r.readStr() }(&r)
     let f_latencyUs: Double = try r.readF64()
     return TaskItem(id: f_id, title: f_title, status: f_status, priority: f_priority, assignee: f_assignee, latencyUs: f_latencyUs)
 }
@@ -424,7 +432,7 @@ public final class PulseBoard: @unchecked Sendable {
             plasmaCallWire { o, cap, wr, sp in pulse_pulse_board_claim_next(snapshotRawHandle(), inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }
         }
         var r = PlasmaWireReader(bytes: outBytes)
-        return try! { (r: inout PlasmaWireReader) throws -> TaskItem? in (try r.readU8() != 0 ? try dec_task_item(&r) : nil) }(&r)
+        return try! { (r: inout PlasmaWireReader) throws -> TaskItem? in try { (r: inout PlasmaWireReader) throws -> TaskItem? in guard try r.readU8() != 0 else { return nil }; try r.enterDepth(); defer { r.leaveDepth() }; return try dec_task_item(&r) }(&r) }(&r)
     }
 
     /// Marks a task `Done` with measured execution latency (in microseconds).

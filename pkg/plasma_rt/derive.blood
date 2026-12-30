@@ -15,6 +15,7 @@ pub struct ObjectAttrs {
         plasma_rt.WireWriter.write_tag_u64,
         plasma_rt.WireCursor.read_tag_u64,
         plasma_rt.WireError,
+        plasma_rt.data_is_repr_c,
         std.mem.size_of,
         std.mem.align_of,
     ]
@@ -372,6 +373,7 @@ pub fn derive_data(s: std.meta.Schema) -> std.meta.DerivePlan {
         let wire_err_def = std.meta.declared_use(s, "plasma_rt.WireError")?
         let size_of_fn = std.meta.declared_use(s, "std.mem.size_of")?
         let align_of_fn = std.meta.declared_use(s, "std.mem.align_of")?
+        let data_is_repr_c_fn = std.meta.declared_use(s, "plasma_rt.data_is_repr_c")?
 
         let b = std.meta.builder(s)
         let name_body = std.meta.str_lit(mut b, info.name)
@@ -429,11 +431,17 @@ pub fn derive_data(s: std.meta.Schema) -> std.meta.DerivePlan {
                 let base_dec = build_decode_call(mut b, data_trait, cur_param, data_param)
                 let fail_e = build_fail_wire_err(mut b, wire_err_def, "InvalidValue")
                 let dec_body = std.meta.refine_guard(mut b, "_ref_dec", s.target, refined, base_dec, fail_e)
-                let repr_true = std.meta.bool_lit(mut b, true)
+                let repr_body = std.meta.push_expr(mut b, .Call {
+                    callee: data_is_repr_c_fn
+                    type_args: [refined.base]
+                    has_member: false
+                    member: ""
+                    args: []
+                })
                 std.meta.emit(b, [
                     std.meta.ImplFn { name: "plasma_type_name", overflow: .Default, body: name_body },
                     std.meta.ImplFn { name: "plasma_layout_info", overflow: .Default, body: layout_body },
-                    std.meta.ImplFn { name: "plasma_is_repr_c", overflow: .Default, body: repr_true },
+                    std.meta.ImplFn { name: "plasma_is_repr_c", overflow: .Default, body: repr_body },
                     std.meta.ImplFn { name: "encode_wire", overflow: .Default, body: enc_body },
                     std.meta.ImplFn { name: "decode_wire", overflow: .Default, body: dec_body },
                 ])

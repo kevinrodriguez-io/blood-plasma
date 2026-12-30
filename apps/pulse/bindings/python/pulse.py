@@ -33,8 +33,34 @@ class PlasmaWireWriter:
     def finish(self) -> bytes: return bytes(self.buf)
 
 class PlasmaWireReader:
-    __slots__ = ("data", "pos")
-    def __init__(self, data: bytes) -> None: self.data = data; self.pos = 0
+    __slots__ = ("data", "pos", "_depth")
+    def __init__(self, data: bytes) -> None: self.data = data; self.pos = 0; self._depth = 0
+    def _enter_depth(self) -> None:
+        self._depth += 1
+        if self._depth > 64: raise ValueError("plasma wire max depth exceeded")
+    def _leave_depth(self) -> None:
+        if self._depth > 0: self._depth -= 1
+    def read_list(self, read_elem: Any) -> list[Any]:
+        self._enter_depth()
+        try: return [read_elem(self) for _ in range(self.read_u32())]
+        finally: self._leave_depth()
+    def read_set(self, read_elem: Any) -> set[Any]:
+        self._enter_depth()
+        try: return {read_elem(self) for _ in range(self.read_u32())}
+        finally: self._leave_depth()
+    def read_map(self, read_key: Any, read_val: Any) -> dict[Any, Any]:
+        self._enter_depth()
+        try: return {read_key(self): read_val(self) for _ in range(self.read_u32())}
+        finally: self._leave_depth()
+    def read_opt(self, read_elem: Any) -> Any:
+        if self.read_u8() == 0: return None
+        self._enter_depth()
+        try: return read_elem(self)
+        finally: self._leave_depth()
+    def read_box(self, read_elem: Any) -> Any:
+        self._enter_depth()
+        try: return read_elem(self)
+        finally: self._leave_depth()
     def _take(self, fmt: str, n: int) -> Any:
         v = struct.unpack_from(fmt, self.data, self.pos)[0]; self.pos += n; return v
     def read_u8(self) -> int: return self._take("<B", 1)
@@ -135,7 +161,7 @@ def _dec_task_item(r: PlasmaWireReader) -> TaskItem:
         title=r.read_str(),
         status=_dec_task_status(r),
         priority=r.read_u32(),
-        assignee=(r.read_str() if r.read_u8() != 0 else None),
+        assignee=r.read_opt(lambda r: r.read_str()),
         latency_us=r.read_f64(),
     )
 
@@ -150,7 +176,7 @@ def _dec_board_snapshot(r: PlasmaWireReader) -> BoardSnapshot:
     return BoardSnapshot(
         board_name=r.read_str(),
         revision=r.read_u64(),
-        tasks=[_dec_task_item(r) for _ in range(r.read_u32())],
+        tasks=r.read_list(lambda r: _dec_task_item(r)),
         avg_latency_us=r.read_f64(),
     )
 
@@ -285,6 +311,9 @@ class PulseLibrary:
         return PulseBoard(self, r.read_u64())
 
 class PulseBoard:
+    """Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+    SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
+    """
     __slots__ = ("_lib", "_handle")
     def __init__(self, lib: PulseLibrary, handle: int) -> None:
         self._lib = lib; self._handle = handle
@@ -296,8 +325,6 @@ class PulseBoard:
     def __exit__(self, *_: object) -> None: self.close()
     def __del__(self) -> None: self.close()
 
-    # Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
-    # SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
     def watch(self) -> int: return int(self._lib._lib.pulse_pulse_board_watch(self._handle))
     def watch_next(self, watch_handle: int) -> int: return int(self._lib._lib.pulse_watch_next(watch_handle))
     def unwatch(self, watch_handle: int) -> None: self._lib._lib.pulse_pulse_board_unwatch(self._handle, watch_handle)
@@ -327,7 +354,7 @@ class PulseBoard:
         w.write_str(worker_name)
         out = self._lib._call_wire("pulse_pulse_board_claim_next", w.finish(), self._handle)
         r = PlasmaWireReader(out)
-        return (_dec_task_item(r) if r.read_u8() != 0 else None)
+        return r.read_opt(lambda r: _dec_task_item(r))
 
     def complete_task(self, id: int, latency_us: float) -> TaskItem:
         """Marks a task `Done` with measured execution latency (in microseconds)."""

@@ -636,3 +636,142 @@ test "Issue #6 parser: SoA, OwnedSlice, rich std types, multi-fails unions, refi
     assert mod_c.abi_hash != c.abi_hash
     assert has_breaking_changes(diff_contracts(c, mod_c)) == true
 }
+
+test "Issue #6 adversarial validation: OwnedSlice/SoA restrictions, tuple arity cap, hashable keys, union collisions" {
+    // 1. Non-blittable OwnedSlice<str> rejected
+    let r1 = try parse_blood_source("""
+        namespace bad_os_str
+        @derive(plasma_rt.Export)
+        pub fn bad() -> plasma_rt.OwnedSlice<str> { plasma_rt.OwnedSlice.from_vec([]) }
+        """, "bad_os_str")
+    assert r1.is_err()
+
+    // 2. Non-blittable OwnedSlice<Duration> rejected
+    let r2 = try parse_blood_source("""
+        namespace bad_os_dur
+        @derive(plasma_rt.Export)
+        pub fn bad() -> plasma_rt.OwnedSlice<std.time.Duration> { plasma_rt.OwnedSlice.from_vec([]) }
+        """, "bad_os_dur")
+    assert r2.is_err()
+
+    // 3. OwnedSlice in record field rejected
+    let r3 = try parse_blood_source("""
+        namespace bad_os_field
+        @derive(plasma_rt.Data)
+        pub struct Holder { pub xs: plasma_rt.OwnedSlice<f64> }
+        @derive(plasma_rt.Export)
+        pub fn f(h: Holder) {}
+        """, "bad_os_field")
+    assert r3.is_err()
+
+    // 4. OwnedSlice in function param rejected
+    let r4 = try parse_blood_source("""
+        namespace bad_os_param
+        @derive(plasma_rt.Export)
+        pub fn f(xs: plasma_rt.OwnedSlice<f64>) {}
+        """, "bad_os_param")
+    assert r4.is_err()
+
+    // 5. OwnedSlice in async return rejected
+    let r5 = try parse_blood_source("""
+        namespace bad_os_async
+        @derive(plasma_rt.Async)
+        pub fn f() -> plasma_rt.OwnedSlice<f64> needs { std.tasks.Tasks } { plasma_rt.OwnedSlice.from_vec([]) }
+        """, "bad_os_async")
+    assert r5.is_err()
+
+    // 6. SoA in record field / param / async return rejected; SoA.View in return rejected
+    let r6 = try parse_blood_source("""
+        namespace bad_soa_pos
+        @repr(C) @derive(Copy, Eq, std.SoA, plasma_rt.Data)
+        pub struct P { pub x: f64 }
+        @derive(plasma_rt.Export)
+        pub fn f(s: P.SoA) {}
+        """, "bad_soa_pos")
+    assert r6.is_err()
+
+    let r7 = try parse_blood_source("""
+        namespace bad_soaview_ret
+        @repr(C) @derive(Copy, Eq, std.SoA, plasma_rt.Data)
+        pub struct P { pub x: f64 }
+        @derive(plasma_rt.Export)
+        pub fn f() -> P.SoA.View { P.SoA.new().view_of() }
+        """, "bad_soaview_ret")
+    assert r7.is_err()
+
+    // 7. Tuple arity 5 rejected, while arity 4 accepted
+    let r8 = try parse_blood_source("""
+        namespace bad_tup5
+        @derive(plasma_rt.Export)
+        pub fn f() -> (i64, i64, i64, i64, i64) { (1, 2, 3, 4, 5) }
+        """, "bad_tup5")
+    assert r8.is_err()
+
+    let ok_tup4 = parse_blood_source("""
+        namespace ok_tup4
+        @derive(plasma_rt.Export)
+        pub fn f() -> (i64, i64, i64, i64) { (1, 2, 3, 4) }
+        """, "ok_tup4")?
+    assert ok_tup4.functions[0].ret.args.len() == 4
+
+    // 8. Non-portable float Set/Map keys rejected; struct Map key rejected
+    let r9 = try parse_blood_source("""
+        namespace bad_set_f64
+        @derive(plasma_rt.Export)
+        pub fn f(s: Set<f64>) {}
+        """, "bad_set_f64")
+    assert r9.is_err()
+
+    let r10 = try parse_blood_source("""
+        namespace bad_map_rec
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct K { pub a: i64 }
+        @derive(plasma_rt.Export)
+        pub fn f(m: Map<K, str>) {}
+        """, "bad_map_rec")
+    assert r10.is_err()
+
+    // 9. Synthetic union name collision disambiguation:
+    //    `fails { AOrB, C }` vs `fails { A, BOrC }` vs user-defined `AOrB`
+    let cu = parse_blood_source("""
+        namespace ucoll
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum A { X }
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum B { Y }
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum C { Z }
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum AOrB { UserVariant }
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum BOrC { UserVariant2 }
+
+        @derive(plasma_rt.Export)
+        pub fn f1() fails { A, B } { fail A.X }
+        @derive(plasma_rt.Export)
+        pub fn f2() fails { AOrB, C } { fail C.Z }
+        @derive(plasma_rt.Export)
+        pub fn f3() fails { A, BOrC } { fail A.X }
+        @derive(plasma_rt.Export)
+        pub fn f4() fails { B, A } { fail B.Y }
+        """, "ucoll")?
+    // f1 ({A, B}) must NOT collide with user error `AOrB`, and f4 ({B, A}) must reuse f1's union!
+    assert cu.functions[0].error_type != "AOrB"
+    assert cu.functions[0].error_type == cu.functions[3].error_type
+    // f2 ({AOrB, C}) and f3 ({A, BOrC}) must produce DISTINCT synthetic union error names!
+    assert cu.functions[1].error_type != cu.functions[2].error_type
+
+    // 10. elem_type_key separates primitive `u8` from `@repr(C) struct U8`
+    let ck = parse_blood_source("""
+        namespace keycoll
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct U8 { pub val: u64 }
+        @derive(plasma_rt.Export)
+        pub fn raw_bytes() -> plasma_rt.OwnedSlice<u8> { plasma_rt.OwnedSlice.from_vec([]) }
+        @derive(plasma_rt.Export)
+        pub fn struct_u8() -> plasma_rt.OwnedSlice<U8> { plasma_rt.OwnedSlice.from_vec([]) }
+        """, "keycoll")?
+    let mk = lower_contract(ck)
+    assert mk.owned_slice_elems.len() == 2
+    assert mk.owned_slice_elems[0].key != mk.owned_slice_elems[1].key
+}

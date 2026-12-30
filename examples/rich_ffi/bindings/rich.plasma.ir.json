@@ -3,8 +3,8 @@
   "module_name": "rich",
   "blood_namespace": "rich",
   "version": "0.1.0",
-  "abi_hash": 8675342893974755671,
-  "abi_hash_hex": "78650265ec131957",
+  "abi_hash": 11845505793656505099,
+  "abi_hash_hex": "a463b0c257ba430b",
   "aliases": [],
   "refined_types": [
     {
@@ -15,6 +15,7 @@
         "args": []
       },
       "predicate": "self > 0 && self <= 65535",
+      "has_derive_data": false,
       "doc": "TCP/UDP network port in the valid range 1..=65535."
     },
     {
@@ -25,6 +26,7 @@
         "args": []
       },
       "predicate": "self >= 0.0 && self <= 1.0",
+      "has_derive_data": false,
       "doc": "Normalized floating-point ratio in [0.0, 1.0]."
     }
   ],
@@ -84,6 +86,104 @@
       "c_size": 24,
       "c_align": 8,
       "doc": "2D physical particle stored in zero-copy Structure-of-Arrays column layout."
+    },
+    {
+      "name": "Vec2",
+      "fields": [
+        {
+          "name": "x",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "X component."
+        },
+        {
+          "name": "y",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "offset": 8,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Y component."
+        }
+      ],
+      "repr_c": true,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
+      "blittable": true,
+      "c_size": 16,
+      "c_align": 8,
+      "doc": "2D vector POD struct used to test non-scalar `OwnedSlice<Vec2>`, `Entity.SoA`, and multi-param WASM packing."
+    },
+    {
+      "name": "Entity",
+      "fields": [
+        {
+          "name": "pos",
+          "ty": {
+            "kind": "Record",
+            "name": "Vec2",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Entity position vector."
+        },
+        {
+          "name": "severity",
+          "ty": {
+            "kind": "Enum",
+            "name": "Severity",
+            "args": []
+          },
+          "offset": 16,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Entity severity tag."
+        },
+        {
+          "name": "id",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "offset": 20,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Entity numeric identifier."
+        }
+      ],
+      "repr_c": true,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": true,
+      "is_recursive": false,
+      "blittable": true,
+      "c_size": 24,
+      "c_align": 8,
+      "doc": "Non-scalar Structure-of-Arrays struct combining nested `@repr(C)` struct and `@repr(u32)` enum columns."
     },
     {
       "name": "EventRecord",
@@ -1017,6 +1117,184 @@
       "bare_cancelled_fail": false,
       "pass_mode": "Blittable",
       "doc": "Computes weighted X sum `sum(x_i * mass_i)` directly from a zero-copy `Particle.SoA.View`."
+    },
+    {
+      "name": "make_vec2_slice",
+      "c_symbol": "rich_make_vec2_slice",
+      "params": [
+        {
+          "name": "n",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "Int",
+            "raw": "3"
+          }
+        }
+      ],
+      "ret": {
+        "kind": "OwnedSlice",
+        "name": "",
+        "args": [
+          {
+            "kind": "Record",
+            "name": "Vec2",
+            "args": []
+          }
+        ]
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Returns a zero-copy Blood-owned slice of `@repr(C)` `Vec2` structs."
+    },
+    {
+      "name": "make_entities",
+      "c_symbol": "rich_make_entities",
+      "params": [
+        {
+          "name": "count",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "Int",
+            "raw": "3"
+          }
+        }
+      ],
+      "ret": {
+        "kind": "SoA",
+        "name": "Entity",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Builds a non-scalar `Entity.SoA` with nested `Vec2` and `@repr(u32)` `Severity` columns."
+    },
+    {
+      "name": "sum_active_entity_x",
+      "c_symbol": "rich_sum_active_entity_x",
+      "params": [
+        {
+          "name": "entities",
+          "ty": {
+            "kind": "SoAView",
+            "name": "Entity",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Blittable",
+      "doc": "Sums `pos.x` for entities whose `severity` is not `Fatal`, testing non-scalar `Entity.SoA.View`."
+    },
+    {
+      "name": "scale_vec2_and_sum",
+      "c_symbol": "rich_scale_vec2_and_sum",
+      "params": [
+        {
+          "name": "origin",
+          "ty": {
+            "kind": "Record",
+            "name": "Vec2",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        },
+        {
+          "name": "xs",
+          "ty": {
+            "kind": "Slice",
+            "name": "",
+            "args": [
+              {
+                "kind": "F64",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Blittable",
+      "doc": "Multi-parameter blittable export combining a `@repr(C)` `Vec2` record and an `[f64]` slice."
     }
   ]
 }

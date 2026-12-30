@@ -127,9 +127,14 @@ impl WireWriter {
     fn write_str(&mut self, s: &str) { self.write_u32(s.len() as u32); self.buf.extend_from_slice(s.as_bytes()); }
     fn write_bytes(&mut self, b: &[u8]) { self.write_u32(b.len() as u32); self.buf.extend_from_slice(b); }
 }
-struct WireReader<'a> { data: &'a [u8], pos: usize }
+struct WireReader<'a> { data: &'a [u8], pos: usize, depth: u32 }
 impl<'a> WireReader<'a> {
-    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
+    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0, depth: 0 } }
+    fn enter_depth(&mut self) {
+        self.depth += 1;
+        if self.depth > 64 { panic!("plasma wire max depth exceeded"); }
+    }
+    fn leave_depth(&mut self) { self.depth = self.depth.saturating_sub(1); }
     fn take(&mut self, n: usize) -> &'a [u8] { let s = &self.data[self.pos..self.pos + n]; self.pos += n; s }
     fn read_u8(&mut self) -> u8 { self.take(1)[0] }
     fn read_i8(&mut self) -> i8 { self.read_u8() as i8 }
@@ -457,8 +462,8 @@ fn dec_account_snapshot(r: &mut WireReader<'_>) -> AccountSnapshot {
     AccountSnapshot {
         owner: r.read_str(),
         balance_cents: r.read_i64(),
-        notes: { let n = r.read_u32() as usize; (0..n).map(|_| r.read_str()).collect::<Vec<_>>() },
-        last_memo: if r.read_u8() != 0 { Some(r.read_str()) } else { None },
+        notes: { r.enter_depth(); let n = r.read_u32() as usize; let v = (0..n).map(|_| r.read_str()).collect::<Vec<_>>(); r.leave_depth(); v },
+        last_memo: if r.read_u8() != 0 { r.enter_depth(); let v = r.read_str(); r.leave_depth(); Some(v) } else { None },
     }
 }
 

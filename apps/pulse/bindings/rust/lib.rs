@@ -47,7 +47,7 @@ pub struct BoardSnapshot {
 
 /// Lifecycle state of a Pulse task.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TaskStatus {
     Todo = 0,
     Running = 1,
@@ -119,9 +119,14 @@ impl WireWriter {
     fn write_str(&mut self, s: &str) { self.write_u32(s.len() as u32); self.buf.extend_from_slice(s.as_bytes()); }
     fn write_bytes(&mut self, b: &[u8]) { self.write_u32(b.len() as u32); self.buf.extend_from_slice(b); }
 }
-struct WireReader<'a> { data: &'a [u8], pos: usize }
+struct WireReader<'a> { data: &'a [u8], pos: usize, depth: u32 }
 impl<'a> WireReader<'a> {
-    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
+    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0, depth: 0 } }
+    fn enter_depth(&mut self) {
+        self.depth += 1;
+        if self.depth > 64 { panic!("plasma wire max depth exceeded"); }
+    }
+    fn leave_depth(&mut self) { self.depth = self.depth.saturating_sub(1); }
     fn take(&mut self, n: usize) -> &'a [u8] { let s = &self.data[self.pos..self.pos + n]; self.pos += n; s }
     fn read_u8(&mut self) -> u8 { self.take(1)[0] }
     fn read_i8(&mut self) -> i8 { self.read_u8() as i8 }
@@ -189,7 +194,7 @@ fn dec_task_item(r: &mut WireReader<'_>) -> TaskItem {
         title: r.read_str(),
         status: dec_task_status(r),
         priority: r.read_u32(),
-        assignee: if r.read_u8() != 0 { Some(r.read_str()) } else { None },
+        assignee: if r.read_u8() != 0 { r.enter_depth(); let v = r.read_str(); r.leave_depth(); Some(v) } else { None },
         latency_us: r.read_f64(),
     }
 }
@@ -207,7 +212,7 @@ fn dec_board_snapshot(r: &mut WireReader<'_>) -> BoardSnapshot {
     BoardSnapshot {
         board_name: r.read_str(),
         revision: r.read_u64(),
-        tasks: { let n = r.read_u32() as usize; (0..n).map(|_| dec_task_item(r)).collect::<Vec<_>>() },
+        tasks: { r.enter_depth(); let n = r.read_u32() as usize; let v = (0..n).map(|_| dec_task_item(r)).collect::<Vec<_>>(); r.leave_depth(); v },
         avg_latency_us: r.read_f64(),
     }
 }
@@ -355,7 +360,7 @@ impl PulseBoard {
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_claim_next(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
         let r = &mut r;
-        if r.read_u8() != 0 { Some(dec_task_item(r)) } else { None }
+        if r.read_u8() != 0 { r.enter_depth(); let v = dec_task_item(r); r.leave_depth(); Some(v) } else { None }
     }
     /// Marks a task `Done` with measured execution latency (in microseconds).
     pub fn complete_task(&mut self, id: u64, latency_us: f64) -> Result<TaskItem, PulseError> {

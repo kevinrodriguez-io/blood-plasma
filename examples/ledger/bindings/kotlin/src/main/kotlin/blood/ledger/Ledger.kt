@@ -113,6 +113,9 @@ internal class PlasmaWireWriter(initialCap: Int = 256) {
 
 internal class PlasmaWireReader(data: ByteArray) {
     private val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    private var depth = 0
+    fun enterDepth() { if (++depth > 64) throw IllegalStateException("plasma wire max depth exceeded") }
+    fun leaveDepth() { if (depth > 0) depth-- }
     fun readU8(): Int = bb.get().toInt() and 0xFF
     fun readI8(): Byte = bb.get()
     fun readBool(): Boolean = readU8() != 0
@@ -179,8 +182,8 @@ internal fun enc_account_snapshot(w: PlasmaWireWriter, v: AccountSnapshot) {
 internal fun dec_account_snapshot(r: PlasmaWireReader): AccountSnapshot = AccountSnapshot(
     owner = r.readStr(),
     balanceCents = r.readI64(),
-    notes = List(r.readI32()) { r.readStr() },
-    lastMemo = if (r.readU8() != 0) r.readStr() else null
+    notes = run { r.enterDepth(); try { List(r.readI32()) { r.readStr() } } finally { r.leaveDepth() } },
+    lastMemo = if (r.readU8() != 0) run { r.enterDepth(); try { r.readStr() } finally { r.leaveDepth() } } else null
 )
 
 internal fun enc_ledger_error(w: PlasmaWireWriter, v: LedgerError) {

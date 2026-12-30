@@ -13,10 +13,17 @@ pub fn emit_wit(c: Contract) -> str {
     w.blank()
     w.open("interface ${pkg} {")
 
+    // Emit primitive refined aliases first, then enums, records, remaining refined aliases, SoA views, and errors
+    // so every WIT type reference resolves to an earlier declaration.
     for rf in m.c.refined_types {
+        if rf.base.kind is .Record | .Enum | .Error | .Refined { continue }
         emit_doc_slash3(mut w, append_doc_note(rf.doc, "Refined: where ${rf.predicate}"))
         w.line("type ${to_kebab(rf.name)} = ${wit_type(rf.base)};")
         w.blank()
+    }
+
+    for e in m.c.enums {
+        if e.is_c_style { emit_wit_enum(mut w, e) }
     }
 
     for lr in m.records {
@@ -30,6 +37,17 @@ pub fn emit_wit(c: Contract) -> str {
         w.blank()
     }
 
+    for e in m.c.enums {
+        if !e.is_c_style { emit_wit_enum(mut w, e) }
+    }
+
+    for rf in m.c.refined_types {
+        if !(rf.base.kind is .Record | .Enum | .Error | .Refined) { continue }
+        emit_doc_slash3(mut w, append_doc_note(rf.doc, "Refined: where ${rf.predicate}"))
+        w.line("type ${to_kebab(rf.name)} = ${wit_type(rf.base)};")
+        w.blank()
+    }
+
     for lsoa in m.soa_records {
         emit_doc_slash3(mut w, "Structure-of-Arrays zero-copy column view for `${lsoa.name}`.")
         w.open("record ${to_kebab(lsoa.name)}-soa {")
@@ -40,7 +58,6 @@ pub fn emit_wit(c: Contract) -> str {
         w.blank()
     }
 
-    for e in m.c.enums { emit_wit_enum(mut w, e) }
     for e in m.c.errors { emit_wit_enum(mut w, e) }
 
     for lo in m.objects {
@@ -114,6 +131,13 @@ pub fn emit_wit(c: Contract) -> str {
 
 priv fn emit_wit_enum(mut w: CodeWriter, e: EnumDef) {
     let ename = to_kebab(e.name)
+    if e.is_recursive {
+        // Component Model WIT forbids directly recursive `variant` definitions; expose as PWF v1 bytes.
+        emit_doc_slash3(mut w, append_doc_note(e.doc, "Recursive Blood enum encoded in PWF v1 binary wire format (Component Model WIT does not allow recursive variants)."))
+        w.line("type ${ename} = list<u8>;")
+        w.blank()
+        return
+    }
     emit_doc_slash3(mut w, e.doc)
     if e.is_c_style {
         w.open("enum ${ename} {")

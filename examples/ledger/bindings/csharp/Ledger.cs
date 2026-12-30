@@ -211,6 +211,9 @@ internal ref struct PlasmaWireReader(ReadOnlySpan<byte> data)
 {
     private readonly ReadOnlySpan<byte> _data = data;
     private int _pos = 0;
+    private int _depth = 0;
+    public void EnterDepth() { if (++_depth > 64) throw new InvalidOperationException("Blood Plasma max wire depth exceeded"); }
+    public void LeaveDepth() { if (_depth > 0) _depth--; }
     public byte ReadU8() => _data[_pos++];
     public sbyte ReadI8() => (sbyte)_data[_pos++];
     public bool ReadBool() => ReadU8() != 0;
@@ -232,24 +235,45 @@ internal static class PlasmaHelpers
     public delegate T ElemReader<T>(ref PlasmaWireReader r);
     public static List<T> ReadList<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
     {
-        int n = (int)r.ReadU32();
-        var list = new List<T>(Math.Min(n, 4096));
-        for (int i = 0; i < n; i++) list.Add(readElem(ref r));
-        return list;
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var list = new List<T>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) list.Add(readElem(ref r));
+            return list;
+        }
+        finally { r.LeaveDepth(); }
     }
     public static HashSet<T> ReadSet<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
     {
-        int n = (int)r.ReadU32();
-        var set = new HashSet<T>(Math.Min(n, 4096));
-        for (int i = 0; i < n; i++) set.Add(readElem(ref r));
-        return set;
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var set = new HashSet<T>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) set.Add(readElem(ref r));
+            return set;
+        }
+        finally { r.LeaveDepth(); }
     }
     public static Dictionary<K, V> ReadDict<K, V>(ref PlasmaWireReader r, ElemReader<K> readKey, ElemReader<V> readVal) where K : notnull
     {
-        int n = (int)r.ReadU32();
-        var dict = new Dictionary<K, V>(Math.Min(n, 4096));
-        for (int i = 0; i < n; i++) { var k = readKey(ref r); dict[k] = readVal(ref r); }
-        return dict;
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var dict = new Dictionary<K, V>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) { var k = readKey(ref r); dict[k] = readVal(ref r); }
+            return dict;
+        }
+        finally { r.LeaveDepth(); }
+    }
+    public static T ReadBox<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
+    {
+        r.EnterDepth();
+        try { return readElem(ref r); }
+        finally { r.LeaveDepth(); }
     }
 }
 
@@ -464,7 +488,7 @@ internal static class PlasmaCodecs
         r.ReadStr(),
         r.ReadI64(),
         PlasmaHelpers.ReadList(ref r, (ref PlasmaWireReader rr) => rr.ReadStr()),
-        (r.ReadU8() != 0 ? (string?) r.ReadStr() : (string?) null)
+        (r.ReadU8() != 0 ? (string?) PlasmaHelpers.ReadBox(ref r, (ref PlasmaWireReader rr) => rr.ReadStr()) : (string?) null)
     );
     public static LedgerErrorException Dec_ledger_error(ref PlasmaWireReader r) => r.ReadU32() switch {
         0u => new InsufficientFundsException(r.ReadI64(), r.ReadI64()),

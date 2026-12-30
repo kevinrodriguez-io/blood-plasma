@@ -56,7 +56,14 @@ struct WireWriter {
     }
 };
 struct WireReader {
-    const uint8_t *data; size_t len; size_t pos = 0;
+    const uint8_t *data; size_t len; size_t pos = 0; uint32_t depth = 0;
+    struct DepthGuard {
+        WireReader &r;
+        explicit DepthGuard(WireReader &r_) : r(r_) {
+            if (++r.depth > 64u) throw std::runtime_error("plasma wire max depth exceeded");
+        }
+        ~DepthGuard() { --r.depth; }
+    };
     void need(size_t n) { if (len - pos < n) throw std::runtime_error("plasma wire truncated"); }
     uint8_t read_u8() { need(1); return data[pos++]; }
     int8_t read_i8() { return static_cast<int8_t>(read_u8()); }
@@ -180,6 +187,7 @@ inline TaskItem decode_task_item(WireReader &r) {
     out.status = detail::decode_task_status(r);
     out.priority = r.read_le<uint32_t>();
     if (r.read_u8() != 0) {
+        WireReader::DepthGuard _dg_0(r);
         std::string ov_0{};
         ov_0 = r.read_str();
         out.assignee = std::move(ov_0);
@@ -201,7 +209,8 @@ inline BoardSnapshot decode_board_snapshot(WireReader &r) {
     out.board_name = r.read_str();
     out.revision = r.read_le<uint64_t>();
     {
-        uint32_t n_0 = r.read_le<uint32_t>(); out.tasks.reserve(n_0);
+        WireReader::DepthGuard _dg_0(r);
+        uint32_t n_0 = r.read_le<uint32_t>(); out.tasks.reserve(std::min<size_t>(n_0, 4096));
         for (uint32_t i_0 = 0; i_0 < n_0; ++i_0) {
             TaskItem el_0{};
             el_0 = detail::decode_task_item(r);
@@ -356,6 +365,7 @@ public:
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         std::optional<TaskItem> res{};
         if (r.read_u8() != 0) {
+            WireReader::DepthGuard _dg_0(r);
             TaskItem ov_0{};
             ov_0 = detail::decode_task_item(r);
             res = std::move(ov_0);

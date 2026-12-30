@@ -1,9 +1,11 @@
 package rich
 
 import (
+	"encoding/binary"
 	"errors"
 	"math"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 )
@@ -158,6 +160,112 @@ func TestRichIssue6Live(t *testing.T) {
 	near(t, batch.X()[3], 7.0)
 	near(t, batch.Y()[1], -2.5)
 	near(t, float64(batch.Mass()[2]), 3.0)
-	wsum := WeightedXSum(batch.View())
-	near(t, wsum, 50.0)
+	batch.WithView(func(v ParticleSoAView) {
+		near(t, WeightedXSum(v), 50.0)
+	})
+
+	// 7. Empty OwnedSlice & SoA + mismatched SoAView length panic check
+	emptyRamp, err := MakeF64Ramp(0)
+	if err != nil || emptyRamp.Len() != 0 {
+		t.Fatalf("emptyRamp: (%v, %v)", emptyRamp, err)
+	}
+	_ = emptyRamp.Close()
+	emptyParts, err := MakeParticles(0)
+	if err != nil || emptyParts.Len() != 0 {
+		t.Fatalf("emptyParts: (%v, %v)", emptyParts, err)
+	}
+	_ = emptyParts.Close()
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic on mismatched ParticleSoAView column lengths")
+			}
+		}()
+		_ = WeightedXSum(ParticleSoAView{X: []float64{1, 2}, Y: []float64{1}, Mass: []float32{1, 1}})
+	}()
+
+	// 8. Non-scalar OwnedSlice[Vec2], EntitySoA (Vec2 + Severity), and multi-param blittable
+	vecs, err := MakeVec2Slice(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vecs.Close()
+	vecs.WithSlice(func(xs []Vec2) {
+		if len(xs) != 3 {
+			t.Fatalf("vecs len=%d", len(xs))
+		}
+		near(t, xs[2].X, 3.0)
+		near(t, xs[2].Y, -4.0)
+	})
+
+	ents, err := MakeEntities(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ents.Close()
+	if ents.Len() != 3 || ents.Severity()[0] != SeverityInfo || ents.Severity()[2] != SeverityFatal || ents.Id()[2] != 102 {
+		t.Fatalf("entities mismatch: len=%d sev=%v id=%v", ents.Len(), ents.Severity(), ents.Id())
+	}
+	ents.WithView(func(ev EntitySoAView) {
+		near(t, SumActiveEntityX(ev), 12.0)
+	})
+	near(t, ScaleVec2AndSum(Vec2{X: 3.0, Y: 4.0}, []float64{10.0, 20.0}), 37.0)
+
+	// 9. Concurrent Close() vs WithSlice / WithView under go test -race!
+	for iter := 0; iter < 16; iter++ {
+		r2, err := MakeF64Ramp(8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2, err := MakeParticles(8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			r2.WithSlice(func(xs []float64) {
+				if len(xs) == 8 {
+					_ = xs[7]
+				}
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			_ = r2.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			p2.WithView(func(v ParticleSoAView) {
+				if len(v.X) == 8 {
+					_ = v.X[7]
+				}
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			_ = p2.Close()
+		}()
+		wg.Wait()
+	}
+
+	// 10. Hostile wire depth > 64 rejected cleanly by Go wireReader + dec_port refinement guard
+	var deep []byte
+	for i := 0; i < 70; i++ {
+		deep = binary.LittleEndian.AppendUint32(deep, 1)
+	}
+	deep = binary.LittleEndian.AppendUint32(deep, 0)
+	deep = binary.LittleEndian.AppendUint64(deep, 42)
+	rr := &wireReader{data: deep}
+	_ = dec_expr(rr)
+	if rr.err == nil {
+		t.Fatal("expected max wire depth error from Go wireReader")
+	}
+	badPortR := &wireReader{data: []byte{0, 0}}
+	_ = dec_port(badPortR)
+	if badPortR.err == nil {
+		t.Fatal("expected dec_port to reject port=0")
+	}
 }

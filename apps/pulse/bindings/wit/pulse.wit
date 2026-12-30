@@ -3,6 +3,13 @@
 package blood:pulse@0.1.0;
 
 interface pulse {
+  /// Lifecycle state of a Pulse task.
+  enum task-status {
+    todo,
+    running,
+    done,
+  }
+
   /// Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1).
   record metric-sample {
     ts-ms: s64,
@@ -26,13 +33,6 @@ interface pulse {
     revision: u64,
     tasks: list<task-item>,
     avg-latency-us: f64,
-  }
-
-  /// Lifecycle state of a Pulse task.
-  enum task-status {
-    todo,
-    running,
-    done,
   }
 
   /// Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc.

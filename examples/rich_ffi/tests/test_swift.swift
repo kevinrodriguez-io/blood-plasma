@@ -85,27 +85,56 @@ do {
         expect(error == .ioErr(error: .closed), "IoErr.closed")
     }
 
-    // 5. Zero-copy PlasmaOwnedSlice<Double> & PlasmaOwnedSlice<UInt8>
+    // 5. Zero-copy PlasmaOwnedSlice<Double> & PlasmaOwnedSlice<UInt8> (lock-held withUnsafeBufferPointer)
     let ramp = makeF64Ramp() // default n = 4
     expect(ramp.count == 4, "ramp count")
-    expect(abs(ramp.buffer[3] - 4.5) < 1e-9, "ramp[3] == 4.5")
+    let r3 = ramp.withUnsafeBufferPointer { $0[3] }
+    expect(abs(r3 - 4.5) < 1e-9, "ramp[3] == 4.5")
+    expect(ramp.copyArray().count == 4, "ramp.copyArray()")
     ramp.close()
+    expect(ramp.count == 0, "ramp count zero after close")
+
+    let emptyRamp = makeF64Ramp(n: 0)
+    expect(emptyRamp.isEmpty, "empty ramp")
+    emptyRamp.close()
 
     let pat = makeU8Pattern() // default n = 8
     expect(pat.count == 8 && pat.buffer[5] == 15, "u8 pattern")
     pat.close()
 
-    // 6. Zero-copy ParticleSoA + ParticleSoAView round-trip
+    // 6. Zero-copy ParticleSoA + direct ParticleSoA overload (no copy!) + ParticleSoAView round-trip
     let batch = makeParticles() // default count = 4
     expect(batch.count == 4, "particles count")
     expect(abs(batch.x[3] - 7.0) < 1e-9, "particles.x[3]")
     expect(abs(batch.y[1] - (-2.5)) < 1e-9, "particles.y[1]")
     expect(abs(Double(batch.mass[2]) - 3.0) < 1e-6, "particles.mass[2]")
+    let wsumDirect = weightedXSum(particles: batch) // Zero-copy direct ParticleSoA overload!
+    expect(abs(wsumDirect - 50.0) < 1e-9, "direct zero-copy weightedXSum == 50.0")
     let wsum = weightedXSum(particles: batch.copyView())
-    expect(abs(wsum - 50.0) < 1e-9, "weightedXSum == 50.0")
+    expect(abs(wsum - 50.0) < 1e-9, "weightedXSum(copyView) == 50.0")
     batch.close()
+    expect(batch.count == 0, "batch count zero after close")
 
-    print("PASS: Swift 6 Issue #6 live test (DocC, all rich types, indirect Expr, typed multi-fails, refinements, defaults, OwnedSlice & std.SoA)!")
+    let emptyBatch = makeParticles(count: 0)
+    expect(emptyBatch.isEmpty, "empty particles")
+    emptyBatch.close()
+
+    // 7. Non-scalar OwnedSlice<rich_Vec2>, EntitySoA (rich_Vec2 + UInt32 severity), and multi-param blittable
+    let vecs = makeVec2Slice()
+    expect(vecs.count == 3, "vecs count")
+    let v2 = vecs.withUnsafeBufferPointer { $0[2] }
+    expect(abs(v2.x - 3.0) < 1e-9 && abs(v2.y - (-4.0)) < 1e-9, "vecs[2]")
+    vecs.close()
+
+    let ents = makeEntities()
+    expect(ents.count == 3, "ents count")
+    expect(abs(sumActiveEntityX(entities: ents) - 12.0) < 1e-9, "zero-copy sumActiveEntityX(EntitySoA)")
+    expect(abs(sumActiveEntityX(entities: ents.copyView()) - 12.0) < 1e-9, "sumActiveEntityX(EntitySoAView)")
+    ents.close()
+
+    expect(abs(scaleVec2AndSum(origin: Vec2(x: 3.0, y: 4.0), xs: [10.0, 20.0]) - 37.0) < 1e-9, "scaleVec2AndSum")
+
+    print("PASS: Swift 6 Issue #6 live test (DocC, all rich types, indirect Expr, typed multi-fails, zero-copy SoA overload & non-scalar SoA)!")
 } catch {
     fputs("FAIL: unexpected error: \(error)\n", stderr)
     exit(1)

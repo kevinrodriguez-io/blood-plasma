@@ -39,13 +39,26 @@ echo "==> 6. Go (go vet + cgo -race)"
 (cd "$BINDINGS/go" && CGO_LDFLAGS="-L$TARGET -lrich_plasma -Wl,-rpath,$TARGET" go vet . && CGO_LDFLAGS="-L$TARGET -lrich_plasma -Wl,-rpath,$TARGET" go test -race -count=1 -v .)
 
 echo "==> 7. JVM / Kotlin JNI Native Bridge (NewDirectByteBuffer)"
-JAVA_HOME_DIR="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}"
-clang -shared -fPIC -Wall -Wextra -Werror -I"$JAVA_HOME_DIR/include" -I"$JAVA_HOME_DIR/include/darwin" \
+UNAME_S="$(uname -s)"
+if [ "$UNAME_S" = "Darwin" ]; then
+  JNI_OS_INC="darwin"
+  SHLIB_EXT="dylib"
+  DEFAULT_JAVA_HOME="$(/usr/libexec/java_home 2>/dev/null || echo /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home)"
+else
+  JNI_OS_INC="linux"
+  SHLIB_EXT="so"
+  DEFAULT_JAVA_HOME="/usr/lib/jvm/default-java"
+fi
+JAVA_HOME_DIR="${JAVA_HOME:-$DEFAULT_JAVA_HOME}"
+if [ ! -f "$JAVA_HOME_DIR/include/jni.h" ] && [ -f "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home/include/jni.h" ]; then
+  JAVA_HOME_DIR="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
+fi
+clang -shared -fPIC -Wall -Wextra -Werror -I"$JAVA_HOME_DIR/include" -I"$JAVA_HOME_DIR/include/$JNI_OS_INC" \
   -I"$BINDINGS/kotlin/jni" "$BINDINGS/kotlin/jni/rich_jni.c" \
-  -L"$TARGET" -lrich_plasma -Wl,-rpath,"$TARGET" -o "$TARGET/librich_jni.dylib"
+  -L"$TARGET" -lrich_plasma -Wl,-rpath,"$TARGET" -o "$TARGET/librich_jni.$SHLIB_EXT"
 mkdir -p "$TARGET/rich_jni_classes"
 "$JAVA_HOME_DIR/bin/javac" -d "$TARGET/rich_jni_classes" "$TESTS/RichNative.java"
-"$JAVA_HOME_DIR/bin/java" -cp "$TARGET/rich_jni_classes" blood.rich.RichNative "$TARGET/librich_jni.dylib"
+"$JAVA_HOME_DIR/bin/java" -cp "$TARGET/rich_jni_classes" blood.rich.RichNative "$TARGET/librich_jni.$SHLIB_EXT"
 
 echo "==> 8. TypeScript + Browser ESM (.ts & .mjs over live WASM32)"
 node "$TESTS/test_ts_wasm.ts"

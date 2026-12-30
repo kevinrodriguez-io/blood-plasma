@@ -169,6 +169,7 @@ pub struct RefinedDef {
     pub name: str
     pub base: TypeRef
     pub predicate: str
+    pub has_derive_data: bool = false
     pub doc: str = ""
 }
 
@@ -667,6 +668,14 @@ priv fn sort_dedup_strs(raw: Vec<str>) -> Vec<str> {
     out
 }
 
+priv fn name_taken_in_contract(c: Contract, name: str) -> bool {
+    c.find_error(name).is_some()
+        || c.find_enum(name).is_some()
+        || c.find_record(name).is_some()
+        || c.find_object(name).is_some()
+        || c.find_refined(name).is_some()
+}
+
 priv fn ensure_union_error(mut c: Contract, raw_errs: Vec<str>) -> (str, Vec<str>) {
     let resolved: Vec<str> = []
     for re in raw_errs {
@@ -675,35 +684,50 @@ priv fn ensure_union_error(mut c: Contract, raw_errs: Vec<str>) -> (str, Vec<str
     let members = sort_dedup_strs(resolved)
     if members.is_empty() { return ("", members) }
     if members.len() == 1 { return (members[0].clone(), members) }
-    let union_name = std.text.join(members, "Or")
-    if c.find_error(union_name).is_none() {
-        let variants: Vec<VariantDef> = []
-        for idx in 0..members.len() {
-            let m = members[idx]
-            variants.push(VariantDef {
-                name: m.clone()
-                tag: idx.to_u32()
-                fields: [FieldDef {
-                    name: "error"
-                    ty: TypeRef.named(.Error, m)
-                    doc: "Underlying `${m}` failure."
-                }]
-                is_tuple: true
-                doc: "Failure originating from `${m}`."
-            })
+
+    // Reuse an already-synthesized union ONLY if its canonical sorted member list matches exactly.
+    for e in c.errors {
+        if e.is_synthetic_union && e.union_members == members {
+            return (e.name.clone(), members)
         }
-        let doc_list = std.text.join(members, ", ")
-        c.errors.push(EnumDef {
-            name: union_name.clone()
-            variants
-            is_c_style: false
-            repr_u32: false
-            is_error: true
-            is_synthetic_union: true
-            union_members: members.clone()
-            doc: "Synthesized union error for Blood multi-error row `fails { ${doc_list} }`."
+    }
+
+    // Disambiguate against any user-defined error/type or previously synthesized union with different members
+    // (e.g. `{ AOrB, C }` vs `{ A, BOrC }`).
+    let base_name = std.text.join(members, "Or")
+    let union_name = base_name.clone()
+    let suffix: u64 = 2
+    while name_taken_in_contract(c, union_name) {
+        union_name = "${base_name}Union${suffix}"
+        suffix += 1
+    }
+
+    let variants: Vec<VariantDef> = []
+    for idx in 0..members.len() {
+        let m = members[idx]
+        variants.push(VariantDef {
+            name: m.clone()
+            tag: idx.to_u32()
+            fields: [FieldDef {
+                name: "error"
+                ty: TypeRef.named(.Error, m)
+                doc: "Underlying `${m}` failure."
+            }]
+            is_tuple: true
+            doc: "Failure originating from `${m}`."
         })
     }
+    let doc_list = std.text.join(members, ", ")
+    c.errors.push(EnumDef {
+        name: union_name.clone()
+        variants
+        is_c_style: false
+        repr_u32: false
+        is_error: true
+        is_synthetic_union: true
+        union_members: members.clone()
+        doc: "Synthesized union error for Blood multi-error row `fails { ${doc_list} }`."
+    })
     (union_name, members)
 }
 

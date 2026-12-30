@@ -11,11 +11,16 @@ public class RichNative {
     public static native ByteBuffer directBuffer(long ptr, long byteLen);
     public static native int rich_slice_drop_f64(long handle);
     public static native int rich_slice_drop_u8(long handle);
+    public static native int rich_slice_drop_rec_vec2(long handle);
     public static native int rich_particle_soa_drop(long handle);
+    public static native int rich_entity_soa_drop(long handle);
     public static native byte[] rich_echo_port(byte[] input);
     public static native byte[] rich_make_f64_ramp(byte[] input);
     public static native byte[] rich_make_particles(byte[] input);
     public static native double rich_weighted_x_sum(byte[] particles_x, byte[] particles_y, byte[] particles_mass);
+    public static native byte[] rich_make_entities(byte[] input);
+    public static native double rich_sum_active_entity_x(byte[] entities_pos, byte[] entities_severity, byte[] entities_id);
+    public static native double rich_scale_vec2_and_sum(byte[] origin, byte[] xs);
 
     private static byte[] u32LE(int v) {
         return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array();
@@ -74,6 +79,27 @@ public class RichNative {
         if (Math.abs(wsum - 50.0) > 1e-9) throw new AssertionError("weighted_x_sum expected 50.0, got " + wsum);
         if (rich_particle_soa_drop(phandle) != 1) throw new AssertionError("soa drop failed");
 
-        System.out.println("PASS: JVM/Kotlin JNI Issue #6 live test (NewDirectByteBuffer OwnedSlice & std.SoA + refinement guard)!");
+        // 4. Non-scalar Entity.SoA (Vec2 + Severity) + aligned JNI buffer copy + scale_vec2_and_sum
+        byte[] entDesc = rich_make_entities(u32LE(3));
+        ByteBuffer ed = ByteBuffer.wrap(entDesc).order(ByteOrder.LITTLE_ENDIAN);
+        long elen = ed.getLong();
+        long ehandle = ed.getLong();
+        long colPos = ed.getLong();
+        long colSev = ed.getLong();
+        long colId = ed.getLong();
+        if (elen != 3 || ehandle == 0L) throw new AssertionError("Invalid Entity.SoA descriptor");
+        byte[] posArr = new byte[(int)(elen * 16)]; directBuffer(colPos, elen * 16L).get(posArr);
+        byte[] sevArr = new byte[(int)(elen * 4)]; directBuffer(colSev, elen * 4L).get(sevArr);
+        byte[] idArr = new byte[(int)(elen * 4)]; directBuffer(colId, elen * 4L).get(idArr);
+        double esum = rich_sum_active_entity_x(posArr, sevArr, idArr);
+        if (Math.abs(esum - 12.0) > 1e-9) throw new AssertionError("sum_active_entity_x expected 12.0, got " + esum);
+        if (rich_entity_soa_drop(ehandle) != 1) throw new AssertionError("entity soa drop failed");
+
+        byte[] origArr = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).putDouble(3.0).putDouble(4.0).array();
+        byte[] xsArr = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).putDouble(10.0).putDouble(20.0).array();
+        double scaled = rich_scale_vec2_and_sum(origArr, xsArr);
+        if (Math.abs(scaled - 37.0) > 1e-9) throw new AssertionError("scale_vec2_and_sum expected 37.0, got " + scaled);
+
+        System.out.println("PASS: JVM/Kotlin JNI Issue #6 live test (NewDirectByteBuffer OwnedSlice, non-scalar std.SoA, aligned copy & refinement guard)!");
     }
 }

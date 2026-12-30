@@ -29,7 +29,7 @@ export class PlasmaWireWriter {
   writeBytes(b) { this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeUuid(s) {
     const hex = s.replace(/-/g, "");
-    if (hex.length !== 32) throw new Error(`Invalid UUID: ${s}`);
+    if (!/^[0-9a-fA-F]{32}$/.test(hex)) throw new RangeError(`Invalid UUID: ${s}`);
     this.ensure(16);
     for (let i = 0; i < 16; i++) this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
@@ -37,7 +37,9 @@ export class PlasmaWireWriter {
 }
 
 export class PlasmaWireReader {
-  constructor(data) { this.data = data; this.view = new DataView(data.buffer, data.byteOffset, data.byteLength); this.pos = 0; }
+  constructor(data) { this.data = data; this.view = new DataView(data.buffer, data.byteOffset, data.byteLength); this.pos = 0; this.depth = 0; }
+  enterDepth() { if (++this.depth > 64) throw new Error("plasma wire max depth exceeded"); }
+  leaveDepth() { if (this.depth > 0) this.depth--; }
   readU8() { return this.data[this.pos++]; }
   readI8() { return this.view.getInt8(this.pos++); }
   readBool() { return this.readU8() !== 0; }
@@ -99,7 +101,7 @@ export function dec_task_item(r) {
     title: r.readStr(),
     status: dec_task_status(r),
     priority: r.readU32(),
-    assignee: (r.readU8() !== 0 ? r.readStr() : null),
+    assignee: (r.readU8() !== 0 ? (() => { r.enterDepth(); try { return r.readStr(); } finally { r.leaveDepth(); } })() : null),
     latencyUs: r.readF64(),
   };
 }
@@ -117,7 +119,7 @@ export function dec_board_snapshot(r) {
   return {
     boardName: r.readStr(),
     revision: r.readU64(),
-    tasks: Array.from({ length: r.readU32() }, () => dec_task_item(r)),
+    tasks: (() => { r.enterDepth(); try { return Array.from({ length: r.readU32() }, () => dec_task_item(r)); } finally { r.leaveDepth(); } })(),
     avgLatencyUs: r.readF64(),
   };
 }
@@ -189,6 +191,10 @@ export class PulseModule {
       const written = Number(dv.getBigUint64(metaPtr, true));
       const spill = dv.getBigUint64(metaPtr + 8, true);
       if (st !== 0) { if (spill !== 0n) e.pulse_buf_free(spill); throw new Error(`Plasma FFI error ${st}`); }
+      if (typeof e.blood_last_trap_code === "function" && e.blood_last_trap_code() !== 0) {
+        if (spill !== 0n) e.pulse_buf_free(spill);
+        throw new Error(`Plasma Blood trap in ${sym} (code ${e.blood_last_trap_code()})`);
+      }
       if (spill === 0n) return new Uint8Array(e.memory.buffer, outPtr, written).slice();
       let bigPtr = 0;
       try {
@@ -283,7 +289,7 @@ export class PulseBoard {
     w.writeStr(workerName);
     const out = this.mod.callWire("pulse_pulse_board_claim_next", w.finish(), this.handle);
     const r = new PlasmaWireReader(out);
-    return (r.readU8() !== 0 ? dec_task_item(r) : null);
+    return (r.readU8() !== 0 ? (() => { r.enterDepth(); try { return dec_task_item(r); } finally { r.leaveDepth(); } })() : null);
   }
   /** Marks a task `Done` with measured execution latency (in microseconds). */
   completeTask(id, latencyUs) {

@@ -146,8 +146,11 @@ pub fn gen_blood_scaffolding(c: Contract) -> str {
     }
 
     // Compiler-checked `plasma_rt.Data` wire codecs for Blood refinement types (`type Port = u16 where ...`)
+    // (skipped when the user already placed `@derive(plasma_rt.Data)` on the refined type)
     for rf in m.c.refined_types {
-        emit_blood_refined_data_impl(mut w, rf)
+        if !rf.has_derive_data {
+            emit_blood_refined_data_impl(mut w, rf)
+        }
     }
 
     // Zero-copy `OwnedSlice<T>` & `@derive(std.SoA)` pointer extraction & drop exports
@@ -232,7 +235,7 @@ priv fn emit_blood_refined_data_impl(mut w: CodeWriter, rf: RefinedDef) {
     w.open("impl plasma_rt.Data for ${rf.name} {")
     w.line("fn plasma_type_name(_x: ${rf.name}) -> str { \"${rf.name}\" }")
     w.line("fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<${rf.name}>(), std.mem.align_of<${rf.name}>()) }")
-    w.line("fn plasma_is_repr_c() -> bool { true }")
+    w.line("fn plasma_is_repr_c() -> bool { plasma_rt.data_is_repr_c<${base_ty}>() }")
     w.open("fn encode_wire(x: ${rf.name}, mut w: plasma_rt.WireWriter) {")
     w.line("let _raw: ${base_ty} = x")
     w.line("plasma_rt.Data.encode_wire(_raw, mut w)")
@@ -250,7 +253,7 @@ priv fn emit_blood_refined_data_impl(mut w: CodeWriter, rf: RefinedDef) {
 
 priv fn emit_blood_zero_copy_infra(mut w: CodeWriter, m: LoweredModule) {
     for oe in m.owned_slice_elems {
-        let ety = blood_direct_type(m.c, oe.ty)
+        let ety = blood_type_str(oe.ty)
         w.line("@export(\"${oe.ptr_sym}\")")
         w.open("pub fn _plasma_ptr_${oe.key}(p: Option<std.ffi.Ptr<${ety}>>) -> Option<std.ffi.Ptr<${ety}>> {")
         w.line("p")
@@ -260,7 +263,7 @@ priv fn emit_blood_zero_copy_infra(mut w: CodeWriter, m: LoweredModule) {
             w.line("@export(\"${oe.drop_sym}\")")
             w.open("pub fn ${oe.drop_sym}(handle: u64) -> u32 {")
             w.line("if handle == 0 { return 0 }")
-            w.line("if std.hot.try_box_drop<Vec<${blood_type_str(oe.ty)}>>(handle) { 1 } else { 0 }")
+            w.line("if std.hot.try_box_drop<Vec<${ety}>>(handle) { 1 } else { 0 }")
             w.close("}")
             w.blank()
         }
@@ -269,7 +272,7 @@ priv fn emit_blood_zero_copy_infra(mut w: CodeWriter, m: LoweredModule) {
     if !m.owned_slice_elems.is_empty() {
         w.open("extern service _PlasmaZeroCopyPtr {")
         for oe in m.owned_slice_elems {
-            let ety = blood_direct_type(m.c, oe.ty)
+            let ety = blood_type_str(oe.ty)
             w.line("fn ptr_${oe.key}(@ptr xs: [${ety}]) -> Option<std.ffi.Ptr<${ety}>> = \"${oe.ptr_sym}\"")
         }
         w.close("}")
@@ -288,12 +291,20 @@ priv fn emit_blood_zero_copy_infra(mut w: CodeWriter, m: LoweredModule) {
         w.line(".Ok(h) => h")
         w.line(".Err(_) => return plasma_rt.PlasmaOwnedSlice { ptr: 0, len: 0, cap: 0, handle: 0 }")
         w.close("}")
-        w.line("let ptr: u64 = 0")
-        w.open("let _ = std.hot.try_with_box<Vec<${ety}>, ()>(handle, { bv: Vec<${ety}> =>")
-        w.open("if _PlasmaZeroCopyPtr.ptr_${oe.key}(bv.view_of()) is .Some(p) {")
-        w.line("ptr = p.raw()")
+        w.open("let ptr: u64 = match std.hot.try_with_box<Vec<${ety}>, u64>(handle, { bv: Vec<${ety}> =>")
+        w.open("match _PlasmaZeroCopyPtr.ptr_${oe.key}(bv.view_of()) {")
+        w.line(".Some(p) => p.raw()")
+        w.line(".None => 0")
         w.close("}")
-        w.close("})")
+        w.dedent()
+        w.open("}) {")
+        w.line(".Some(p) => p")
+        w.line(".None => 0")
+        w.close("}")
+        w.open("if ptr == 0 {")
+        w.line("let _ = std.hot.try_box_drop<Vec<${ety}>>(handle)")
+        w.line("return plasma_rt.PlasmaOwnedSlice { ptr: 0, len: 0, cap: 0, handle: 0 }")
+        w.close("}")
         w.line("plasma_rt.PlasmaOwnedSlice { ptr, len, cap, handle }")
         w.close("}")
         w.blank()
@@ -329,7 +340,7 @@ priv fn emit_blood_zero_copy_infra(mut w: CodeWriter, m: LoweredModule) {
         w.line(".Err(_) => return ${lsoa.name}_SoAView_C { ${zero_s} }")
         w.close("}")
         for f in r.fields { w.line("let col_${f.name}: u64 = 0") }
-        w.open("let _ = std.hot.try_with_box<${lsoa.name}.SoA, ()>(handle, { bs: ${lsoa.name}.SoA =>")
+        w.open("let ok = match std.hot.try_with_box<${lsoa.name}.SoA, bool>(handle, { bs: ${lsoa.name}.SoA =>")
         w.line("let bv = bs.view_of()")
         for f in r.fields {
             let ek = elem_type_key(f.ty)
@@ -337,7 +348,19 @@ priv fn emit_blood_zero_copy_infra(mut w: CodeWriter, m: LoweredModule) {
             w.line("col_${f.name} = p.raw()")
             w.close("}")
         }
-        w.close("})")
+        w.line("true")
+        w.dedent()
+        w.open("}) {")
+        w.line(".Some(v) => v")
+        w.line(".None => false")
+        w.close("}")
+        let zero_chk = std.text.Builder.new()
+        zero_chk.push_str("!ok")
+        for f in r.fields { zero_chk.push_str(" || col_${f.name} == 0") }
+        w.open("if ${zero_chk.finish()} {")
+        w.line("let _ = std.hot.try_box_drop<${lsoa.name}.SoA>(handle)")
+        w.line("return ${lsoa.name}_SoAView_C { ${zero_s} }")
+        w.close("}")
         let res_inits = std.text.Builder.new()
         res_inits.push_str("len, handle")
         for f in r.fields { res_inits.push_str(", col_${f.name}") }
@@ -999,7 +1022,20 @@ priv fn emit_blood_read_binding(mut w: CodeWriter, c: Contract, var: str, t: Typ
     if t.kind == .Bytes { w.line("let ${var} = cur.read_bytes(data)?"); return }
     if t.kind == .Object { w.line("let ${var} = cur.read_u64(data)?"); return }
     if t.kind == .Error { w.line("let ${var}: ${t.name} = plasma_rt.Error.decode_error_wire(mut cur, data)?"); return }
-    if t.kind == .SoAView { w.line("let ${var}: ${t.name}.SoA = plasma_rt.Data.decode_wire(mut cur, data)?"); return }
+    if t.kind == .SoAView {
+        w.line("let ${var}: ${t.name}.SoA = plasma_rt.Data.decode_wire(mut cur, data)?")
+        if c.find_record(t.name) is .Some(r) && r.fields.len() >= 2 {
+            w.line("let _sv_${var} = ${var}.view_of()")
+            let f0 = r.fields[0].name
+            let cond = std.text.Builder.new()
+            for fi in 1..r.fields.len() {
+                if fi > 1 { cond.push_str(" || ") }
+                cond.push_str("_sv_${var}.${r.fields[fi].name}.len() != _sv_${var}.${f0}.len()")
+            }
+            w.line("if ${cond.finish()} { fail .InvalidValue }")
+        }
+        return
+    }
     if !contains_special_wire_kind(t) || (t.kind == .Slice && t.args.len() > 0 && !contains_special_wire_kind(t.args[0])) {
         w.line("let ${var}: ${blood_owned_type_str(t)} = plasma_rt.Data.decode_wire(mut cur, data)?")
         return
@@ -1077,7 +1113,7 @@ priv fn emit_blood_direct_params(c: Contract, params: Vec<ParamDef>, svcs: Vec<s
                 for f in r.fields {
                     if !first { b.push_str(", ") }
                     first = false
-                    b.push_str("${p.name}_${f.name}: [${blood_direct_type(c, f.ty)}]")
+                    b.push_str("${p.name}_${f.name}: [${blood_type_str(f.ty)}]")
                 }
             }
         } else {
@@ -1159,6 +1195,25 @@ priv fn emit_blood_wire_match_res(mut w: CodeWriter, res_expr: str) {
     w.close("}")
 }
 
+priv fn emit_blood_soa_view_len_guard(mut w: CodeWriter, c: Contract, params: Vec<ParamDef>, ret_expr: str) {
+    for p in params {
+        if p.ty.kind != .SoAView { continue }
+        let .Some(r) = c.find_record(p.ty.name) else { continue }
+        if r.fields.len() < 2 { continue }
+        let f0 = r.fields[0].name
+        let cond = std.text.Builder.new()
+        for fi in 1..r.fields.len() {
+            if fi > 1 { cond.push_str(" || ") }
+            cond.push_str("${p.name}_${r.fields[fi].name}.len() != ${p.name}_${f0}.len()")
+        }
+        if ret_expr.is_empty() {
+            w.line("if ${cond.finish()} { return }")
+        } else {
+            w.line("if ${cond.finish()} { return ${ret_expr} }")
+        }
+    }
+}
+
 priv fn emit_blood_fn_export(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let c = m.c
     let f = lf.def
@@ -1207,6 +1262,7 @@ priv fn emit_blood_fn_export(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn)
         let call = "${f.name}(${emit_blood_direct_args(c, f.params)})"
         w.line("@export(\"${f.c_symbol}\")")
         w.open("pub fn ${f.c_symbol}(${p_str})${r_str} {")
+        emit_blood_soa_view_len_guard(mut w, c, f.params, if lf.is_void { "" } else { blood_zero_literal(f.ret) })
         if needs_zc {
             emit_blood_zc_keep_refs(mut w, m, f.ret)
             w.open("provide { _PlasmaZeroCopyPtr } {")
@@ -1421,6 +1477,7 @@ priv fn emit_blood_method_export(mut w: CodeWriter, mod_: LoweredModule, lo: Low
             let p_str = emit_blood_direct_params(c, m.params, svcs, false)
             w.line("@export(\"${m.c_symbol}\")")
             w.open("pub fn ${m.c_symbol}(${p_str}) -> u64 {")
+            emit_blood_soa_view_len_guard(mut w, c, m.params, "0")
             if svcs.is_empty() {
                 w.line("let obj = ${o.name}.${m.name}(${emit_blood_direct_args(c, m.params)})")
             } else {
@@ -1608,6 +1665,7 @@ priv fn emit_blood_method_export(mut w: CodeWriter, mod_: LoweredModule, lo: Low
         let call = "${o.name}.${m.name}(${box_recv}${sep}${dargs})"
         w.line("@export(\"${m.c_symbol}\")")
         w.open("pub fn ${m.c_symbol}(${p_str})${r_str} {")
+        emit_blood_soa_view_len_guard(mut w, c, m.params, if lm.is_void { "" } else { blood_zero_literal(m.ret) })
         if lm.is_void {
             w.line("let _did = ${box_fn}<${box_ty}, bool>(handle, { ${box_param} => ${call}; true }) ?? false")
             if lo.has_watch && m.kind == .MutMethod {
@@ -1746,6 +1804,7 @@ priv fn emit_blood_shared_obj_method_export(
         let call = "${o.name}.${m.name}(${recv_arg}${sep}${dargs})"
         w.line("@export(\"${m.c_symbol}\")")
         w.open("pub fn ${m.c_symbol}(${p_str})${r_str} {")
+        emit_blood_soa_view_len_guard(mut w, c, m.params, if lm.is_void { "" } else { blood_zero_literal(m.ret) })
         w.open("match plasma_rt.shared_obj_take<${o.name}>(handle) {")
         w.open(".Taken { cell: _plasma_cell, value: obj } => {")
         if !svcs.is_empty() { w.line("let _plasma_cb_st = plasma_rt.cb_status_new()") }
@@ -1926,6 +1985,7 @@ priv fn emit_blood_service_method_export(
         let call = "${o.name}.${m.name}(${lease_recv}${sep}${dargs})"
         w.line("@export(\"${m.c_symbol}\")")
         w.open("pub fn ${m.c_symbol}(${p_str})${r_str} {")
+        emit_blood_soa_view_len_guard(mut w, c, m.params, if lm.is_void { "" } else { blood_zero_literal(m.ret) })
         w.open("match std.hot.try_box_lease<${box_ty}>(handle, std.hot.box_key<${box_ty}>()) {")
         w.open(".Claimed { value: _plasma_pair } => {")
         w.line("let (_plasma_lease, ${box_var}) = move _plasma_pair")

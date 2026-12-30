@@ -342,3 +342,20 @@ test "Issue #6 rich std types, recursive Box<T> enums, refinements, and std.SoA 
     sc.expect_eof(sraw)?
     assert sdec == desc
 }
+
+@derive(Eq, Show, plasma_rt.Data)
+priv struct VecTreeNode {
+    children: Vec<VecTreeNode>
+}
+
+test "MAX_WIRE_DEPTH guards recursive Vec payloads against stack overflow" {
+    let w = WireWriter.new()
+    for _i in 0..80 {
+        w.write_len(1)
+    }
+    w.write_len(0)
+    let raw = w.into_vec()
+    let cur = WireCursor.new()
+    let res = try VecTreeNode.decode_wire(mut cur, raw)
+    assert res == .Err(.MaxDepth)
+}

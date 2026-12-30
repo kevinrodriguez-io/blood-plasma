@@ -95,5 +95,25 @@ fn main() {
     let wsum = weighted_x_sum(batch.view());
     assert!((wsum - 50.0).abs() < 1e-9);
 
-    println!("PASS: Rust Issue #6 live test (all rich types, Box<Expr>, multi-fails, refinements, OwnedSlice & std.SoA)!");
+    // 7. Empty OwnedSlice & SoA + mismatched SoAView length check
+    assert!(make_f64_ramp(0).is_empty());
+    assert!(make_particles(0).is_empty());
+    let mismatch = std::panic::catch_unwind(|| {
+        weighted_x_sum(ParticleSoAView { x: &[1.0, 2.0], y: &[1.0], mass: &[1.0, 1.0] })
+    });
+    assert!(mismatch.is_err());
+
+    // 8. Non-scalar OwnedSlice<Vec2>, Entity.SoA (nested Vec2 + Severity), and multi-param blittable
+    let vecs = make_vec2_slice(3);
+    assert_eq!(vecs.len(), 3);
+    assert!((vecs[2].x - 3.0).abs() < 1e-9 && (vecs[2].y - (-4.0)).abs() < 1e-9);
+    let ents = make_entities(3);
+    assert_eq!(ents.len(), 3);
+    assert!((ents.pos()[1].x - 11.0).abs() < 1e-9);
+    assert_eq!(ents.severity(), &[Severity::Info, Severity::Warn, Severity::Fatal]);
+    assert_eq!(ents.id(), &[100, 101, 102]);
+    assert!((sum_active_entity_x(ents.view()) - 12.0).abs() < 1e-9);
+    assert!((scale_vec2_and_sum(Vec2 { x: 3.0, y: 4.0 }, &[10.0, 20.0]) - 37.0).abs() < 1e-9);
+
+    println!("PASS: Rust Issue #6 live test (all rich types, Box<Expr>, multi-fails, refinements, non-scalar OwnedSlice & std.SoA)!");
 }

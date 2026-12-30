@@ -6,6 +6,11 @@ namespace plasma_rt
 // and `@derive(plasma_rt.Error)` compose arbitrarily nested structs/enums/collections
 // directly at compile time during `blood check`.
 
+/// Delegates `Data.plasma_is_repr_c()` for generic / refined type wrappers.
+pub fn data_is_repr_c<T: Data>() -> bool {
+    T.plasma_is_repr_c()
+}
+
 impl Data for () {
     fn plasma_type_name(_x: ()) -> str { "()" }
     fn plasma_layout_info() -> (u64, u64) { (0, 1) }
@@ -126,6 +131,7 @@ impl<T: Data> Data for Vec<T> {
         }
     }
     fn decode_wire(mut cur: WireCursor, data: [u8]) -> Vec<T> fails { WireError } {
+        cur.enter_depth()?
         let n = cur.read_len(data)?
         let out: Vec<T> = Vec.with_capacity(safe_init_cap(n, cur.remaining(data)))
         for _i in 0..n {
@@ -134,6 +140,7 @@ impl<T: Data> Data for Vec<T> {
             if cur.pos == before && n > 65536 { fail .Truncated }
             out.push(move item)
         }
+        cur.leave_depth()
         out
     }
 }
@@ -153,7 +160,9 @@ impl<T: Data> Data for Option<T> {
     }
     fn decode_wire(mut cur: WireCursor, data: [u8]) -> Option<T> fails { WireError } {
         if cur.read_opt_some(data)? {
+            cur.enter_depth()?
             let v: T = Data.decode_wire(mut cur, data)?
+            cur.leave_depth()
             .Some(move v)
         } else {
             .None
@@ -173,6 +182,7 @@ impl<K: Data + std.Eq + std.Hash, V: Data> Data for Map<K, V> {
         }
     }
     fn decode_wire(mut cur: WireCursor, data: [u8]) -> Map<K, V> fails { WireError } {
+        cur.enter_depth()?
         let n = cur.read_len(data)?
         let out: Map<K, V> = Map.new()
         for _i in 0..n {
@@ -182,6 +192,7 @@ impl<K: Data + std.Eq + std.Hash, V: Data> Data for Map<K, V> {
             if cur.pos == before && n > 65536 { fail .Truncated }
             out.insert(move k, move v)
         }
+        cur.leave_depth()
         out
     }
 }
@@ -237,6 +248,7 @@ impl<T: Data + std.Eq + std.Hash> Data for Set<T> {
         }
     }
     fn decode_wire(mut cur: WireCursor, data: [u8]) -> Set<T> fails { WireError } {
+        cur.enter_depth()?
         let n = cur.read_len(data)?
         let out: Set<T> = Set.with_capacity(safe_init_cap(n, cur.remaining(data)))
         for _i in 0..n {
@@ -245,6 +257,7 @@ impl<T: Data + std.Eq + std.Hash> Data for Set<T> {
             if cur.pos == before && n > 65536 { fail .Truncated }
             let _ = out.insert(move item)
         }
+        cur.leave_depth()
         out
     }
 }

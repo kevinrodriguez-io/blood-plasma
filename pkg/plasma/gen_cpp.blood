@@ -71,7 +71,14 @@ struct WireWriter {
     }
 };
 struct WireReader {
-    const uint8_t *data; size_t len; size_t pos = 0;
+    const uint8_t *data; size_t len; size_t pos = 0; uint32_t depth = 0;
+    struct DepthGuard {
+        WireReader &r;
+        explicit DepthGuard(WireReader &r_) : r(r_) {
+            if (++r.depth > 64u) throw std::runtime_error("plasma wire max depth exceeded");
+        }
+        ~DepthGuard() { --r.depth; }
+    };
     void need(size_t n) { if (len - pos < n) throw std::runtime_error("plasma wire truncated"); }
     uint8_t read_u8() { need(1); return data[pos++]; }
     int8_t read_i8() { return static_cast<int8_t>(read_u8()); }
@@ -509,20 +516,26 @@ priv fn cpp_param_type(t: TypeRef) -> str {
 
 priv fn emit_cpp_refined_type(mut w: CodeWriter, rf: RefinedDef) {
     let bt = cpp_type(rf.base)
-    let pred = translate_refinement_pred(rf.predicate, "v", rf.base, .CLike)
+    let isuf = match rf.base.kind {
+        .U64 => "ULL"
+        .I64 => "LL"
+        .U32 => "u"
+        _ => ""
+    }
+    let fsuf = if rf.base.kind == .F32 { "f" } else { "" }
+    let pred = translate_refinement_pred(rf.predicate, "v", rf.base, .CLike, isuf, fsuf)
     emit_doc_block(mut w, append_doc_note(rf.doc, "Refinement invariant: ${rf.predicate}"))
     w.open("class ${rf.name} {")
     w.line("${bt} value_{};")
+    w.line("constexpr ${rf.name}() noexcept = default;")
     w.dedent()
     w.line("public:")
     w.indent()
     w.line("using value_type = ${bt};")
-    w.line("constexpr ${rf.name}() noexcept = default;")
     w.open("explicit ${rf.name}(${bt} v) : value_(v) {")
     w.line("if (!check(v)) throw std::invalid_argument(\"${rf.name} refinement failed: ${escape_string_lit(rf.predicate)}\");")
     w.close("}")
     w.line("static constexpr bool check(${bt} v) noexcept { return ${pred}; }")
-    w.line("static constexpr ${rf.name} from_unchecked(${bt} v) noexcept { ${rf.name} out; out.value_ = v; return out; }")
     w.line("constexpr ${bt} value() const noexcept { return value_; }")
     w.line("bool operator==(const ${rf.name}&) const = default;")
     w.close("};")
@@ -970,7 +983,8 @@ priv fn emit_cpp_read_assign(mut w: CodeWriter, m: LoweredModule, target: str, t
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.open("{")
-                w.line("uint32_t n_${d} = r.read_le<uint32_t>(); ${target}.reserve(n_${d});")
+                w.line("WireReader::DepthGuard _dg_${d}(r);")
+                w.line("uint32_t n_${d} = r.read_le<uint32_t>(); ${target}.reserve(std::min<size_t>(n_${d}, 4096));")
                 w.open("for (uint32_t i_${d} = 0; i_${d} < n_${d}; ++i_${d}) {")
                 w.line("${cpp_type(t.args[0])} el_${d}{};")
                 emit_cpp_read_assign(mut w, m, "el_${d}", t.args[0], d + 1)
@@ -982,6 +996,7 @@ priv fn emit_cpp_read_assign(mut w: CodeWriter, m: LoweredModule, target: str, t
         .SetOf => {
             if t.args.len() > 0 {
                 w.open("{")
+                w.line("WireReader::DepthGuard _dg_${d}(r);")
                 w.line("uint32_t n_${d} = r.read_le<uint32_t>();")
                 w.open("for (uint32_t i_${d} = 0; i_${d} < n_${d}; ++i_${d}) {")
                 w.line("${cpp_type(t.args[0])} el_${d}{};")
@@ -994,6 +1009,7 @@ priv fn emit_cpp_read_assign(mut w: CodeWriter, m: LoweredModule, target: str, t
         .BoxOf => {
             if t.args.len() > 0 {
                 w.open("{")
+                w.line("WireReader::DepthGuard _dg_${d}(r);")
                 w.line("auto bx_${d} = std::make_shared<${cpp_type(t.args[0])}>();")
                 emit_cpp_read_assign(mut w, m, "*bx_${d}", t.args[0], d + 1)
                 w.line("${target} = std::move(bx_${d});")
@@ -1034,6 +1050,7 @@ priv fn emit_cpp_read_assign(mut w: CodeWriter, m: LoweredModule, target: str, t
         .Opt => {
             if t.args.len() > 0 {
                 w.open("if (r.read_u8() != 0) {")
+                w.line("WireReader::DepthGuard _dg_${d}(r);")
                 w.line("${cpp_type(t.args[0])} ov_${d}{};")
                 emit_cpp_read_assign(mut w, m, "ov_${d}", t.args[0], d + 1)
                 w.line("${target} = std::move(ov_${d});")
@@ -1043,6 +1060,7 @@ priv fn emit_cpp_read_assign(mut w: CodeWriter, m: LoweredModule, target: str, t
         .MapOf => {
             if t.args.len() >= 2 {
                 w.open("{")
+                w.line("WireReader::DepthGuard _dg_${d}(r);")
                 w.line("uint32_t n_${d} = r.read_le<uint32_t>();")
                 w.open("for (uint32_t i_${d} = 0; i_${d} < n_${d}; ++i_${d}) {")
                 w.line("${cpp_type(t.args[0])} k_${d}{}; ${cpp_type(t.args[1])} v_${d}{};")
@@ -1217,6 +1235,22 @@ priv fn emit_cpp_sink_stream_body(mut w: CodeWriter, m: LoweredModule, c_sym: st
     w.close("});")
 }
 
+priv fn emit_cpp_soa_view_checks(mut w: CodeWriter, c: Contract, params: Vec<ParamDef>) {
+    for p in params {
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) && r.fields.len() >= 2 {
+                let f0 = r.fields[0].name
+                let cond = std.text.Builder.new()
+                for fi in 1..r.fields.len() {
+                    if fi > 1 { cond.push_str(" || ") }
+                    cond.push_str("${p.name}.${r.fields[fi].name}.size() != ${p.name}.${f0}.size()")
+                }
+                w.line("if (${cond.finish()}) throw std::invalid_argument(\"${r.name}SoAView column length mismatch\");")
+            }
+        }
+    }
+}
+
 priv fn emit_cpp_function(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let f = lf.def
     emit_doc_block(mut w, f.doc)
@@ -1242,6 +1276,7 @@ priv fn emit_cpp_function(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
         return
     }
     w.open("inline ${rt} ${f.name}(${ps}) {")
+    emit_cpp_soa_view_checks(mut w, m.c, f.params)
     for s in lf.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
     if f.pass_mode != .Wire {
         let args = cpp_direct_call_args(m.c, f.params, lf.svcs, "")
@@ -1292,6 +1327,7 @@ priv fn emit_cpp_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) 
                 continue
             }
             w.open("static ${lo.name} ${ctor_name}(${ps}) {")
+            emit_cpp_soa_view_checks(mut w, m.c, md.params)
             for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
             if md.pass_mode != .Wire {
                 w.line("return ${lo.name}(::${md.c_symbol}(${cpp_direct_call_args(m.c, md.params, lm.svcs, "")}));")
@@ -1318,6 +1354,7 @@ priv fn emit_cpp_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) 
             let rt = cpp_type(md.ret)
             let cq = if md.kind == .MutMethod { "" } else { " const" }
             w.open("${rt} ${md.name}(${ps})${cq} {")
+            emit_cpp_soa_view_checks(mut w, m.c, md.params)
             for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
             if md.pass_mode != .Wire {
                 let args = cpp_direct_call_args(m.c, md.params, lm.svcs, "handle_")

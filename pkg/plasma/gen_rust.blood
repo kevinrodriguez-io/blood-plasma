@@ -62,19 +62,31 @@ impl WireWriter {
     fn write_uuid(&mut self, u: &[u8; 16]) { self.buf.extend_from_slice(u); }
 {{/if}}
 {{#if has_time}}
-    fn write_duration(&mut self, d: Duration) { self.write_i64(d.as_nanos() as i64); }
+    fn write_duration(&mut self, d: Duration) {
+        let ns = i64::try_from(d.as_nanos()).expect("Duration out of i64 nanosecond range");
+        self.write_i64(ns);
+    }
     fn write_timestamp(&mut self, ts: SystemTime) {
         let ns = match ts.duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_nanos() as i64,
-            Err(e) => -(e.duration().as_nanos() as i64),
+            Ok(d) => i64::try_from(d.as_nanos()).expect("Timestamp out of i64 nanosecond range"),
+            Err(e) => {
+                let mag = e.duration().as_nanos();
+                if mag == (i64::MAX as u128) + 1 { i64::MIN }
+                else { -(i64::try_from(mag).expect("Timestamp out of i64 nanosecond range")) }
+            }
         };
         self.write_i64(ns);
     }
 {{/if}}
 }
-struct WireReader<'a> { data: &'a [u8], pos: usize }
+struct WireReader<'a> { data: &'a [u8], pos: usize, depth: u32 }
 impl<'a> WireReader<'a> {
-    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
+    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0, depth: 0 } }
+    fn enter_depth(&mut self) {
+        self.depth += 1;
+        if self.depth > 64 { panic!("plasma wire max depth exceeded"); }
+    }
+    fn leave_depth(&mut self) { self.depth = self.depth.saturating_sub(1); }
     fn take(&mut self, n: usize) -> &'a [u8] { let s = &self.data[self.pos..self.pos + n]; self.pos += n; s }
     fn read_u8(&mut self) -> u8 { self.take(1)[0] }
     fn read_i8(&mut self) -> i8 { self.read_u8() as i8 }
@@ -93,7 +105,11 @@ impl<'a> WireReader<'a> {
     fn read_uuid(&mut self) -> [u8; 16] { let mut u = [0u8; 16]; u.copy_from_slice(self.take(16)); u }
 {{/if}}
 {{#if has_time}}
-    fn read_duration(&mut self) -> Duration { Duration::from_nanos(self.read_i64().max(0) as u64) }
+    fn read_duration(&mut self) -> Duration {
+        let ns = self.read_i64();
+        if ns < 0 { panic!("negative Blood Duration ({} ns) cannot be represented by std::time::Duration", ns); }
+        Duration::from_nanos(ns as u64)
+    }
     fn read_timestamp(&mut self) -> SystemTime {
         let ns = self.read_i64();
         if ns >= 0 { UNIX_EPOCH + Duration::from_nanos(ns as u64) }
@@ -479,7 +495,7 @@ pub fn gen_rust(c: Contract) -> str {
     // Records (+ compile-time layout proofs for Tier-1 blittable structs)
     for lr in m.records {
         let r = lr.def
-        emit_doc_slash3(mut w, r.doc)
+        emit_doc_rust(mut w, r.doc)
         if r.blittable {
             if r.repr_align > 0 && r.c_align > 0 {
                 w.line("#[repr(C, align(${r.c_align}))]")
@@ -492,7 +508,7 @@ pub fn gen_rust(c: Contract) -> str {
         }
         w.open("pub struct ${r.name} {")
         for f in r.fields {
-            emit_doc_slash3(mut w, f.doc)
+            emit_doc_rust(mut w, f.doc)
             w.line("pub ${f.name}: ${rust_type(f.ty)},")
         }
         w.close("}")
@@ -683,34 +699,66 @@ priv fn rust_is_copy(t: TypeRef) -> bool {
 
 priv fn emit_rust_refined_type(mut w: CodeWriter, rf: RefinedDef) {
     let bt = rust_type(rf.base)
-    let suffix = match rf.base.kind {
+    let isuf = match rf.base.kind {
+        .I8 => "i8"
+        .U8 => "u8"
+        .I16 => "i16"
+        .U16 => "u16"
+        .I32 => "i32"
+        .U32 => "u32"
+        .I64 => "i64"
+        .U64 | .Instant => "u64"
+        _ => ""
+    }
+    let fsuf = match rf.base.kind {
         .F32 => "f32"
         .F64 => "f64"
         _ => ""
     }
-    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .CLike, suffix)
-    emit_doc_slash3(mut w, append_doc_note(rf.doc, "Refinement invariant: `${rf.predicate}`"))
-    if rf.base.kind is .F32 | .F64 {
-        w.line("#[derive(Copy, Clone, Debug, PartialEq)]")
-    } else {
+    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .CLike, isuf, fsuf)
+    emit_doc_rust(mut w, append_doc_note(rf.doc, "Refinement invariant: `${rf.predicate}`"))
+    let is_copy = rf.base.is_scalar_value() || rf.base.kind is .Duration | .Timestamp | .Instant | .Uuid
+    let is_float = rf.base.kind is .F32 | .F64
+    let is_ord_hash = !is_float && (rf.base.is_scalar_value() || rf.base.kind is .Str | .Url | .Duration | .Timestamp | .Instant | .Uuid)
+    if is_copy && is_ord_hash {
         w.line("#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]")
+    } else if is_copy {
+        w.line("#[derive(Copy, Clone, Debug, PartialEq)]")
+    } else if is_ord_hash {
+        w.line("#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]")
+    } else {
+        w.line("#[derive(Clone, Debug, PartialEq)]")
     }
     w.line("pub struct ${rf.name}(${bt});")
     w.open("impl ${rf.name} {")
     w.line("#[allow(unused_comparisons)]")
-    w.line("pub fn check(value: ${bt}) -> bool { ${pred} }")
-    w.open("pub fn new(value: ${bt}) -> Result<Self, String> {")
-    w.line("if Self::check(value) { Ok(Self(value)) } else { Err(format!(\"${rf.name} refinement failed (${escape_string_lit(rf.predicate)}): {:?}\", value)) }")
-    w.close("}")
-    w.line("pub fn value(self) -> ${bt} { self.0 }")
+    if is_copy {
+        w.line("pub fn check(value: ${bt}) -> bool { ${pred} }")
+        w.open("pub fn new(value: ${bt}) -> Result<Self, String> {")
+        w.line("if Self::check(value) { Ok(Self(value)) } else { Err(format!(\"${rf.name} refinement failed (${escape_string_lit(rf.predicate)}): {:?}\", value)) }")
+        w.close("}")
+        w.line("pub fn value(self) -> ${bt} { self.0 }")
+    } else {
+        w.line("pub fn check(value: &${bt}) -> bool { let _ = value; ${pred} }")
+        w.open("pub fn new(value: ${bt}) -> Result<Self, String> {")
+        w.line("if Self::check(&value) { Ok(Self(value)) } else { Err(format!(\"${rf.name} refinement failed (${escape_string_lit(rf.predicate)}): {:?}\", value)) }")
+        w.close("}")
+        w.line("pub fn value(&self) -> &${bt} { &self.0 }")
+        w.line("pub fn into_inner(self) -> ${bt} { self.0 }")
+    }
     w.close("}")
     w.blank()
 }
 
 priv fn emit_rust_refined_codec(mut w: CodeWriter, m: LoweredModule, rf: RefinedDef) {
     let sn = to_snake(rf.name)
+    let is_copy = rf.base.is_scalar_value() || rf.base.kind is .Duration | .Timestamp | .Instant | .Uuid
     w.open("fn enc_${sn}(w: &mut WireWriter, v: &${rf.name}) {")
-    emit_rust_write(mut w, m, "v.value()", rf.base, false, 0)
+    if is_copy {
+        emit_rust_write(mut w, m, "v.value()", rf.base, false, 0)
+    } else {
+        emit_rust_write(mut w, m, "v.value()", rf.base, true, 0)
+    }
     w.close("}")
     w.open("fn dec_${sn}(r: &mut WireReader<'_>) -> ${rf.name} {")
     w.line("let raw = ${rust_read_expr(m, rf.base)};")
@@ -721,17 +769,17 @@ priv fn emit_rust_refined_codec(mut w: CodeWriter, m: LoweredModule, rf: Refined
 
 priv fn emit_rust_soa_types(mut w: CodeWriter, lsoa: LoweredSoA) {
     let r = lsoa.def
-    emit_doc_slash3(mut w, append_doc_note(r.doc, "Zero-copy borrowed column view for `${r.name}.SoA.View`."))
+    emit_doc_rust(mut w, append_doc_note(r.doc, "Zero-copy borrowed column view for `${r.name}.SoA.View`."))
     w.line("#[derive(Copy, Clone, Debug)]")
     w.open("pub struct ${lsoa.name}SoAView<'a> {")
     for f in r.fields {
-        emit_doc_slash3(mut w, f.doc)
+        emit_doc_rust(mut w, f.doc)
         w.line("pub ${f.name}: &'a [${rust_type(f.ty)}],")
     }
     w.close("}")
     w.blank()
 
-    emit_doc_slash3(mut w, append_doc_note(r.doc, "Zero-copy owned Structure-of-Arrays column container (`${r.name}.SoA`)."))
+    emit_doc_rust(mut w, append_doc_note(r.doc, "Zero-copy owned Structure-of-Arrays column container (`${r.name}.SoA`)."))
     w.open("pub struct ${lsoa.name}SoA {")
     w.line("len: usize,")
     w.line("handle: u64,")
@@ -743,7 +791,7 @@ priv fn emit_rust_soa_types(mut w: CodeWriter, lsoa: LoweredSoA) {
     w.line("pub fn len(&self) -> usize { self.len }")
     w.line("pub fn is_empty(&self) -> bool { self.len == 0 }")
     for f in r.fields {
-        emit_doc_slash3(mut w, f.doc)
+        emit_doc_rust(mut w, f.doc)
         w.open("pub fn ${f.name}(&self) -> &[${rust_type(f.ty)}] {")
         w.line("if self.len == 0 || self.col_${f.name}.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(self.col_${f.name}, self.len) } }")
         w.close("}")
@@ -771,16 +819,16 @@ priv fn emit_rust_soa_types(mut w: CodeWriter, lsoa: LoweredSoA) {
 }
 
 priv fn emit_rust_enum(mut w: CodeWriter, e: EnumDef, is_err: bool) {
-    emit_doc_slash3(mut w, e.doc)
+    emit_doc_rust(mut w, e.doc)
     if e.is_c_style {
         w.line("#[repr(u32)]")
-        w.line("#[derive(Copy, Clone, Debug, PartialEq, Eq)]")
+        w.line("#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]")
     } else {
         w.line("#[derive(Clone, Debug, PartialEq)]")
     }
     w.open("pub enum ${e.name} {")
     for v in e.variants {
-        emit_doc_slash3(mut w, v.doc)
+        emit_doc_rust(mut w, v.doc)
         if v.fields.is_empty() {
             w.line(if e.is_c_style { "${v.name} = ${v.tag}," } else { "${v.name}," })
         } else {
@@ -890,10 +938,10 @@ priv fn emit_rust_service(mut w: CodeWriter, m: LoweredModule, ls: LoweredServic
     let pfx = m.pfx
     let s = ls.def
     let sn = ls.snake
-    emit_doc_slash3(mut w, s.doc)
+    emit_doc_rust(mut w, s.doc)
     w.open("pub trait ${s.name}: Send + Sync {")
     for op in s.ops {
-        emit_doc_slash3(mut w, op.doc)
+        emit_doc_rust(mut w, op.doc)
         let ps = rust_param_sig(op.params)
         let rt = rust_ret_sig(op.ret, op.error_type)
         let sep = if ps.is_empty() { "" } else { ", " }
@@ -1127,9 +1175,9 @@ priv fn rust_read_expr(m: LoweredModule, t: TypeRef) -> str {
         .Timestamp => "r.read_timestamp()"
         .Uuid => "r.read_uuid()"
         .Record | .Enum | .Error | .Refined => "dec_${to_snake(t.name)}(r)"
-        .VecOf | .Slice => if t.args.len() > 0 { "{ let n = r.read_u32() as usize; (0..n).map(|_| ${rust_read_expr(m, t.args[0])}).collect::<Vec<_>>() }" } else { "Vec::new()" }
-        .SetOf => if t.args.len() > 0 { "{ let n = r.read_u32() as usize; (0..n).map(|_| ${rust_read_expr(m, t.args[0])}).collect::<BTreeSet<_>>() }" } else { "BTreeSet::new()" }
-        .BoxOf => if t.args.len() > 0 { "Box::new(${rust_read_expr(m, t.args[0])})" } else { "Box::new(0u8)" }
+        .VecOf | .Slice => if t.args.len() > 0 { "{ r.enter_depth(); let n = r.read_u32() as usize; let v = (0..n).map(|_| ${rust_read_expr(m, t.args[0])}).collect::<Vec<_>>(); r.leave_depth(); v }" } else { "Vec::new()" }
+        .SetOf => if t.args.len() > 0 { "{ r.enter_depth(); let n = r.read_u32() as usize; let s = (0..n).map(|_| ${rust_read_expr(m, t.args[0])}).collect::<BTreeSet<_>>(); r.leave_depth(); s }" } else { "BTreeSet::new()" }
+        .BoxOf => if t.args.len() > 0 { "{ r.enter_depth(); let b = Box::new(${rust_read_expr(m, t.args[0])}); r.leave_depth(); b }" } else { "Box::new(0u8)" }
         .Tuple => {
             let b = std.text.Builder.new()
             b.push_str("{ ")
@@ -1166,8 +1214,8 @@ priv fn rust_read_expr(m: LoweredModule, t: TypeRef) -> str {
                 b.finish()
             } else { "()" }
         }
-        .Opt => if t.args.len() > 0 { "if r.read_u8() != 0 { Some(${rust_read_expr(m, t.args[0])}) } else { None }" } else { "None" }
-        .MapOf => if t.args.len() >= 2 { "{ let n = r.read_u32() as usize; let mut m = BTreeMap::new(); for _ in 0..n { let k = ${rust_read_expr(m, t.args[0])}; let v = ${rust_read_expr(m, t.args[1])}; m.insert(k, v); } m }" } else { "BTreeMap::new()" }
+        .Opt => if t.args.len() > 0 { "if r.read_u8() != 0 { r.enter_depth(); let v = ${rust_read_expr(m, t.args[0])}; r.leave_depth(); Some(v) } else { None }" } else { "None" }
+        .MapOf => if t.args.len() >= 2 { "{ r.enter_depth(); let n = r.read_u32() as usize; let mut m = BTreeMap::new(); for _ in 0..n { let k = ${rust_read_expr(m, t.args[0])}; let v = ${rust_read_expr(m, t.args[1])}; m.insert(k, v); } r.leave_depth(); m }" } else { "BTreeMap::new()" }
         .Object => "${t.name} { handle: r.read_u64() }"
         .SoAView => "()"
     }
@@ -1351,7 +1399,7 @@ priv fn emit_rust_sink_stream_body(mut w: CodeWriter, m: LoweredModule, c_sym: s
 
 priv fn emit_rust_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let f = lf.def
-    emit_doc_slash3(mut w, f.doc)
+    emit_doc_rust(mut w, f.doc)
     if lf.is_async {
         let err_ty = if f.error_type.is_empty() { "NoError" } else { f.error_type.clone() }
         w.open("pub fn ${f.name}(${rust_param_sig_with_svcs(f.params, lf.svcs)}) -> PlasmaFuture<${rust_type(f.ret)}, ${err_ty}> {")
@@ -1373,6 +1421,16 @@ priv fn emit_rust_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
         return
     }
     w.open("pub fn ${f.name}(${rust_param_sig_with_svcs(f.params, lf.svcs)})${rust_ret_sig(f.ret, f.error_type)} {")
+    for p in f.params {
+        if p.ty.kind == .SoAView {
+            if m.c.find_record(p.ty.name) is .Some(r) && r.fields.len() >= 2 {
+                let f0 = r.fields[0].name
+                for fi in 1..r.fields.len() {
+                    w.line("assert_eq!(${p.name}.${r.fields[fi].name}.len(), ${p.name}.${f0}.len(), \"${r.name}SoAView column length mismatch\");")
+                }
+            }
+        }
+    }
     emit_rust_svc_vtables(mut w, lf.svcs)
     if f.pass_mode != .Wire {
         let raw_call = "unsafe { ffi::${f.c_symbol}(${rust_direct_args(m.c, f.params, lf.svcs, "")}) }"
@@ -1415,7 +1473,7 @@ priv fn emit_rust_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject)
         w.close("}")
         w.blank()
     }
-    emit_doc_slash3(mut w, lo.def.doc)
+    emit_doc_rust(mut w, lo.def.doc)
     w.emit_template(RUST_OBJECT_HEADER_TMPL, tmpl_vars([tmpl_kv("obj", lo.name), tmpl_kv("drop_sym", lo.drop_sym)]))
     w.open("impl ${lo.name} {")
     if lo.has_watch {
@@ -1425,7 +1483,7 @@ priv fn emit_rust_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject)
     }
     for lm in lo.methods {
         let md = lm.def
-        emit_doc_slash3(mut w, md.doc)
+        emit_doc_rust(mut w, md.doc)
         let ps = rust_param_sig_with_svcs(md.params, lm.svcs)
         if md.kind == .Constructor {
             if lm.is_async {

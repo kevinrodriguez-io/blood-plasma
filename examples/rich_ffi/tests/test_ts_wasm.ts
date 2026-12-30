@@ -7,6 +7,9 @@ import {
   Ratio,
   Severity,
   IoErrOrParseErr,
+  PlasmaWireReader,
+  PlasmaWireWriter,
+  dec_expr,
   createEventRecord,
 } from "../bindings/ts/rich.ts";
 
@@ -102,7 +105,7 @@ assert.throws(
   assert.equal(pv[5], 15);
 }
 
-// 6. Zero-copy Particle.SoA -> LIVE TypedArrays over WASM memory.buffer + ParticleSoAView round-trip!
+// 6. Zero-copy Particle.SoA -> LIVE TypedArrays over WASM memory.buffer + zero-copy SoAView fast path!
 {
   using batch = mod.makeParticles(); // default count = 4
   assert.equal(batch.length, 4);
@@ -112,8 +115,74 @@ assert.throws(
   assert.equal(batch.x[3], 7.0);
   assert.equal(batch.y[1], -2.5);
   assert.equal(batch.mass[2], 3.0);
+  const snap = batch.copy();
+  assert.notEqual(snap.x.buffer, mod.exports.memory.buffer, "copy() must return a detached buffer");
+  assert.equal(snap.x[3], 7.0);
   const wsum = mod.weightedXSum({ x: batch.x, y: batch.y, mass: batch.mass });
   assert.ok(Math.abs(wsum - 50.0) < 1e-9);
 }
 
-console.log("PASS: TypeScript WASM32 Issue #6 live test (0 imports, live memory.buffer OwnedSlice & std.SoA, all rich types, defaults, multi-fails, refinements)!");
+// 7. Empty OwnedSlice/SoA + mismatched SoAView length throws RangeError
+{
+  using emptyRamp = mod.makeF64Ramp(0);
+  assert.equal(emptyRamp.length, 0);
+  assert.equal(emptyRamp.view().length, 0);
+  using emptyParts = mod.makeParticles(0);
+  assert.equal(emptyParts.length, 0);
+  assert.throws(() => mod.weightedXSum({ x: [1, 2], y: [1], mass: [1, 1] }), RangeError);
+}
+
+// 8. Non-scalar OwnedSlice<Vec2>, Entity.SoA (nested Vec2 byte-scaled + Severity), and multi-param blittable Record packing!
+{
+  using vecs = mod.makeVec2Slice(3);
+  assert.equal(vecs.length, 3);
+  const raw = vecs.view();
+  assert.equal(raw.byteLength, 3 * 16, "OwnedSlice<Vec2> must scale byte length by sizeof(Vec2)=16");
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  assert.equal(dv.getFloat64(2 * 16, true), 3.0);
+  assert.equal(dv.getFloat64(2 * 16 + 8, true), -4.0);
+
+  using ents = mod.makeEntities(3);
+  assert.equal(ents.length, 3);
+  assert.equal(ents.pos.byteLength, 3 * 16, "EntitySoA.pos must scale byte length by sizeof(Vec2)=16");
+  assert.equal(ents.severity[0], Severity.Info);
+  assert.equal(ents.severity[1], Severity.Warn);
+  assert.equal(ents.severity[2], Severity.Fatal);
+  assert.equal(ents.id[2], 102);
+  const esum = mod.sumActiveEntityX({
+    pos: [{ x: 1, y: 0 }, { x: 11, y: 2 }, { x: 21, y: 4 }],
+    severity: ents.severity,
+    id: ents.id,
+  });
+  assert.ok(Math.abs(esum - 12.0) < 1e-9);
+
+  // Critical #4 regression proof: multi-param blittable Record + Slice packing on WASM32!
+  const scaled = mod.scaleVec2AndSum({ x: 3.0, y: 4.0 }, [10.0, 20.0]);
+  assert.ok(Math.abs(scaled - 37.0) < 1e-9);
+}
+
+// 9. Strict UUID hex check, pre-1970 negative Timestamp, finite Duration, and max wire depth > 64!
+{
+  const w = new PlasmaWireWriter();
+  assert.throws(() => w.writeUuid("zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"), RangeError);
+  const pre1970 = new Date(-1500);
+  const evPre = createEventRecord({
+    id: uuid,
+    endpoint: new URL("https://blood-lang.org/pre1970"),
+    latency: 5,
+    recordedAt: pre1970,
+    monotonic: 1n,
+    coord: [0n, "pre"],
+    nested: new Map(),
+  });
+  assert.equal(mod.roundtripEvent(evPre, 0n).recordedAt.getTime(), pre1970.getTime());
+  assert.throws(() => mod.roundtripEvent({ ...evPre, latency: Number.NaN }, 0n), RangeError);
+
+  const dw = new PlasmaWireWriter();
+  for (let i = 0; i < 70; i++) dw.writeU32(1);
+  dw.writeU32(0);
+  dw.writeI64(42n);
+  assert.throws(() => dec_expr(new PlasmaWireReader(dw.finish())), /depth/i);
+}
+
+console.log("PASS: TypeScript WASM32 Issue #6 live test (0 imports, live memory.buffer OwnedSlice & non-scalar std.SoA, Record packing, UUID/Timestamp/depth guards)!");
