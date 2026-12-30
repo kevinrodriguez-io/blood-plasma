@@ -120,48 +120,120 @@ pub fn pulse_pulse_board_new(in_buf: [u8], mut out_buf: [u8], mut out_written: u
 
 @export("pulse_pulse_board_revision")
 pub fn pulse_pulse_board_revision(handle: u64) -> u64 {
-    let _res_opt = std.hot.try_with_box<plasma_rt.ObservableBox<PulseBoard>, u64>(handle, { _pbox: plasma_rt.ObservableBox<PulseBoard> => PulseBoard.revision(_pbox.value) })
-    _res_opt ?? 0
+    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<PulseBoard>(handle) else { return 0 }
+    let _snap: plasma_rt.SharedObjCall<PulseBoard> = std.sync.Shared.with_mutex(_pcell, { _pst =>
+        if _pst.dropped {
+            plasma_rt.SharedObjCall<PulseBoard>.Invalid
+        } else {
+            match _pst.value {
+                .Some(obj) => plasma_rt.SharedObjCall<PulseBoard>.Ok { value: obj.clone() }
+                .None => plasma_rt.SharedObjCall<PulseBoard>.Busy
+            }
+        }
+    })
+    plasma_rt.shared_obj_release_cell<PulseBoard>(move _pcell)
+    let _call_res: plasma_rt.SharedObjCall<u64> = match move _snap {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Ok { value: obj } => {
+            .Ok { value: PulseBoard.revision(obj) }
+        }
+    }
+    match _call_res {
+        .Ok { value: _res } => {
+            _res
+        }
+        _ => 0
+    }
 }
 
 @export("pulse_pulse_board_task_count")
 pub fn pulse_pulse_board_task_count(handle: u64) -> u64 {
-    let _res_opt = std.hot.try_with_box<plasma_rt.ObservableBox<PulseBoard>, u64>(handle, { _pbox: plasma_rt.ObservableBox<PulseBoard> => PulseBoard.task_count(_pbox.value) })
-    _res_opt ?? 0
+    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<PulseBoard>(handle) else { return 0 }
+    let _snap: plasma_rt.SharedObjCall<PulseBoard> = std.sync.Shared.with_mutex(_pcell, { _pst =>
+        if _pst.dropped {
+            plasma_rt.SharedObjCall<PulseBoard>.Invalid
+        } else {
+            match _pst.value {
+                .Some(obj) => plasma_rt.SharedObjCall<PulseBoard>.Ok { value: obj.clone() }
+                .None => plasma_rt.SharedObjCall<PulseBoard>.Busy
+            }
+        }
+    })
+    plasma_rt.shared_obj_release_cell<PulseBoard>(move _pcell)
+    let _call_res: plasma_rt.SharedObjCall<u64> = match move _snap {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Ok { value: obj } => {
+            .Ok { value: PulseBoard.task_count(obj) }
+        }
+    }
+    match _call_res {
+        .Ok { value: _res } => {
+            _res
+        }
+        _ => 0
+    }
 }
 
-priv fn _body_pulse_pulse_board_add_task(handle: u64, data: [u8]) -> Option<Vec<u8>> fails { plasma_rt.WireError } {
+priv fn _body_pulse_pulse_board_add_task(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> fails { plasma_rt.WireError } {
     let cur = plasma_rt.WireCursor.new()
     let p_title: str = plasma_rt.Data.decode_wire(mut cur, data)?
     let p_urgency: u32 = plasma_rt.Data.decode_wire(mut cur, data)?
     let p_impact: u32 = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let call_res: Option<Result<TaskItem, PulseError>> = std.hot.try_with_box_mut(handle, { mut _pbox: plasma_rt.ObservableBox<PulseBoard> => try PulseBoard.add_task(mut _pbox.value, p_title, p_urgency, p_impact) })
-    let .Some(res) = call_res else { return .None }
-    let w = plasma_rt.WireWriter.new()
-    match res {
-        .Ok(val) => {
-            w.write_ok()
-            plasma_rt.Data.encode_wire(val, mut w)
+    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<PulseBoard>(handle) else { return .Invalid }
+    let call_res: plasma_rt.SharedObjCall<Result<TaskItem, PulseError>> = std.sync.Shared.with_mutex(_pcell, { mut _pst =>
+        if _pst.dropped {
+            plasma_rt.SharedObjCall<Result<TaskItem, PulseError>>.Invalid
+        } else {
+            let _taken = std.mem.replace(mut _pst.value, .None)
+            match move _taken {
+                .Some(obj) => {
+                    let _v = try PulseBoard.add_task(mut obj, p_title, p_urgency, p_impact)
+                    _pst.value = .Some(move obj)
+                    plasma_rt.SharedObjCall<Result<TaskItem, PulseError>>.Ok { value: move _v }
+                }
+                .None => plasma_rt.SharedObjCall<Result<TaskItem, PulseError>>.Busy
+            }
         }
-        .Err(err) => {
-            w.write_err()
-            plasma_rt.Error.encode_error_wire(err, mut w)
+    })
+    plasma_rt.shared_obj_release_cell<PulseBoard>(move _pcell)
+    match move call_res {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Ok { value: res } => {
+            let w = plasma_rt.WireWriter.new()
+            match res {
+                .Ok(val) => {
+                    w.write_ok()
+                    plasma_rt.Data.encode_wire(val, mut w)
+                }
+                .Err(err) => {
+                    w.write_err()
+                    plasma_rt.Error.encode_error_wire(err, mut w)
+                }
+            }
+            .Ok { value: w.into_vec() }
         }
     }
-    .Some(w.into_vec())
 }
 
 @export("pulse_pulse_board_add_task")
 pub fn pulse_pulse_board_add_task(handle: u64, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {
     match try _body_pulse_pulse_board_add_task(handle, in_buf) {
-        .Ok(.Some(bytes)) => {
+        .Ok(.Ok { value: bytes }) => {
             if !bytes.is_empty() && bytes[0] == 0 {
                 plasma_rt.observable_notify<PulseBoard>(handle)
             }
             plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
         }
-        .Ok(.None) => {
+        .Ok(.Busy) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_REENTRANT
+        }
+        .Ok(.Invalid) => {
             out_written = 0
             out_handle = 0
             plasma_rt.STATUS_BAD_HANDLE
@@ -174,25 +246,51 @@ pub fn pulse_pulse_board_add_task(handle: u64, in_buf: [u8], mut out_buf: [u8], 
     }
 }
 
-priv fn _body_pulse_pulse_board_claim_next(handle: u64, data: [u8]) -> Option<Vec<u8>> fails { plasma_rt.WireError } {
+priv fn _body_pulse_pulse_board_claim_next(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> fails { plasma_rt.WireError } {
     let cur = plasma_rt.WireCursor.new()
     let p_worker_name: str = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let call_res: Option<Option<TaskItem>> = std.hot.try_with_box_mut(handle, { mut _pbox: plasma_rt.ObservableBox<PulseBoard> => PulseBoard.claim_next(mut _pbox.value, p_worker_name) })
-    let .Some(val) = call_res else { return .None }
-    let w = plasma_rt.WireWriter.new()
-    plasma_rt.Data.encode_wire(val, mut w)
-    .Some(w.into_vec())
+    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<PulseBoard>(handle) else { return .Invalid }
+    let call_res: plasma_rt.SharedObjCall<Option<TaskItem>> = std.sync.Shared.with_mutex(_pcell, { mut _pst =>
+        if _pst.dropped {
+            plasma_rt.SharedObjCall<Option<TaskItem>>.Invalid
+        } else {
+            let _taken = std.mem.replace(mut _pst.value, .None)
+            match move _taken {
+                .Some(obj) => {
+                    let _v = PulseBoard.claim_next(mut obj, p_worker_name)
+                    _pst.value = .Some(move obj)
+                    plasma_rt.SharedObjCall<Option<TaskItem>>.Ok { value: move _v }
+                }
+                .None => plasma_rt.SharedObjCall<Option<TaskItem>>.Busy
+            }
+        }
+    })
+    plasma_rt.shared_obj_release_cell<PulseBoard>(move _pcell)
+    match move call_res {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Ok { value: val } => {
+            let w = plasma_rt.WireWriter.new()
+            plasma_rt.Data.encode_wire(val, mut w)
+            .Ok { value: w.into_vec() }
+        }
+    }
 }
 
 @export("pulse_pulse_board_claim_next")
 pub fn pulse_pulse_board_claim_next(handle: u64, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {
     match try _body_pulse_pulse_board_claim_next(handle, in_buf) {
-        .Ok(.Some(bytes)) => {
+        .Ok(.Ok { value: bytes }) => {
             plasma_rt.observable_notify<PulseBoard>(handle)
             plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
         }
-        .Ok(.None) => {
+        .Ok(.Busy) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_REENTRANT
+        }
+        .Ok(.Invalid) => {
             out_written = 0
             out_handle = 0
             plasma_rt.STATUS_BAD_HANDLE
@@ -205,37 +303,63 @@ pub fn pulse_pulse_board_claim_next(handle: u64, in_buf: [u8], mut out_buf: [u8]
     }
 }
 
-priv fn _body_pulse_pulse_board_complete_task(handle: u64, data: [u8]) -> Option<Vec<u8>> fails { plasma_rt.WireError } {
+priv fn _body_pulse_pulse_board_complete_task(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> fails { plasma_rt.WireError } {
     let cur = plasma_rt.WireCursor.new()
     let p_id: u64 = plasma_rt.Data.decode_wire(mut cur, data)?
     let p_latency_us: f64 = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let call_res: Option<Result<TaskItem, PulseError>> = std.hot.try_with_box_mut(handle, { mut _pbox: plasma_rt.ObservableBox<PulseBoard> => try PulseBoard.complete_task(mut _pbox.value, p_id, p_latency_us) })
-    let .Some(res) = call_res else { return .None }
-    let w = plasma_rt.WireWriter.new()
-    match res {
-        .Ok(val) => {
-            w.write_ok()
-            plasma_rt.Data.encode_wire(val, mut w)
+    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<PulseBoard>(handle) else { return .Invalid }
+    let call_res: plasma_rt.SharedObjCall<Result<TaskItem, PulseError>> = std.sync.Shared.with_mutex(_pcell, { mut _pst =>
+        if _pst.dropped {
+            plasma_rt.SharedObjCall<Result<TaskItem, PulseError>>.Invalid
+        } else {
+            let _taken = std.mem.replace(mut _pst.value, .None)
+            match move _taken {
+                .Some(obj) => {
+                    let _v = try PulseBoard.complete_task(mut obj, p_id, p_latency_us)
+                    _pst.value = .Some(move obj)
+                    plasma_rt.SharedObjCall<Result<TaskItem, PulseError>>.Ok { value: move _v }
+                }
+                .None => plasma_rt.SharedObjCall<Result<TaskItem, PulseError>>.Busy
+            }
         }
-        .Err(err) => {
-            w.write_err()
-            plasma_rt.Error.encode_error_wire(err, mut w)
+    })
+    plasma_rt.shared_obj_release_cell<PulseBoard>(move _pcell)
+    match move call_res {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Ok { value: res } => {
+            let w = plasma_rt.WireWriter.new()
+            match res {
+                .Ok(val) => {
+                    w.write_ok()
+                    plasma_rt.Data.encode_wire(val, mut w)
+                }
+                .Err(err) => {
+                    w.write_err()
+                    plasma_rt.Error.encode_error_wire(err, mut w)
+                }
+            }
+            .Ok { value: w.into_vec() }
         }
     }
-    .Some(w.into_vec())
 }
 
 @export("pulse_pulse_board_complete_task")
 pub fn pulse_pulse_board_complete_task(handle: u64, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {
     match try _body_pulse_pulse_board_complete_task(handle, in_buf) {
-        .Ok(.Some(bytes)) => {
+        .Ok(.Ok { value: bytes }) => {
             if !bytes.is_empty() && bytes[0] == 0 {
                 plasma_rt.observable_notify<PulseBoard>(handle)
             }
             plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
         }
-        .Ok(.None) => {
+        .Ok(.Busy) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_REENTRANT
+        }
+        .Ok(.Invalid) => {
             out_written = 0
             out_handle = 0
             plasma_rt.STATUS_BAD_HANDLE
@@ -248,12 +372,35 @@ pub fn pulse_pulse_board_complete_task(handle: u64, in_buf: [u8], mut out_buf: [
     }
 }
 
-priv fn _body_pulse_pulse_board_snapshot(handle: u64, data: [u8]) -> Option<Vec<u8>> {
-    let call_res: Option<BoardSnapshot> = std.hot.try_with_box(handle, { _pbox: plasma_rt.ObservableBox<PulseBoard> => PulseBoard.snapshot(_pbox.value) })
-    let .Some(val) = call_res else { return .None }
-    let w = plasma_rt.WireWriter.new()
-    plasma_rt.Data.encode_wire(val, mut w)
-    .Some(w.into_vec())
+priv fn _body_pulse_pulse_board_snapshot(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> {
+    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<PulseBoard>(handle) else { return .Invalid }
+    let _snap: plasma_rt.SharedObjCall<PulseBoard> = std.sync.Shared.with_mutex(_pcell, { _pst =>
+        if _pst.dropped {
+            plasma_rt.SharedObjCall<PulseBoard>.Invalid
+        } else {
+            match _pst.value {
+                .Some(obj) => plasma_rt.SharedObjCall<PulseBoard>.Ok { value: obj.clone() }
+                .None => plasma_rt.SharedObjCall<PulseBoard>.Busy
+            }
+        }
+    })
+    plasma_rt.shared_obj_release_cell<PulseBoard>(move _pcell)
+    let call_res: plasma_rt.SharedObjCall<BoardSnapshot> = match move _snap {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Ok { value: obj } => {
+            .Ok { value: PulseBoard.snapshot(obj) }
+        }
+    }
+    match move call_res {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Ok { value: val } => {
+            let w = plasma_rt.WireWriter.new()
+            plasma_rt.Data.encode_wire(val, mut w)
+            .Ok { value: w.into_vec() }
+        }
+    }
 }
 
 @export("pulse_pulse_board_snapshot")
@@ -264,10 +411,15 @@ pub fn pulse_pulse_board_snapshot(handle: u64, in_buf: [u8], mut out_buf: [u8], 
         return plasma_rt.STATUS_BAD_INPUT
     }
     match _body_pulse_pulse_board_snapshot(handle, in_buf) {
-        .Some(bytes) => {
+        .Ok { value: bytes } => {
             plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
         }
-        .None => {
+        .Busy => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_REENTRANT
+        }
+        .Invalid => {
             out_written = 0
             out_handle = 0
             plasma_rt.STATUS_BAD_HANDLE
@@ -275,12 +427,35 @@ pub fn pulse_pulse_board_snapshot(handle: u64, in_buf: [u8], mut out_buf: [u8], 
     }
 }
 
-priv fn _body_pulse_pulse_board_snapshot_json(handle: u64, data: [u8]) -> Option<Vec<u8>> {
-    let call_res: Option<str> = std.hot.try_with_box(handle, { _pbox: plasma_rt.ObservableBox<PulseBoard> => PulseBoard.snapshot_json(_pbox.value) })
-    let .Some(val) = call_res else { return .None }
-    let w = plasma_rt.WireWriter.new()
-    plasma_rt.Data.encode_wire(val, mut w)
-    .Some(w.into_vec())
+priv fn _body_pulse_pulse_board_snapshot_json(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> {
+    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<PulseBoard>(handle) else { return .Invalid }
+    let _snap: plasma_rt.SharedObjCall<PulseBoard> = std.sync.Shared.with_mutex(_pcell, { _pst =>
+        if _pst.dropped {
+            plasma_rt.SharedObjCall<PulseBoard>.Invalid
+        } else {
+            match _pst.value {
+                .Some(obj) => plasma_rt.SharedObjCall<PulseBoard>.Ok { value: obj.clone() }
+                .None => plasma_rt.SharedObjCall<PulseBoard>.Busy
+            }
+        }
+    })
+    plasma_rt.shared_obj_release_cell<PulseBoard>(move _pcell)
+    let call_res: plasma_rt.SharedObjCall<str> = match move _snap {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Ok { value: obj } => {
+            .Ok { value: PulseBoard.snapshot_json(obj) }
+        }
+    }
+    match move call_res {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Ok { value: val } => {
+            let w = plasma_rt.WireWriter.new()
+            plasma_rt.Data.encode_wire(val, mut w)
+            .Ok { value: w.into_vec() }
+        }
+    }
 }
 
 @export("pulse_pulse_board_snapshot_json")
@@ -291,10 +466,15 @@ pub fn pulse_pulse_board_snapshot_json(handle: u64, in_buf: [u8], mut out_buf: [
         return plasma_rt.STATUS_BAD_INPUT
     }
     match _body_pulse_pulse_board_snapshot_json(handle, in_buf) {
-        .Some(bytes) => {
+        .Ok { value: bytes } => {
             plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
         }
-        .None => {
+        .Busy => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_REENTRANT
+        }
+        .Invalid => {
             out_written = 0
             out_handle = 0
             plasma_rt.STATUS_BAD_HANDLE

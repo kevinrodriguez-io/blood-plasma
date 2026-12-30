@@ -44,7 +44,7 @@ clang -shared -fPIC -Wall -Wextra -Werror -I"$JAVA_HOME_DIR/include" -I"$JAVA_HO
   -I"$BINDINGS/kotlin/jni" "$BINDINGS/kotlin/jni/ledger_jni.c" \
   -L"$TARGET" -lledger_plasma -Wl,-rpath,"$TARGET" -o "$TARGET/libledger_jni.dylib"
 mkdir -p "$TARGET/jni_classes"
-"$JAVA_HOME_DIR/bin/javac" -d "$TARGET/jni_classes" "$TESTS/LedgerNative.java"
+"$JAVA_HOME_DIR/bin/javac" -d "$TARGET/jni_classes" "$TESTS/PlasmaTrapError.java" "$TESTS/LedgerNative.java"
 "$JAVA_HOME_DIR/bin/java" -cp "$TARGET/jni_classes" blood.ledger.LedgerNative "$TARGET/libledger_jni.dylib"
 
 echo "==> 8. TypeScript / Node (Erasable TS Wire Codec)"

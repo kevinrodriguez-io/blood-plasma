@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -315,8 +316,48 @@ int main(void) {
         assert(ledger_ledger_unwatch(h, wh) == 1u);
     }
 
-    assert(ledger_ledger_drop(h) == 1u);
+    /* 7. Blood trap firewall propagation (integer_overflow, requires_violation, bounds_check)
+          and explicit thread lifecycle hooks */
+    {
+        assert(blood_thread_enter() == 0);
+        assert(blood_last_trap_code() == 0);
 
-    printf("PASS: C11 live test (with services, zero-polling async, cancel, push streams & watch)!\n");
+        /* integer_overflow on Tier 0 direct register call */
+        (void)ledger_add_cents(INT64_MAX, 1);
+        assert(blood_last_trap_code() != 0);
+        const char *ov_msg = blood_last_trap_msg();
+        assert(ov_msg != NULL && strstr(ov_msg, "integer_overflow") != NULL);
+
+        /* requires_violation on Tier 0 direct call */
+        (void)ledger_checked_positive(0);
+        assert(blood_last_trap_code() != 0);
+        const char *req_msg = blood_last_trap_msg();
+        assert(req_msg != NULL && strstr(req_msg, "requires_violation") != NULL);
+
+        /* Recovery: subsequent valid call clears trap state */
+        assert(ledger_checked_positive(42) == 42);
+        assert(blood_last_trap_code() == 0);
+
+        /* bounds_check on Tier 2 object method leaves object alive and usable */
+        uint8_t idx_in[8];
+        write_u64_le(idx_in, 999);
+        uint64_t nw = 0, nsp = 0;
+        (void)ledger_ledger_note_at(h, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp);
+        assert(blood_last_trap_code() != 0);
+        const char *bc_msg = blood_last_trap_msg();
+        assert(bc_msg != NULL && strstr(bc_msg, "bounds_check") != NULL);
+
+        /* Valid read recovers cleanly */
+        write_u64_le(idx_in, 0);
+        assert(ledger_ledger_note_at(h, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp) == PLASMA_STATUS_OK);
+        assert(blood_last_trap_code() == 0 && nsp == 0);
+        uint32_t note_len = read_u32_le(out_buf);
+        assert(note_len == 5 && memcmp(out_buf + 4, "audit", 5) == 0);
+    }
+
+    assert(ledger_ledger_drop(h) == 1u);
+    blood_thread_leave();
+
+    printf("PASS: C11 live test (with services, zero-polling async, cancel, push streams, watch & trap firewall)!\n");
     return 0;
 }

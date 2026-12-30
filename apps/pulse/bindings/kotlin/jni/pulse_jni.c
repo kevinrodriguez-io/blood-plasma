@@ -6,22 +6,113 @@
 #include <stdlib.h>
 #include "pulse.h"
 
+#ifdef _WIN32
+#include <windows.h>
+static DWORD plasma_jni_fls_key = FLS_OUT_OF_INDEXES;
+static INIT_ONCE plasma_jni_once = INIT_ONCE_STATIC_INIT;
+static void WINAPI plasma_jni_fls_dtor(PVOID p) {
+    if (p != NULL) blood_thread_leave();
+}
+static BOOL CALLBACK plasma_jni_init_fls(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    plasma_jni_fls_key = FlsAlloc(plasma_jni_fls_dtor);
+    return TRUE;
+}
+static void plasma_jni_ensure_thread(void) {
+    InitOnceExecuteOnce(&plasma_jni_once, plasma_jni_init_fls, NULL, NULL);
+    if (plasma_jni_fls_key == FLS_OUT_OF_INDEXES) {
+        (void)blood_thread_enter();
+        return;
+    }
+    if (FlsGetValue(plasma_jni_fls_key) == NULL) {
+        (void)blood_thread_enter();
+        FlsSetValue(plasma_jni_fls_key, (PVOID)1);
+    }
+}
+static void plasma_jni_leave_thread(void) {
+    if (plasma_jni_fls_key != FLS_OUT_OF_INDEXES && FlsGetValue(plasma_jni_fls_key) != NULL) {
+        FlsSetValue(plasma_jni_fls_key, NULL);
+    }
+    blood_thread_leave();
+}
+#else
+#include <pthread.h>
+static pthread_key_t plasma_jni_tls_key;
+static pthread_once_t plasma_jni_tls_once = PTHREAD_ONCE_INIT;
+static int plasma_jni_tls_ready = 0;
+static void plasma_jni_tls_dtor(void *p) {
+    if (p != NULL) blood_thread_leave();
+}
+static void plasma_jni_init_tls(void) {
+    if (pthread_key_create(&plasma_jni_tls_key, plasma_jni_tls_dtor) == 0) {
+        plasma_jni_tls_ready = 1;
+    }
+}
+static void plasma_jni_ensure_thread(void) {
+    pthread_once(&plasma_jni_tls_once, plasma_jni_init_tls);
+    if (!plasma_jni_tls_ready) {
+        (void)blood_thread_enter();
+        return;
+    }
+    if (pthread_getspecific(plasma_jni_tls_key) == NULL) {
+        (void)blood_thread_enter();
+        pthread_setspecific(plasma_jni_tls_key, (void *)1);
+    }
+}
+static void plasma_jni_leave_thread(void) {
+    if (plasma_jni_tls_ready && pthread_getspecific(plasma_jni_tls_key) != NULL) {
+        pthread_setspecific(plasma_jni_tls_key, NULL);
+    }
+    blood_thread_leave();
+}
+#endif
+
+static int plasma_jni_check_trap(JNIEnv *env) {
+    int32_t code = blood_last_trap_code();
+    if (code == 0) return 0;
+    const char *tmsg = blood_last_trap_msg();
+    const char *safe_msg = tmsg ? tmsg : "unknown Blood trap";
+    jclass trap_cls = (*env)->FindClass(env, "blood/pulse/PlasmaTrapError");
+    if (trap_cls != NULL) {
+        jmethodID ctor = (*env)->GetMethodID(env, trap_cls, "<init>", "(ILjava/lang/String;)V");
+        if (ctor != NULL) {
+            jstring jmsg = (*env)->NewStringUTF(env, safe_msg);
+            if (jmsg != NULL) {
+                jthrowable ex = (jthrowable)(*env)->NewObject(env, trap_cls, ctor, (jint)code, jmsg);
+                (*env)->DeleteLocalRef(env, jmsg);
+                if (ex != NULL) {
+                    (*env)->Throw(env, ex);
+                    (*env)->DeleteLocalRef(env, ex);
+                    (*env)->DeleteLocalRef(env, trap_cls);
+                    return 1;
+                }
+            }
+        }
+        (*env)->DeleteLocalRef(env, trap_cls);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    jclass ex_cls = (*env)->FindClass(env, "java/lang/IllegalStateException");
+    if (ex_cls != NULL) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "Blood Plasma trap (code %d): %s", (int)code, safe_msg);
+        (*env)->ThrowNew(env, ex_cls, buf);
+        (*env)->DeleteLocalRef(env, ex_cls);
+    }
+    return 1;
+}
+
 static jbyteArray plasma_jni_finish(JNIEnv *env, uint32_t status, const uint8_t *scratch, uint64_t written, uint64_t spill) {
+    if (blood_last_trap_code() != 0) {
+        if (spill != 0) pulse_buf_free(spill);
+        plasma_jni_check_trap(env);
+        return NULL;
+    }
     if (status != PLASMA_STATUS_OK) {
         if (spill != 0) pulse_buf_free(spill);
         jclass ex = (*env)->FindClass(env, "java/lang/IllegalStateException");
         char msg[64];
         snprintf(msg, sizeof(msg), "Blood Plasma FFI call failed (status %u)", status);
-        (*env)->ThrowNew(env, ex, msg);
-        return NULL;
-    }
-    if (blood_last_trap_code() != 0) {
-        if (spill != 0) pulse_buf_free(spill);
-        jclass ex = (*env)->FindClass(env, "java/lang/IllegalStateException");
-        const char *tmsg = blood_last_trap_msg();
-        char msg[160];
-        snprintf(msg, sizeof(msg), "Blood Plasma trap: %s", tmsg ? tmsg : "unknown");
-        (*env)->ThrowNew(env, ex, msg);
+        if (ex) (*env)->ThrowNew(env, ex, msg);
         return NULL;
     }
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)written);
@@ -38,24 +129,50 @@ static jbyteArray plasma_jni_finish(JNIEnv *env, uint32_t status, const uint8_t 
     return arr;
 }
 
+JNIEXPORT void JNICALL Java_blood_pulse_PulseNative_registerCurrentThread(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; plasma_jni_ensure_thread();
+}
+JNIEXPORT void JNICALL Java_blood_pulse_PulseNative_unregisterCurrentThread(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; plasma_jni_leave_thread();
+}
+JNIEXPORT jint JNICALL Java_blood_pulse_PulseNative_lastTrapCode(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; return (jint)blood_last_trap_code();
+}
+JNIEXPORT jstring JNICALL Java_blood_pulse_PulseNative_lastTrapMsg(JNIEnv *env, jclass cls) {
+    (void)cls;
+    const char *msg = blood_last_trap_msg();
+    return msg ? (*env)->NewStringUTF(env, msg) : NULL;
+}
 JNIEXPORT jlong JNICALL Java_blood_pulse_PulseNative_abiHash(JNIEnv *env, jclass cls) {
-    (void)env; (void)cls; return (jlong)pulse_abi_hash();
+    (void)cls; plasma_jni_ensure_thread();
+    jlong res = (jlong)pulse_abi_hash();
+    plasma_jni_check_trap(env);
+    return res;
 }
 JNIEXPORT jint JNICALL Java_blood_pulse_PulseNative_wireVersion(JNIEnv *env, jclass cls) {
-    (void)env; (void)cls; return (jint)pulse_wire_version();
+    (void)cls; plasma_jni_ensure_thread();
+    jint res = (jint)pulse_wire_version();
+    plasma_jni_check_trap(env);
+    return res;
 }
 JNIEXPORT jlong JNICALL Java_blood_pulse_PulseNative_watchNext(JNIEnv *env, jclass cls, jlong watchHandle) {
-    (void)env; (void)cls; return (jlong)pulse_watch_next((uint64_t)watchHandle);
+    (void)cls; plasma_jni_ensure_thread();
+    jlong res = (jlong)pulse_watch_next((uint64_t)watchHandle);
+    plasma_jni_check_trap(env);
+    return res;
 }
 
 JNIEXPORT jint JNICALL Java_blood_pulse_PulseNative_pulse_1priority_1score(JNIEnv *env, jclass cls, jint urgency, jint impact) {
-    (void)env; (void)cls;
+    (void)cls;
+    plasma_jni_ensure_thread();
     jint res = (jint)pulse_priority_score((uint32_t)urgency, (uint32_t)impact);
+    if (plasma_jni_check_trap(env)) return (jint)0;
     return res;
 }
 
 JNIEXPORT jdouble JNICALL Java_blood_pulse_PulseNative_pulse_1summarize_1samples(JNIEnv *env, jclass cls, jbyteArray samples) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jbyte *samples_raw = NULL;
     jsize samples_blen = samples ? (*env)->GetArrayLength(env, samples) : 0;
     samples_raw = (samples && samples_blen > 0) ? (*env)->GetByteArrayElements(env, samples, NULL) : NULL;
@@ -65,11 +182,13 @@ JNIEXPORT jdouble JNICALL Java_blood_pulse_PulseNative_pulse_1summarize_1samples
     }
     jdouble res = (jdouble)pulse_summarize_samples((const pulse_MetricSample *)samples_raw, (size_t)samples_blen / sizeof(pulse_MetricSample));
     if (samples_raw) (*env)->ReleaseByteArrayElements(env, samples, samples_raw, JNI_ABORT);
+    if (plasma_jni_check_trap(env)) return (jdouble)0;
     return res;
 }
 
 JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1format_1badge(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -83,16 +202,26 @@ JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1format_1badge(J
 }
 
 JNIEXPORT jint JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1drop(JNIEnv *env, jclass cls, jlong handle) {
-    (void)env; (void)cls; return (jint)pulse_pulse_board_drop((uint64_t)handle);
+    (void)cls; plasma_jni_ensure_thread();
+    jint res = (jint)pulse_pulse_board_drop((uint64_t)handle);
+    plasma_jni_check_trap(env);
+    return res;
 }
 JNIEXPORT jlong JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1watch(JNIEnv *env, jclass cls, jlong handle) {
-    (void)env; (void)cls; return (jlong)pulse_pulse_board_watch((uint64_t)handle);
+    (void)cls; plasma_jni_ensure_thread();
+    jlong res = (jlong)pulse_pulse_board_watch((uint64_t)handle);
+    plasma_jni_check_trap(env);
+    return res;
 }
 JNIEXPORT jint JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1unwatch(JNIEnv *env, jclass cls, jlong handle, jlong watchHandle) {
-    (void)env; (void)cls; return (jint)pulse_pulse_board_unwatch((uint64_t)handle, (uint64_t)watchHandle);
+    (void)cls; plasma_jni_ensure_thread();
+    jint res = (jint)pulse_pulse_board_unwatch((uint64_t)handle, (uint64_t)watchHandle);
+    plasma_jni_check_trap(env);
+    return res;
 }
 JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1new(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -106,19 +235,24 @@ JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1n
 }
 
 JNIEXPORT jlong JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1revision(JNIEnv *env, jclass cls, jlong handle) {
-    (void)env; (void)cls;
+    (void)cls;
+    plasma_jni_ensure_thread();
     jlong res = (jlong)pulse_pulse_board_revision((uint64_t)handle);
+    if (plasma_jni_check_trap(env)) return (jlong)0;
     return res;
 }
 
 JNIEXPORT jlong JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1task_1count(JNIEnv *env, jclass cls, jlong handle) {
-    (void)env; (void)cls;
+    (void)cls;
+    plasma_jni_ensure_thread();
     jlong res = (jlong)pulse_pulse_board_task_count((uint64_t)handle);
+    if (plasma_jni_check_trap(env)) return (jlong)0;
     return res;
 }
 
 JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1add_1task(JNIEnv *env, jclass cls, jlong handle, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -133,6 +267,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1a
 
 JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1claim_1next(JNIEnv *env, jclass cls, jlong handle, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -147,6 +282,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1c
 
 JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1complete_1task(JNIEnv *env, jclass cls, jlong handle, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -161,6 +297,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1c
 
 JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1snapshot(JNIEnv *env, jclass cls, jlong handle, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -175,6 +312,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1s
 
 JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1snapshot_1json(JNIEnv *env, jclass cls, jlong handle, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {

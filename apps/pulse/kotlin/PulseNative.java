@@ -9,6 +9,10 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
 public final class PulseNative {
+    public static native void registerCurrentThread();
+    public static native void unregisterCurrentThread();
+    public static native int lastTrapCode();
+    public static native String lastTrapMsg();
     public static native long abiHash();
     public static native int wireVersion();
     public static native int pulse_priority_score(int urgency, int impact);
@@ -16,7 +20,11 @@ public final class PulseNative {
     public static native byte[] pulse_format_badge(byte[] input);
     public static native byte[] pulse_pulse_board_new(byte[] input);
     public static native long pulse_pulse_board_revision(long handle);
+    public static native long pulse_pulse_board_task_count(long handle);
     public static native byte[] pulse_pulse_board_add_task(long handle, byte[] input);
+    public static native byte[] pulse_pulse_board_claim_next(long handle, byte[] input);
+    public static native byte[] pulse_pulse_board_complete_task(long handle, byte[] input);
+    public static native byte[] pulse_pulse_board_snapshot(long handle, byte[] input);
     public static native byte[] pulse_pulse_board_snapshot_json(long handle, byte[] input);
     public static native int pulse_pulse_board_drop(long handle);
 

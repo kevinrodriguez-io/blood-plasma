@@ -668,6 +668,27 @@ priv fn Parser.parse_fn_sig(mut p: Parser) -> ParsedSig fails { ParseError } {
                     error_type = leaf
                 }
             }
+        } else if p.eat_kw("requires") || p.eat_kw("ensures") || p.eat_kw("where") {
+            // Skip contract predicates (`requires expr`, `ensures expr`) or `where` bounds
+            // up to the next clause keyword, function body `{`, or `;`.
+            let depth: u64 = 0
+            while !p.at_eof() {
+                let cur = p.peek()
+                if depth == 0 {
+                    if cur.kind == .LBrace || cur.kind == .Semi { break }
+                    if cur.kind == .Ident && (cur.text == "requires" || cur.text == "ensures"
+                        || cur.text == "needs" || cur.text == "fails" || cur.text == "from" || cur.text == "where")
+                    {
+                        break
+                    }
+                }
+                if cur.kind == .LParen || cur.kind == .LBracket {
+                    depth += 1
+                } else if (cur.kind == .RParen || cur.kind == .RBracket) && depth > 0 {
+                    depth -= 1
+                }
+                let _ = p.advance()
+            }
         } else {
             break
         }

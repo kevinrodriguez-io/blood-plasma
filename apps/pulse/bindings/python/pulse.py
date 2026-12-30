@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import struct
+import threading
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -11,6 +12,44 @@ from typing import Any, AsyncIterator, Protocol, Sequence
 
 PLASMA_ABI_HASH: int = 0xee946bd187c30abb
 PLASMA_WIRE_VERSION: int = 1
+
+class PlasmaTrapError(RuntimeError):
+    """Raised when Blood code triggers a runtime trap across the Plasma FFI firewall."""
+    __slots__ = ("code", "trap_message")
+    def __init__(self, code: int, trap_message: str) -> None:
+        self.code = code
+        self.trap_message = trap_message
+        super().__init__(f"Blood Plasma trap (code {code}): {trap_message}")
+
+class _PlasmaThreadToken:
+    __slots__ = ("_leave_fn",)
+    def __init__(self, enter_fn: Any, leave_fn: Any) -> None:
+        enter_fn()
+        self._leave_fn = leave_fn
+    def leave(self) -> None:
+        fn = self._leave_fn
+        if fn is not None:
+            self._leave_fn = None
+            try:
+                fn()
+            except Exception:
+                pass
+    def __del__(self) -> None:
+        self.leave()
+
+class PlasmaThreadGuard:
+    """Context manager for explicit Blood runtime thread registration and teardown."""
+    __slots__ = ("_lib", "_active")
+    def __init__(self, lib: Any) -> None:
+        self._lib = lib
+        self._active = True
+        lib.register_current_thread()
+    def close(self) -> None:
+        if self._active:
+            self._active = False
+            self._lib.unregister_current_thread()
+    def __enter__(self) -> PlasmaThreadGuard: return self
+    def __exit__(self, *_: object) -> None: self.close()
 
 class PlasmaWireWriter:
     __slots__ = ("buf",)
@@ -177,8 +216,21 @@ def _enc_pulse_error(w: PlasmaWireWriter, err: PulseError) -> None:
 class PulseLibrary:
     def __init__(self, lib_path: str | Path) -> None:
         self._lib = ctypes.CDLL(str(lib_path))
+        self._tls = threading.local()
+        self._lib.blood_thread_enter.argtypes = []
+        self._lib.blood_thread_enter.restype = ctypes.c_int32
+        self._lib.blood_thread_leave.argtypes = []
+        self._lib.blood_thread_leave.restype = None
+        self._lib.blood_last_trap_code.argtypes = []
+        self._lib.blood_last_trap_code.restype = ctypes.c_int32
+        self._lib.blood_last_trap_msg.argtypes = []
+        self._lib.blood_last_trap_msg.restype = ctypes.c_char_p
+        self._lib.blood_cdylib_last_trap.argtypes = []
+        self._lib.blood_cdylib_last_trap.restype = ctypes.c_int32
+        self._ensure_thread()
         self._lib.pulse_abi_hash.restype = ctypes.c_uint64
         got = int(self._lib.pulse_abi_hash())
+        self._check_trap()
         if got != PLASMA_ABI_HASH:
             raise RuntimeError(f"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}")
         self._lib.pulse_wire_version.restype = ctypes.c_uint32
@@ -188,10 +240,6 @@ class PulseLibrary:
         self._lib.pulse_buf_free.restype = ctypes.c_uint32
         self._lib.pulse_buf_create.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         self._lib.pulse_buf_create.restype = ctypes.c_uint64
-        self._lib.blood_last_trap_code.argtypes = []
-        self._lib.blood_last_trap_code.restype = ctypes.c_int32
-        self._lib.blood_last_trap_msg.argtypes = []
-        self._lib.blood_last_trap_msg.restype = ctypes.c_char_p
         self._lib.pulse_watch_next.argtypes = [ctypes.c_uint64]
         self._lib.pulse_watch_next.restype = ctypes.c_uint64
         self._lib.pulse_watch_try_next.argtypes = [ctypes.c_uint64]
@@ -225,7 +273,42 @@ class PulseLibrary:
         self._lib.pulse_pulse_board_snapshot_json.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
         self._lib.pulse_pulse_board_snapshot_json.restype = ctypes.c_uint32
 
+    def _ensure_thread(self) -> None:
+        if getattr(self._tls, "token", None) is None:
+            self._tls.token = _PlasmaThreadToken(
+                self._lib.blood_thread_enter,
+                self._lib.blood_thread_leave,
+            )
+
+    def register_current_thread(self) -> None:
+        self._ensure_thread()
+
+    def unregister_current_thread(self) -> None:
+        tok = getattr(self._tls, "token", None)
+        if tok is not None:
+            self._tls.token = None
+            tok.leave()
+        else:
+            self._lib.blood_thread_leave()
+
+    def thread_scope(self) -> PlasmaThreadGuard:
+        return PlasmaThreadGuard(self)
+
+    def last_trap(self) -> PlasmaTrapError | None:
+        code = int(self._lib.blood_last_trap_code())
+        if code == 0:
+            return None
+        raw_msg = self._lib.blood_last_trap_msg()
+        msg = raw_msg.decode("utf-8", errors="replace") if raw_msg else "unknown Blood trap"
+        return PlasmaTrapError(code, msg)
+
+    def _check_trap(self) -> None:
+        trap = self.last_trap()
+        if trap is not None:
+            raise trap
+
     def _call_wire(self, sym: str, payload: bytes, handle: int | None = None, vt_ptrs: tuple[Any, ...] = ()) -> bytes:
+        self._ensure_thread()
         fn = getattr(self._lib, sym)
         in_buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload) if payload else None
         scratch = (ctypes.c_uint8 * 4096)()
@@ -235,14 +318,13 @@ class PulseLibrary:
             st = fn(*vt_ptrs, in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))
         else:
             st = fn(handle, *vt_ptrs, in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))
+        trap = self.last_trap()
+        if trap is not None:
+            if spill.value != 0: self._lib.pulse_buf_free(spill.value)
+            raise trap
         if st != 0:
             if spill.value != 0: self._lib.pulse_buf_free(spill.value)
             raise RuntimeError(f"Plasma FFI call {sym} failed with status {st}")
-        if int(self._lib.blood_last_trap_code()) != 0:
-            if spill.value != 0: self._lib.pulse_buf_free(spill.value)
-            raw_msg = self._lib.blood_last_trap_msg()
-            msg = raw_msg.decode("utf-8", errors="replace") if raw_msg else "unknown"
-            raise RuntimeError(f"Plasma Blood trap in {sym}: {msg}")
         if spill.value == 0:
             return bytes(scratch[:written.value])
         try:
@@ -254,10 +336,16 @@ class PulseLibrary:
         return bytes(out_arr)
 
     def priority_score(self, urgency: int, impact: int) -> int:
-        return self._lib.pulse_priority_score(urgency, impact)
+        self._ensure_thread()
+        _res = self._lib.pulse_priority_score(urgency, impact)
+        self._check_trap()
+        return _res
 
     def summarize_samples(self, samples: Sequence[MetricSample]) -> float:
-        return self._lib.pulse_summarize_samples((_C_MetricSample * len(samples))(*[x._to_c() for x in samples]), len(samples))
+        self._ensure_thread()
+        _res = self._lib.pulse_summarize_samples((_C_MetricSample * len(samples))(*[x._to_c() for x in samples]), len(samples))
+        self._check_trap()
+        return _res
 
     def format_badge(self, title: str, urgency: int, impact: int) -> str:
         w = PlasmaWireWriter()
@@ -282,21 +370,28 @@ class PulseBoard:
         self._lib = lib; self._handle = handle
     def close(self) -> None:
         if self._handle != 0:
+            self._lib._ensure_thread()
             self._lib._lib.pulse_pulse_board_drop(self._handle)
             self._handle = 0
     def __enter__(self) -> PulseBoard: return self
     def __exit__(self, *_: object) -> None: self.close()
     def __del__(self) -> None: self.close()
 
-    def watch(self) -> int: return int(self._lib._lib.pulse_pulse_board_watch(self._handle))
-    def watch_next(self, watch_handle: int) -> int: return int(self._lib._lib.pulse_watch_next(watch_handle))
-    def unwatch(self, watch_handle: int) -> None: self._lib._lib.pulse_pulse_board_unwatch(self._handle, watch_handle)
+    def watch(self) -> int: self._lib._ensure_thread(); h = int(self._lib._lib.pulse_pulse_board_watch(self._handle)); self._lib._check_trap(); return h
+    def watch_next(self, watch_handle: int) -> int: self._lib._ensure_thread(); rev = int(self._lib._lib.pulse_watch_next(watch_handle)); self._lib._check_trap(); return rev
+    def unwatch(self, watch_handle: int) -> None: self._lib._ensure_thread(); self._lib._lib.pulse_pulse_board_unwatch(self._handle, watch_handle); self._lib._check_trap()
 
     def revision(self) -> int:
-        return self._lib._lib.pulse_pulse_board_revision(self._handle)
+        self._lib._ensure_thread()
+        _res = self._lib._lib.pulse_pulse_board_revision(self._handle)
+        self._lib._check_trap()
+        return _res
 
     def task_count(self) -> int:
-        return self._lib._lib.pulse_pulse_board_task_count(self._handle)
+        self._lib._ensure_thread()
+        _res = self._lib._lib.pulse_pulse_board_task_count(self._handle)
+        self._lib._check_trap()
+        return _res
 
     def add_task(self, title: str, urgency: int, impact: int) -> TaskItem:
         w = PlasmaWireWriter()

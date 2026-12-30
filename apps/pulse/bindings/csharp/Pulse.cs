@@ -17,9 +17,16 @@ public static partial class PulsePlasma
     public const uint WireVersion = 1u;
     private const string LibName = "pulse_plasma";
 
+    public static void RegisterCurrentThread() => PlasmaThreadHook.RegisterCurrentThread();
+    public static void UnregisterCurrentThread() => PlasmaThreadHook.UnregisterCurrentThread();
+    public static PlasmaTrapError? LastTrap() => PlasmaTransport.LastTrap();
+    public static void CheckTrap() => PlasmaTransport.CheckTrap();
+
     public static void VerifyAbi()
     {
+        PlasmaThreadHook.EnsureRegistered();
         ulong actual = Native.pulse_abi_hash();
+        PlasmaTransport.CheckTrap();
         if (actual != ExpectedAbiHash)
             throw new InvalidOperationException($"Blood Plasma ABI mismatch: expected 0x{ExpectedAbiHash:x16}, got 0x{actual:x16}");
         if (Unsafe.SizeOf<MetricSample>() != 24)
@@ -28,7 +35,11 @@ public static partial class PulsePlasma
 
     internal static unsafe partial class Native
     {
+        [LibraryImport(LibName)] internal static partial int blood_thread_enter();
+        [LibraryImport(LibName)] internal static partial void blood_thread_leave();
         [LibraryImport(LibName)] internal static partial int blood_last_trap_code();
+        [LibraryImport(LibName)] internal static partial nint blood_last_trap_msg();
+        [LibraryImport(LibName)] internal static partial int blood_cdylib_last_trap();
         [LibraryImport(LibName)] internal static partial ulong pulse_abi_hash();
         [LibraryImport(LibName)] internal static partial uint pulse_wire_version();
         [LibraryImport(LibName)] internal static partial ulong pulse_buf_drain(ulong handle, byte* dstPtr, nuint dstLen);
@@ -54,14 +65,20 @@ public static partial class PulsePlasma
 
     public static unsafe uint PriorityScore(uint urgency, uint impact)
     {
-        return Native.pulse_priority_score(urgency, impact);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.pulse_priority_score(urgency, impact);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe double SummarizeSamples(ReadOnlySpan<MetricSample> samples)
     {
+        PlasmaThreadHook.EnsureRegistered();
         fixed (MetricSample* p_samples = samples)
         {
-            return Native.pulse_summarize_samples(p_samples, (nuint)samples.Length);
+            var _res = Native.pulse_summarize_samples(p_samples, (nuint)samples.Length);
+            PlasmaTransport.CheckTrap();
+            return _res;
         }
     }
 
@@ -138,18 +155,87 @@ internal static class PlasmaHelpers
     }
 }
 
+public sealed class PlasmaTrapError : Exception
+{
+    public int Code { get; }
+    public string TrapMessage { get; }
+    public PlasmaTrapError(int code, string trapMessage)
+        : base($"Blood Plasma trap (code {code}): {trapMessage}")
+    {
+        Code = code;
+        TrapMessage = trapMessage;
+    }
+}
+
+internal static class PlasmaThreadHook
+{
+    [ThreadStatic]
+    private static bool _registered;
+
+    public static void EnsureRegistered()
+    {
+        if (!_registered)
+        {
+            _ = PulsePlasma.Native.blood_thread_enter();
+            _registered = true;
+        }
+    }
+
+    public static void RegisterCurrentThread()
+    {
+        _ = PulsePlasma.Native.blood_thread_enter();
+        _registered = true;
+    }
+
+    public static void UnregisterCurrentThread()
+    {
+        _registered = false;
+        PulsePlasma.Native.blood_thread_leave();
+    }
+}
+
+public sealed class PlasmaThreadGuard : IDisposable
+{
+    private bool _active = true;
+    public PlasmaThreadGuard() => PlasmaThreadHook.RegisterCurrentThread();
+    public void Dispose()
+    {
+        if (_active)
+        {
+            _active = false;
+            PlasmaThreadHook.UnregisterCurrentThread();
+        }
+    }
+}
+
 internal static class PlasmaTransport
 {
+    public static PlasmaTrapError? LastTrap()
+    {
+        int code = PulsePlasma.Native.blood_last_trap_code();
+        if (code == 0) return null;
+        nint msgPtr = PulsePlasma.Native.blood_last_trap_msg();
+        string msg = msgPtr != 0 ? (Marshal.PtrToStringUTF8(msgPtr) ?? "unknown Blood trap") : "unknown Blood trap";
+        return new PlasmaTrapError(code, msg);
+    }
+
+    public static void CheckTrap()
+    {
+        var trap = LastTrap();
+        if (trap is not null) throw trap;
+    }
+
     public unsafe delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
     public static unsafe byte[] CallWire(ReadOnlySpan<byte> input, WireInvoker invoker)
     {
+        PlasmaThreadHook.EnsureRegistered();
         byte* scratch = stackalloc byte[4096];
         fixed (byte* inPtr = input)
         {
             uint st = invoker(inPtr, (nuint)input.Length, scratch, 4096, out ulong written, out ulong spill);
+            var trap = LastTrap();
+            if (trap is not null) { if (spill != 0) PulsePlasma.Native.pulse_buf_free(spill); throw trap; }
             if (st != 0) { if (spill != 0) PulsePlasma.Native.pulse_buf_free(spill); throw new InvalidOperationException($"Plasma FFI failed with status {st}"); }
-            int trap = PulsePlasma.Native.blood_last_trap_code();
-            if (trap != 0) { if (spill != 0) PulsePlasma.Native.pulse_buf_free(spill); throw new InvalidOperationException($"Plasma Blood trap (code {trap})"); }
             if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
             byte[] outArr;
             try { outArr = new byte[(int)written]; } catch { PulsePlasma.Native.pulse_buf_free(spill); throw; }
@@ -277,7 +363,7 @@ public sealed class PulseBoard : IDisposable
     public void Dispose()
     {
         long h = Interlocked.Exchange(ref _handle, 0);
-        if (h != 0) PulsePlasma.Native.pulse_pulse_board_drop((ulong)h);
+        if (h != 0) { PlasmaThreadHook.EnsureRegistered(); PulsePlasma.Native.pulse_pulse_board_drop((ulong)h); }
         GC.SuppressFinalize(this);
     }
     ~PulseBoard() => Dispose();
@@ -294,13 +380,19 @@ public sealed class PulseBoard : IDisposable
     {
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(PulseBoard));
-        return PulsePlasma.Native.pulse_pulse_board_revision(h);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = PulsePlasma.Native.pulse_pulse_board_revision(h);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
     public unsafe ulong TaskCount()
     {
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(PulseBoard));
-        return PulsePlasma.Native.pulse_pulse_board_task_count(h);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = PulsePlasma.Native.pulse_pulse_board_task_count(h);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
     public unsafe TaskItem AddTask(string title, uint urgency, uint impact)
     {

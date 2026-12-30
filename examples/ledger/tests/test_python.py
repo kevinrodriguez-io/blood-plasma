@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "examples/ledger/bindings/python"))
 
-from ledger import Candle, LedgerError_InsufficientFunds, LedgerError_InvalidAmount, LedgerLibrary
+from ledger import Candle, LedgerError_InsufficientFunds, LedgerError_InvalidAmount, LedgerLibrary, PlasmaTrapError
 
 
 class TestAuditSink:
@@ -201,4 +201,27 @@ with lib.create_ledger("Dave", 1000) as acct:
 
     asyncio.run(test_async_and_streams())
 
-print("PASS: Python 3 ctypes live test (with services, asyncio/cancel, push streams & watch)!")
+    # Intentional Blood traps surface as catchable PlasmaTrapError (never silent 0 or crash)
+    with lib.thread_scope():
+        try:
+            lib.add_cents((1 << 63) - 1, 1)
+            raise AssertionError("expected PlasmaTrapError on integer_overflow")
+        except PlasmaTrapError as e:
+            assert e.code != 0 and "integer_overflow" in e.trap_message, f"unexpected trap: {e}"
+
+        try:
+            lib.checked_positive(0)
+            raise AssertionError("expected PlasmaTrapError on requires_violation")
+        except PlasmaTrapError as e:
+            assert e.code != 0 and "requires_violation" in e.trap_message, f"unexpected trap: {e}"
+        assert lib.checked_positive(13) == 13
+
+        try:
+            acct.note_at(999)
+            raise AssertionError("expected PlasmaTrapError on bounds_check")
+        except PlasmaTrapError as e:
+            assert e.code != 0 and "bounds_check" in e.trap_message, f"unexpected trap: {e}"
+        assert acct.note_at(0) == "payroll"
+        assert lib.last_trap() is None
+
+print("PASS: Python 3 ctypes live test (with services, asyncio/cancel, push streams, watch & trap firewall)!")

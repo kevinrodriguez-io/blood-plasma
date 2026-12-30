@@ -228,5 +228,36 @@ fn main() {
     watcher.close();
     assert_eq!(w_handle2.join().unwrap(), 0);
 
-    println!("PASS: Rust live test (with services, Future/Waker, cancel, push streams & watch)!");
+    // Intentional Blood traps propagate as catchable PlasmaTrapError (never silent 0 or host crash)
+    {
+        let _guard = ledger_plasma::PlasmaThreadGuard::enter();
+        let ov_err = ledger_plasma::try_add_cents(i64::MAX, 1).unwrap_err();
+        assert_ne!(ov_err.code, 0);
+        assert!(ov_err.message.contains("integer_overflow"), "unexpected trap: {:?}", ov_err);
+
+        let req_err = ledger_plasma::try_checked_positive(0).unwrap_err();
+        assert_ne!(req_err.code, 0);
+        assert!(req_err.message.contains("requires_violation"), "unexpected trap: {:?}", req_err);
+        assert_eq!(ledger_plasma::try_checked_positive(9).unwrap(), 9);
+
+        let bc_err = acct.try_note_at(999).unwrap_err();
+        assert_ne!(bc_err.code, 0);
+        assert!(bc_err.message.contains("bounds_check"), "unexpected trap: {:?}", bc_err);
+        assert_eq!(acct.try_note_at(0).unwrap(), "payroll");
+        assert!(ledger_plasma::last_trap().is_none());
+
+        // Mutating method trap returns PlasmaCallError::Trap and Drop cleans up without trapping
+        let mut doomed = ledger_plasma::Ledger::new("Doomed", 100).unwrap();
+        match doomed.try_deposit(i64::MAX, "overflow").unwrap_err() {
+            ledger_plasma::PlasmaCallError::Trap(t) => {
+                assert_ne!(t.code, 0);
+                assert!(t.message.contains("integer_overflow"), "unexpected trap: {:?}", t);
+            }
+            other => panic!("expected PlasmaCallError::Trap, got {:?}", other),
+        }
+        drop(doomed);
+        assert!(ledger_plasma::last_trap().is_none());
+    }
+
+    println!("PASS: Rust live test (with services, Future/Waker, cancel, push streams, watch & trap firewall)!");
 }

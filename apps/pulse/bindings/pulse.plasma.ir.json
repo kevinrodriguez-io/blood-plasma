@@ -3,6 +3,7 @@
   "module_name": "pulse",
   "blood_namespace": "pulse",
   "version": "0.1.0",
+  "rt_prefix": "blood",
   "abi_hash": 17191484225250069179,
   "abi_hash_hex": "ee946bd187c30abb",
   "aliases": [],

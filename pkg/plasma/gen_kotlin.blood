@@ -39,6 +39,19 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 {{/if}}
 
+class PlasmaTrapError(val code: Int, val trapMessage: String) :
+    IllegalStateException("Blood Plasma trap (code $code): $trapMessage")
+
+class PlasmaThreadGuard : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+    init { {{mod_pascal}}Plasma.registerCurrentThread() }
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            {{mod_pascal}}Plasma.unregisterCurrentThread()
+        }
+    }
+}
+
 object {{mod_pascal}}Plasma {
     const val EXPECTED_ABI_HASH: ULong = 0x{{abi_hash_hex}}uL
     const val WIRE_VERSION: Int = 1
@@ -50,6 +63,21 @@ object {{mod_pascal}}Plasma {
             verifyAbi()
             loaded = true
         }
+    }
+
+    fun registerCurrentThread() {
+        {{mod_pascal}}Native.registerCurrentThread()
+    }
+
+    fun unregisterCurrentThread() {
+        {{mod_pascal}}Native.unregisterCurrentThread()
+    }
+
+    fun lastTrap(): PlasmaTrapError? {
+        val code = {{mod_pascal}}Native.lastTrapCode()
+        if (code == 0) return null
+        val msg = {{mod_pascal}}Native.lastTrapMsg() ?: "unknown Blood trap"
+        return PlasmaTrapError(code, msg)
     }
 
     fun verifyAbi() {
@@ -102,22 +130,113 @@ const JNI_PREAMBLE_TMPL: str = r#"
 #include <stdlib.h>
 #include "{{pfx}}.h"
 
+#ifdef _WIN32
+#include <windows.h>
+static DWORD plasma_jni_fls_key = FLS_OUT_OF_INDEXES;
+static INIT_ONCE plasma_jni_once = INIT_ONCE_STATIC_INIT;
+static void WINAPI plasma_jni_fls_dtor(PVOID p) {
+    if (p != NULL) {{sym_rt_thread_leave}}();
+}
+static BOOL CALLBACK plasma_jni_init_fls(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    plasma_jni_fls_key = FlsAlloc(plasma_jni_fls_dtor);
+    return TRUE;
+}
+static void plasma_jni_ensure_thread(void) {
+    InitOnceExecuteOnce(&plasma_jni_once, plasma_jni_init_fls, NULL, NULL);
+    if (plasma_jni_fls_key == FLS_OUT_OF_INDEXES) {
+        (void){{sym_rt_thread_enter}}();
+        return;
+    }
+    if (FlsGetValue(plasma_jni_fls_key) == NULL) {
+        (void){{sym_rt_thread_enter}}();
+        FlsSetValue(plasma_jni_fls_key, (PVOID)1);
+    }
+}
+static void plasma_jni_leave_thread(void) {
+    if (plasma_jni_fls_key != FLS_OUT_OF_INDEXES && FlsGetValue(plasma_jni_fls_key) != NULL) {
+        FlsSetValue(plasma_jni_fls_key, NULL);
+    }
+    {{sym_rt_thread_leave}}();
+}
+#else
+#include <pthread.h>
+static pthread_key_t plasma_jni_tls_key;
+static pthread_once_t plasma_jni_tls_once = PTHREAD_ONCE_INIT;
+static int plasma_jni_tls_ready = 0;
+static void plasma_jni_tls_dtor(void *p) {
+    if (p != NULL) {{sym_rt_thread_leave}}();
+}
+static void plasma_jni_init_tls(void) {
+    if (pthread_key_create(&plasma_jni_tls_key, plasma_jni_tls_dtor) == 0) {
+        plasma_jni_tls_ready = 1;
+    }
+}
+static void plasma_jni_ensure_thread(void) {
+    pthread_once(&plasma_jni_tls_once, plasma_jni_init_tls);
+    if (!plasma_jni_tls_ready) {
+        (void){{sym_rt_thread_enter}}();
+        return;
+    }
+    if (pthread_getspecific(plasma_jni_tls_key) == NULL) {
+        (void){{sym_rt_thread_enter}}();
+        pthread_setspecific(plasma_jni_tls_key, (void *)1);
+    }
+}
+static void plasma_jni_leave_thread(void) {
+    if (plasma_jni_tls_ready && pthread_getspecific(plasma_jni_tls_key) != NULL) {
+        pthread_setspecific(plasma_jni_tls_key, NULL);
+    }
+    {{sym_rt_thread_leave}}();
+}
+#endif
+
+static int plasma_jni_check_trap(JNIEnv *env) {
+    int32_t code = {{sym_rt_last_trap_code}}();
+    if (code == 0) return 0;
+    const char *tmsg = {{sym_rt_last_trap_msg}}();
+    const char *safe_msg = tmsg ? tmsg : "unknown Blood trap";
+    jclass trap_cls = (*env)->FindClass(env, "blood/{{pfx}}/PlasmaTrapError");
+    if (trap_cls != NULL) {
+        jmethodID ctor = (*env)->GetMethodID(env, trap_cls, "<init>", "(ILjava/lang/String;)V");
+        if (ctor != NULL) {
+            jstring jmsg = (*env)->NewStringUTF(env, safe_msg);
+            if (jmsg != NULL) {
+                jthrowable ex = (jthrowable)(*env)->NewObject(env, trap_cls, ctor, (jint)code, jmsg);
+                (*env)->DeleteLocalRef(env, jmsg);
+                if (ex != NULL) {
+                    (*env)->Throw(env, ex);
+                    (*env)->DeleteLocalRef(env, ex);
+                    (*env)->DeleteLocalRef(env, trap_cls);
+                    return 1;
+                }
+            }
+        }
+        (*env)->DeleteLocalRef(env, trap_cls);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    jclass ex_cls = (*env)->FindClass(env, "java/lang/IllegalStateException");
+    if (ex_cls != NULL) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "Blood Plasma trap (code %d): %s", (int)code, safe_msg);
+        (*env)->ThrowNew(env, ex_cls, buf);
+        (*env)->DeleteLocalRef(env, ex_cls);
+    }
+    return 1;
+}
+
 static jbyteArray plasma_jni_finish(JNIEnv *env, uint32_t status, const uint8_t *scratch, uint64_t written, uint64_t spill) {
+    if ({{sym_rt_last_trap_code}}() != 0) {
+        if (spill != 0) {{pfx}}_buf_free(spill);
+        plasma_jni_check_trap(env);
+        return NULL;
+    }
     if (status != PLASMA_STATUS_OK) {
         if (spill != 0) {{pfx}}_buf_free(spill);
         jclass ex = (*env)->FindClass(env, "java/lang/IllegalStateException");
         char msg[64];
         snprintf(msg, sizeof(msg), "Blood Plasma FFI call failed (status %u)", status);
-        (*env)->ThrowNew(env, ex, msg);
-        return NULL;
-    }
-    if (blood_last_trap_code() != 0) {
-        if (spill != 0) {{pfx}}_buf_free(spill);
-        jclass ex = (*env)->FindClass(env, "java/lang/IllegalStateException");
-        const char *tmsg = blood_last_trap_msg();
-        char msg[160];
-        snprintf(msg, sizeof(msg), "Blood Plasma trap: %s", tmsg ? tmsg : "unknown");
-        (*env)->ThrowNew(env, ex, msg);
+        if (ex) (*env)->ThrowNew(env, ex, msg);
         return NULL;
     }
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)written);
@@ -258,6 +377,10 @@ pub fn gen_kotlin(c: Contract) -> str {
     w.blank()
 
     w.open("internal object ${m.mod_pascal}Native {")
+    w.line("@JvmStatic external fun registerCurrentThread()")
+    w.line("@JvmStatic external fun unregisterCurrentThread()")
+    w.line("@JvmStatic external fun lastTrapCode(): Int")
+    w.line("@JvmStatic external fun lastTrapMsg(): String?")
     w.line("@JvmStatic external fun abiHash(): Long")
     w.line("@JvmStatic external fun wireVersion(): Int")
     if m.has_async {
@@ -439,21 +562,46 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
 
     for ls in m.services { emit_jni_service_trampolines(mut w, m.pfx, ls) }
 
+    w.open("JNIEXPORT void JNICALL ${jni_cls}_registerCurrentThread(JNIEnv *env, jclass cls) {")
+    w.line("(void)env; (void)cls; plasma_jni_ensure_thread();")
+    w.close("}")
+    w.open("JNIEXPORT void JNICALL ${jni_cls}_unregisterCurrentThread(JNIEnv *env, jclass cls) {")
+    w.line("(void)env; (void)cls; plasma_jni_leave_thread();")
+    w.close("}")
+    w.open("JNIEXPORT jint JNICALL ${jni_cls}_lastTrapCode(JNIEnv *env, jclass cls) {")
+    w.line("(void)env; (void)cls; return (jint)${m.sym_rt_last_trap_code}();")
+    w.close("}")
+    w.open("JNIEXPORT jstring JNICALL ${jni_cls}_lastTrapMsg(JNIEnv *env, jclass cls) {")
+    w.line("(void)cls;")
+    w.line("const char *msg = ${m.sym_rt_last_trap_msg}();")
+    w.line("return msg ? (*env)->NewStringUTF(env, msg) : NULL;")
+    w.close("}")
     w.open("JNIEXPORT jlong JNICALL ${jni_cls}_abiHash(JNIEnv *env, jclass cls) {")
-    w.line("(void)env; (void)cls; return (jlong)${m.sym_abi_hash}();")
+    w.line("(void)cls; plasma_jni_ensure_thread();")
+    w.line("jlong res = (jlong)${m.sym_abi_hash}();")
+    w.line("plasma_jni_check_trap(env);")
+    w.line("return res;")
     w.close("}")
     w.open("JNIEXPORT jint JNICALL ${jni_cls}_wireVersion(JNIEnv *env, jclass cls) {")
-    w.line("(void)env; (void)cls; return (jint)${m.sym_wire_version}();")
+    w.line("(void)cls; plasma_jni_ensure_thread();")
+    w.line("jint res = (jint)${m.sym_wire_version}();")
+    w.line("plasma_jni_check_trap(env);")
+    w.line("return res;")
     w.close("}")
     if m.has_async {
         w.open("JNIEXPORT jint JNICALL ${jni_cls}_asyncCancel(JNIEnv *env, jclass cls, jlong handle) {")
-        w.line("(void)env; (void)cls; return (jint)${m.sym_async_cancel}((uint64_t)handle);")
+        w.line("(void)env; (void)cls; plasma_jni_ensure_thread(); return (jint)${m.sym_async_cancel}((uint64_t)handle);")
         w.close("}")
         w.open("JNIEXPORT jbyteArray JNICALL ${jni_cls}_asyncAwait(JNIEnv *env, jclass cls, jlong handle) {")
-        w.line("(void)cls;")
+        w.line("(void)cls; plasma_jni_ensure_thread();")
         w.line("uint8_t scratch[4096];")
         w.line("uint64_t written = 0, spill = 0;")
         w.line("uint32_t st = ${m.sym_async_await}((uint64_t)handle, scratch, sizeof(scratch), &written, &spill);")
+        w.open("if (${m.sym_rt_last_trap_code}() != 0) {")
+        w.line("if (spill != 0) ${m.sym_buf_free}(spill);")
+        w.line("plasma_jni_check_trap(env);")
+        w.line("return NULL;")
+        w.close("}")
         w.open("if (st == PLASMA_STATUS_CANCELLED) {")
         w.line("if (spill != 0) ${m.sym_buf_free}(spill);")
         w.line("jclass ex = (*env)->FindClass(env, \"java/util/concurrent/CancellationException\");")
@@ -463,15 +611,20 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
         w.line("return plasma_jni_finish(env, st, scratch, written, spill);")
         w.close("}")
         w.open("JNIEXPORT jint JNICALL ${jni_cls}_asyncFree(JNIEnv *env, jclass cls, jlong handle) {")
-        w.line("(void)env; (void)cls; return (jint)${m.sym_async_free}((uint64_t)handle);")
+        w.line("(void)env; (void)cls; plasma_jni_ensure_thread(); return (jint)${m.sym_async_free}((uint64_t)handle);")
         w.close("}")
     }
     if m.has_sink_streams {
         w.open("JNIEXPORT jbyteArray JNICALL ${jni_cls}_streamNext(JNIEnv *env, jclass cls, jlong subHandle) {")
-        w.line("(void)cls;")
+        w.line("(void)cls; plasma_jni_ensure_thread();")
         w.line("uint8_t scratch[4096];")
         w.line("uint64_t written = 0, spill = 0;")
         w.line("uint32_t st = ${m.sym_stream_next}((uint64_t)subHandle, scratch, sizeof(scratch), &written, &spill);")
+        w.open("if (${m.sym_rt_last_trap_code}() != 0) {")
+        w.line("if (spill != 0) ${m.sym_buf_free}(spill);")
+        w.line("plasma_jni_check_trap(env);")
+        w.line("return NULL;")
+        w.close("}")
         w.open("if (st == PLASMA_STREAM_POLL_ERROR) {")
         w.line("if (spill != 0) ${m.sym_buf_free}(spill);")
         w.line("jclass ex = (*env)->FindClass(env, \"java/lang/IllegalStateException\");")
@@ -485,15 +638,18 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
         w.line("return plasma_jni_finish(env, PLASMA_STATUS_OK, scratch, written, spill);")
         w.close("}")
         w.open("JNIEXPORT jint JNICALL ${jni_cls}_streamClose(JNIEnv *env, jclass cls, jlong subHandle) {")
-        w.line("(void)env; (void)cls; return (jint)${m.sym_stream_close}((uint64_t)subHandle);")
+        w.line("(void)env; (void)cls; plasma_jni_ensure_thread(); return (jint)${m.sym_stream_close}((uint64_t)subHandle);")
         w.close("}")
         w.open("JNIEXPORT jint JNICALL ${jni_cls}_streamFree(JNIEnv *env, jclass cls, jlong subHandle) {")
-        w.line("(void)env; (void)cls; return (jint)${m.sym_stream_free}((uint64_t)subHandle);")
+        w.line("(void)env; (void)cls; plasma_jni_ensure_thread(); return (jint)${m.sym_stream_free}((uint64_t)subHandle);")
         w.close("}")
     }
     if m.has_watch_objects {
         w.open("JNIEXPORT jlong JNICALL ${jni_cls}_watchNext(JNIEnv *env, jclass cls, jlong watchHandle) {")
-        w.line("(void)env; (void)cls; return (jlong)${m.sym_watch_next}((uint64_t)watchHandle);")
+        w.line("(void)cls; plasma_jni_ensure_thread();")
+        w.line("jlong res = (jlong)${m.sym_watch_next}((uint64_t)watchHandle);")
+        w.line("plasma_jni_check_trap(env);")
+        w.line("return res;")
         w.close("}")
     }
     w.blank()
@@ -510,14 +666,23 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
 
     for lo in m.objects {
         w.open("JNIEXPORT jint JNICALL ${jni_cls}_${jni_mangle(lo.drop_sym)}(JNIEnv *env, jclass cls, jlong handle) {")
-        w.line("(void)env; (void)cls; return (jint)${lo.drop_sym}((uint64_t)handle);")
+        w.line("(void)cls; plasma_jni_ensure_thread();")
+        w.line("jint res = (jint)${lo.drop_sym}((uint64_t)handle);")
+        w.line("plasma_jni_check_trap(env);")
+        w.line("return res;")
         w.close("}")
         if lo.has_watch {
             w.open("JNIEXPORT jlong JNICALL ${jni_cls}_${jni_mangle(lo.watch_sym)}(JNIEnv *env, jclass cls, jlong handle) {")
-            w.line("(void)env; (void)cls; return (jlong)${lo.watch_sym}((uint64_t)handle);")
+            w.line("(void)cls; plasma_jni_ensure_thread();")
+            w.line("jlong res = (jlong)${lo.watch_sym}((uint64_t)handle);")
+            w.line("plasma_jni_check_trap(env);")
+            w.line("return res;")
             w.close("}")
             w.open("JNIEXPORT jint JNICALL ${jni_cls}_${jni_mangle(lo.unwatch_sym)}(JNIEnv *env, jclass cls, jlong handle, jlong watchHandle) {")
-            w.line("(void)env; (void)cls; return (jint)${lo.unwatch_sym}((uint64_t)handle, (uint64_t)watchHandle);")
+            w.line("(void)cls; plasma_jni_ensure_thread();")
+            w.line("jint res = (jint)${lo.unwatch_sym}((uint64_t)handle, (uint64_t)watchHandle);")
+            w.line("plasma_jni_check_trap(env);")
+            w.line("return res;")
             w.close("}")
         }
         for lm in lo.methods {
@@ -705,6 +870,7 @@ priv fn emit_jni_async_start_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym
     }
     w.open("JNIEXPORT jlong JNICALL ${jni_cls}_${jni_mangle(sym)}_1start(JNIEnv *env, jclass cls, ${params.finish()}jbyteArray input) {")
     if svcs.is_empty() { w.line("(void)cls;") }
+    w.line("plasma_jni_ensure_thread();")
     emit_jni_svc_setup(mut w, pfx, svcs, " 0")
     w.line("jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;")
     w.line("jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;")
@@ -715,6 +881,7 @@ priv fn emit_jni_async_start_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym
     w.line("uint64_t h = ${sym}_start(${args.finish()}(const uint8_t *)in_ptr, (size_t)in_len);")
     w.line("if (in_ptr) (*env)->ReleaseByteArrayElements(env, input, in_ptr, JNI_ABORT);")
     emit_jni_svc_teardown(mut w, svcs)
+    w.line("if (plasma_jni_check_trap(env)) return 0;")
     w.line("return (jlong)h;")
     w.close("}")
     w.blank()
@@ -731,6 +898,7 @@ priv fn emit_jni_stream_sub_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym:
     }
     w.open("JNIEXPORT jlong JNICALL ${jni_cls}_${jni_mangle(sym)}_1subscribe(JNIEnv *env, jclass cls, ${params.finish()}jbyteArray input, jint capacity) {")
     if svcs.is_empty() { w.line("(void)cls;") }
+    w.line("plasma_jni_ensure_thread();")
     emit_jni_svc_setup(mut w, pfx, svcs, " 0")
     w.line("jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;")
     w.line("jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;")
@@ -741,6 +909,7 @@ priv fn emit_jni_stream_sub_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym:
     w.line("uint64_t sub = ${sym}_subscribe(${args.finish()}(const uint8_t *)in_ptr, (size_t)in_len, (uint32_t)capacity);")
     w.line("if (in_ptr) (*env)->ReleaseByteArrayElements(env, input, in_ptr, JNI_ABORT);")
     emit_jni_svc_teardown(mut w, svcs)
+    w.line("if (plasma_jni_check_trap(env)) return 0;")
     w.line("return (jlong)sub;")
     w.close("}")
     w.blank()
@@ -757,6 +926,7 @@ priv fn emit_jni_wire_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, 
     }
     w.open("JNIEXPORT jbyteArray JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls, ${params.finish()}jbyteArray input) {")
     if svcs.is_empty() { w.line("(void)cls;") }
+    w.line("plasma_jni_ensure_thread();")
     emit_jni_svc_setup(mut w, pfx, svcs, " NULL")
     w.line("jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;")
     w.line("jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;")
@@ -797,6 +967,7 @@ priv fn emit_jni_fn_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, mo
         }
         w.open("JNIEXPORT ${rt} JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls, ${ps.finish()}) {")
         if svcs.is_empty() { w.line("(void)cls;") }
+        w.line("plasma_jni_ensure_thread();")
         emit_jni_svc_setup(mut w, pfx, svcs, err_ret)
         for p in params {
             if p.ty.kind == .Slice && p.ty.args.len() > 0 { w.line("jbyte *${p.name}_raw = NULL;") }
@@ -849,6 +1020,7 @@ priv fn emit_jni_fn_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, mo
             if p.ty.kind == .Slice { w.line("if (${p.name}_raw) (*env)->ReleaseByteArrayElements(env, ${p.name}, ${p.name}_raw, JNI_ABORT);") }
         }
         emit_jni_svc_teardown(mut w, svcs)
+        w.line("if (plasma_jni_check_trap(env)) return${err_ret};")
         if ret.kind != .Unit { w.line("return res;") }
         w.close("}")
         w.blank()
@@ -865,14 +1037,17 @@ priv fn emit_jni_fn_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, mo
     for s in svcs { if cnt > 0 { args.push_str(", ") }; args.push_str("&vt_${to_snake(s)}"); cnt += 1 }
     for p in params { if cnt > 0 { args.push_str(", ") }; args.push_str("(${c_scalar_type(pfx, p.ty)})${p.name}"); cnt += 1 }
     w.open("JNIEXPORT ${rt} JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls${ps.finish()}) {")
-    if svcs.is_empty() { w.line("(void)env; (void)cls;") }
+    if svcs.is_empty() { w.line("(void)cls;") }
+    w.line("plasma_jni_ensure_thread();")
     emit_jni_svc_setup(mut w, pfx, svcs, err_ret)
     if ret.kind == .Unit {
         w.line("${sym}(${args.finish()});")
         emit_jni_svc_teardown(mut w, svcs)
+        w.line("plasma_jni_check_trap(env);")
     } else {
         w.line("${rt} res = (${rt})${sym}(${args.finish()});")
         emit_jni_svc_teardown(mut w, svcs)
+        w.line("if (plasma_jni_check_trap(env)) return${err_ret};")
         w.line("return res;")
     }
     w.close("}")

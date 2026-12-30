@@ -13,6 +13,19 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.Executors
 
+class PlasmaTrapError(val code: Int, val trapMessage: String) :
+    IllegalStateException("Blood Plasma trap (code $code): $trapMessage")
+
+class PlasmaThreadGuard : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+    init { PulsePlasma.registerCurrentThread() }
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            PulsePlasma.unregisterCurrentThread()
+        }
+    }
+}
+
 object PulsePlasma {
     const val EXPECTED_ABI_HASH: ULong = 0xee946bd187c30abbuL
     const val WIRE_VERSION: Int = 1
@@ -26,6 +39,21 @@ object PulsePlasma {
         }
     }
 
+    fun registerCurrentThread() {
+        PulseNative.registerCurrentThread()
+    }
+
+    fun unregisterCurrentThread() {
+        PulseNative.unregisterCurrentThread()
+    }
+
+    fun lastTrap(): PlasmaTrapError? {
+        val code = PulseNative.lastTrapCode()
+        if (code == 0) return null
+        val msg = PulseNative.lastTrapMsg() ?: "unknown Blood trap"
+        return PlasmaTrapError(code, msg)
+    }
+
     fun verifyAbi() {
         val actual = PulseNative.abiHash().toULong()
         check(actual == EXPECTED_ABI_HASH) {
@@ -35,6 +63,10 @@ object PulsePlasma {
 }
 
 internal object PulseNative {
+    @JvmStatic external fun registerCurrentThread()
+    @JvmStatic external fun unregisterCurrentThread()
+    @JvmStatic external fun lastTrapCode(): Int
+    @JvmStatic external fun lastTrapMsg(): String?
     @JvmStatic external fun abiHash(): Long
     @JvmStatic external fun wireVersion(): Int
     @JvmStatic external fun watchNext(watchHandle: Long): Long

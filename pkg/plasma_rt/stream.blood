@@ -505,48 +505,37 @@ pub fn NotifyHub.release(move h: NotifyHub) {
     release_rev(move latest_rev)
 }
 
-/// Transparent wrapper boxed in `std.hot` for watchable `@derive(plasma_rt.Observable)` objects.
+/// Result of borrowing an object inline under its OS mutex.
+pub enum SharedObjCall<R> {
+    Invalid
+    Busy
+    Ok { value: R }
+}
+
+/// Legacy observable wrapper retained for source compatibility; new Plasma codegen uses
+/// mutex-serialized `SharedObjectBox<T>` via `handle_new_observable` / `shared_obj_with*`.
 pub linear struct ObservableBox<T> {
     pub value: T
     pub hub: NotifyHub
 }
 
+/// Transparent wrapper boxed in `std.hot` for watchable `@derive(plasma_rt.Observable)` objects.
+/// Backed by `SharedObjectBox<T>` so concurrent foreign threads serialize cleanly on an OS mutex
+/// with zero spurious `STATUS_BAD_HANDLE` failures and safe deferred teardown on drop.
 pub fn handle_new_observable<T: std.Storable + std.Portable>(move value: T) -> u64 {
-    let boxed = ObservableBox<T> {
-        value: move value
-        hub: NotifyHub.new()
-    }
-    match std.hot.try_box_new_shared<ObservableBox<T>>(move boxed) {
-        .Ok(h) => h
-        .Err(returned) => {
-            let ObservableBox { value: _, hub } = move returned
-            NotifyHub.release(move hub)
-            0
-        }
-    }
+    handle_new_shared_obj<T>(move value)
 }
 
 pub fn handle_drop_observable<T: std.Storable + std.Portable>(handle: u64) -> bool {
-    if handle == 0 { return false }
-    let .Some(boxed) = std.hot.try_box_into_inner<ObservableBox<T>>(handle) else { return false }
-    let ObservableBox { value: _, hub } = move boxed
-    NotifyHub.close(hub)
-    NotifyHub.release(move hub)
-    true
+    handle_drop_shared_obj<T>(handle)
 }
 
 pub fn observable_notify<T: std.Storable + std.Portable>(handle: u64) {
-    if handle == 0 { return }
-    let _ = std.hot.try_with_box<ObservableBox<T>, ()>(handle, { b =>
-        NotifyHub.notify_all(b.hub)
-    })
+    shared_obj_notify<T>(handle)
 }
 
 pub fn observable_watch<T: std.Storable + std.Portable>(handle: u64) -> u64 {
-    if handle == 0 { return 0 }
-    std.hot.try_with_box<ObservableBox<T>, u64>(handle, { b =>
-        NotifyHub.watch(b.hub)
-    }) ?? 0
+    shared_obj_watch<T>(handle)
 }
 
 /// Parks without polling (0% idle CPU) until the watched object mutates (returning the latest
@@ -600,18 +589,7 @@ pub fn watch_try_next(watch_handle: u64) -> u64 {
 /// Closes a watcher's channel (immediately waking any blocked `watch_next` with `0`),
 /// removes it from the object's hub (if the object is still live), and frees `watch_handle`.
 pub fn observable_unwatch<T: std.Storable + std.Portable>(obj_handle: u64, watch_handle: u64) -> bool {
-    if watch_handle == 0 { return false }
-    let .Some(wh) = hot_take_shared<WatchHandle>(watch_handle) else { return false }
-    let WatchHandle { id, ch, latest_rev } = move wh
-    std.sync.Shared.with(ch, { c => std.sync.Channel.close(c) })
-    if obj_handle != 0 {
-        let _ = std.hot.try_with_box<ObservableBox<T>, ()>(obj_handle, { b =>
-            NotifyHub.remove_id(b.hub, id)
-        })
-    }
-    release_watch_ch(move ch)
-    release_rev(move latest_rev)
-    true
+    shared_obj_unwatch<T>(obj_handle, watch_handle)
 }
 
 // ---------------------------------------------------------------------------
@@ -621,14 +599,16 @@ pub fn observable_unwatch<T: std.Storable + std.Portable>(obj_handle: u64, watch
 // on completion (zero permanent leak, zero `.Busy` drop failure).
 // ---------------------------------------------------------------------------
 
-priv struct SharedObjCellState<T> {
-    value: Option<T>
-    dropped: bool
+/// Shared cell state held inside the OS mutex of every Plasma object handle.
+pub struct SharedObjCellState<T> {
+    pub value: Option<T>
+    pub dropped: bool
 }
 
 /// Shared atomic-RC handle to an object cell that can outlive `std.hot` drop safely.
 pub linear struct SharedObjCell<T> {
     priv inner: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>
+    priv drop_flag: std.sync.Shared<std.sync.Mutex<bool>>
 }
 
 /// Result of claiming an object out of a `SharedObjectBox<T>`.
@@ -638,14 +618,29 @@ pub linear enum SharedObjTake<T> {
     Taken { cell: SharedObjCell<T>, value: T }
 }
 
-/// Box stored in `std.hot` for objects with async or `StreamSink<T>` methods.
+/// Unpacks a `SharedObjTake<T>` for cross-package callers without exposing sealed linear enum variants.
+/// Returns `(STATUS_OK, .Some((cell, value)))`, `(STATUS_BAD_HANDLE, .None)`, or `(STATUS_REENTRANT, .None)`.
+pub fn shared_obj_take_unpack<T>(move taken: SharedObjTake<T>) -> (u32, Option<(SharedObjCell<T>, T)>) {
+    match move taken {
+        .Invalid => (STATUS_BAD_HANDLE, .None)
+        .Busy => (STATUS_REENTRANT, .None)
+        .Taken { cell, value } => (STATUS_OK, .Some((move cell, move value)))
+    }
+}
+
+/// Box stored in `std.hot` for observable objects and objects with async or `StreamSink<T>` methods.
 pub linear struct SharedObjectBox<T> {
     priv cell: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>
+    priv drop_flag: std.sync.Shared<std.sync.Mutex<bool>>
     pub hub: NotifyHub
 }
 
 priv fn release_shared_cell<T: std.Storable + std.Portable>(move cell: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>) {
     std.sync.Shared.release_mutex_with(move cell, { move _ => () })
+}
+
+priv fn release_drop_flag(move flag: std.sync.Shared<std.sync.Mutex<bool>>) {
+    std.sync.Shared.release_mutex_with(move flag, { move _ => () })
 }
 
 pub fn handle_new_shared_obj<T: std.Storable + std.Portable>(move value: T) -> u64 {
@@ -654,13 +649,15 @@ pub fn handle_new_shared_obj<T: std.Storable + std.Portable>(move value: T) -> u
             value: .Some(move value)
             dropped: false
         })
+        drop_flag: std.sync.Shared.new_mutex(false)
         hub: NotifyHub.new()
     }
     match std.hot.try_box_new_shared<SharedObjectBox<T>>(move boxed) {
         .Ok(h) => h
         .Err(returned) => {
-            let SharedObjectBox { cell, hub } = move returned
+            let SharedObjectBox { cell, drop_flag, hub } = move returned
             release_shared_cell<T>(move cell)
+            release_drop_flag(move drop_flag)
             NotifyHub.release(move hub)
             0
         }
@@ -670,24 +667,31 @@ pub fn handle_new_shared_obj<T: std.Storable + std.Portable>(move value: T) -> u
 pub fn handle_drop_shared_obj<T: std.Storable + std.Portable>(handle: u64) -> bool {
     if handle == 0 { return false }
     let .Some(boxed) = hot_take_shared<SharedObjectBox<T>>(handle) else { return false }
-    let SharedObjectBox { cell, hub } = move boxed
+    let SharedObjectBox { cell, drop_flag, hub } = move boxed
     NotifyHub.close(hub)
     NotifyHub.release(move hub)
-    std.sync.Shared.with_mutex(cell, { mut st =>
-        st.dropped = true
-        st.value = .None
-    })
+    // Mark dropped on the dedicated un-poisonable flag mutex without locking `cell`,
+    // so dropping a handle after a mutating method trapped never hits mutex poisoning.
+    std.sync.Shared.with_mutex(drop_flag, { mut d => d = true })
+    release_drop_flag(move drop_flag)
     release_shared_cell<T>(move cell)
     true
 }
 
 pub fn shared_obj_take<T: std.Storable + std.Portable>(handle: u64) -> SharedObjTake<T> {
     if handle == 0 { return .Invalid }
-    let cell_opt = hot_with_shared<SharedObjectBox<T>, std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>>(
+    let pair_opt = hot_with_shared<SharedObjectBox<T>, (std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>, std.sync.Shared<std.sync.Mutex<bool>>)>(
         handle,
-        { b => std.sync.Shared.share(b.cell) },
+        { b => (std.sync.Shared.share(b.cell), std.sync.Shared.share(b.drop_flag)) },
     )
-    let .Some(cell) = move cell_opt else { return .Invalid }
+    let .Some(pair) = move pair_opt else { return .Invalid }
+    let (cell, drop_flag) = move pair
+    let already_dropped = std.sync.Shared.with_mutex(drop_flag, { d => d })
+    if already_dropped {
+        release_drop_flag(move drop_flag)
+        release_shared_cell<T>(move cell)
+        return .Invalid
+    }
     let (dropped, taken) = std.sync.Shared.with_mutex(cell, { mut st =>
         if st.dropped {
             let empty: Option<T> = .None
@@ -697,12 +701,14 @@ pub fn shared_obj_take<T: std.Storable + std.Portable>(handle: u64) -> SharedObj
         }
     })
     if dropped {
+        release_drop_flag(move drop_flag)
         release_shared_cell<T>(move cell)
         return .Invalid
     }
     match move taken {
-        .Some(v) => .Taken { cell: SharedObjCell<T> { inner: move cell }, value: move v }
+        .Some(v) => .Taken { cell: SharedObjCell<T> { inner: move cell, drop_flag: move drop_flag }, value: move v }
         .None => {
+            release_drop_flag(move drop_flag)
             release_shared_cell<T>(move cell)
             .Busy
         }
@@ -710,14 +716,36 @@ pub fn shared_obj_take<T: std.Storable + std.Portable>(handle: u64) -> SharedObj
 }
 
 pub fn shared_obj_put<T: std.Storable + std.Portable>(move cell: SharedObjCell<T>, move value: T) {
-    let SharedObjCell { inner } = move cell
-    let slot: Option<T> = .Some(move value)
-    std.sync.Shared.with_mutex(inner, { mut st =>
-        if !st.dropped {
-            st.value = std.mem.replace(mut slot, .None)
-        }
-    })
+    let SharedObjCell { inner, drop_flag } = move cell
+    let is_dropped = std.sync.Shared.with_mutex(drop_flag, { d => d })
+    release_drop_flag(move drop_flag)
+    if !is_dropped {
+        let slot: Option<T> = .Some(move value)
+        std.sync.Shared.with_mutex(inner, { mut st =>
+            if !st.dropped {
+                st.value = std.mem.replace(mut slot, .None)
+            }
+        })
+    }
     release_shared_cell<T>(move inner)
+}
+
+/// Acquires a shared atomic-RC reference to the object's mutex cell (for inline `Shared.with_mutex` access).
+pub fn shared_obj_acquire_cell<T: std.Storable + std.Portable>(
+    handle: u64,
+) -> Option<std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>> {
+    if handle == 0 { return .None }
+    hot_with_shared<SharedObjectBox<T>, std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>>(
+        handle,
+        { b => std.sync.Shared.share(b.cell) },
+    )
+}
+
+/// Releases a shared atomic-RC reference previously acquired via `shared_obj_acquire_cell`.
+pub fn shared_obj_release_cell<T: std.Storable + std.Portable>(
+    move cell: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>,
+) {
+    release_shared_cell<T>(move cell)
 }
 
 pub fn shared_obj_notify<T: std.Storable + std.Portable>(handle: u64) {

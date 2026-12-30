@@ -300,6 +300,91 @@ test "non-blocking WASM32 inline StreamSink overflows cleanly in exact FIFO orde
     assert stream_free(sub) == true
 }
 
+test "16-thread contention serializes SyncObjectBox and SharedObjectBox with zero lost updates" {
+    let sync_h = handle_new<u64>(0u64)
+    let shared_h = handle_new_shared_obj<u64>(0u64)
+    assert sync_h != 0
+    assert shared_h != 0
+
+    let threads: Vec<std.sys.Thread<()>> = []
+    let spawn_ok = true
+    for _t in 0..16u64 {
+        let pair = (sync_h, shared_h)
+        let spawned = provide { std.sys.Threads.Live } {
+            std.sys.Thread.spawn(pair, { move p =>
+                let (sh, obh) = p
+                for _i in 0..200u64 {
+                    match handle_acquire_cell<u64>(sh) {
+                        .Some(cell) => {
+                            let _ = std.sync.Shared.with_mutex<SharedObjCellState<u64>, bool>(cell, { mut st =>
+                                match std.mem.replace(mut st.value, .None) {
+                                    .Some(v) => {
+                                        let next = v + 1
+                                        let _ = std.mem.replace(mut st.value, .Some(next))
+                                        true
+                                    }
+                                    .None => false
+                                }
+                            })
+                            handle_release_cell<u64>(move cell)
+                        }
+                        .None => {}
+                    }
+                    match shared_obj_acquire_cell<u64>(obh) {
+                        .Some(cell) => {
+                            let _ = std.sync.Shared.with_mutex<SharedObjCellState<u64>, bool>(cell, { mut st =>
+                                match std.mem.replace(mut st.value, .None) {
+                                    .Some(v) => {
+                                        let next = v + 1
+                                        let _ = std.mem.replace(mut st.value, .Some(next))
+                                        true
+                                    }
+                                    .None => false
+                                }
+                            })
+                            shared_obj_release_cell<u64>(move cell)
+                        }
+                        .None => {}
+                    }
+                }
+            })
+        }
+        match spawned {
+            .Ok(th) => threads.push(move th)
+            .Err(_) => { spawn_ok = false }
+        }
+    }
+    for th in move threads {
+        std.sys.Thread.join(move th)
+    }
+    assert spawn_ok
+
+    let final_sync: u64 = 0
+    match handle_acquire_cell<u64>(sync_h) {
+        .Some(cell) => {
+            final_sync = std.sync.Shared.with_mutex<SharedObjCellState<u64>, u64>(cell, { mut st =>
+                match st.value { .Some(v) => v, .None => 0u64 }
+            })
+            handle_release_cell<u64>(move cell)
+        }
+        .None => assert false
+    }
+    let final_shared: u64 = 0
+    match shared_obj_acquire_cell<u64>(shared_h) {
+        .Some(cell) => {
+            final_shared = std.sync.Shared.with_mutex<SharedObjCellState<u64>, u64>(cell, { mut st =>
+                match st.value { .Some(v) => v, .None => 0u64 }
+            })
+            shared_obj_release_cell<u64>(move cell)
+        }
+        .None => assert false
+    }
+    assert final_sync == 3200
+    assert final_shared == 3200
+    assert handle_drop<u64>(sync_h) == true
+    assert handle_drop_shared_obj<u64>(shared_h) == true
+}
+
 test "RawStreamSink.fail surfaces STREAM_POLL_ERROR instead of silent EOF" {
     let (owner, raw_sink, worker_cancel) = stream_channel_open(2u32)
     RawStreamSink.fail(move raw_sink)

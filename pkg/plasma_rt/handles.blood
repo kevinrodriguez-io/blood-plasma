@@ -1,18 +1,111 @@
 namespace plasma_rt
 
-/// Allocates a cross-thread opaque `u64` handle for an exported Blood object using `std.hot`.
+/// Lightweight mutex-backed handle box for non-observable `@derive(plasma_rt.Object)` types.
+/// Concurrent foreign threads serialize cleanly on the OS mutex, while service-bearing methods
+/// take/put the inner value so same-thread re-entrancy surfaces `STATUS_REENTRANT` cleanly.
+pub linear struct SyncObjectBox<T> {
+    priv cell: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>
+    priv drop_flag: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+priv fn release_sync_cell<T: std.Storable + std.Portable>(move cell: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>) {
+    std.sync.Shared.release_mutex_with(move cell, { move _ => () })
+}
+
+/// Allocates a cross-thread opaque `u64` handle for an exported Blood object using `std.hot`
+/// backed by an OS mutex so concurrent foreign threads serialize cleanly without spurious `.Busy`.
 /// Returns `0` only if allocation failed.
 pub fn handle_new<T: std.Storable + std.Portable>(move value: T) -> u64 {
-    match std.hot.try_box_new_shared(move value) {
+    let boxed = SyncObjectBox<T> {
+        cell: std.sync.Shared.new_mutex(SharedObjCellState<T> {
+            value: .Some(move value)
+            dropped: false
+        })
+        drop_flag: std.sync.Shared.new_mutex(false)
+    }
+    match std.hot.try_box_new_shared<SyncObjectBox<T>>(move boxed) {
         .Ok(h) => h
-        .Err(_) => 0
+        .Err(returned) => {
+            let SyncObjectBox { cell, drop_flag } = move returned
+            release_sync_cell<T>(move cell)
+            release_drop_flag(move drop_flag)
+            0
+        }
     }
 }
 
-/// Drops an opaque `u64` object handle safely. Returns `true` if the handle was live.
-pub fn handle_drop<T: std.Storable>(handle: u64) -> bool {
+/// Drops an opaque `u64` object handle safely (deferred-drop safe if another thread holds a lease,
+/// and trap-safe even if a mutating method previously poisoned the object's mutex).
+/// Returns `true` if the handle was live.
+pub fn handle_drop<T: std.Storable + std.Portable>(handle: u64) -> bool {
     if handle == 0 { return false }
-    std.hot.try_box_drop<T>(handle)
+    let .Some(boxed) = hot_take_shared<SyncObjectBox<T>>(handle) else { return false }
+    let SyncObjectBox { cell, drop_flag } = move boxed
+    std.sync.Shared.with_mutex(drop_flag, { mut d => d = true })
+    release_drop_flag(move drop_flag)
+    release_sync_cell<T>(move cell)
+    true
+}
+
+/// Acquires a shared atomic-RC reference to a plain object's mutex cell.
+pub fn handle_acquire_cell<T: std.Storable + std.Portable>(
+    handle: u64,
+) -> Option<std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>> {
+    if handle == 0 { return .None }
+    hot_with_shared<SyncObjectBox<T>, std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>>(
+        handle,
+        { b => std.sync.Shared.share(b.cell) },
+    )
+}
+
+/// Releases a shared atomic-RC reference acquired via `handle_acquire_cell`.
+pub fn handle_release_cell<T: std.Storable + std.Portable>(
+    move cell: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>,
+) {
+    release_sync_cell<T>(move cell)
+}
+
+/// Claims `T` out of a plain `SyncObjectBox<T>` across a foreign service callback (`STATUS_REENTRANT` safe).
+pub fn handle_take<T: std.Storable + std.Portable>(handle: u64) -> SharedObjTake<T> {
+    if handle == 0 { return .Invalid }
+    let pair_opt = hot_with_shared<SyncObjectBox<T>, (std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>, std.sync.Shared<std.sync.Mutex<bool>>)>(
+        handle,
+        { b => (std.sync.Shared.share(b.cell), std.sync.Shared.share(b.drop_flag)) },
+    )
+    let .Some(pair) = move pair_opt else { return .Invalid }
+    let (cell, drop_flag) = move pair
+    let already_dropped = std.sync.Shared.with_mutex(drop_flag, { d => d })
+    if already_dropped {
+        release_drop_flag(move drop_flag)
+        release_sync_cell<T>(move cell)
+        return .Invalid
+    }
+    let (dropped, taken) = std.sync.Shared.with_mutex(cell, { mut st =>
+        if st.dropped {
+            let empty: Option<T> = .None
+            (true, move empty)
+        } else {
+            (false, std.mem.replace(mut st.value, .None))
+        }
+    })
+    if dropped {
+        release_drop_flag(move drop_flag)
+        release_sync_cell<T>(move cell)
+        return .Invalid
+    }
+    match move taken {
+        .Some(v) => .Taken { cell: SharedObjCell<T> { inner: move cell, drop_flag: move drop_flag }, value: move v }
+        .None => {
+            release_drop_flag(move drop_flag)
+            release_sync_cell<T>(move cell)
+            .Busy
+        }
+    }
+}
+
+/// Restores `T` back into a `SyncObjectBox<T>` after a foreign service callback completes.
+pub fn handle_put<T: std.Storable + std.Portable>(move cell: SharedObjCell<T>, move value: T) {
+    shared_obj_put<T>(move cell, move value)
 }
 
 /// Status returned by `EventStream.poll`.

@@ -3,8 +3,9 @@
   "module_name": "ledger",
   "blood_namespace": "ledger",
   "version": "0.1.0",
-  "abi_hash": 4699719810531755908,
-  "abi_hash_hex": "4138c2447a9c8784",
+  "rt_prefix": "blood",
+  "abi_hash": 13451507385521097340,
+  "abi_hash_hex": "baad5ab2af874a7c",
   "aliases": [],
   "records": [
     {
@@ -373,6 +374,39 @@
           "doc": "Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB)."
         },
         {
+          "name": "note_at",
+          "c_symbol": "ledger_ledger_note_at",
+          "kind": "Method",
+          "params": [
+            {
+              "name": "idx",
+              "ty": {
+                "kind": "U64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false,
+              "is_byte_slice": false
+            }
+          ],
+          "ret": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "needs_services": [],
+          "is_async": false,
+          "uses_stream_sink": false,
+          "sink_param_pos": -1,
+          "sink_is_move": false,
+          "needs_tasks": false,
+          "fails_cancelled": false,
+          "bare_cancelled_fail": false,
+          "pass_mode": "Wire",
+          "doc": "Read-only index lookup into recorded memo notes (traps with `bounds_check` when `idx >= notes.len()`)."
+        },
+        {
           "name": "deposit_audited",
           "c_symbol": "ledger_ledger_deposit_audited",
           "kind": "MutMethod",
@@ -597,6 +631,39 @@
       "bare_cancelled_fail": false,
       "pass_mode": "Direct",
       "doc": "Tier 0 direct register call: computes basis-point fee."
+    },
+    {
+      "name": "checked_positive",
+      "c_symbol": "ledger_checked_positive",
+      "params": [
+        {
+          "name": "n",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false
+        }
+      ],
+      "ret": {
+        "kind": "I64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": "Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation` when `n <= 0`)."
     },
     {
       "name": "candle_mid",

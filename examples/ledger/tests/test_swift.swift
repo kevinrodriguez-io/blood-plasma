@@ -203,7 +203,45 @@ struct SwiftLiveTest {
         let evBalances = await evTask.value
         precondition(evBalances == [2350, 2400], "Unexpected eventsStream balances: \(evBalances)")
 
+        // 12. Intentional Blood traps surface as catchable PlasmaTrapError (never silent 0 or crash)
+        let threadGuard = PlasmaThreadGuard()
+        var caughtOv = false
+        do {
+            _ = try tryAddCents(a: Int64.max, b: 1)
+        } catch let trap {
+            precondition(trap.code != 0)
+            precondition(trap.message.contains("integer_overflow"), "unexpected trap: \(trap)")
+            caughtOv = true
+        }
+        precondition(caughtOv, "Expected PlasmaTrapError on integer_overflow")
+
+        var caughtReq = false
+        do {
+            _ = try tryCheckedPositive(n: 0)
+        } catch let trap {
+            precondition(trap.code != 0)
+            precondition(trap.message.contains("requires_violation"), "unexpected trap: \(trap)")
+            caughtReq = true
+        }
+        precondition(caughtReq, "Expected PlasmaTrapError on requires_violation")
+        let okPos = try tryCheckedPositive(n: 11)
+        precondition(okPos == 11)
+
+        var caughtBc = false
+        do {
+            _ = try ledger.tryNoteAt(idx: 999)
+        } catch let trap as PlasmaTrapError {
+            precondition(trap.code != 0)
+            precondition(trap.message.contains("bounds_check"), "unexpected trap: \(trap)")
+            caughtBc = true
+        }
+        precondition(caughtBc, "Expected PlasmaTrapError on bounds_check")
+        let okNote = try ledger.tryNoteAt(idx: 0)
+        precondition(okNote == "payroll")
+        precondition(LedgerPlasma.lastTrap() == nil)
+        threadGuard.leave()
+
         ledger.close()
-        print("PASS: Swift 6 + SwiftUI @Observable live test (with services, async/cancel, push streams & @Observable push)!")
+        print("PASS: Swift 6 + SwiftUI @Observable live test (with services, async/cancel, push streams, @Observable push & trap firewall)!")
     }
 }

@@ -5,10 +5,15 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
 public final class LedgerNative {
+    public static native void registerCurrentThread();
+    public static native void unregisterCurrentThread();
+    public static native int lastTrapCode();
+    public static native String lastTrapMsg();
     public static native long abiHash();
     public static native int wireVersion();
     public static native long ledger_add_cents(long a, long b);
     public static native long ledger_fee_bps(long amountCents, int bps);
+    public static native long ledger_checked_positive(long n);
     public static native double ledger_sum_candles(byte[] candles);
     public static native byte[] ledger_greet_owner(byte[] input);
     public static native byte[] ledger_audited_transfer(Object auditSink, byte[] input);
@@ -16,6 +21,7 @@ public final class LedgerNative {
     public static native long ledger_ledger_balance(long handle);
     public static native byte[] ledger_ledger_deposit(long handle, byte[] input);
     public static native byte[] ledger_ledger_large_report(long handle, byte[] input);
+    public static native byte[] ledger_ledger_note_at(long handle, byte[] input);
     public static native byte[] ledger_ledger_deposit_audited(long handle, Object auditSink, byte[] input);
     public static native int ledger_ledger_drop(long handle);
     public static native int asyncCancel(long handle);
@@ -250,7 +256,45 @@ public final class LedgerNative {
         if (watchRev[0] <= 0L) throw new AssertionError("JNI watchNext did not wake on deposit");
         if (ledger_ledger_unwatch(handle, wh) != 1) throw new AssertionError("JNI unwatch failed");
 
+        // Intentional Blood traps throw genuine blood.ledger.PlasmaTrapError (never silent 0 or JVM crash)
+        registerCurrentThread();
+        boolean sawOv = false;
+        try {
+            ledger_add_cents(Long.MAX_VALUE, 1L);
+        } catch (PlasmaTrapError e) {
+            if (e.code != 0 && e.trapMessage.contains("integer_overflow")) sawOv = true;
+        }
+        if (!sawOv) throw new AssertionError("Expected PlasmaTrapError on integer_overflow");
+
+        boolean sawReq = false;
+        try {
+            ledger_checked_positive(0L);
+        } catch (PlasmaTrapError e) {
+            if (e.code != 0 && e.trapMessage.contains("requires_violation")) sawReq = true;
+        }
+        if (!sawReq) throw new AssertionError("Expected PlasmaTrapError on requires_violation");
+        if (ledger_checked_positive(21L) != 21L) throw new AssertionError("checked_positive recovery failed");
+
+        boolean sawBc = false;
+        try {
+            byte[] badIdx = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(999L).array();
+            ledger_ledger_note_at(handle, badIdx);
+        } catch (PlasmaTrapError e) {
+            if (e.code != 0 && e.trapMessage.contains("bounds_check")) sawBc = true;
+        }
+        if (!sawBc) throw new AssertionError("Expected PlasmaTrapError on bounds_check");
+
+        byte[] okIdx = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(0L).array();
+        byte[] noteWire = ledger_ledger_note_at(handle, okIdx);
+        ByteBuffer noteBuf = ByteBuffer.wrap(noteWire).order(ByteOrder.LITTLE_ENDIAN);
+        int noteLen = noteBuf.getInt();
+        String noteStr = new String(noteWire, 4, noteLen, StandardCharsets.UTF_8);
+        if (!"jni-audit".equals(noteStr) || lastTrapCode() != 0) {
+            throw new AssertionError("post-trap note_at failed: " + noteStr);
+        }
+
         if (ledger_ledger_drop(handle) != 1) throw new AssertionError("drop failed");
-        System.out.println("PASS: JVM/Kotlin JNI native bridge live test (with services, async/cancel, push streams & watch)!");
+        unregisterCurrentThread();
+        System.out.println("PASS: JVM/Kotlin JNI native bridge live test (with services, async/cancel, push streams, watch & trap firewall)!");
     }
 }

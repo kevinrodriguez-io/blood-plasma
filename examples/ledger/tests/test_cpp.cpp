@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -221,6 +222,44 @@ int main() {
         watcher.close();
     }
 
-    std::cout << "PASS: C++23 live test (with services, zero-polling async, cancel, push streams & watch)!\n";
+    // Intentional Blood traps propagate as catchable ledger::PlasmaTrapError (zero host crash)
+    {
+        ledger::ThreadGuard guard;
+        bool caught_ov = false;
+        try {
+            (void)ledger::add_cents(std::numeric_limits<int64_t>::max(), 1);
+        } catch (const ledger::PlasmaTrapError &e) {
+            assert(e.code() != 0);
+            assert(e.trap_message().find("integer_overflow") != std::string::npos);
+            caught_ov = true;
+        }
+        assert(caught_ov);
+
+        bool caught_req = false;
+        try {
+            (void)ledger::checked_positive(0);
+        } catch (const ledger::PlasmaTrapError &e) {
+            assert(e.code() != 0);
+            assert(e.trap_message().find("requires_violation") != std::string::npos);
+            caught_req = true;
+        }
+        assert(caught_req);
+        assert(ledger::checked_positive(7) == 7);
+
+        bool caught_bc = false;
+        try {
+            (void)acct.note_at(999);
+        } catch (const ledger::PlasmaTrapError &e) {
+            assert(e.code() != 0);
+            assert(e.trap_message().find("bounds_check") != std::string::npos);
+            caught_bc = true;
+        }
+        assert(caught_bc);
+        // Handle survives read-only trap cleanly
+        assert(acct.note_at(0) == "payroll");
+        assert(!ledger::last_trap().has_value());
+    }
+
+    std::cout << "PASS: C++23 live test (with services, zero-polling async, cancel, push streams, watch & trap firewall)!\n";
     return 0;
 }

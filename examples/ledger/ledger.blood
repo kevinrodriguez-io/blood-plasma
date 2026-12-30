@@ -56,6 +56,12 @@ pub fn fee_bps(amount_cents: i64, bps: u32) -> i64 {
     (amount_cents * bps.to_i64()) / 10000
 }
 
+/// Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation` when `n <= 0`).
+@derive(plasma_rt.Export)
+pub fn checked_positive(n: i64) -> i64 requires n > 0 {
+    n
+}
+
 /// Tier 1 blittable POD struct by value.
 @derive(plasma_rt.Export)
 pub fn candle_mid(c: Candle) -> f64 {
@@ -136,6 +142,12 @@ pub fn Ledger.large_report(l: Ledger, repeats: u32) -> str {
         b.push_str("[${i}] owner=${l.owner} balance=${l.balance_cents}\n")
     }
     b.finish()
+}
+
+/// Read-only index lookup into recorded memo notes (traps with `bounds_check` when `idx >= notes.len()`).
+@derive(plasma_rt.Export)
+pub fn Ledger.note_at(l: Ledger, idx: u64) -> str {
+    l.notes[idx].clone()
 }
 
 /// Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -243,4 +244,29 @@ func TestLedgerLive(t *testing.T) {
 		t.Fatalf("timed out waiting for pushed WatchEvents snapshot")
 	}
 	wcancel()
+
+	// Intentional Blood traps propagate as catchable *PlasmaTrapError (zero crash, zero silent 0)
+	_, err = TryAddCents(math.MaxInt64, 1)
+	var ovTrap *PlasmaTrapError
+	if !errors.As(err, &ovTrap) || ovTrap.Code == 0 || !strings.Contains(ovTrap.Message, "integer_overflow") {
+		t.Fatalf("expected integer_overflow PlasmaTrapError, got: %v", err)
+	}
+
+	_, err = TryCheckedPositive(0)
+	var reqTrap *PlasmaTrapError
+	if !errors.As(err, &reqTrap) || reqTrap.Code == 0 || !strings.Contains(reqTrap.Message, "requires_violation") {
+		t.Fatalf("expected requires_violation PlasmaTrapError, got: %v", err)
+	}
+	if v, err := TryCheckedPositive(17); err != nil || v != 17 {
+		t.Fatalf("TryCheckedPositive(17) = %d, %v", v, err)
+	}
+
+	_, err = acct.NoteAt(999)
+	var bcTrap *PlasmaTrapError
+	if !errors.As(err, &bcTrap) || bcTrap.Code == 0 || !strings.Contains(bcTrap.Message, "bounds_check") {
+		t.Fatalf("expected bounds_check PlasmaTrapError, got: %v", err)
+	}
+	if note, err := acct.NoteAt(0); err != nil || note != "payroll" {
+		t.Fatalf("post-trap NoteAt(0) = %q, %v", note, err)
+	}
 }

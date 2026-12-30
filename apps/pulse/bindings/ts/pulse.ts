@@ -4,6 +4,43 @@
 export const PLASMA_ABI_HASH = 0xee946bd187c30abbn;
 export const PLASMA_WIRE_VERSION = 1;
 
+const PLASMA_TRAP_NAMES: Record<number, string> = {
+  1: "integer_overflow",
+  2: "division_by_zero",
+  3: "shift_out_of_bounds",
+  4: "bounds_check",
+  5: "requires_violation",
+  6: "ensures_violation",
+  7: "arena_out_of_memory",
+  8: "step_budget_exceeded",
+  9: "assertion_failed",
+  10: "utf8_boundary",
+  11: "heap_budget_exceeded",
+  12: "callback_off_thread",
+  13: "host_memory_limit",
+  14: "host_depth_limit",
+  15: "buffer_copy_budget_exceeded",
+  16: "host_step_limit",
+  17: "empty_read",
+  18: "use_after_free",
+  19: "double_free",
+  20: "change_under_view",
+  21: "deadlock",
+};
+
+export class PlasmaTrapError extends Error {
+  readonly code: number;
+  readonly trapMessage: string;
+  readonly line: number;
+  constructor(code: number, trapMessage: string, line = 0) {
+    super(`Blood Plasma trap (code ${code}): ${trapMessage}`);
+    this.name = "PlasmaTrapError";
+    this.code = code;
+    this.trapMessage = trapMessage;
+    this.line = line;
+  }
+}
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -173,6 +210,7 @@ export function enc_pulse_error(w: PlasmaWireWriter, err: PulseError): void {
 export interface PulseWasmExports {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?: () => void;
+  __blood_last_trap_ptr?: () => number;
   blood_alloc(size: number, align: number): number;
   blood_free(ptr: number, size: number): void;
   pulse_abi_hash(): bigint;
@@ -190,7 +228,7 @@ export class PulseModule {
   constructor(instance: WebAssembly.Instance) {
     this.exports = instance.exports as unknown as PulseWasmExports;
     this.exports.__wasm_call_ctors?.();
-    const got = BigInt.asUintN(64, this.exports.pulse_abi_hash());
+    const got = BigInt.asUintN(64, this._callWasm(() => this.exports.pulse_abi_hash()));
     if (got !== PLASMA_ABI_HASH) {
       throw new Error(`Blood Plasma ABI mismatch: expected 0x${PLASMA_ABI_HASH.toString(16)}, got 0x${got.toString(16)}`);
     }
@@ -203,6 +241,61 @@ export class PulseModule {
   static async loadUrl(url: string | URL, imports: WebAssembly.Imports = {}): Promise<PulseModule> {
     const resp = await fetch(url);
     return PulseModule.load(await resp.arrayBuffer(), imports);
+  }
+
+  _clearWasmTrap(): void {
+    const fn = this.exports.__blood_last_trap_ptr;
+    if (typeof fn !== "function") return;
+    const ptr = fn() >>> 0;
+    if (ptr === 0) return;
+    const buf = this.exports.memory.buffer;
+    if (ptr + 16 <= buf.byteLength) {
+      new DataView(buf).setInt32(ptr, 0, true);
+    }
+  }
+
+  _readWasmTrap(): PlasmaTrapError | null {
+    const fn = this.exports.__blood_last_trap_ptr;
+    if (typeof fn !== "function") return null;
+    const ptr = fn() >>> 0;
+    if (ptr === 0) return null;
+    const buf = this.exports.memory.buffer;
+    if (ptr + 16 > buf.byteLength) return null;
+    const dv = new DataView(buf);
+    const code = dv.getInt32(ptr, true);
+    if (code === 0) return null;
+    const line = dv.getInt32(ptr + 4, true);
+    const msgPtrOrSite = dv.getUint32(ptr + 8, true);
+    const msgLen = dv.getUint32(ptr + 12, true);
+    dv.setInt32(ptr, 0, true);
+    let msg: string;
+    if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= buf.byteLength) {
+      msg = textDecoder.decode(new Uint8Array(buf, msgPtrOrSite, msgLen));
+    } else {
+      const kind = PLASMA_TRAP_NAMES[code] ?? `trap_${code}`;
+      const loc = line > 0 ? ` at line ${line}` : (msgPtrOrSite !== 0 ? ` (site 0x${msgPtrOrSite.toString(16)})` : "");
+      msg = `trap: ${kind}${loc}`;
+    }
+    return new PlasmaTrapError(code, msg, line);
+  }
+
+  lastTrap(): PlasmaTrapError | null {
+    return this._readWasmTrap();
+  }
+
+  _callWasm<T>(fn: () => T): T {
+    this._clearWasmTrap();
+    try {
+      const res = fn();
+      const trap = this._readWasmTrap();
+      if (trap !== null) throw trap;
+      return res;
+    } catch (err) {
+      if (err instanceof PlasmaTrapError) throw err;
+      const trap = this._readWasmTrap();
+      if (trap !== null) throw trap;
+      throw err;
+    }
   }
 
   callWire(sym: string, input: Uint8Array, handle?: bigint, vtPtrs: readonly number[] = []): Uint8Array {
@@ -219,9 +312,11 @@ export class PulseModule {
       metaPtr = e.blood_alloc(16, 8) >>> 0;
       if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (scratch)");
       const fn = e[sym] as (...args: unknown[]) => number;
-      const st = handle !== undefined
-        ? fn(handle, ...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
-        : fn(...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8);
+      const st = this._callWasm(() =>
+        handle !== undefined
+          ? fn(handle, ...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
+          : fn(...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
+      );
       const dv = new DataView(e.memory.buffer);
       const written = Number(dv.getBigUint64(metaPtr, true));
       const spill = dv.getBigUint64(metaPtr + 8, true);
@@ -243,7 +338,7 @@ export class PulseModule {
   }
 
   priorityScore(urgency: number, impact: number): number {
-    return ((this.exports.pulse_priority_score as (...a: unknown[]) => number)(urgency, impact) >>> 0);
+    return (this._callWasm(() => (this.exports.pulse_priority_score as (...a: unknown[]) => number)(urgency, impact)) >>> 0);
   }
 
   summarizeSamples(samples: readonly MetricSample[]): number {
@@ -257,7 +352,7 @@ export class PulseModule {
     const ptr = raw.length > 0 ? (this.exports.blood_alloc(raw.length, 16) >>> 0) : 0;
     if (ptr !== 0) new Uint8Array(this.exports.memory.buffer, ptr, raw.length).set(raw);
     try {
-      return (this.exports.pulse_summarize_samples as (...a: unknown[]) => number)(ptr, samples.length);
+      return this._callWasm(() => (this.exports.pulse_summarize_samples as (...a: unknown[]) => number)(ptr, samples.length));
     } finally { if (ptr !== 0) this.exports.blood_free(ptr, raw.length); }
   }
 
@@ -293,10 +388,10 @@ export class PulseBoard {
   watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod.exports.pulse_watch_try_next(watchHandle)); }
   unwatch(watchHandle: bigint): void { (this.mod.exports.pulse_pulse_board_unwatch as (h: bigint, wh: bigint) => number)(this.handle, watchHandle); }
   revision(): bigint {
-    return BigInt.asUintN(64, (this.mod.exports.pulse_pulse_board_revision as (...a: unknown[]) => bigint)(this.handle));
+    return BigInt.asUintN(64, this.mod._callWasm(() => (this.mod.exports.pulse_pulse_board_revision as (...a: unknown[]) => bigint)(this.handle)));
   }
   taskCount(): bigint {
-    return BigInt.asUintN(64, (this.mod.exports.pulse_pulse_board_task_count as (...a: unknown[]) => bigint)(this.handle));
+    return BigInt.asUintN(64, this.mod._callWasm(() => (this.mod.exports.pulse_pulse_board_task_count as (...a: unknown[]) => bigint)(this.handle)));
   }
   addTask(title: string, urgency: number, impact: number): TaskItem {
     const w = new PlasmaWireWriter();
