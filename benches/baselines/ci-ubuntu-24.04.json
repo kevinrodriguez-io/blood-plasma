@@ -1,391 +1,391 @@
 {
-  "generated_at": "2026-12-30T20:02:24.143360+00:00",
+  "generated_at": "2026-12-30T23:12:00+00:00",
   "os": "Linux",
   "arch": "x86_64",
   "cpu": "AMD EPYC 9V74 80-Core Processor",
   "blood_version": "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
   "rounds": 21,
   "wasm": {
-    "raw_bytes": 43000,
-    "gzip_bytes": 16800
+    "raw_bytes": 133903,
+    "gzip_bytes": 49937
   },
   "results": {
     "tier0_add_cents": {
       "c11": {
-        "median_ns": 7.196,
-        "p95_ns": 7.42,
-        "ops_per_sec": 138968776.6
+        "median_ns": 5.762,
+        "p95_ns": 5.825,
+        "ops_per_sec": 173557145.7
       },
       "rust": {
-        "median_ns": 7.913,
-        "p95_ns": 7.971,
-        "ops_per_sec": 126380805.1
+        "median_ns": 9.706,
+        "p95_ns": 9.971,
+        "ops_per_sec": 103027854.7
       },
       "swift6": {
-        "median_ns": 7.653,
-        "p95_ns": 7.781,
-        "ops_per_sec": 130675173.8
+        "median_ns": 21.668,
+        "p95_ns": 22.544,
+        "ops_per_sec": 46150235.1
       },
       "kotlin_jni": {
-        "median_ns": 12.075,
-        "p95_ns": 17.543,
-        "ops_per_sec": 82817266.7
+        "median_ns": 17.419,
+        "p95_ns": 22.933,
+        "ops_per_sec": 57409137.1
       },
       "csharp_dotnet": {
-        "median_ns": 39.256,
-        "p95_ns": 50.578,
-        "ops_per_sec": 25473824.0
+        "median_ns": 38.254,
+        "p95_ns": 48.175,
+        "ops_per_sec": 26140770.1
       },
       "go_cgo": {
-        "median_ns": 44.32,
-        "p95_ns": 45.658,
-        "ops_per_sec": 22563049.6
+        "median_ns": 103.596,
+        "p95_ns": 104.564,
+        "ops_per_sec": 9652911.2
       },
       "python3": {
-        "median_ns": 600.822,
-        "p95_ns": 605.501,
-        "ops_per_sec": 1664386.2
+        "median_ns": 791.7,
+        "p95_ns": 873.684,
+        "ops_per_sec": 1263105.1
       },
       "node_wasm32": {
-        "median_ns": 27.589,
-        "p95_ns": 83.959,
-        "ops_per_sec": 36246500.9
+        "median_ns": 115.129,
+        "p95_ns": 231.294,
+        "ops_per_sec": 8685910.4
       }
     },
     "tier1_pod_1k": {
       "c11": {
-        "median_ns": 796.635,
-        "p95_ns": 798.564,
-        "ops_per_sec": 1255279.2
+        "median_ns": 454.117,
+        "p95_ns": 455.651,
+        "ops_per_sec": 2202077.6
       },
       "rust": {
-        "median_ns": 784.384,
-        "p95_ns": 787.774,
-        "ops_per_sec": 1274885.8
+        "median_ns": 459.521,
+        "p95_ns": 461.468,
+        "ops_per_sec": 2176180.1
       },
       "swift6": {
-        "median_ns": 1856.135,
-        "p95_ns": 1862.781,
-        "ops_per_sec": 538754.0
+        "median_ns": 1636.718,
+        "p95_ns": 1698.885,
+        "ops_per_sec": 610978.9
       },
       "kotlin_jni": {
-        "median_ns": 4116.215,
-        "p95_ns": 13088.308,
-        "ops_per_sec": 242941.6
+        "median_ns": 5220.646,
+        "p95_ns": 11788.235,
+        "ops_per_sec": 191547.2
       },
       "csharp_dotnet": {
-        "median_ns": 873.845,
-        "p95_ns": 1402.577,
-        "ops_per_sec": 1144367.7
+        "median_ns": 939.825,
+        "p95_ns": 1031.81,
+        "ops_per_sec": 1064027.4
       },
       "go_cgo": {
-        "median_ns": 855.104,
-        "p95_ns": 892.779,
-        "ops_per_sec": 1169448.7
+        "median_ns": 643.737,
+        "p95_ns": 673.05,
+        "ops_per_sec": 1553429.9
       },
       "python3": {
-        "median_ns": 558758.3,
-        "p95_ns": 574512.35,
-        "ops_per_sec": 1789.7
+        "median_ns": 440568.275,
+        "p95_ns": 517756.787,
+        "ops_per_sec": 2269.8
       },
       "node_wasm32": {
-        "median_ns": 7007.866,
-        "p95_ns": 19433.274,
-        "ops_per_sec": 142696.8
+        "median_ns": 6064.578,
+        "p95_ns": 17659.76,
+        "ops_per_sec": 164891.9
       }
     },
     "tier1_pod_10k": {
       "c11": {
-        "median_ns": 8168.113,
-        "p95_ns": 8228.031,
-        "ops_per_sec": 122427.3
+        "median_ns": 4791.954,
+        "p95_ns": 5064.209,
+        "ops_per_sec": 208683.1
       },
       "rust": {
-        "median_ns": 8166.29,
-        "p95_ns": 8208.1,
-        "ops_per_sec": 122454.6
+        "median_ns": 4795.16,
+        "p95_ns": 4803.87,
+        "ops_per_sec": 208543.6
       },
       "swift6": {
-        "median_ns": 18291.858,
-        "p95_ns": 18439.78,
-        "ops_per_sec": 54669.1
+        "median_ns": 17526.53,
+        "p95_ns": 18060.194,
+        "ops_per_sec": 57056.4
       },
       "kotlin_jni": {
-        "median_ns": 33377.437,
-        "p95_ns": 134589.743,
-        "ops_per_sec": 29960.4
+        "median_ns": 47233.937,
+        "p95_ns": 52858.88,
+        "ops_per_sec": 21171.2
       },
       "csharp_dotnet": {
-        "median_ns": 8481.907,
-        "p95_ns": 14540.339,
-        "ops_per_sec": 117898.0
+        "median_ns": 9159.544,
+        "p95_ns": 9909.336,
+        "ops_per_sec": 109175.7
       },
       "go_cgo": {
-        "median_ns": 8306.708,
-        "p95_ns": 8601.613,
-        "ops_per_sec": 120384.6
+        "median_ns": 5746.993,
+        "p95_ns": 5972.274,
+        "ops_per_sec": 174004.0
       },
       "python3": {
-        "median_ns": 6344549.833,
-        "p95_ns": 6514321.25,
-        "ops_per_sec": 157.6
+        "median_ns": 5201677.75,
+        "p95_ns": 5477358.833,
+        "ops_per_sec": 192.2
       },
       "node_wasm32": {
-        "median_ns": 58118.787,
-        "p95_ns": 149668.825,
-        "ops_per_sec": 17206.1
+        "median_ns": 61071,
+        "p95_ns": 126247.363,
+        "ops_per_sec": 16374.4
       }
     },
     "tier1_soa_1k": {
       "c11": {
-        "median_ns": 798.649,
-        "p95_ns": 803.521,
-        "ops_per_sec": 1252113.7
+        "median_ns": 469.238,
+        "p95_ns": 476.241,
+        "ops_per_sec": 2131114.7
       },
       "rust": {
-        "median_ns": 797.265,
-        "p95_ns": 801.18,
-        "ops_per_sec": 1254287.5
+        "median_ns": 472.762,
+        "p95_ns": 474.404,
+        "ops_per_sec": 2115230.6
       },
       "swift6": {
-        "median_ns": 798.139,
-        "p95_ns": 799.542,
-        "ops_per_sec": 1252914.6
+        "median_ns": 559.179,
+        "p95_ns": 561.587,
+        "ops_per_sec": 1788335.5
       },
       "kotlin_jni": {
-        "median_ns": 3862.063,
-        "p95_ns": 4455.216,
-        "ops_per_sec": 258929.0
+        "median_ns": 4019.418,
+        "p95_ns": 4963.693,
+        "ops_per_sec": 248792.2
       },
       "csharp_dotnet": {
-        "median_ns": 1353.79,
-        "p95_ns": 1666.149,
-        "ops_per_sec": 738666.9
+        "median_ns": 989.592,
+        "p95_ns": 1122.184,
+        "ops_per_sec": 1010517.2
       },
       "go_cgo": {
-        "median_ns": 858.571,
-        "p95_ns": 896.274,
-        "ops_per_sec": 1164726.3
+        "median_ns": 661.653,
+        "p95_ns": 689.858,
+        "ops_per_sec": 1511366.2
       },
       "python3": {
-        "median_ns": 195072.375,
-        "p95_ns": 197907.305,
-        "ops_per_sec": 5126.3
+        "median_ns": 162711.13,
+        "p95_ns": 166616.555,
+        "ops_per_sec": 6145.9
       },
       "node_wasm32": {
-        "median_ns": 5482.211,
-        "p95_ns": 11332.377,
-        "ops_per_sec": 182408.2
+        "median_ns": 3521.739,
+        "p95_ns": 6830.618,
+        "ops_per_sec": 283950.6
       }
     },
     "tier1_soa_10k": {
       "c11": {
-        "median_ns": 8164.093,
-        "p95_ns": 8180.612,
-        "ops_per_sec": 122487.6
+        "median_ns": 4799.877,
+        "p95_ns": 4809.453,
+        "ops_per_sec": 208338.7
       },
       "rust": {
-        "median_ns": 8165.429,
-        "p95_ns": 8182.615,
-        "ops_per_sec": 122467.5
+        "median_ns": 4804.633,
+        "p95_ns": 4810.909,
+        "ops_per_sec": 208132.4
       },
       "swift6": {
-        "median_ns": 8179.179,
-        "p95_ns": 8196.345,
-        "ops_per_sec": 122261.7
+        "median_ns": 5635.283,
+        "p95_ns": 5644.038,
+        "ops_per_sec": 177453.4
       },
       "kotlin_jni": {
-        "median_ns": 30193.878,
-        "p95_ns": 36637.913,
-        "ops_per_sec": 33119.3
+        "median_ns": 33357.005,
+        "p95_ns": 38224.05,
+        "ops_per_sec": 29978.7
       },
       "csharp_dotnet": {
-        "median_ns": 13704.389,
-        "p95_ns": 16930.517,
-        "ops_per_sec": 72969.3
+        "median_ns": 5303.99,
+        "p95_ns": 6111.185,
+        "ops_per_sec": 188537.3
       },
       "go_cgo": {
-        "median_ns": 8292.567,
-        "p95_ns": 8599.3,
-        "ops_per_sec": 120589.9
+        "median_ns": 5737.897,
+        "p95_ns": 5925.536,
+        "ops_per_sec": 174279.9
       },
       "python3": {
-        "median_ns": 1984417.3,
-        "p95_ns": 2022643.733,
-        "ops_per_sec": 503.9
+        "median_ns": 1770146.6,
+        "p95_ns": 1963115.067,
+        "ops_per_sec": 564.9
       },
       "node_wasm32": {
-        "median_ns": 38882.867,
-        "p95_ns": 75005.827,
-        "ops_per_sec": 25718.3
+        "median_ns": 26110.48,
+        "p95_ns": 54086.26,
+        "ops_per_sec": 38298.8
       }
     },
     "tier1_soa_book_10k": {
       "c11": {
-        "median_ns": 8401.746,
-        "p95_ns": 8417.283,
-        "ops_per_sec": 119022.9
+        "median_ns": 4957.613,
+        "p95_ns": 4965.531,
+        "ops_per_sec": 201710.0
       },
       "rust": {
-        "median_ns": 8397.092,
-        "p95_ns": 8423.605,
-        "ops_per_sec": 119088.8
+        "median_ns": 4960.928,
+        "p95_ns": 4964.2,
+        "ops_per_sec": 201575.2
       },
       "swift6": {
-        "median_ns": 8422.052,
-        "p95_ns": 8479.559,
-        "ops_per_sec": 118735.9
+        "median_ns": 5825.404,
+        "p95_ns": 5833.086,
+        "ops_per_sec": 171661.9
       },
       "kotlin_jni": {
-        "median_ns": 8416.123,
-        "p95_ns": 8444.957,
-        "ops_per_sec": 118819.6
+        "median_ns": 4996.03,
+        "p95_ns": 5144.778,
+        "ops_per_sec": 200158.9
       },
       "csharp_dotnet": {
-        "median_ns": 8719.973,
-        "p95_ns": 8890.577,
-        "ops_per_sec": 114679.2
+        "median_ns": 5469.154,
+        "p95_ns": 5586.624,
+        "ops_per_sec": 182843.6
       },
       "go_cgo": {
-        "median_ns": 8487.271,
-        "p95_ns": 8780.073,
-        "ops_per_sec": 117823.5
+        "median_ns": 5952.552,
+        "p95_ns": 6186.208,
+        "ops_per_sec": 167995.2
       },
       "python3": {
-        "median_ns": 8918.01,
-        "p95_ns": 8964.68,
-        "ops_per_sec": 112132.6
+        "median_ns": 5661.966,
+        "p95_ns": 5808.615,
+        "ops_per_sec": 176617.1
       },
       "node_wasm32": {
-        "median_ns": 8613.481,
-        "p95_ns": 9316.903,
-        "ops_per_sec": 116097.1
+        "median_ns": 5195.483,
+        "p95_ns": 5723.006,
+        "ops_per_sec": 192474.9
       }
     },
     "tier2_small_str": {
       "c11": {
-        "median_ns": 70.0,
-        "p95_ns": 51.627,
-        "ops_per_sec": 19511037.8
+        "median_ns": 44.092,
+        "p95_ns": 45.245,
+        "ops_per_sec": 22679727.8
       },
       "rust": {
-        "median_ns": 135.625,
-        "p95_ns": 137.005,
-        "ops_per_sec": 7373278.4
+        "median_ns": 102.773,
+        "p95_ns": 104.568,
+        "ops_per_sec": 9730174.5
       },
       "swift6": {
-        "median_ns": 361.927,
-        "p95_ns": 365.547,
-        "ops_per_sec": 2762984.6
+        "median_ns": 396.818,
+        "p95_ns": 410.269,
+        "ops_per_sec": 2520045.3
       },
       "kotlin_jni": {
-        "median_ns": 153.378,
-        "p95_ns": 515.449,
-        "ops_per_sec": 6519820.0
+        "median_ns": 207.16,
+        "p95_ns": 383.192,
+        "ops_per_sec": 4827177.4
       },
       "csharp_dotnet": {
-        "median_ns": 466.235,
-        "p95_ns": 1134.903,
-        "ops_per_sec": 2144842.2
+        "median_ns": 508.207,
+        "p95_ns": 618.542,
+        "ops_per_sec": 1967702.4
       },
       "go_cgo": {
-        "median_ns": 704.879,
-        "p95_ns": 825.251,
-        "ops_per_sec": 1418683.8
+        "median_ns": 1193.033,
+        "p95_ns": 1406.621,
+        "ops_per_sec": 838200.1
       },
       "python3": {
-        "median_ns": 4700.801,
-        "p95_ns": 4981.334,
-        "ops_per_sec": 212729.7
+        "median_ns": 3907.146,
+        "p95_ns": 3948.044,
+        "ops_per_sec": 255941.3
       },
       "node_wasm32": {
-        "median_ns": 1928.745,
-        "p95_ns": 2288.745,
-        "ops_per_sec": 518471.8
+        "median_ns": 1953.04,
+        "p95_ns": 2491.577,
+        "ops_per_sec": 512022.3
       }
     },
     "tier2_snapshot": {
       "c11": {
-        "median_ns": 320.0,
-        "p95_ns": 161.643,
-        "ops_per_sec": 6370556.1
+        "median_ns": 295.145,
+        "p95_ns": 303.215,
+        "ops_per_sec": 3388169.9
       },
       "rust": {
-        "median_ns": 435.498,
-        "p95_ns": 450.616,
-        "ops_per_sec": 2296222.3
+        "median_ns": 392.134,
+        "p95_ns": 411.23,
+        "ops_per_sec": 2550148.0
       },
       "swift6": {
-        "median_ns": 1362.944,
-        "p95_ns": 1428.402,
-        "ops_per_sec": 733705.7
+        "median_ns": 1420.618,
+        "p95_ns": 1448.342,
+        "ops_per_sec": 703918.9
       },
       "kotlin_jni": {
-        "median_ns": 478.31,
-        "p95_ns": 1255.238,
-        "ops_per_sec": 2090693.2
+        "median_ns": 462.762,
+        "p95_ns": 856.14,
+        "ops_per_sec": 2160936.9
       },
       "csharp_dotnet": {
-        "median_ns": 1140.945,
-        "p95_ns": 4033.077,
-        "ops_per_sec": 876466.7
+        "median_ns": 1391.323,
+        "p95_ns": 2750.654,
+        "ops_per_sec": 718740.6
       },
       "go_cgo": {
-        "median_ns": 1647.252,
-        "p95_ns": 2474.798,
-        "ops_per_sec": 607071.5
+        "median_ns": 1445.807,
+        "p95_ns": 1621.16,
+        "ops_per_sec": 691655.2
       },
       "python3": {
-        "median_ns": 11231.276,
-        "p95_ns": 11311.06,
-        "ops_per_sec": 89037.1
+        "median_ns": 9727.531,
+        "p95_ns": 9858.33,
+        "ops_per_sec": 102801.0
       },
       "node_wasm32": {
-        "median_ns": 3669.254,
-        "p95_ns": 4445.335,
-        "ops_per_sec": 272534.9
+        "median_ns": 3465.71,
+        "p95_ns": 4320.766,
+        "ops_per_sec": 288541.1
       }
     },
     "tier2_spill_64k": {
       "c11": {
-        "median_ns": 19000.0,
-        "p95_ns": 5556.203,
-        "ops_per_sec": 186370.2
+        "median_ns": 22503.216,
+        "p95_ns": 23858.753,
+        "ops_per_sec": 44438.1
       },
       "rust": {
-        "median_ns": 26414.855,
-        "p95_ns": 26947.43,
-        "ops_per_sec": 37857.5
+        "median_ns": 9282.543,
+        "p95_ns": 10432.067,
+        "ops_per_sec": 107729.1
       },
       "swift6": {
-        "median_ns": 10248.823,
-        "p95_ns": 10278.118,
-        "ops_per_sec": 97572.2
+        "median_ns": 10830.763,
+        "p95_ns": 10883.679,
+        "ops_per_sec": 92329.6
       },
       "kotlin_jni": {
-        "median_ns": 19842.835,
-        "p95_ns": 24474.846,
-        "ops_per_sec": 50396.0
+        "median_ns": 31863.926,
+        "p95_ns": 34090.749,
+        "ops_per_sec": 31383.5
       },
       "csharp_dotnet": {
-        "median_ns": 92150.909,
-        "p95_ns": 95882.557,
-        "ops_per_sec": 10851.8
+        "median_ns": 41514.539,
+        "p95_ns": 44591.386,
+        "ops_per_sec": 24087.9
       },
       "go_cgo": {
-        "median_ns": 29033.658,
-        "p95_ns": 33633.948,
-        "ops_per_sec": 34442.8
+        "median_ns": 28563.574,
+        "p95_ns": 39578.808,
+        "ops_per_sec": 35009.6
       },
       "python3": {
-        "median_ns": 17611.955,
-        "p95_ns": 17896.335,
-        "ops_per_sec": 56779.6
+        "median_ns": 15577.125,
+        "p95_ns": 16603.08,
+        "ops_per_sec": 64196.7
       },
       "node_wasm32": {
-        "median_ns": 16076.864,
-        "p95_ns": 20469.638,
-        "ops_per_sec": 62201.2
+        "median_ns": 16021.844,
+        "p95_ns": 19210.76,
+        "ops_per_sec": 62414.8
       }
     }
   }

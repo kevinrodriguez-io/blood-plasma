@@ -2002,16 +2002,20 @@ priv fn emit_ts_soa_types(mut w: CodeWriter, c: Contract, mod_pascal: str, lsoa:
             if i > 0 { copy_ret.push_str("; ") }
             copy_ret.push_str("readonly ${to_camel(r.fields[i].name)}: ${ts_typed_array_name(r.fields[i].ty)}")
         }
+        let has_close_field = for f in r.fields { if to_camel(f.name) == "close" { break true } } else { false }
+        let close_fn = if has_close_field { "dispose" } else { "close" }
         w.open("copy(): { ${copy_ret.finish()} } {")
         w.open("return {")
         for f in r.fields { w.line("${to_camel(f.name)}: this.${to_camel(f.name)}.slice(),") }
         w.close("};")
         w.close("}")
-        w.open("close(): void {")
+        w.open("${close_fn}(): void {")
         w.line("if (this.handle !== 0n) { (this.mod.exports.${lsoa.drop_sym} as (h: bigint) => number)(this.handle); this.handle = 0n; }")
         w.close("}")
-        w.line("[Symbol.dispose](): void { this.close(); }")
+        w.line("[Symbol.dispose](): void { this.${close_fn}(); }")
     } else {
+        let has_close_field = for f in r.fields { if to_camel(f.name) == "close" { break true } } else { false }
+        let close_fn = if has_close_field { "dispose" } else { "close" }
         let cp = std.text.Builder.new()
         cp.push_str("mod, length, handle")
         for f in r.fields { cp.push_str(", col_${f.name}") }
@@ -2034,13 +2038,15 @@ priv fn emit_ts_soa_types(mut w: CodeWriter, c: Contract, mod_pascal: str, lsoa:
         for f in r.fields { w.line("${to_camel(f.name)}: this.${to_camel(f.name)}.slice(),") }
         w.close("};")
         w.close("}")
-        w.open("close() {")
+        w.open("${close_fn}() {")
         w.line("if (this.handle !== 0n) { this.mod.exports.${lsoa.drop_sym}(this.handle); this.handle = 0n; }")
         w.close("}")
     }
     w.close("}")
     if !is_ts {
-        w.line("if (typeof Symbol !== \"undefined\" && Symbol.dispose) { ${lsoa.name}SoA.prototype[Symbol.dispose] = ${lsoa.name}SoA.prototype.close; }")
+        let has_close_field = for f in r.fields { if to_camel(f.name) == "close" { break true } } else { false }
+        let close_fn = if has_close_field { "dispose" } else { "close" }
+        w.line("if (typeof Symbol !== \"undefined\" && Symbol.dispose) { ${lsoa.name}SoA.prototype[Symbol.dispose] = ${lsoa.name}SoA.prototype.${close_fn}; }")
     }
     w.blank()
 }

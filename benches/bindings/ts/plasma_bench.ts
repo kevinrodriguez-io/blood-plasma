@@ -187,10 +187,10 @@ export class BenchCandleSoA {
       close: this.close.slice(),
     };
   }
-  close(): void {
+  dispose(): void {
     if (this.handle !== 0n) { (this.mod.exports.plasma_bench_bench_candle_soa_drop as (h: bigint) => number)(this.handle); this.handle = 0n; }
   }
-  [Symbol.dispose](): void { this.close(); }
+  [Symbol.dispose](): void { this.dispose(); }
 }
 
 export function enc_bench_candle(w: PlasmaWireWriter, v: BenchCandle): void {

@@ -145,11 +145,11 @@ export class BenchCandleSoA {
       close: this.close.slice(),
     };
   }
-  close() {
+  dispose() {
     if (this.handle !== 0n) { this.mod.exports.plasma_bench_bench_candle_soa_drop(this.handle); this.handle = 0n; }
   }
 }
-if (typeof Symbol !== "undefined" && Symbol.dispose) { BenchCandleSoA.prototype[Symbol.dispose] = BenchCandleSoA.prototype.close; }
+if (typeof Symbol !== "undefined" && Symbol.dispose) { BenchCandleSoA.prototype[Symbol.dispose] = BenchCandleSoA.prototype.dispose; }
 
 export function enc_bench_candle(w, v) {
   w.writeI64(v.ts);
