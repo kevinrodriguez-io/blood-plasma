@@ -3,6 +3,7 @@
   "module_name": "rich",
   "blood_namespace": "rich",
   "version": "0.1.0",
+  "rt_prefix": "blood",
   "abi_hash": 11845505793656505099,
   "abi_hash_hex": "a463b0c257ba430b",
   "aliases": [],

@@ -16,6 +16,71 @@ PLASMA_ABI_HASH: int = 0xa463b0c257ba430b
 PLASMA_WIRE_VERSION: int = 1
 _PLASMA_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
+class PlasmaTrapError(RuntimeError):
+    """Raised when Blood code triggers a runtime trap across the Plasma FFI firewall."""
+    __slots__ = ("code", "trap_message")
+    def __init__(self, code: int, trap_message: str) -> None:
+        self.code = code
+        self.trap_message = trap_message
+        super().__init__(f"Blood Plasma trap (code {code}): {trap_message}")
+
+class _PlasmaThreadToken:
+    __slots__ = ("_enter_fn", "_leave_fn", "_registered", "_guard_depth")
+    def __init__(self, enter_fn: Any, leave_fn: Any) -> None:
+        self._enter_fn = enter_fn
+        self._leave_fn = None
+        self._registered = False
+        self._guard_depth = 0
+        enter_fn()
+        self._leave_fn = leave_fn
+        self._registered = True
+    def ensure_entered(self) -> None:
+        if not self._registered:
+            self._enter_fn()
+            self._registered = True
+    def guard_enter(self) -> None:
+        self.ensure_entered()
+        self._guard_depth += 1
+    def guard_leave(self) -> None:
+        if self._guard_depth > 0:
+            self._guard_depth -= 1
+            if self._guard_depth == 0 and self._registered:
+                self._registered = False
+                fn = self._leave_fn
+                if fn is not None:
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+    def leave(self) -> None:
+        self._guard_depth = 0
+        if self._registered:
+            self._registered = False
+            fn = self._leave_fn
+            if fn is not None:
+                try:
+                    fn()
+                except Exception:
+                    pass
+    def __del__(self) -> None:
+        self.leave()
+
+class PlasmaThreadGuard:
+    """Context manager for explicit Blood runtime thread registration and teardown.
+    Shares refcounted per-thread state with automatic TLS registration so nested guards
+    and `unregister_current_thread()` never double-call `thread_leave()`."""
+    __slots__ = ("_lib", "_active")
+    def __init__(self, lib: Any) -> None:
+        self._lib = lib
+        self._active = True
+        lib._guard_enter()
+    def close(self) -> None:
+        if self._active:
+            self._active = False
+            self._lib._guard_leave()
+    def __enter__(self) -> PlasmaThreadGuard: return self
+    def __exit__(self, *_: object) -> None: self.close()
+
 class PlasmaWireWriter:
     __slots__ = ("buf",)
     def __init__(self) -> None: self.buf = bytearray()
@@ -660,8 +725,21 @@ def _enc_io_err_or_parse_err(w: PlasmaWireWriter, err: IoErrOrParseErr) -> None:
 class RichLibrary:
     def __init__(self, lib_path: str | Path) -> None:
         self._lib = ctypes.CDLL(str(lib_path))
+        self._tls = threading.local()
+        self._lib.blood_thread_enter.argtypes = []
+        self._lib.blood_thread_enter.restype = ctypes.c_int32
+        self._lib.blood_thread_leave.argtypes = []
+        self._lib.blood_thread_leave.restype = None
+        self._lib.blood_last_trap_code.argtypes = []
+        self._lib.blood_last_trap_code.restype = ctypes.c_int32
+        self._lib.blood_last_trap_msg.argtypes = []
+        self._lib.blood_last_trap_msg.restype = ctypes.c_char_p
+        self._lib.blood_cdylib_last_trap.argtypes = []
+        self._lib.blood_cdylib_last_trap.restype = ctypes.c_int32
+        self._ensure_thread()
         self._lib.rich_abi_hash.restype = ctypes.c_uint64
         got = int(self._lib.rich_abi_hash())
+        self._check_trap()
         if got != PLASMA_ABI_HASH:
             raise RuntimeError(f"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}")
         self._lib.rich_wire_version.restype = ctypes.c_uint32
@@ -671,10 +749,6 @@ class RichLibrary:
         self._lib.rich_buf_free.restype = ctypes.c_uint32
         self._lib.rich_buf_create.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         self._lib.rich_buf_create.restype = ctypes.c_uint64
-        self._lib.blood_last_trap_code.argtypes = []
-        self._lib.blood_last_trap_code.restype = ctypes.c_int32
-        self._lib.blood_last_trap_msg.argtypes = []
-        self._lib.blood_last_trap_msg.restype = ctypes.c_char_p
         self._lib.rich_slice_drop_f64.argtypes = [ctypes.c_uint64]
         self._lib.rich_slice_drop_f64.restype = ctypes.c_uint32
         self._lib.rich_slice_drop_rec_vec2.argtypes = [ctypes.c_uint64]
@@ -712,7 +786,62 @@ class RichLibrary:
         self._lib.rich_scale_vec2_and_sum.argtypes = [_C_Vec2, ctypes.c_void_p, ctypes.c_size_t]
         self._lib.rich_scale_vec2_and_sum.restype = ctypes.c_double
 
+    def _ensure_thread(self) -> _PlasmaThreadToken:
+        tok = getattr(self._tls, "token", None)
+        if tok is None:
+            tok = _PlasmaThreadToken(
+                self._lib.blood_thread_enter,
+                self._lib.blood_thread_leave,
+            )
+            self._tls.token = tok
+        else:
+            tok.ensure_entered()
+        return tok
+
+    def _guard_enter(self) -> None:
+        tok = getattr(self._tls, "token", None)
+        if tok is None:
+            tok = _PlasmaThreadToken(
+                self._lib.blood_thread_enter,
+                self._lib.blood_thread_leave,
+            )
+            self._tls.token = tok
+            tok._guard_depth = 1
+        else:
+            tok.guard_enter()
+
+    def _guard_leave(self) -> None:
+        tok = getattr(self._tls, "token", None)
+        if tok is not None:
+            tok.guard_leave()
+
+    def register_current_thread(self) -> None:
+        self._ensure_thread()
+
+    def unregister_current_thread(self) -> None:
+        tok = getattr(self._tls, "token", None)
+        if tok is not None:
+            tok.leave()
+
+    def thread_scope(self) -> PlasmaThreadGuard:
+        return PlasmaThreadGuard(self)
+
+    def last_trap(self) -> PlasmaTrapError | None:
+        """Reads the current thread's Blood trap state (persists until overwritten by the next FFI call)."""
+        code = int(self._lib.blood_last_trap_code())
+        if code == 0:
+            return None
+        raw_msg = self._lib.blood_last_trap_msg()
+        msg = raw_msg.decode("utf-8", errors="replace") if raw_msg else "unknown Blood trap"
+        return PlasmaTrapError(code, msg)
+
+    def _check_trap(self) -> None:
+        trap = self.last_trap()
+        if trap is not None:
+            raise trap
+
     def _call_wire(self, sym: str, payload: bytes, handle: int | None = None, vt_ptrs: tuple[Any, ...] = ()) -> bytes:
+        self._ensure_thread()
         fn = getattr(self._lib, sym)
         in_buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload) if payload else None
         scratch = (ctypes.c_uint8 * 4096)()
@@ -722,14 +851,15 @@ class RichLibrary:
             st = fn(*vt_ptrs, in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))
         else:
             st = fn(handle, *vt_ptrs, in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))
+        trap = self.last_trap()
+        if trap is not None:
+            if spill.value != 0: self._lib.rich_buf_free(spill.value)
+            raise trap
         if st != 0:
             if spill.value != 0: self._lib.rich_buf_free(spill.value)
+            if st == 8:
+                raise RuntimeError(f"Plasma FFI call {sym} failed with status 8 (object handle poisoned by earlier Blood trap)")
             raise RuntimeError(f"Plasma FFI call {sym} failed with status {st}")
-        if int(self._lib.blood_last_trap_code()) != 0:
-            if spill.value != 0: self._lib.rich_buf_free(spill.value)
-            raw_msg = self._lib.blood_last_trap_msg()
-            msg = raw_msg.decode("utf-8", errors="replace") if raw_msg else "unknown"
-            raise RuntimeError(f"Plasma Blood trap in {sym}: {msg}")
         if spill.value == 0:
             return bytes(scratch[:written.value])
         try:
@@ -812,7 +942,10 @@ class RichLibrary:
         """Computes weighted X sum `sum(x_i * mass_i)` directly from a zero-copy `Particle.SoA.View`."""
         if len(particles.y) != len(particles.x) or len(particles.mass) != len(particles.x):
             raise ValueError("ParticleSoAView column length mismatch")
-        return self._lib.rich_weighted_x_sum((ctypes.c_double * len(particles.x))(*particles.x), len(particles.x), (ctypes.c_double * len(particles.y))(*particles.y), len(particles.y), (ctypes.c_float * len(particles.mass))(*particles.mass), len(particles.mass))
+        self._ensure_thread()
+        _res = self._lib.rich_weighted_x_sum((ctypes.c_double * len(particles.x))(*particles.x), len(particles.x), (ctypes.c_double * len(particles.y))(*particles.y), len(particles.y), (ctypes.c_float * len(particles.mass))(*particles.mass), len(particles.mass))
+        self._check_trap()
+        return _res
 
     def make_vec2_slice(self, n: int = 3) -> OwnedSlice:
         """Returns a zero-copy Blood-owned slice of `@repr(C)` `Vec2` structs."""
@@ -834,9 +967,15 @@ class RichLibrary:
         """Sums `pos.x` for entities whose `severity` is not `Fatal`, testing non-scalar `Entity.SoA.View`."""
         if len(entities.severity) != len(entities.pos) or len(entities.id) != len(entities.pos):
             raise ValueError("EntitySoAView column length mismatch")
-        return self._lib.rich_sum_active_entity_x((_C_Vec2 * len(entities.pos))(*[x._to_c() for x in entities.pos]), len(entities.pos), (ctypes.c_uint32 * len(entities.severity))(*entities.severity), len(entities.severity), (ctypes.c_uint32 * len(entities.id))(*entities.id), len(entities.id))
+        self._ensure_thread()
+        _res = self._lib.rich_sum_active_entity_x((_C_Vec2 * len(entities.pos))(*[x._to_c() for x in entities.pos]), len(entities.pos), (ctypes.c_uint32 * len(entities.severity))(*entities.severity), len(entities.severity), (ctypes.c_uint32 * len(entities.id))(*entities.id), len(entities.id))
+        self._check_trap()
+        return _res
 
     def scale_vec2_and_sum(self, origin: Vec2, xs: Sequence[float]) -> float:
         """Multi-parameter blittable export combining a `@repr(C)` `Vec2` record and an `[f64]` slice."""
-        return self._lib.rich_scale_vec2_and_sum(origin._to_c(), (ctypes.c_double * len(xs))(*xs), len(xs))
+        self._ensure_thread()
+        _res = self._lib.rich_scale_vec2_and_sum(origin._to_c(), (ctypes.c_double * len(xs))(*xs), len(xs))
+        self._check_trap()
+        return _res
 

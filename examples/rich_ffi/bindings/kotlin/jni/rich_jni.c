@@ -4,24 +4,207 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "rich.h"
 
+typedef struct {
+    int registered;
+    uint32_t guard_depth;
+} plasma_jni_tls_state;
+
+#ifdef _WIN32
+#include <windows.h>
+static DWORD plasma_jni_fls_key = FLS_OUT_OF_INDEXES;
+static INIT_ONCE plasma_jni_once = INIT_ONCE_STATIC_INIT;
+static void WINAPI plasma_jni_fls_dtor(PVOID p) {
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)p;
+    if (st) {
+        if (st->registered) { st->registered = 0; blood_thread_leave(); }
+        free(st);
+    }
+}
+static BOOL CALLBACK plasma_jni_init_fls(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    plasma_jni_fls_key = FlsAlloc(plasma_jni_fls_dtor);
+    return TRUE;
+}
+static plasma_jni_tls_state *plasma_jni_get_state(int create) {
+    InitOnceExecuteOnce(&plasma_jni_once, plasma_jni_init_fls, NULL, NULL);
+    if (plasma_jni_fls_key == FLS_OUT_OF_INDEXES) return NULL;
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)FlsGetValue(plasma_jni_fls_key);
+    if (!st && create) {
+        st = (plasma_jni_tls_state *)calloc(1, sizeof(plasma_jni_tls_state));
+        if (st) FlsSetValue(plasma_jni_fls_key, st);
+    }
+    return st;
+}
+static void plasma_jni_clear_state(void) {
+    if (plasma_jni_fls_key == FLS_OUT_OF_INDEXES) return;
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)FlsGetValue(plasma_jni_fls_key);
+    if (st) {
+        FlsSetValue(plasma_jni_fls_key, NULL);
+        if (st->registered) { st->registered = 0; blood_thread_leave(); }
+        free(st);
+    }
+}
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
+    (void)vm; (void)reserved;
+    if (plasma_jni_fls_key != FLS_OUT_OF_INDEXES) {
+        DWORD k = plasma_jni_fls_key;
+        plasma_jni_fls_key = FLS_OUT_OF_INDEXES;
+        FlsFree(k);
+    }
+}
+#else
+#include <pthread.h>
+static pthread_key_t plasma_jni_tls_key;
+static pthread_once_t plasma_jni_tls_once = PTHREAD_ONCE_INIT;
+static int plasma_jni_tls_ready = 0;
+static void plasma_jni_tls_dtor(void *p) {
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)p;
+    if (st) {
+        if (st->registered) { st->registered = 0; blood_thread_leave(); }
+        free(st);
+    }
+}
+static void plasma_jni_init_tls(void) {
+    if (pthread_key_create(&plasma_jni_tls_key, plasma_jni_tls_dtor) == 0) {
+        plasma_jni_tls_ready = 1;
+    }
+}
+static plasma_jni_tls_state *plasma_jni_get_state(int create) {
+    pthread_once(&plasma_jni_tls_once, plasma_jni_init_tls);
+    if (!plasma_jni_tls_ready) return NULL;
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)pthread_getspecific(plasma_jni_tls_key);
+    if (!st && create) {
+        st = (plasma_jni_tls_state *)calloc(1, sizeof(plasma_jni_tls_state));
+        if (st) pthread_setspecific(plasma_jni_tls_key, st);
+    }
+    return st;
+}
+static void plasma_jni_clear_state(void) {
+    if (!plasma_jni_tls_ready) return;
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)pthread_getspecific(plasma_jni_tls_key);
+    if (st) {
+        pthread_setspecific(plasma_jni_tls_key, NULL);
+        if (st->registered) { st->registered = 0; blood_thread_leave(); }
+        free(st);
+    }
+}
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
+    (void)vm; (void)reserved;
+    if (plasma_jni_tls_ready) {
+        plasma_jni_tls_ready = 0;
+        pthread_key_delete(plasma_jni_tls_key);
+    }
+}
+#endif
+
+static void plasma_jni_ensure_thread(void) {
+    plasma_jni_tls_state *st = plasma_jni_get_state(1);
+    if (!st) { (void)blood_thread_enter(); return; }
+    if (!st->registered) { (void)blood_thread_enter(); st->registered = 1; }
+}
+static void plasma_jni_guard_enter(void) {
+    plasma_jni_tls_state *st = plasma_jni_get_state(1);
+    if (!st) { (void)blood_thread_enter(); return; }
+    if (!st->registered) { (void)blood_thread_enter(); st->registered = 1; }
+    st->guard_depth += 1;
+}
+static void plasma_jni_guard_leave(void) {
+    plasma_jni_tls_state *st = plasma_jni_get_state(0);
+    if (!st) return;
+    if (st->guard_depth > 0) {
+        st->guard_depth -= 1;
+        if (st->guard_depth == 0 && st->registered) {
+            st->registered = 0;
+            blood_thread_leave();
+        }
+    }
+}
+static void plasma_jni_leave_thread(void) {
+    plasma_jni_clear_state();
+}
+
+/* Converts standard UTF-8 bytes (including 4-byte supplementary scalars) to java.lang.String
+ * via jbyteArray + UTF-8 Charset name so -Xcheck:jni never sees non-Modified-UTF-8 sequences. */
+static jstring plasma_jni_utf8_to_jstring(JNIEnv *env, const char *s) {
+    if (!s) return NULL;
+    size_t len = strlen(s);
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (!arr) return NULL;
+    if (len > 0) {
+        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)s);
+    }
+    jstring jout = NULL;
+    jclass str_cls = (*env)->FindClass(env, "java/lang/String");
+    if (str_cls != NULL) {
+        jmethodID ctor = (*env)->GetMethodID(env, str_cls, "<init>", "([BLjava/lang/String;)V");
+        jstring utf8 = (*env)->NewStringUTF(env, "UTF-8");
+        if (ctor != NULL && utf8 != NULL) {
+            jout = (jstring)(*env)->NewObject(env, str_cls, ctor, arr, utf8);
+        }
+        if (utf8 != NULL) (*env)->DeleteLocalRef(env, utf8);
+        (*env)->DeleteLocalRef(env, str_cls);
+    }
+    (*env)->DeleteLocalRef(env, arr);
+    return jout;
+}
+
+static jobject plasma_jni_build_trap(JNIEnv *env, int32_t code, const char *safe_msg) {
+    jclass trap_cls = (*env)->FindClass(env, "blood/rich/PlasmaTrapError");
+    if (trap_cls == NULL) return NULL;
+    jmethodID ctor = (*env)->GetMethodID(env, trap_cls, "<init>", "(ILjava/lang/String;)V");
+    jobject ex = NULL;
+    if (ctor != NULL) {
+        jstring jmsg = plasma_jni_utf8_to_jstring(env, safe_msg);
+        if (jmsg != NULL) {
+            ex = (*env)->NewObject(env, trap_cls, ctor, (jint)code, jmsg);
+            (*env)->DeleteLocalRef(env, jmsg);
+        }
+    }
+    (*env)->DeleteLocalRef(env, trap_cls);
+    return ex;
+}
+
+static int plasma_jni_check_trap(JNIEnv *env) {
+    int32_t code = blood_last_trap_code();
+    if (code == 0) return 0;
+    const char *tmsg = blood_last_trap_msg();
+    const char *safe_msg = tmsg ? tmsg : "unknown Blood trap";
+    jobject ex = plasma_jni_build_trap(env, code, safe_msg);
+    if (ex != NULL) {
+        (*env)->Throw(env, (jthrowable)ex);
+        (*env)->DeleteLocalRef(env, ex);
+        return 1;
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    jclass ex_cls = (*env)->FindClass(env, "java/lang/IllegalStateException");
+    if (ex_cls != NULL) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "Blood Plasma trap (code %d)", (int)code);
+        (*env)->ThrowNew(env, ex_cls, buf);
+        (*env)->DeleteLocalRef(env, ex_cls);
+    }
+    return 1;
+}
+
 static jbyteArray plasma_jni_finish(JNIEnv *env, uint32_t status, const uint8_t *scratch, uint64_t written, uint64_t spill) {
+    if (blood_last_trap_code() != 0) {
+        if (spill != 0) rich_buf_free(spill);
+        plasma_jni_check_trap(env);
+        return NULL;
+    }
     if (status != PLASMA_STATUS_OK) {
         if (spill != 0) rich_buf_free(spill);
         jclass ex = (*env)->FindClass(env, "java/lang/IllegalStateException");
-        char msg[64];
-        snprintf(msg, sizeof(msg), "Blood Plasma FFI call failed (status %u)", status);
-        (*env)->ThrowNew(env, ex, msg);
-        return NULL;
-    }
-    if (blood_last_trap_code() != 0) {
-        if (spill != 0) rich_buf_free(spill);
-        jclass ex = (*env)->FindClass(env, "java/lang/IllegalStateException");
-        const char *tmsg = blood_last_trap_msg();
-        char msg[160];
-        snprintf(msg, sizeof(msg), "Blood Plasma trap: %s", tmsg ? tmsg : "unknown");
-        (*env)->ThrowNew(env, ex, msg);
+        char msg[128];
+        if (status == PLASMA_STATUS_POISONED) {
+            snprintf(msg, sizeof(msg), "Blood Plasma FFI call failed (status 8: object handle poisoned by earlier trap)");
+        } else {
+            snprintf(msg, sizeof(msg), "Blood Plasma FFI call failed (status %u)", status);
+        }
+        if (ex) (*env)->ThrowNew(env, ex, msg);
         return NULL;
     }
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)written);
@@ -38,11 +221,44 @@ static jbyteArray plasma_jni_finish(JNIEnv *env, uint32_t status, const uint8_t 
     return arr;
 }
 
+JNIEXPORT void JNICALL Java_blood_rich_RichNative_registerCurrentThread(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; plasma_jni_ensure_thread();
+}
+JNIEXPORT void JNICALL Java_blood_rich_RichNative_unregisterCurrentThread(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; plasma_jni_leave_thread();
+}
+JNIEXPORT void JNICALL Java_blood_rich_RichNative_guardEnter(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; plasma_jni_guard_enter();
+}
+JNIEXPORT void JNICALL Java_blood_rich_RichNative_guardLeave(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; plasma_jni_guard_leave();
+}
+JNIEXPORT jobject JNICALL Java_blood_rich_RichNative_lastTrap(JNIEnv *env, jclass cls) {
+    (void)cls;
+    int32_t code = blood_last_trap_code();
+    if (code == 0) return NULL;
+    const char *msg = blood_last_trap_msg();
+    return plasma_jni_build_trap(env, code, msg ? msg : "unknown Blood trap");
+}
+JNIEXPORT jint JNICALL Java_blood_rich_RichNative_lastTrapCode(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; return (jint)blood_last_trap_code();
+}
+JNIEXPORT jstring JNICALL Java_blood_rich_RichNative_lastTrapMsg(JNIEnv *env, jclass cls) {
+    (void)cls;
+    const char *msg = blood_last_trap_msg();
+    return msg ? plasma_jni_utf8_to_jstring(env, msg) : NULL;
+}
 JNIEXPORT jlong JNICALL Java_blood_rich_RichNative_abiHash(JNIEnv *env, jclass cls) {
-    (void)env; (void)cls; return (jlong)rich_abi_hash();
+    (void)cls; plasma_jni_ensure_thread();
+    jlong res = (jlong)rich_abi_hash();
+    plasma_jni_check_trap(env);
+    return res;
 }
 JNIEXPORT jint JNICALL Java_blood_rich_RichNative_wireVersion(JNIEnv *env, jclass cls) {
-    (void)env; (void)cls; return (jint)rich_wire_version();
+    (void)cls; plasma_jni_ensure_thread();
+    jint res = (jint)rich_wire_version();
+    plasma_jni_check_trap(env);
+    return res;
 }
 JNIEXPORT jobject JNICALL Java_blood_rich_RichNative_directBuffer(JNIEnv *env, jclass cls, jlong ptr, jlong byteLen) {
     (void)cls;
@@ -68,6 +284,7 @@ JNIEXPORT jint JNICALL Java_blood_rich_RichNative_rich_1entity_1soa_1drop(JNIEnv
 
 JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1roundtrip_1event(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -82,6 +299,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1roundtrip_1event(J
 
 JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1eval_1expr(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -96,6 +314,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1eval_1expr(JNIEnv 
 
 JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1negate_1expr(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -110,6 +329,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1negate_1expr(JNIEn
 
 JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1parse_1and_1connect(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -124,6 +344,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1parse_1and_1connec
 
 JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1echo_1port(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -138,6 +359,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1echo_1port(JNIEnv 
 
 JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1make_1f64_1ramp(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -152,6 +374,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1make_1f64_1ramp(JN
 
 JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1make_1u8_1pattern(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -166,6 +389,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1make_1u8_1pattern(
 
 JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1make_1particles(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -180,6 +404,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1make_1particles(JN
 
 JNIEXPORT jdouble JNICALL Java_blood_rich_RichNative_rich_1weighted_1x_1sum(JNIEnv *env, jclass cls, jbyteArray particles_x, jbyteArray particles_y, jbyteArray particles_mass) {
     (void)cls;
+    plasma_jni_ensure_thread();
     void *particles_x_buf = NULL;
     void *particles_y_buf = NULL;
     void *particles_mass_buf = NULL;
@@ -238,11 +463,13 @@ JNIEXPORT jdouble JNICALL Java_blood_rich_RichNative_rich_1weighted_1x_1sum(JNIE
     free(particles_x_buf);
     free(particles_y_buf);
     free(particles_mass_buf);
+    if (plasma_jni_check_trap(env)) return (jdouble)0;
     return res;
 }
 
 JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1make_1vec2_1slice(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -257,6 +484,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1make_1vec2_1slice(
 
 JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1make_1entities(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;
+    plasma_jni_ensure_thread();
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
@@ -271,6 +499,7 @@ JNIEXPORT jbyteArray JNICALL Java_blood_rich_RichNative_rich_1make_1entities(JNI
 
 JNIEXPORT jdouble JNICALL Java_blood_rich_RichNative_rich_1sum_1active_1entity_1x(JNIEnv *env, jclass cls, jbyteArray entities_pos, jbyteArray entities_severity, jbyteArray entities_id) {
     (void)cls;
+    plasma_jni_ensure_thread();
     void *entities_pos_buf = NULL;
     void *entities_severity_buf = NULL;
     void *entities_id_buf = NULL;
@@ -329,11 +558,13 @@ JNIEXPORT jdouble JNICALL Java_blood_rich_RichNative_rich_1sum_1active_1entity_1
     free(entities_pos_buf);
     free(entities_severity_buf);
     free(entities_id_buf);
+    if (plasma_jni_check_trap(env)) return (jdouble)0;
     return res;
 }
 
 JNIEXPORT jdouble JNICALL Java_blood_rich_RichNative_rich_1scale_1vec2_1and_1sum(JNIEnv *env, jclass cls, jbyteArray origin, jbyteArray xs) {
     (void)cls;
+    plasma_jni_ensure_thread();
     void *xs_buf = NULL;
     if (!origin || (*env)->GetArrayLength(env, origin) < (jsize)sizeof(rich_Vec2)) {
         jclass _ex = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
@@ -362,6 +593,7 @@ JNIEXPORT jdouble JNICALL Java_blood_rich_RichNative_rich_1scale_1vec2_1and_1sum
     }
     jdouble res = (jdouble)rich_scale_vec2_and_sum(origin_val, (const double *)xs_buf, (size_t)xs_blen / sizeof(double));
     free(xs_buf);
+    if (plasma_jni_check_trap(env)) return (jdouble)0;
     return res;
 }
 

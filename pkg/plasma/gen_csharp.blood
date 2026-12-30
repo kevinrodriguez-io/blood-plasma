@@ -170,18 +170,119 @@ public sealed class PlasmaOwnedSlice<T> : IDisposable where T : unmanaged
 {{#if has_streams}}
 public readonly record struct PlasmaUnit;
 {{/if}}
+public sealed class PlasmaTrapError : Exception
+{
+    public int Code { get; }
+    public string TrapMessage { get; }
+    public PlasmaTrapError(int code, string trapMessage)
+        : base($"Blood Plasma trap (code {code}): {trapMessage}")
+    {
+        Code = code;
+        TrapMessage = trapMessage;
+    }
+}
+
+internal static class PlasmaThreadHook
+{
+    [ThreadStatic]
+    private static bool _registered;
+    [ThreadStatic]
+    private static uint _guardDepth;
+
+    public static void EnsureRegistered()
+    {
+        if (!_registered)
+        {
+            _ = {{mod_pascal}}Plasma.Native.{{sym_rt_thread_enter}}();
+            _registered = true;
+        }
+    }
+
+    public static void RegisterCurrentThread() => EnsureRegistered();
+
+    public static void GuardEnter()
+    {
+        EnsureRegistered();
+        _guardDepth += 1u;
+    }
+
+    public static void GuardLeave()
+    {
+        if (_guardDepth > 0u)
+        {
+            _guardDepth -= 1u;
+            if (_guardDepth == 0u && _registered)
+            {
+                _registered = false;
+                {{mod_pascal}}Plasma.Native.{{sym_rt_thread_leave}}();
+            }
+        }
+    }
+
+    public static void UnregisterCurrentThread()
+    {
+        _guardDepth = 0u;
+        if (_registered)
+        {
+            _registered = false;
+            {{mod_pascal}}Plasma.Native.{{sym_rt_thread_leave}}();
+        }
+    }
+}
+
+/// <summary>
+/// Scoped helper for deterministic Blood runtime thread registration and teardown.
+/// Note: .NET <c>[ThreadStatic]</c> fields do not run destructors on OS thread exit; wrap
+/// short-lived worker threads in <c>using var _ = new PlasmaThreadGuard();</c> or call
+/// <c>UnregisterCurrentThread()</c> before the thread exits.
+/// </summary>
+public sealed class PlasmaThreadGuard : IDisposable
+{
+    private bool _active = true;
+    public PlasmaThreadGuard() => PlasmaThreadHook.GuardEnter();
+    public void Dispose()
+    {
+        if (_active)
+        {
+            _active = false;
+            PlasmaThreadHook.GuardLeave();
+        }
+    }
+}
+
 internal static class PlasmaTransport
 {
+    public static PlasmaTrapError? LastTrap()
+    {
+        int code = {{mod_pascal}}Plasma.Native.{{sym_rt_last_trap_code}}();
+        if (code == 0) return null;
+        nint msgPtr = {{mod_pascal}}Plasma.Native.{{sym_rt_last_trap_msg}}();
+        string msg = msgPtr != 0 ? (Marshal.PtrToStringUTF8(msgPtr) ?? "unknown Blood trap") : "unknown Blood trap";
+        return new PlasmaTrapError(code, msg);
+    }
+
+    public static void CheckTrap()
+    {
+        var trap = LastTrap();
+        if (trap is not null) throw trap;
+    }
+
+    private static string FormatStatusError(uint st) =>
+        st == 8u
+            ? "Plasma FFI failed with status 8 (object handle poisoned by earlier Blood trap)"
+            : $"Plasma FFI failed with status {st}";
+
     public unsafe delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
     public static unsafe byte[] CallWire(ReadOnlySpan<byte> input, WireInvoker invoker)
     {
+        PlasmaThreadHook.EnsureRegistered();
         byte* scratch = stackalloc byte[4096];
         fixed (byte* inPtr = input)
         {
             uint st = invoker(inPtr, (nuint)input.Length, scratch, 4096, out ulong written, out ulong spill);
-            if (st != 0) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException($"Plasma FFI failed with status {st}"); }
-            int trap = {{mod_pascal}}Plasma.Native.blood_last_trap_code();
-            if (trap != 0) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException($"Plasma Blood trap (code {trap})"); }
+            var trap = LastTrap();
+            if (trap is not null) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw trap; }
+            if (st != 0) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException(FormatStatusError(st)); }
             if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
             byte[] outArr;
             try { outArr = new byte[(int)written]; } catch { {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw; }
@@ -195,18 +296,29 @@ internal static class PlasmaTransport
     public unsafe delegate ulong AsyncStarter(byte* inPtr, nuint inLen);
     public static unsafe ulong StartAsync(ReadOnlySpan<byte> input, AsyncStarter starter)
     {
+        PlasmaThreadHook.EnsureRegistered();
         fixed (byte* inPtr = input)
         {
-            return starter(inPtr, (nuint)input.Length);
+            ulong h = starter(inPtr, (nuint)input.Length);
+            var trap = LastTrap();
+            if (trap is not null)
+            {
+                if (h != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_async_free(h);
+                throw trap;
+            }
+            return h;
         }
     }
     private static unsafe byte[] AwaitAsyncBlocking(ulong handle, int[] doneFlag, CancellationToken ct)
     {
+        PlasmaThreadHook.EnsureRegistered();
         byte* scratch = stackalloc byte[4096];
         uint st = {{mod_pascal}}Plasma.Native.{{pfx}}_async_await(handle, scratch, 4096, out ulong written, out ulong spill);
         Volatile.Write(ref doneFlag[0], 1);
+        var trap = LastTrap();
+        if (trap is not null) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw trap; }
         if (st == 6u) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new OperationCanceledException(ct); }
-        if (st != 0) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException($"Plasma async FFI failed with status {st}"); }
+        if (st != 0) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException(FormatStatusError(st)); }
         if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
         byte[] outArr;
         try { outArr = new byte[(int)written]; } catch { {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw; }
@@ -217,7 +329,7 @@ internal static class PlasmaTransport
     {
         if (handle == 0) throw new InvalidOperationException("Blood Plasma async start failed");
         var doneFlag = new int[1];
-        using var reg = ct.Register(() => { if (Volatile.Read(ref doneFlag[0]) == 0) {{mod_pascal}}Plasma.Native.{{pfx}}_async_cancel(handle); });
+        using var reg = ct.Register(() => { if (Volatile.Read(ref doneFlag[0]) == 0) { PlasmaThreadHook.EnsureRegistered(); {{mod_pascal}}Plasma.Native.{{pfx}}_async_cancel(handle); } });
         return await RunBlocking(() => AwaitAsyncBlocking(handle, doneFlag, ct)).ConfigureAwait(false);
     }
 {{/if}}
@@ -225,15 +337,30 @@ internal static class PlasmaTransport
     public unsafe delegate ulong StreamSubscriber(byte* inPtr, nuint inLen, uint capacity);
     public static unsafe ulong SubscribeStream(ReadOnlySpan<byte> input, uint capacity, StreamSubscriber subscriber)
     {
+        PlasmaThreadHook.EnsureRegistered();
         fixed (byte* inPtr = input)
         {
-            return subscriber(inPtr, (nuint)input.Length, capacity);
+            ulong sub = subscriber(inPtr, (nuint)input.Length, capacity);
+            var trap = LastTrap();
+            if (trap is not null)
+            {
+                if (sub != 0)
+                {
+                    {{mod_pascal}}Plasma.Native.{{pfx}}_stream_close(sub);
+                    {{mod_pascal}}Plasma.Native.{{pfx}}_stream_free(sub);
+                }
+                throw trap;
+            }
+            return sub;
         }
     }
     public static unsafe byte[]? StreamNext(ulong subHandle)
     {
+        PlasmaThreadHook.EnsureRegistered();
         byte* scratch = stackalloc byte[4096];
         uint st = {{mod_pascal}}Plasma.Native.{{pfx}}_stream_next(subHandle, scratch, 4096, out ulong written, out ulong spill);
+        var trap = LastTrap();
+        if (trap is not null) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw trap; }
         if (st == 3u) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException("Plasma stream spill allocation failed"); }
         if (st != 1u) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); return null; }
         if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
@@ -274,7 +401,7 @@ public sealed class {{obj}} : IDisposable
     public void Dispose()
     {
         long h = Interlocked.Exchange(ref _handle, 0);
-        if (h != 0) {{mod_pascal}}Plasma.Native.{{drop_sym}}((ulong)h);
+        if (h != 0) { PlasmaThreadHook.EnsureRegistered(); {{mod_pascal}}Plasma.Native.{{drop_sym}}((ulong)h); }
         GC.SuppressFinalize(this);
     }
     ~{{obj}}() => Dispose();
@@ -298,9 +425,16 @@ pub fn gen_csharp(c: Contract) -> str {
     w.line("public const uint WireVersion = 1u;")
     w.line("private const string LibName = \"${m.pfx}_plasma\";")
     w.blank()
+    w.line("public static void RegisterCurrentThread() => PlasmaThreadHook.RegisterCurrentThread();")
+    w.line("public static void UnregisterCurrentThread() => PlasmaThreadHook.UnregisterCurrentThread();")
+    w.line("public static PlasmaTrapError? LastTrap() => PlasmaTransport.LastTrap();")
+    w.line("public static void CheckTrap() => PlasmaTransport.CheckTrap();")
+    w.blank()
     w.line("public static void VerifyAbi()")
     w.open("{")
+    w.line("PlasmaThreadHook.EnsureRegistered();")
     w.line("ulong actual = Native.${m.sym_abi_hash}();")
+    w.line("PlasmaTransport.CheckTrap();")
     w.line("if (actual != ExpectedAbiHash)")
     w.line("    throw new InvalidOperationException($$\"Blood Plasma ABI mismatch: expected 0x{ExpectedAbiHash:x16}, got 0x{actual:x16}\");")
     for lr in m.records {
@@ -331,7 +465,11 @@ pub fn gen_csharp(c: Contract) -> str {
     // Native [LibraryImport] declarations
     w.line("internal static unsafe partial class Native")
     w.open("{")
-    w.line("[LibraryImport(LibName)] internal static partial int blood_last_trap_code();")
+    w.line("[LibraryImport(LibName)] internal static partial int ${m.sym_rt_thread_enter}();")
+    w.line("[LibraryImport(LibName)] internal static partial void ${m.sym_rt_thread_leave}();")
+    w.line("[LibraryImport(LibName)] internal static partial int ${m.sym_rt_last_trap_code}();")
+    w.line("[LibraryImport(LibName)] internal static partial nint ${m.sym_rt_last_trap_msg}();")
+    w.line("[LibraryImport(LibName)] internal static partial int ${m.sym_rt_cdylib_last_trap}();")
     w.line("[LibraryImport(LibName)] internal static partial ulong ${m.sym_abi_hash}();")
     w.line("[LibraryImport(LibName)] internal static partial uint ${m.sym_wire_version}();")
     w.line("[LibraryImport(LibName)] internal static partial ulong ${m.sym_buf_drain}(ulong handle, byte* dstPtr, nuint dstLen);")
@@ -1114,16 +1252,8 @@ priv fn emit_cs_direct_body(mut w: CodeWriter, c: Contract, native_pfx: str, sym
         }
     }
     let call_expr = "${native_pfx}.${sym}(${args.finish()})"
-    let stmt = if !ctor_cls.is_empty() {
-        "return new ${ctor_cls}(${call_expr});"
-    } else if ret.kind == .Unit {
-        "${call_expr};"
-    } else if ret.kind == .Enum {
-        "return (${ret.name})${call_expr};"
-    } else {
-        "return ${call_expr};"
-    }
     let close_n: u64 = 0
+    w.line("PlasmaThreadHook.EnsureRegistered();")
     for idx in slice_indices {
         let sp = params[idx]
         let spn = to_camel(sp.name)
@@ -1141,7 +1271,22 @@ priv fn emit_cs_direct_body(mut w: CodeWriter, c: Contract, native_pfx: str, sym
             close_n += 1
         }
     }
-    w.line(stmt)
+    if !ctor_cls.is_empty() {
+        w.line("ulong _h = ${call_expr};")
+        w.line("PlasmaTransport.CheckTrap();")
+        w.line("return new ${ctor_cls}(_h);")
+    } else if ret.kind == .Unit {
+        w.line("${call_expr};")
+        w.line("PlasmaTransport.CheckTrap();")
+    } else if ret.kind == .Enum {
+        w.line("var _res = ${call_expr};")
+        w.line("PlasmaTransport.CheckTrap();")
+        w.line("return (${ret.name})_res;")
+    } else {
+        w.line("var _res = ${call_expr};")
+        w.line("PlasmaTransport.CheckTrap();")
+        w.line("return _res;")
+    }
     for _k in 0..close_n {
         w.close("}")
     }
@@ -1244,7 +1389,7 @@ priv fn emit_cs_sink_stream_body(mut w: CodeWriter, m: LoweredModule, native_pfx
         w.close("}")
     }
     w.open("try {")
-    w.line("using var reg = ${ct_param}.Register(() => ${native_pfx}.${m.sym_stream_close}(sub));")
+    w.line("using var reg = ${ct_param}.Register(() => { PlasmaThreadHook.EnsureRegistered(); ${native_pfx}.${m.sym_stream_close}(sub); });")
     w.open("while (true) {")
     w.line("${ct_param}.ThrowIfCancellationRequested();")
     w.line("var frame = await PlasmaTransport.RunBlocking(() => PlasmaTransport.StreamNext(sub)).ConfigureAwait(false);")
@@ -1260,6 +1405,7 @@ priv fn emit_cs_sink_stream_body(mut w: CodeWriter, m: LoweredModule, native_pfx
     w.close("}")
     w.dedent()
     w.open("} finally {")
+    w.line("PlasmaThreadHook.EnsureRegistered();")
     w.line("${native_pfx}.${m.sym_stream_close}(sub);")
     w.line("${native_pfx}.${m.sym_stream_free}(sub);")
     w.close("}")
@@ -1448,9 +1594,11 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 w.line("${ct_p}.ThrowIfCancellationRequested();")
                 w.line("ulong h = RawHandle;")
                 w.line("if (h == 0) throw new ObjectDisposedException(nameof(${lo.name}));")
+                w.line("PlasmaThreadHook.EnsureRegistered();")
                 w.line("long wh = (long)${native_pfx}.${lo.watch_sym}(h);")
+                w.line("PlasmaTransport.CheckTrap();")
                 w.line("if (wh == 0) yield break;")
-                w.line("void Unwatch() { long cur = Interlocked.Exchange(ref wh, 0); if (cur != 0) ${native_pfx}.${lo.unwatch_sym}(h, (ulong)cur); }")
+                w.line("void Unwatch() { long cur = Interlocked.Exchange(ref wh, 0); if (cur != 0) { PlasmaThreadHook.EnsureRegistered(); ${native_pfx}.${lo.unwatch_sym}(h, (ulong)cur); } }")
                 w.open("try {")
                 w.line("using var reg = ${ct_p}.Register(Unwatch);")
                 if lm.is_void {
@@ -1463,7 +1611,7 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 w.line("${ct_p}.ThrowIfCancellationRequested();")
                 w.line("ulong curWh = (ulong)Volatile.Read(ref wh);")
                 w.line("if (curWh == 0) { ${ct_p}.ThrowIfCancellationRequested(); yield break; }")
-                w.line("ulong rev = await PlasmaTransport.RunBlocking(() => ${native_pfx}.${m.sym_watch_next}(curWh)).ConfigureAwait(false);")
+                w.line("ulong rev = await PlasmaTransport.RunBlocking(() => { PlasmaThreadHook.EnsureRegistered(); return ${native_pfx}.${m.sym_watch_next}(curWh); }).ConfigureAwait(false);")
                 w.open("if (rev == 0 || RawHandle == 0) {")
                 w.line("${ct_p}.ThrowIfCancellationRequested();")
                 w.line("yield break;")

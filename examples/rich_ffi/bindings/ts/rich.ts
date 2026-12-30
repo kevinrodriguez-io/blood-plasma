@@ -4,6 +4,43 @@
 export const PLASMA_ABI_HASH = 0xa463b0c257ba430bn;
 export const PLASMA_WIRE_VERSION = 1;
 
+const PLASMA_TRAP_NAMES: Record<number, string> = {
+  1: "integer_overflow",
+  2: "division_by_zero",
+  3: "shift_out_of_bounds",
+  4: "bounds_check",
+  5: "requires_violation",
+  6: "ensures_violation",
+  7: "arena_out_of_memory",
+  8: "step_budget_exceeded",
+  9: "assertion_failed",
+  10: "utf8_boundary",
+  11: "heap_budget_exceeded",
+  12: "callback_off_thread",
+  13: "host_memory_limit",
+  14: "host_depth_limit",
+  15: "buffer_copy_budget_exceeded",
+  16: "host_step_limit",
+  17: "empty_read",
+  18: "use_after_free",
+  19: "double_free",
+  20: "change_under_view",
+  21: "deadlock",
+};
+
+export class PlasmaTrapError extends Error {
+  readonly code: number;
+  readonly trapMessage: string;
+  readonly line: number;
+  constructor(code: number, trapMessage: string, line = 0) {
+    super(`Blood Plasma trap (code ${code}): ${trapMessage}`);
+    this.name = "PlasmaTrapError";
+    this.code = code;
+    this.trapMessage = trapMessage;
+    this.line = line;
+  }
+}
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -559,9 +596,12 @@ export function enc_io_err_or_parse_err(w: PlasmaWireWriter, err: IoErrOrParseEr
   }
 }
 
+/* Note: WASM exports are instance-scoped (`blood_alloc`, `blood_free`, `__blood_last_trap_ptr`),
+ * so multiple WASM modules isolate naturally per instance; `--rt-prefix` applies to native linkage. */
 export interface RichWasmExports {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?: () => void;
+  __blood_last_trap_ptr?: () => number;
   blood_alloc(size: number, align: number): number;
   blood_free(ptr: number, size: number): void;
   blood_last_trap_code?: () => number;
@@ -578,7 +618,7 @@ export class RichModule {
   constructor(instance: WebAssembly.Instance) {
     this.exports = instance.exports as unknown as RichWasmExports;
     this.exports.__wasm_call_ctors?.();
-    const got = BigInt.asUintN(64, this.exports.rich_abi_hash());
+    const got = BigInt.asUintN(64, this._callWasm(() => this.exports.rich_abi_hash()));
     if (got !== PLASMA_ABI_HASH) {
       throw new Error(`Blood Plasma ABI mismatch: expected 0x${PLASMA_ABI_HASH.toString(16)}, got 0x${got.toString(16)}`);
     }
@@ -592,11 +632,88 @@ export class RichModule {
     const resp = await fetch(url);
     return RichModule.load(await resp.arrayBuffer(), imports);
   }
+  static async loadDefault(imports: WebAssembly.Imports = {}): Promise<RichModule> {
+    const url = new URL("./rich_plasma.wasm", import.meta.url);
+    const g = globalThis as Record<string, any>;
+    const proc = g["process"];
+    const isNodeRuntime =
+      typeof proc === "object" &&
+      proc !== null &&
+      typeof proc.versions === "object" &&
+      proc.versions !== null &&
+      typeof proc.versions.node === "string" &&
+      typeof g["window"] === "undefined";
+    if (url.protocol === "file:" && isNodeRuntime) {
+      const fsSpec = "node:" + "fs/promises";
+      const fs = await import(/* @vite-ignore */ /* webpackIgnore: true */ fsSpec);
+      const bytes = await fs.readFile(url);
+      return RichModule.load(bytes, imports);
+    }
+    return RichModule.loadUrl(url, imports);
+  }
+
+  _clearWasmTrap(): void {
+    const fn = this.exports.__blood_last_trap_ptr;
+    if (typeof fn !== "function") return;
+    const ptr = fn() >>> 0;
+    if (ptr === 0) return;
+    const buf = this.exports.memory.buffer;
+    if (ptr + 16 <= buf.byteLength) {
+      new DataView(buf).setInt32(ptr, 0, true);
+    }
+  }
+
+  _readWasmTrap(): PlasmaTrapError | null {
+    const fn = this.exports.__blood_last_trap_ptr;
+    if (typeof fn !== "function") return null;
+    const ptr = fn() >>> 0;
+    if (ptr === 0) return null;
+    const buf = this.exports.memory.buffer;
+    if (ptr + 16 > buf.byteLength) return null;
+    const dv = new DataView(buf);
+    const code = dv.getInt32(ptr, true);
+    if (code === 0) return null;
+    const line = dv.getInt32(ptr + 4, true);
+    const msgPtrOrSite = dv.getUint32(ptr + 8, true);
+    const msgLen = dv.getUint32(ptr + 12, true);
+    dv.setInt32(ptr, 0, true);
+    let msg: string;
+    if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= buf.byteLength) {
+      msg = textDecoder.decode(new Uint8Array(buf, msgPtrOrSite, msgLen));
+    } else {
+      const kind = PLASMA_TRAP_NAMES[code] ?? `trap_${code}`;
+      const loc = line > 0 ? ` at line ${line}` : (msgPtrOrSite !== 0 ? ` (site 0x${msgPtrOrSite.toString(16)})` : "");
+      msg = `trap: ${kind}${loc}`;
+    }
+    return new PlasmaTrapError(code, msg, line);
+  }
+
+  /* Reads and clears the WASM instance's 16-byte trap record (note: WASM clears on read,
+   * whereas native bindings preserve TLS trap state until the next Blood FFI call overwrites it). */
+  lastTrap(): PlasmaTrapError | null {
+    return this._readWasmTrap();
+  }
+
+  _callWasm<T>(fn: () => T): T {
+    this._clearWasmTrap();
+    try {
+      const res = fn();
+      const trap = this._readWasmTrap();
+      if (trap !== null) throw trap;
+      return res;
+    } catch (err) {
+      if (err instanceof PlasmaTrapError) throw err;
+      const trap = this._readWasmTrap();
+      if (trap !== null) throw trap;
+      throw err;
+    }
+  }
 
   callWire(sym: string, input: Uint8Array, handle?: bigint, vtPtrs: readonly number[] = []): Uint8Array {
     const e = this.exports;
     const outCap = 4096;
     let inPtr = 0, outPtr = 0, metaPtr = 0;
+    let spillHandled = false;
     try {
       if (input.length > 0) {
         inPtr = e.blood_alloc(input.length, 16) >>> 0;
@@ -606,28 +723,44 @@ export class RichModule {
       outPtr = e.blood_alloc(outCap, 16) >>> 0;
       metaPtr = e.blood_alloc(16, 8) >>> 0;
       if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (scratch)");
+      const initDv = new DataView(e.memory.buffer);
+      initDv.setBigUint64(metaPtr, 0n, true);
+      initDv.setBigUint64(metaPtr + 8, 0n, true);
       const fn = e[sym] as (...args: unknown[]) => number;
-      const st = handle !== undefined
-        ? fn(handle, ...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
-        : fn(...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8);
+      const st = this._callWasm(() =>
+        handle !== undefined
+          ? fn(handle, ...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
+          : fn(...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
+      );
       const dv = new DataView(e.memory.buffer);
       const written = Number(dv.getBigUint64(metaPtr, true));
       const spill = dv.getBigUint64(metaPtr + 8, true);
-      if (st !== 0) { if (spill !== 0n) e.rich_buf_free(spill); throw new Error(`Plasma FFI error ${st}`); }
-      if (typeof e.blood_last_trap_code === "function" && e.blood_last_trap_code() !== 0) {
+      if (st !== 0) {
+        spillHandled = true;
         if (spill !== 0n) e.rich_buf_free(spill);
-        throw new Error(`Plasma Blood trap in ${sym} (code ${e.blood_last_trap_code()})`);
+        if (st === 8) throw new Error("Plasma FFI error 8 (object handle poisoned by earlier Blood trap)");
+        throw new Error(`Plasma FFI error ${st}`);
       }
-      if (spill === 0n) return new Uint8Array(e.memory.buffer, outPtr, written).slice();
+      if (spill === 0n) {
+        spillHandled = true;
+        return new Uint8Array(e.memory.buffer, outPtr, written).slice();
+      }
       let bigPtr = 0;
       try {
         bigPtr = e.blood_alloc(written, 16) >>> 0;
         if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (spill)");
+        spillHandled = true;
         e.rich_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
-      } catch (err) { if (bigPtr === 0) e.rich_buf_free(spill); throw err; }
-      finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } catch (err) {
+        if (!spillHandled) { spillHandled = true; e.rich_buf_free(spill); }
+        throw err;
+      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
+      if (metaPtr !== 0 && !spillHandled) {
+        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+        if (leakedSpill !== 0n) e.rich_buf_free(leakedSpill);
+      }
       if (inPtr !== 0) e.blood_free(inPtr, input.length);
       if (outPtr !== 0) e.blood_free(outPtr, outCap);
       if (metaPtr !== 0) e.blood_free(metaPtr, 16);

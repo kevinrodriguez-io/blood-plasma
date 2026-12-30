@@ -320,6 +320,7 @@ pub struct Contract {
     pub module_name: str
     pub blood_namespace: str
     pub version: str = "0.1.0"
+    pub rt_prefix: str = "blood"
     pub abi_hash: u64 = 0
     pub abi_hash_hex: str = ""
     pub aliases: Vec<AliasDef> = []
@@ -338,6 +339,27 @@ pub fn Contract.find_refined(c: Contract, name: str) -> Option<view RefinedDef> 
         if c.refined_types[i].name == name { return c.refined_types.get_view(i) }
     }
     .None
+}
+
+/// Validates that a runtime symbol prefix (e.g. `--rt-prefix ledger_rt`) is a valid ASCII C identifier.
+pub fn is_valid_c_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        let is_digit = b >= 48 && b <= 57
+        if i == 0 {
+            if !is_alpha { return false }
+        } else {
+            if !is_alpha && !is_digit { return false }
+        }
+    }
+    true
+}
+
+/// Returns the effective Blood runtime symbol prefix (`"blood"` by default).
+pub fn Contract.effective_rt_prefix(c: Contract) -> str {
+    if c.rt_prefix.is_empty() { "blood" } else { c.rt_prefix.clone() }
 }
 
 /// Looks up a type alias definition by name.
@@ -1078,6 +1100,10 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
     h.write_u64(plasma_rt.WIRE_VERSION.to_u64())
     h.write_str(c.module_name)
     h.write_str(c.blood_namespace)
+    if c.effective_rt_prefix() != "blood" {
+        h.write_str("RT")
+        h.write_str(c.effective_rt_prefix())
+    }
     for rf in c.refined_types {
         h.write_str("REF")
         h.write_str(rf.name)
@@ -1239,6 +1265,13 @@ priv fn params_abi_equal(a: Vec<ParamDef>, b: Vec<ParamDef>) -> bool {
 pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
     let changes: Vec<AbiChange> = []
 
+    if old.effective_rt_prefix() != new.effective_rt_prefix() {
+        changes.push(AbiChange {
+            kind: .Breaking
+            symbol: "rt_prefix"
+            detail: "runtime symbol prefix changed from '${old.effective_rt_prefix()}' to '${new.effective_rt_prefix()}'"
+        })
+    }
     for rf in old.refined_types {
         let .Some(nrf) = new.find_refined(rf.name) else {
             changes.push(AbiChange { kind: .Breaking, symbol: rf.name.clone(), detail: "refined type removed" })

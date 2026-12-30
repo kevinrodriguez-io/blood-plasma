@@ -7,9 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import struct
-{{#if has_zero_copy}}
 import threading
-{{/if}}
 {{#if has_time}}
 from datetime import datetime, timedelta, timezone
 {{/if}}
@@ -33,6 +31,71 @@ PLASMA_WIRE_VERSION: int = 1
 {{#if has_time}}
 _PLASMA_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 {{/if}}
+
+class PlasmaTrapError(RuntimeError):
+    """Raised when Blood code triggers a runtime trap across the Plasma FFI firewall."""
+    __slots__ = ("code", "trap_message")
+    def __init__(self, code: int, trap_message: str) -> None:
+        self.code = code
+        self.trap_message = trap_message
+        super().__init__(f"Blood Plasma trap (code {code}): {trap_message}")
+
+class _PlasmaThreadToken:
+    __slots__ = ("_enter_fn", "_leave_fn", "_registered", "_guard_depth")
+    def __init__(self, enter_fn: Any, leave_fn: Any) -> None:
+        self._enter_fn = enter_fn
+        self._leave_fn = None
+        self._registered = False
+        self._guard_depth = 0
+        enter_fn()
+        self._leave_fn = leave_fn
+        self._registered = True
+    def ensure_entered(self) -> None:
+        if not self._registered:
+            self._enter_fn()
+            self._registered = True
+    def guard_enter(self) -> None:
+        self.ensure_entered()
+        self._guard_depth += 1
+    def guard_leave(self) -> None:
+        if self._guard_depth > 0:
+            self._guard_depth -= 1
+            if self._guard_depth == 0 and self._registered:
+                self._registered = False
+                fn = self._leave_fn
+                if fn is not None:
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+    def leave(self) -> None:
+        self._guard_depth = 0
+        if self._registered:
+            self._registered = False
+            fn = self._leave_fn
+            if fn is not None:
+                try:
+                    fn()
+                except Exception:
+                    pass
+    def __del__(self) -> None:
+        self.leave()
+
+class PlasmaThreadGuard:
+    """Context manager for explicit Blood runtime thread registration and teardown.
+    Shares refcounted per-thread state with automatic TLS registration so nested guards
+    and `unregister_current_thread()` never double-call `thread_leave()`."""
+    __slots__ = ("_lib", "_active")
+    def __init__(self, lib: Any) -> None:
+        self._lib = lib
+        self._active = True
+        lib._guard_enter()
+    def close(self) -> None:
+        if self._active:
+            self._active = False
+            self._lib._guard_leave()
+    def __enter__(self) -> PlasmaThreadGuard: return self
+    def __exit__(self, *_: object) -> None: self.close()
 
 class PlasmaWireWriter:
     __slots__ = ("buf",)
@@ -187,8 +250,21 @@ const PY_LIBRARY_INIT_TMPL: str = r#"
 class {{mod_pascal}}Library:
     def __init__(self, lib_path: str | Path) -> None:
         self._lib = ctypes.CDLL(str(lib_path))
+        self._tls = threading.local()
+        self._lib.{{sym_rt_thread_enter}}.argtypes = []
+        self._lib.{{sym_rt_thread_enter}}.restype = ctypes.c_int32
+        self._lib.{{sym_rt_thread_leave}}.argtypes = []
+        self._lib.{{sym_rt_thread_leave}}.restype = None
+        self._lib.{{sym_rt_last_trap_code}}.argtypes = []
+        self._lib.{{sym_rt_last_trap_code}}.restype = ctypes.c_int32
+        self._lib.{{sym_rt_last_trap_msg}}.argtypes = []
+        self._lib.{{sym_rt_last_trap_msg}}.restype = ctypes.c_char_p
+        self._lib.{{sym_rt_cdylib_last_trap}}.argtypes = []
+        self._lib.{{sym_rt_cdylib_last_trap}}.restype = ctypes.c_int32
+        self._ensure_thread()
         self._lib.{{pfx}}_abi_hash.restype = ctypes.c_uint64
         got = int(self._lib.{{pfx}}_abi_hash())
+        self._check_trap()
         if got != PLASMA_ABI_HASH:
             raise RuntimeError(f"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}")
         self._lib.{{pfx}}_wire_version.restype = ctypes.c_uint32
@@ -198,10 +274,6 @@ class {{mod_pascal}}Library:
         self._lib.{{pfx}}_buf_free.restype = ctypes.c_uint32
         self._lib.{{pfx}}_buf_create.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         self._lib.{{pfx}}_buf_create.restype = ctypes.c_uint64
-        self._lib.blood_last_trap_code.argtypes = []
-        self._lib.blood_last_trap_code.restype = ctypes.c_int32
-        self._lib.blood_last_trap_msg.argtypes = []
-        self._lib.blood_last_trap_msg.restype = ctypes.c_char_p
 {{#if has_async}}
         self._lib.{{pfx}}_async_cancel.argtypes = [ctypes.c_uint64]
         self._lib.{{pfx}}_async_cancel.restype = ctypes.c_uint32
@@ -231,7 +303,62 @@ class {{mod_pascal}}Library:
 "#
 
 const PY_CALL_WIRE_TMPL: str = r#"
+def _ensure_thread(self) -> _PlasmaThreadToken:
+    tok = getattr(self._tls, "token", None)
+    if tok is None:
+        tok = _PlasmaThreadToken(
+            self._lib.{{sym_rt_thread_enter}},
+            self._lib.{{sym_rt_thread_leave}},
+        )
+        self._tls.token = tok
+    else:
+        tok.ensure_entered()
+    return tok
+
+def _guard_enter(self) -> None:
+    tok = getattr(self._tls, "token", None)
+    if tok is None:
+        tok = _PlasmaThreadToken(
+            self._lib.{{sym_rt_thread_enter}},
+            self._lib.{{sym_rt_thread_leave}},
+        )
+        self._tls.token = tok
+        tok._guard_depth = 1
+    else:
+        tok.guard_enter()
+
+def _guard_leave(self) -> None:
+    tok = getattr(self._tls, "token", None)
+    if tok is not None:
+        tok.guard_leave()
+
+def register_current_thread(self) -> None:
+    self._ensure_thread()
+
+def unregister_current_thread(self) -> None:
+    tok = getattr(self._tls, "token", None)
+    if tok is not None:
+        tok.leave()
+
+def thread_scope(self) -> PlasmaThreadGuard:
+    return PlasmaThreadGuard(self)
+
+def last_trap(self) -> PlasmaTrapError | None:
+    """Reads the current thread's Blood trap state (persists until overwritten by the next FFI call)."""
+    code = int(self._lib.{{sym_rt_last_trap_code}}())
+    if code == 0:
+        return None
+    raw_msg = self._lib.{{sym_rt_last_trap_msg}}()
+    msg = raw_msg.decode("utf-8", errors="replace") if raw_msg else "unknown Blood trap"
+    return PlasmaTrapError(code, msg)
+
+def _check_trap(self) -> None:
+    trap = self.last_trap()
+    if trap is not None:
+        raise trap
+
 def _call_wire(self, sym: str, payload: bytes, handle: int | None = None, vt_ptrs: tuple[Any, ...] = ()) -> bytes:
+    self._ensure_thread()
     fn = getattr(self._lib, sym)
     in_buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload) if payload else None
     scratch = (ctypes.c_uint8 * 4096)()
@@ -241,14 +368,15 @@ def _call_wire(self, sym: str, payload: bytes, handle: int | None = None, vt_ptr
         st = fn(*vt_ptrs, in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))
     else:
         st = fn(handle, *vt_ptrs, in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))
+    trap = self.last_trap()
+    if trap is not None:
+        if spill.value != 0: self._lib.{{pfx}}_buf_free(spill.value)
+        raise trap
     if st != 0:
         if spill.value != 0: self._lib.{{pfx}}_buf_free(spill.value)
+        if st == 8:
+            raise RuntimeError(f"Plasma FFI call {sym} failed with status 8 (object handle poisoned by earlier Blood trap)")
         raise RuntimeError(f"Plasma FFI call {sym} failed with status {st}")
-    if int(self._lib.blood_last_trap_code()) != 0:
-        if spill.value != 0: self._lib.{{pfx}}_buf_free(spill.value)
-        raw_msg = self._lib.blood_last_trap_msg()
-        msg = raw_msg.decode("utf-8", errors="replace") if raw_msg else "unknown"
-        raise RuntimeError(f"Plasma Blood trap in {sym}: {msg}")
     if spill.value == 0:
         return bytes(scratch[:written.value])
     try:
@@ -261,42 +389,56 @@ def _call_wire(self, sym: str, payload: bytes, handle: int | None = None, vt_ptr
 {{#if has_async}}
 
 def _start_async(self, sym: str, payload: bytes, handle: int | None = None, vt_ptrs: tuple[Any, ...] = ()) -> int:
+    self._ensure_thread()
     fn = getattr(self._lib, sym)
     in_buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload) if payload else None
     if handle is None:
-        return int(fn(*vt_ptrs, in_buf, len(payload)))
-    return int(fn(handle, *vt_ptrs, in_buf, len(payload)))
+        res = int(fn(*vt_ptrs, in_buf, len(payload)))
+    else:
+        res = int(fn(handle, *vt_ptrs, in_buf, len(payload)))
+    trap = self.last_trap()
+    if trap is not None:
+        if res != 0: self._lib.{{pfx}}_async_free(res)
+        raise trap
+    return res
 
 async def _await_async(self, async_handle: int, drop_ctor_fn: Any = None, ctor_has_error: bool = False) -> bytes:
     if async_handle == 0:
         raise RuntimeError("Plasma async start failed")
-    def _blocking_await() -> tuple[int, bytes]:
+    def _blocking_await() -> tuple[int, PlasmaTrapError | None, bytes]:
+        self._ensure_thread()
         scratch = (ctypes.c_uint8 * 4096)()
         written = ctypes.c_uint64(0)
         spill = ctypes.c_uint64(0)
         st = int(self._lib.{{pfx}}_async_await(async_handle, scratch, 4096, ctypes.byref(written), ctypes.byref(spill)))
+        trap = self.last_trap()
+        if trap is not None:
+            if spill.value != 0: self._lib.{{pfx}}_buf_free(spill.value)
+            return st, trap, b""
         if st != 0:
             if spill.value != 0: self._lib.{{pfx}}_buf_free(spill.value)
-            return st, b""
+            return st, None, b""
         if spill.value == 0:
-            return 0, bytes(scratch[:written.value])
+            return 0, None, bytes(scratch[:written.value])
         try:
             out_arr = (ctypes.c_uint8 * written.value)()
         except BaseException:
             self._lib.{{pfx}}_buf_free(spill.value)
             raise
         self._lib.{{pfx}}_buf_drain(spill.value, out_arr, written.value)
-        return 0, bytes(out_arr)
+        return 0, None, bytes(out_arr)
     fut: Any = None
     try:
         loop = asyncio.get_running_loop()
         fut = loop.run_in_executor(None, _blocking_await)
     except BaseException:
+        self._ensure_thread()
         self._lib.{{pfx}}_async_free(async_handle)
         raise
     try:
-        st, data = await asyncio.shield(fut)
+        st, trap, data = await asyncio.shield(fut)
     except asyncio.CancelledError:
+        self._ensure_thread()
         self._lib.{{pfx}}_async_cancel(async_handle)
         while not fut.done():
             try:
@@ -304,34 +446,52 @@ async def _await_async(self, async_handle: int, drop_ctor_fn: Any = None, ctor_h
             except asyncio.CancelledError:
                 pass
         if drop_ctor_fn is not None and not fut.cancelled() and fut.exception() is None:
-            done_st, done_data = fut.result()
-            if done_st == 0 and done_data:
+            done_st, done_trap, done_data = fut.result()
+            if done_trap is None and done_st == 0 and done_data:
                 pr = PlasmaWireReader(done_data)
                 if not ctor_has_error or pr.read_u8() == 0:
                     leaked_h = pr.read_u64()
                     if leaked_h != 0:
                         drop_ctor_fn(leaked_h)
         raise
+    if trap is not None:
+        raise trap
     if st == 6:
         raise asyncio.CancelledError("Blood Plasma async operation cancelled")
     if st != 0:
+        if st == 8:
+            raise RuntimeError("Plasma async FFI failed with status 8 (object handle poisoned by earlier Blood trap)")
         raise RuntimeError(f"Plasma async FFI failed with status {st}")
     return data
 {{/if}}
 {{#if has_sink_streams}}
 
 def _subscribe_stream(self, sym: str, payload: bytes, capacity: int, handle: int | None = None, vt_ptrs: tuple[Any, ...] = ()) -> int:
+    self._ensure_thread()
     fn = getattr(self._lib, sym)
     in_buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload) if payload else None
     if handle is None:
-        return int(fn(*vt_ptrs, in_buf, len(payload), int(capacity)))
-    return int(fn(handle, *vt_ptrs, in_buf, len(payload), int(capacity)))
+        res = int(fn(*vt_ptrs, in_buf, len(payload), int(capacity)))
+    else:
+        res = int(fn(handle, *vt_ptrs, in_buf, len(payload), int(capacity)))
+    trap = self.last_trap()
+    if trap is not None:
+        if res != 0:
+            self._lib.{{pfx}}_stream_close(res)
+            self._lib.{{pfx}}_stream_free(res)
+        raise trap
+    return res
 
 def _stream_next_blocking(self, sub_handle: int) -> bytes | None:
+    self._ensure_thread()
     scratch = (ctypes.c_uint8 * 4096)()
     written = ctypes.c_uint64(0)
     spill = ctypes.c_uint64(0)
     st = int(self._lib.{{pfx}}_stream_next(sub_handle, scratch, 4096, ctypes.byref(written), ctypes.byref(spill)))
+    trap = self.last_trap()
+    if trap is not None:
+        if spill.value != 0: self._lib.{{pfx}}_buf_free(spill.value)
+        raise trap
     if st == 3:
         if spill.value != 0: self._lib.{{pfx}}_buf_free(spill.value)
         raise RuntimeError("Plasma stream spill allocation failed")
@@ -359,6 +519,7 @@ async def _iter_stream(self, sub_handle: int, decode_fn: Any) -> AsyncIterator[A
             try:
                 frame = await asyncio.shield(fut)
             except asyncio.CancelledError:
+                self._ensure_thread()
                 self._lib.{{pfx}}_stream_close(sub_handle)
                 while not fut.done():
                     try:
@@ -370,9 +531,13 @@ async def _iter_stream(self, sub_handle: int, decode_fn: Any) -> AsyncIterator[A
                 break
             yield decode_fn(PlasmaWireReader(frame))
     finally:
+        self._ensure_thread()
         self._lib.{{pfx}}_stream_close(sub_handle)
         if loop is not None:
-            free_fut = loop.run_in_executor(None, self._lib.{{pfx}}_stream_free, sub_handle)
+            def _free_stream() -> None:
+                self._ensure_thread()
+                self._lib.{{pfx}}_stream_free(sub_handle)
+            free_fut = loop.run_in_executor(None, _free_stream)
             while not free_fut.done():
                 try:
                     await asyncio.shield(free_fut)
@@ -413,6 +578,7 @@ class {{obj}}:
         self._lib = lib; self._handle = handle
     def close(self) -> None:
         if self._handle != 0:
+            self._lib._ensure_thread()
             self._lib._lib.{{drop_sym}}(self._handle)
             self._handle = 0
     def __enter__(self) -> {{obj}}: return self
@@ -654,7 +820,9 @@ pub fn gen_python(c: Contract) -> str {
             emit_py_soa_view_checks(mut w, m.c, md.params)
             emit_py_svc_setup(mut w, "self._lib", lm.svcs)
             if md.pass_mode != .Wire {
+                w.line("self._ensure_thread()")
                 w.line("h = int(self._lib.${md.c_symbol}(${py_direct_args_with_svcs(m.c, md.params, lm.svcs)}))")
+                w.line("self._check_trap()")
                 w.line("return ${lo.name}(self, h)")
             } else {
                 w.line("w = PlasmaWireWriter()")
@@ -690,9 +858,9 @@ pub fn gen_python(c: Contract) -> str {
         w.line("def __del__(self) -> None: self.close()")
         w.blank()
         if lo.has_watch {
-            w.line("def watch(self) -> int: return int(self._lib._lib.${lo.watch_sym}(self._handle))")
-            w.line("def watch_next(self, watch_handle: int) -> int: return int(self._lib._lib.${m.sym_watch_next}(watch_handle))")
-            w.line("def unwatch(self, watch_handle: int) -> None: self._lib._lib.${lo.unwatch_sym}(self._handle, watch_handle)")
+            w.line("def watch(self) -> int: self._lib._ensure_thread(); h = int(self._lib._lib.${lo.watch_sym}(self._handle)); self._lib._check_trap(); return h")
+            w.line("def watch_next(self, watch_handle: int) -> int: self._lib._ensure_thread(); rev = int(self._lib._lib.${m.sym_watch_next}(watch_handle)); self._lib._check_trap(); return rev")
+            w.line("def unwatch(self, watch_handle: int) -> None: self._lib._ensure_thread(); self._lib._lib.${lo.unwatch_sym}(self._handle, watch_handle); self._lib._check_trap()")
             w.blank()
         }
         for lm in lo.methods {
@@ -747,7 +915,15 @@ pub fn gen_python(c: Contract) -> str {
             if md.pass_mode != .Wire {
                 let args = py_direct_args_with_svcs(m.c, md.params, lm.svcs)
                 let sep = if args.is_empty() { "" } else { ", " }
-                w.line("${if lm.is_void { "" } else { "return " }}self._lib._lib.${md.c_symbol}(self._handle${sep}${args})")
+                w.line("self._lib._ensure_thread()")
+                if lm.is_void {
+                    w.line("self._lib._lib.${md.c_symbol}(self._handle${sep}${args})")
+                    w.line("self._lib._check_trap()")
+                } else {
+                    w.line("_res = self._lib._lib.${md.c_symbol}(self._handle${sep}${args})")
+                    w.line("self._lib._check_trap()")
+                    w.line("return _res")
+                }
             } else {
                 w.line("w = PlasmaWireWriter()")
                 for p in md.params { emit_py_write(mut w, m, p.name, p.ty, 0) }
@@ -1329,7 +1505,15 @@ priv fn emit_py_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     emit_py_svc_setup(mut w, "self._lib", lf.svcs)
     if f.pass_mode != .Wire {
         let args = py_direct_args_with_svcs(m.c, f.params, lf.svcs)
-        w.line("${if lf.is_void { "" } else { "return " }}self._lib.${f.c_symbol}(${args})")
+        w.line("self._ensure_thread()")
+        if lf.is_void {
+            w.line("self._lib.${f.c_symbol}(${args})")
+            w.line("self._check_trap()")
+        } else {
+            w.line("_res = self._lib.${f.c_symbol}(${args})")
+            w.line("self._check_trap()")
+            w.line("return _res")
+        }
     } else {
         w.line("w = PlasmaWireWriter()")
         for p in f.params { emit_py_write(mut w, m, p.name, p.ty, 0) }

@@ -18,9 +18,16 @@ public static partial class RichPlasma
     public const uint WireVersion = 1u;
     private const string LibName = "rich_plasma";
 
+    public static void RegisterCurrentThread() => PlasmaThreadHook.RegisterCurrentThread();
+    public static void UnregisterCurrentThread() => PlasmaThreadHook.UnregisterCurrentThread();
+    public static PlasmaTrapError? LastTrap() => PlasmaTransport.LastTrap();
+    public static void CheckTrap() => PlasmaTransport.CheckTrap();
+
     public static void VerifyAbi()
     {
+        PlasmaThreadHook.EnsureRegistered();
         ulong actual = Native.rich_abi_hash();
+        PlasmaTransport.CheckTrap();
         if (actual != ExpectedAbiHash)
             throw new InvalidOperationException($"Blood Plasma ABI mismatch: expected 0x{ExpectedAbiHash:x16}, got 0x{actual:x16}");
         if (Unsafe.SizeOf<Particle>() != 24)
@@ -33,7 +40,11 @@ public static partial class RichPlasma
 
     internal static unsafe partial class Native
     {
+        [LibraryImport(LibName)] internal static partial int blood_thread_enter();
+        [LibraryImport(LibName)] internal static partial void blood_thread_leave();
         [LibraryImport(LibName)] internal static partial int blood_last_trap_code();
+        [LibraryImport(LibName)] internal static partial nint blood_last_trap_msg();
+        [LibraryImport(LibName)] internal static partial int blood_cdylib_last_trap();
         [LibraryImport(LibName)] internal static partial ulong rich_abi_hash();
         [LibraryImport(LibName)] internal static partial uint rich_wire_version();
         [LibraryImport(LibName)] internal static partial ulong rich_buf_drain(ulong handle, byte* dstPtr, nuint dstLen);
@@ -149,13 +160,16 @@ public static partial class RichPlasma
     public static unsafe double WeightedXSum(ParticleSoAView particles)
     {
         if (particles.Y.Length != particles.X.Length || particles.Mass.Length != particles.X.Length) throw new ArgumentException("ParticleSoAView column length mismatch", nameof(particles));
+        PlasmaThreadHook.EnsureRegistered();
         fixed (double* p_particles_x = particles.X)
         {
             fixed (double* p_particles_y = particles.Y)
             {
                 fixed (float* p_particles_mass = particles.Mass)
                 {
-                    return Native.rich_weighted_x_sum(p_particles_x, (nuint)particles.X.Length, p_particles_y, (nuint)particles.Y.Length, p_particles_mass, (nuint)particles.Mass.Length);
+                    var _res = Native.rich_weighted_x_sum(p_particles_x, (nuint)particles.X.Length, p_particles_y, (nuint)particles.Y.Length, p_particles_mass, (nuint)particles.Mass.Length);
+                    PlasmaTransport.CheckTrap();
+                    return _res;
                 }
             }
         }
@@ -185,13 +199,16 @@ public static partial class RichPlasma
     public static unsafe double SumActiveEntityX(EntitySoAView entities)
     {
         if (entities.Severity.Length != entities.Pos.Length || entities.Id.Length != entities.Pos.Length) throw new ArgumentException("EntitySoAView column length mismatch", nameof(entities));
+        PlasmaThreadHook.EnsureRegistered();
         fixed (Vec2* p_entities_pos = entities.Pos)
         {
             fixed (Severity* p_entities_severity = entities.Severity)
             {
                 fixed (uint* p_entities_id = entities.Id)
                 {
-                    return Native.rich_sum_active_entity_x(p_entities_pos, (nuint)entities.Pos.Length, p_entities_severity, (nuint)entities.Severity.Length, p_entities_id, (nuint)entities.Id.Length);
+                    var _res = Native.rich_sum_active_entity_x(p_entities_pos, (nuint)entities.Pos.Length, p_entities_severity, (nuint)entities.Severity.Length, p_entities_id, (nuint)entities.Id.Length);
+                    PlasmaTransport.CheckTrap();
+                    return _res;
                 }
             }
         }
@@ -200,9 +217,12 @@ public static partial class RichPlasma
     /// <summary>Multi-parameter blittable export combining a `@repr(C)` `Vec2` record and an `[f64]` slice.</summary>
     public static unsafe double ScaleVec2AndSum(Vec2 origin, ReadOnlySpan<double> xs)
     {
+        PlasmaThreadHook.EnsureRegistered();
         fixed (double* p_xs = xs)
         {
-            return Native.rich_scale_vec2_and_sum(origin, p_xs, (nuint)xs.Length);
+            var _res = Native.rich_scale_vec2_and_sum(origin, p_xs, (nuint)xs.Length);
+            PlasmaTransport.CheckTrap();
+            return _res;
         }
     }
 
@@ -356,18 +376,119 @@ public sealed class PlasmaOwnedSlice<T> : IDisposable where T : unmanaged
     ~PlasmaOwnedSlice() => Dispose();
 }
 
+public sealed class PlasmaTrapError : Exception
+{
+    public int Code { get; }
+    public string TrapMessage { get; }
+    public PlasmaTrapError(int code, string trapMessage)
+        : base($"Blood Plasma trap (code {code}): {trapMessage}")
+    {
+        Code = code;
+        TrapMessage = trapMessage;
+    }
+}
+
+internal static class PlasmaThreadHook
+{
+    [ThreadStatic]
+    private static bool _registered;
+    [ThreadStatic]
+    private static uint _guardDepth;
+
+    public static void EnsureRegistered()
+    {
+        if (!_registered)
+        {
+            _ = RichPlasma.Native.blood_thread_enter();
+            _registered = true;
+        }
+    }
+
+    public static void RegisterCurrentThread() => EnsureRegistered();
+
+    public static void GuardEnter()
+    {
+        EnsureRegistered();
+        _guardDepth += 1u;
+    }
+
+    public static void GuardLeave()
+    {
+        if (_guardDepth > 0u)
+        {
+            _guardDepth -= 1u;
+            if (_guardDepth == 0u && _registered)
+            {
+                _registered = false;
+                RichPlasma.Native.blood_thread_leave();
+            }
+        }
+    }
+
+    public static void UnregisterCurrentThread()
+    {
+        _guardDepth = 0u;
+        if (_registered)
+        {
+            _registered = false;
+            RichPlasma.Native.blood_thread_leave();
+        }
+    }
+}
+
+/// <summary>
+/// Scoped helper for deterministic Blood runtime thread registration and teardown.
+/// Note: .NET <c>[ThreadStatic]</c> fields do not run destructors on OS thread exit; wrap
+/// short-lived worker threads in <c>using var _ = new PlasmaThreadGuard();</c> or call
+/// <c>UnregisterCurrentThread()</c> before the thread exits.
+/// </summary>
+public sealed class PlasmaThreadGuard : IDisposable
+{
+    private bool _active = true;
+    public PlasmaThreadGuard() => PlasmaThreadHook.GuardEnter();
+    public void Dispose()
+    {
+        if (_active)
+        {
+            _active = false;
+            PlasmaThreadHook.GuardLeave();
+        }
+    }
+}
+
 internal static class PlasmaTransport
 {
+    public static PlasmaTrapError? LastTrap()
+    {
+        int code = RichPlasma.Native.blood_last_trap_code();
+        if (code == 0) return null;
+        nint msgPtr = RichPlasma.Native.blood_last_trap_msg();
+        string msg = msgPtr != 0 ? (Marshal.PtrToStringUTF8(msgPtr) ?? "unknown Blood trap") : "unknown Blood trap";
+        return new PlasmaTrapError(code, msg);
+    }
+
+    public static void CheckTrap()
+    {
+        var trap = LastTrap();
+        if (trap is not null) throw trap;
+    }
+
+    private static string FormatStatusError(uint st) =>
+        st == 8u
+            ? "Plasma FFI failed with status 8 (object handle poisoned by earlier Blood trap)"
+            : $"Plasma FFI failed with status {st}";
+
     public unsafe delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
     public static unsafe byte[] CallWire(ReadOnlySpan<byte> input, WireInvoker invoker)
     {
+        PlasmaThreadHook.EnsureRegistered();
         byte* scratch = stackalloc byte[4096];
         fixed (byte* inPtr = input)
         {
             uint st = invoker(inPtr, (nuint)input.Length, scratch, 4096, out ulong written, out ulong spill);
-            if (st != 0) { if (spill != 0) RichPlasma.Native.rich_buf_free(spill); throw new InvalidOperationException($"Plasma FFI failed with status {st}"); }
-            int trap = RichPlasma.Native.blood_last_trap_code();
-            if (trap != 0) { if (spill != 0) RichPlasma.Native.rich_buf_free(spill); throw new InvalidOperationException($"Plasma Blood trap (code {trap})"); }
+            var trap = LastTrap();
+            if (trap is not null) { if (spill != 0) RichPlasma.Native.rich_buf_free(spill); throw trap; }
+            if (st != 0) { if (spill != 0) RichPlasma.Native.rich_buf_free(spill); throw new InvalidOperationException(FormatStatusError(st)); }
             if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
             byte[] outArr;
             try { outArr = new byte[(int)written]; } catch { RichPlasma.Native.rich_buf_free(spill); throw; }

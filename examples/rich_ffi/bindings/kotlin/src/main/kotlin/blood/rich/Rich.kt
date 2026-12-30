@@ -15,6 +15,19 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.nanoseconds
 
+class PlasmaTrapError(val code: Int, val trapMessage: String) :
+    IllegalStateException("Blood Plasma trap (code $code): $trapMessage")
+
+class PlasmaThreadGuard : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+    init { RichNative.guardEnter() }
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            RichNative.guardLeave()
+        }
+    }
+}
+
 object RichPlasma {
     const val EXPECTED_ABI_HASH: ULong = 0xa463b0c257ba430buL
     const val WIRE_VERSION: Int = 1
@@ -22,11 +35,37 @@ object RichPlasma {
     @Volatile private var loaded = false
     fun loadLibrary(name: String = "rich_jni") {
         if (!loaded) {
-            System.loadLibrary(name)
-            verifyAbi()
-            loaded = true
+            synchronized(this) {
+                if (!loaded) {
+                    if (name == "rich_jni") {
+                        try {
+                            System.loadLibrary("rich_plasma")
+                        } catch (_: UnsatisfiedLinkError) {
+                            // Desktop JVM setups may link librich_plasma via rpath/LD_LIBRARY_PATH
+                        }
+                    }
+                    System.loadLibrary(name)
+                    verifyAbi()
+                    loaded = true
+                }
+            }
         }
     }
+
+    fun registerCurrentThread() {
+        RichNative.registerCurrentThread()
+    }
+
+    fun unregisterCurrentThread() {
+        RichNative.unregisterCurrentThread()
+    }
+
+    /**
+     * Atomically reads the current carrier OS thread's Blood trap code and UTF-8 message
+     * in a single JNI transition (safe on Java 21+ virtual threads). On native targets,
+     * Blood TLS trap state persists until the next Blood FFI call overwrites it.
+     */
+    fun lastTrap(): PlasmaTrapError? = RichNative.lastTrap()
 
     fun verifyAbi() {
         val actual = RichNative.abiHash().toULong()
@@ -37,6 +76,13 @@ object RichPlasma {
 }
 
 internal object RichNative {
+    @JvmStatic external fun registerCurrentThread()
+    @JvmStatic external fun unregisterCurrentThread()
+    @JvmStatic external fun guardEnter()
+    @JvmStatic external fun guardLeave()
+    @JvmStatic external fun lastTrap(): PlasmaTrapError?
+    @JvmStatic external fun lastTrapCode(): Int
+    @JvmStatic external fun lastTrapMsg(): String?
     @JvmStatic external fun abiHash(): Long
     @JvmStatic external fun wireVersion(): Int
     @JvmStatic external fun directBuffer(ptr: Long, byteLen: Long): ByteBuffer
