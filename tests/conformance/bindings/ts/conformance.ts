@@ -360,9 +360,17 @@ export interface ConformanceWasmExports {
 
 export class ConformanceModule {
   readonly exports: ConformanceWasmExports;
+  private readonly _trapPtr: number;
+  private readonly _trapIdx: number;
+  private _memBuf: ArrayBuffer | null = null;
+  private _trapI32: Int32Array | null = null;
   constructor(instance: WebAssembly.Instance) {
     this.exports = instance.exports as unknown as ConformanceWasmExports;
     this.exports.__wasm_call_ctors?.();
+    const _tpFn = this.exports.__blood_last_trap_ptr;
+    const _tp = typeof _tpFn === "function" ? (_tpFn() >>> 0) : 0;
+    this._trapPtr = (_tp !== 0 && (_tp & 3) === 0) ? _tp : 0;
+    this._trapIdx = this._trapPtr >>> 2;
     const got = BigInt.asUintN(64, this._callWasm(() => this.exports.conformance_abi_hash()));
     if (got !== PLASMA_ABI_HASH) {
       throw new Error(`Blood Plasma ABI mismatch: expected 0x${PLASMA_ABI_HASH.toString(16)}, got 0x${got.toString(16)}`);
@@ -397,34 +405,36 @@ export class ConformanceModule {
     return ConformanceModule.loadUrl(url, imports);
   }
 
-  _clearWasmTrap(): void {
-    const fn = this.exports.__blood_last_trap_ptr;
-    if (typeof fn !== "function") return;
-    const ptr = fn() >>> 0;
-    if (ptr === 0) return;
+  _syncTrapView(): Int32Array | null {
+    if (this._trapPtr === 0) return null;
     const buf = this.exports.memory.buffer;
-    if (ptr + 16 <= buf.byteLength) {
-      new DataView(buf).setInt32(ptr, 0, true);
+    if (this._memBuf !== buf) {
+      this._memBuf = buf;
+      this._trapI32 = new Int32Array(buf);
+    }
+    return this._trapI32;
+  }
+
+  _clearWasmTrap(): void {
+    const tv = this._syncTrapView();
+    if (tv !== null && this._trapPtr + 16 <= tv.byteLength) {
+      tv[this._trapIdx] = 0;
     }
   }
 
   _readWasmTrap(): PlasmaTrapError | null {
-    const fn = this.exports.__blood_last_trap_ptr;
-    if (typeof fn !== "function") return null;
-    const ptr = fn() >>> 0;
-    if (ptr === 0) return null;
-    const buf = this.exports.memory.buffer;
-    if (ptr + 16 > buf.byteLength) return null;
-    const dv = new DataView(buf);
-    const code = dv.getInt32(ptr, true);
+    const tv = this._syncTrapView();
+    if (tv === null || this._trapPtr + 16 > tv.byteLength) return null;
+    const idx = this._trapIdx;
+    const code = tv[idx];
     if (code === 0) return null;
-    const line = dv.getInt32(ptr + 4, true);
-    const msgPtrOrSite = dv.getUint32(ptr + 8, true);
-    const msgLen = dv.getUint32(ptr + 12, true);
-    dv.setInt32(ptr, 0, true);
+    const line = tv[idx + 1];
+    const msgPtrOrSite = tv[idx + 2] >>> 0;
+    const msgLen = tv[idx + 3] >>> 0;
+    tv[idx] = 0;
     let msg: string;
-    if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= buf.byteLength) {
-      msg = textDecoder.decode(new Uint8Array(buf, msgPtrOrSite, msgLen));
+    if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= tv.byteLength) {
+      msg = textDecoder.decode(new Uint8Array(this.exports.memory.buffer, msgPtrOrSite, msgLen));
     } else {
       const kind = PLASMA_TRAP_NAMES[code] ?? `trap_${code}`;
       const loc = line > 0 ? ` at line ${line}` : (msgPtrOrSite !== 0 ? ` (site 0x${msgPtrOrSite.toString(16)})` : "");
@@ -513,61 +523,257 @@ export class ConformanceModule {
   }
 
   echoBool(v: boolean): boolean {
-    return (this._callWasm(() => (this.exports.conformance_echo_bool as (...a: unknown[]) => number)(v)) !== 0);
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.conformance_echo_bool as (...a: unknown[]) => number)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return (_res !== 0);
   }
 
   echoI8(v: number): number {
-    return (((this._callWasm(() => (this.exports.conformance_echo_i8 as (...a: unknown[]) => number)(v))) << 24) >> 24);
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.conformance_echo_i8 as (...a: unknown[]) => number)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return (((_res) << 24) >> 24);
   }
 
   echoU8(v: number): number {
-    return (this._callWasm(() => (this.exports.conformance_echo_u8 as (...a: unknown[]) => number)(v)) & 0xff);
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.conformance_echo_u8 as (...a: unknown[]) => number)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return (_res & 0xff);
   }
 
   echoI16(v: number): number {
-    return (((this._callWasm(() => (this.exports.conformance_echo_i16 as (...a: unknown[]) => number)(v))) << 16) >> 16);
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.conformance_echo_i16 as (...a: unknown[]) => number)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return (((_res) << 16) >> 16);
   }
 
   echoU16(v: number): number {
-    return (this._callWasm(() => (this.exports.conformance_echo_u16 as (...a: unknown[]) => number)(v)) & 0xffff);
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.conformance_echo_u16 as (...a: unknown[]) => number)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return (_res & 0xffff);
   }
 
   echoI32(v: number): number {
-    return this._callWasm(() => (this.exports.conformance_echo_i32 as (...a: unknown[]) => number)(v));
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.conformance_echo_i32 as (...a: unknown[]) => number)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return _res;
   }
 
   echoU32(v: number): number {
-    return (this._callWasm(() => (this.exports.conformance_echo_u32 as (...a: unknown[]) => number)(v)) >>> 0);
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.conformance_echo_u32 as (...a: unknown[]) => number)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return (_res >>> 0);
   }
 
   echoI64(v: bigint): bigint {
-    return this._callWasm(() => (this.exports.conformance_echo_i64 as (...a: unknown[]) => bigint)(v));
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: bigint;
+    try {
+      _res = (this.exports.conformance_echo_i64 as (...a: unknown[]) => bigint)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return _res;
   }
 
   echoU64(v: bigint): bigint {
-    return BigInt.asUintN(64, this._callWasm(() => (this.exports.conformance_echo_u64 as (...a: unknown[]) => bigint)(v)));
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: bigint;
+    try {
+      _res = (this.exports.conformance_echo_u64 as (...a: unknown[]) => bigint)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return BigInt.asUintN(64, _res);
   }
 
   echoF32(v: number): number {
-    return this._callWasm(() => (this.exports.conformance_echo_f32 as (...a: unknown[]) => number)(v));
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.conformance_echo_f32 as (...a: unknown[]) => number)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return _res;
   }
 
   echoF64(v: number): number {
-    return this._callWasm(() => (this.exports.conformance_echo_f64 as (...a: unknown[]) => number)(v));
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.conformance_echo_f64 as (...a: unknown[]) => number)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return _res;
   }
 
   echoPriority(p: Priority): Priority {
-    return ((this._callWasm(() => (this.exports.conformance_echo_priority as (...a: unknown[]) => number)(p)) >>> 0) as Priority);
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.conformance_echo_priority as (...a: unknown[]) => number)(p);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return ((_res >>> 0) as Priority);
   }
 
   /** Exposes exact IEEE-754 bit pattern of an `f32` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals). */
   f32Bits(v: number): number {
-    return (this._callWasm(() => (this.exports.conformance_f32_bits as (...a: unknown[]) => number)(v)) >>> 0);
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.conformance_f32_bits as (...a: unknown[]) => number)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return (_res >>> 0);
   }
 
   /** Exposes exact IEEE-754 bit pattern of an `f64` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals). */
   f64Bits(v: number): bigint {
-    return BigInt.asUintN(64, this._callWasm(() => (this.exports.conformance_f64_bits as (...a: unknown[]) => bigint)(v)));
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: bigint;
+    try {
+      _res = (this.exports.conformance_f64_bits as (...a: unknown[]) => bigint)(v);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return BigInt.asUintN(64, _res);
   }
 
   echoExtremes(x: NumericExtremes): NumericExtremes {
@@ -710,7 +916,21 @@ export class ConformanceModule {
    * `kind == 2` triggers checked signed integer overflow.
    */
   triggerTrapDirect(kind: number): bigint {
-    return this._callWasm(() => (this.exports.conformance_trigger_trap_direct as (...a: unknown[]) => bigint)(kind));
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: bigint;
+    try {
+      _res = (this.exports.conformance_trigger_trap_direct as (...a: unknown[]) => bigint)(kind);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return _res;
   }
 
   /** Wire-mode trap probe: `kind == 0` succeeds returning `"ok:<tag>"`; `kind != 0` traps. */
@@ -747,10 +967,38 @@ export class StressCounter {
   }
   [Symbol.dispose](): void { this.close(); }
   value(): bigint {
-    return this.mod._callWasm(() => (this.mod.exports.conformance_stress_counter_value as (...a: unknown[]) => bigint)(this.handle));
+    const _m = this.mod;
+    _m._clearWasmTrap();
+    let _res: bigint;
+    try {
+      _res = (this.mod.exports.conformance_stress_counter_value as (...a: unknown[]) => bigint)(this.handle);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return _res;
   }
   add(delta: bigint): bigint {
-    return this.mod._callWasm(() => (this.mod.exports.conformance_stress_counter_add as (...a: unknown[]) => bigint)(this.handle, delta));
+    const _m = this.mod;
+    _m._clearWasmTrap();
+    let _res: bigint;
+    try {
+      _res = (this.mod.exports.conformance_stress_counter_add as (...a: unknown[]) => bigint)(this.handle, delta);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return _res;
   }
   checkedAdd(delta: bigint): bigint {
     const w = new PlasmaWireWriter();

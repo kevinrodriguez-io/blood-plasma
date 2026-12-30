@@ -268,9 +268,17 @@ export interface PulseWasmExports {
 
 export class PulseModule {
   readonly exports: PulseWasmExports;
+  private readonly _trapPtr: number;
+  private readonly _trapIdx: number;
+  private _memBuf: ArrayBuffer | null = null;
+  private _trapI32: Int32Array | null = null;
   constructor(instance: WebAssembly.Instance) {
     this.exports = instance.exports as unknown as PulseWasmExports;
     this.exports.__wasm_call_ctors?.();
+    const _tpFn = this.exports.__blood_last_trap_ptr;
+    const _tp = typeof _tpFn === "function" ? (_tpFn() >>> 0) : 0;
+    this._trapPtr = (_tp !== 0 && (_tp & 3) === 0) ? _tp : 0;
+    this._trapIdx = this._trapPtr >>> 2;
     const got = BigInt.asUintN(64, this._callWasm(() => this.exports.pulse_abi_hash()));
     if (got !== PLASMA_ABI_HASH) {
       throw new Error(`Blood Plasma ABI mismatch: expected 0x${PLASMA_ABI_HASH.toString(16)}, got 0x${got.toString(16)}`);
@@ -305,34 +313,36 @@ export class PulseModule {
     return PulseModule.loadUrl(url, imports);
   }
 
-  _clearWasmTrap(): void {
-    const fn = this.exports.__blood_last_trap_ptr;
-    if (typeof fn !== "function") return;
-    const ptr = fn() >>> 0;
-    if (ptr === 0) return;
+  _syncTrapView(): Int32Array | null {
+    if (this._trapPtr === 0) return null;
     const buf = this.exports.memory.buffer;
-    if (ptr + 16 <= buf.byteLength) {
-      new DataView(buf).setInt32(ptr, 0, true);
+    if (this._memBuf !== buf) {
+      this._memBuf = buf;
+      this._trapI32 = new Int32Array(buf);
+    }
+    return this._trapI32;
+  }
+
+  _clearWasmTrap(): void {
+    const tv = this._syncTrapView();
+    if (tv !== null && this._trapPtr + 16 <= tv.byteLength) {
+      tv[this._trapIdx] = 0;
     }
   }
 
   _readWasmTrap(): PlasmaTrapError | null {
-    const fn = this.exports.__blood_last_trap_ptr;
-    if (typeof fn !== "function") return null;
-    const ptr = fn() >>> 0;
-    if (ptr === 0) return null;
-    const buf = this.exports.memory.buffer;
-    if (ptr + 16 > buf.byteLength) return null;
-    const dv = new DataView(buf);
-    const code = dv.getInt32(ptr, true);
+    const tv = this._syncTrapView();
+    if (tv === null || this._trapPtr + 16 > tv.byteLength) return null;
+    const idx = this._trapIdx;
+    const code = tv[idx];
     if (code === 0) return null;
-    const line = dv.getInt32(ptr + 4, true);
-    const msgPtrOrSite = dv.getUint32(ptr + 8, true);
-    const msgLen = dv.getUint32(ptr + 12, true);
-    dv.setInt32(ptr, 0, true);
+    const line = tv[idx + 1];
+    const msgPtrOrSite = tv[idx + 2] >>> 0;
+    const msgLen = tv[idx + 3] >>> 0;
+    tv[idx] = 0;
     let msg: string;
-    if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= buf.byteLength) {
-      msg = textDecoder.decode(new Uint8Array(buf, msgPtrOrSite, msgLen));
+    if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= tv.byteLength) {
+      msg = textDecoder.decode(new Uint8Array(this.exports.memory.buffer, msgPtrOrSite, msgLen));
     } else {
       const kind = PLASMA_TRAP_NAMES[code] ?? `trap_${code}`;
       const loc = line > 0 ? ` at line ${line}` : (msgPtrOrSite !== 0 ? ` (site 0x${msgPtrOrSite.toString(16)})` : "");
@@ -422,7 +432,21 @@ export class PulseModule {
 
   /** Tier 0 direct register call: computes weighted priority score (0..100). */
   priorityScore(urgency: number, impact: number): number {
-    return (this._callWasm(() => (this.exports.pulse_priority_score as (...a: unknown[]) => number)(urgency, impact)) >>> 0);
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.pulse_priority_score as (...a: unknown[]) => number)(urgency, impact);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return (_res >>> 0);
   }
 
   /**
@@ -430,7 +454,21 @@ export class PulseModule {
    * when `urgency == 0 || urgency > 10`; used to verify bidirectional dual-staticlib TLS isolation).
    */
   checkedUrgency(urgency: number): number {
-    return (this._callWasm(() => (this.exports.pulse_checked_urgency as (...a: unknown[]) => number)(urgency)) >>> 0);
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.exports.pulse_checked_urgency as (...a: unknown[]) => number)(urgency);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return (_res >>> 0);
   }
 
   /** Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds. */
@@ -494,11 +532,39 @@ export class PulseBoard {
   unwatch(watchHandle: bigint): void { this.mod._callWasm(() => (this.mod.exports.pulse_pulse_board_unwatch as (h: bigint, wh: bigint) => number)(this.handle, watchHandle)); }
   /** Tier 0 direct handle read: returns current board revision. */
   revision(): bigint {
-    return BigInt.asUintN(64, this.mod._callWasm(() => (this.mod.exports.pulse_pulse_board_revision as (...a: unknown[]) => bigint)(this.handle)));
+    const _m = this.mod;
+    _m._clearWasmTrap();
+    let _res: bigint;
+    try {
+      _res = (this.mod.exports.pulse_pulse_board_revision as (...a: unknown[]) => bigint)(this.handle);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return BigInt.asUintN(64, _res);
   }
   /** Tier 0 direct handle read: returns total task count. */
   taskCount(): bigint {
-    return BigInt.asUintN(64, this.mod._callWasm(() => (this.mod.exports.pulse_pulse_board_task_count as (...a: unknown[]) => bigint)(this.handle)));
+    const _m = this.mod;
+    _m._clearWasmTrap();
+    let _res: bigint;
+    try {
+      _res = (this.mod.exports.pulse_pulse_board_task_count as (...a: unknown[]) => bigint)(this.handle);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return BigInt.asUintN(64, _res);
   }
   /** Adds a validated task to the board and returns the created `TaskItem`. */
   addTask(title: string, urgency: number, impact: number): TaskItem {

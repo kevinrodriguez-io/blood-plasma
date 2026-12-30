@@ -277,17 +277,27 @@ export interface {{mod_pascal}}WasmExports {
 
 const TS_CALL_WIRE_TMPL: str = r#"
 {{#if is_ts}}
+_syncTrapView(): Int32Array | null {
+{{else}}
+_syncTrapView() {
+{{/if}}
+  if (this._trapPtr === 0) return null;
+  const buf = this.exports.memory.buffer;
+  if (this._memBuf !== buf) {
+    this._memBuf = buf;
+    this._trapI32 = new Int32Array(buf);
+  }
+  return this._trapI32;
+}
+
+{{#if is_ts}}
 _clearWasmTrap(): void {
 {{else}}
 _clearWasmTrap() {
 {{/if}}
-  const fn = this.exports.__blood_last_trap_ptr;
-  if (typeof fn !== "function") return;
-  const ptr = fn() >>> 0;
-  if (ptr === 0) return;
-  const buf = this.exports.memory.buffer;
-  if (ptr + 16 <= buf.byteLength) {
-    new DataView(buf).setInt32(ptr, 0, true);
+  const tv = this._syncTrapView();
+  if (tv !== null && this._trapPtr + 16 <= tv.byteLength) {
+    tv[this._trapIdx] = 0;
   }
 }
 
@@ -296,26 +306,22 @@ _readWasmTrap(): PlasmaTrapError | null {
 {{else}}
 _readWasmTrap() {
 {{/if}}
-  const fn = this.exports.__blood_last_trap_ptr;
-  if (typeof fn !== "function") return null;
-  const ptr = fn() >>> 0;
-  if (ptr === 0) return null;
-  const buf = this.exports.memory.buffer;
-  if (ptr + 16 > buf.byteLength) return null;
-  const dv = new DataView(buf);
-  const code = dv.getInt32(ptr, true);
+  const tv = this._syncTrapView();
+  if (tv === null || this._trapPtr + 16 > tv.byteLength) return null;
+  const idx = this._trapIdx;
+  const code = tv[idx];
   if (code === 0) return null;
-  const line = dv.getInt32(ptr + 4, true);
-  const msgPtrOrSite = dv.getUint32(ptr + 8, true);
-  const msgLen = dv.getUint32(ptr + 12, true);
-  dv.setInt32(ptr, 0, true);
+  const line = tv[idx + 1];
+  const msgPtrOrSite = tv[idx + 2] >>> 0;
+  const msgLen = tv[idx + 3] >>> 0;
+  tv[idx] = 0;
   {{#if is_ts}}
   let msg: string;
   {{else}}
   let msg;
   {{/if}}
-  if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= buf.byteLength) {
-    msg = textDecoder.decode(new Uint8Array(buf, msgPtrOrSite, msgLen));
+  if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= tv.byteLength) {
+    msg = textDecoder.decode(new Uint8Array(this.exports.memory.buffer, msgPtrOrSite, msgLen));
   } else {
     const kind = PLASMA_TRAP_NAMES[code] ?? `trap_${code}`;
     const loc = line > 0 ? ` at line ${line}` : (msgPtrOrSite !== 0 ? ` (site 0x${msgPtrOrSite.toString(16)})` : "");
@@ -1081,6 +1087,10 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
     w.open("export class ${m.mod_pascal}Module {")
     if is_ts {
         w.line("readonly exports: ${m.mod_pascal}WasmExports;")
+        w.line("private readonly _trapPtr: number;")
+        w.line("private readonly _trapIdx: number;")
+        w.line("private _memBuf: ArrayBuffer | null = null;")
+        w.line("private _trapI32: Int32Array | null = null;")
         if m.has_services {
             w.line("private nextSvcId: bigint = 1n;")
             w.line("private readonly defaults: ${m.mod_pascal}Services;")
@@ -1097,6 +1107,8 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         w.open("constructor(instance, defaults = {}) {")
         w.line("this.exports = instance.exports;")
         w.line("this.defaults = defaults;")
+        w.line("this._memBuf = null;")
+        w.line("this._trapI32 = null;")
         if m.has_services {
             w.line("this.nextSvcId = 1n;")
             w.line("this._directCbThrown = false;")
@@ -1104,6 +1116,10 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         }
     }
     w.line("this.exports.__wasm_call_ctors?.();")
+    w.line("const _tpFn = this.exports.__blood_last_trap_ptr;")
+    w.line("const _tp = typeof _tpFn === \"function\" ? (_tpFn() >>> 0) : 0;")
+    w.line("this._trapPtr = (_tp !== 0 && (_tp & 3) === 0) ? _tp : 0;")
+    w.line("this._trapIdx = this._trapPtr >>> 2;")
     w.line("const got = BigInt.asUintN(64, this._callWasm(() => this.exports.${m.sym_abi_hash}()));")
     w.open("if (got !== PLASMA_ABI_HASH) {")
     w.line("throw new Error(`Blood Plasma ABI mismatch: expected 0x$${PLASMA_ABI_HASH.toString(16)}, got 0x$${got.toString(16)}`);")
@@ -1498,21 +1514,56 @@ priv fn emit_ts_call_body(
         for s in svcs { if cnt > 0 { args.push_str(", ") }; args.push_str("vt_${to_snake(s)}"); cnt += 1 }
         for p in params { if cnt > 0 { args.push_str(", ") }; args.push_str(to_camel(p.name)); cnt += 1 }
         let args_s = args.finish()
-        if !ctor_cls.is_empty() {
-            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${args_s}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${args_s}))" }
-            w.line("return new ${ctor_cls}(this, BigInt.asUintN(64, ${call}));")
-        } else if ret.kind == .Object {
-            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${args_s}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${args_s}))" }
-            w.line("return new ${ret.name}(${mod_expr}, BigInt.asUintN(64, ${call}));")
+        let ret_ts = if !ctor_cls.is_empty() || ret.kind == .Object {
+            "bigint"
         } else if ret.kind == .Unit {
-            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${args_s}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${args_s}))" }
-            w.line("${call};")
+            "void"
         } else if ret.kind == .Record {
-            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_type(ret)})(${args_s}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${args_s}))" }
-            w.line("return ${call};")
+            ts_type(ret)
         } else {
-            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${args_s}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${args_s}))" }
-            w.line("return ${ts_wasm_ret_convert(call, ret, is_ts)};")
+            ts_wasm_scalar_ty(ret)
+        }
+        let raw_call = if is_ts {
+            "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ret_ts})(${args_s})"
+        } else {
+            "${mod_expr}.exports.${sym}(${args_s})"
+        }
+        w.line("const _m = ${mod_expr};")
+        w.line("_m._clearWasmTrap();")
+        if ret.kind == .Unit && ctor_cls.is_empty() {
+            w.open("try {")
+            w.line("${raw_call};")
+            w.close("}")
+            w.open("catch (_err) {")
+            w.line("if (_err instanceof PlasmaTrapError) throw _err;")
+            w.line("const _trap = _m._readWasmTrap();")
+            w.line("if (_trap !== null) throw _trap;")
+            w.line("throw _err;")
+            w.close("}")
+            w.line("const _trap = _m._readWasmTrap();")
+            w.line("if (_trap !== null) throw _trap;")
+        } else {
+            w.line(if is_ts { "let _res: ${ret_ts};" } else { "let _res;" })
+            w.open("try {")
+            w.line("_res = ${raw_call};")
+            w.close("}")
+            w.open("catch (_err) {")
+            w.line("if (_err instanceof PlasmaTrapError) throw _err;")
+            w.line("const _trap = _m._readWasmTrap();")
+            w.line("if (_trap !== null) throw _trap;")
+            w.line("throw _err;")
+            w.close("}")
+            w.line("const _trap = _m._readWasmTrap();")
+            w.line("if (_trap !== null) throw _trap;")
+            if !ctor_cls.is_empty() {
+                w.line("return new ${ctor_cls}(this, BigInt.asUintN(64, _res));")
+            } else if ret.kind == .Object {
+                w.line("return new ${ret.name}(_m, BigInt.asUintN(64, _res));")
+            } else if ret.kind == .Record {
+                w.line("return _res;")
+            } else {
+                w.line("return ${ts_wasm_ret_convert("_res", ret, is_ts)};")
+            }
         }
         return
     }

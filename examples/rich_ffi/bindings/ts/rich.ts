@@ -615,9 +615,17 @@ export interface RichWasmExports {
 
 export class RichModule {
   readonly exports: RichWasmExports;
+  private readonly _trapPtr: number;
+  private readonly _trapIdx: number;
+  private _memBuf: ArrayBuffer | null = null;
+  private _trapI32: Int32Array | null = null;
   constructor(instance: WebAssembly.Instance) {
     this.exports = instance.exports as unknown as RichWasmExports;
     this.exports.__wasm_call_ctors?.();
+    const _tpFn = this.exports.__blood_last_trap_ptr;
+    const _tp = typeof _tpFn === "function" ? (_tpFn() >>> 0) : 0;
+    this._trapPtr = (_tp !== 0 && (_tp & 3) === 0) ? _tp : 0;
+    this._trapIdx = this._trapPtr >>> 2;
     const got = BigInt.asUintN(64, this._callWasm(() => this.exports.rich_abi_hash()));
     if (got !== PLASMA_ABI_HASH) {
       throw new Error(`Blood Plasma ABI mismatch: expected 0x${PLASMA_ABI_HASH.toString(16)}, got 0x${got.toString(16)}`);
@@ -652,34 +660,36 @@ export class RichModule {
     return RichModule.loadUrl(url, imports);
   }
 
-  _clearWasmTrap(): void {
-    const fn = this.exports.__blood_last_trap_ptr;
-    if (typeof fn !== "function") return;
-    const ptr = fn() >>> 0;
-    if (ptr === 0) return;
+  _syncTrapView(): Int32Array | null {
+    if (this._trapPtr === 0) return null;
     const buf = this.exports.memory.buffer;
-    if (ptr + 16 <= buf.byteLength) {
-      new DataView(buf).setInt32(ptr, 0, true);
+    if (this._memBuf !== buf) {
+      this._memBuf = buf;
+      this._trapI32 = new Int32Array(buf);
+    }
+    return this._trapI32;
+  }
+
+  _clearWasmTrap(): void {
+    const tv = this._syncTrapView();
+    if (tv !== null && this._trapPtr + 16 <= tv.byteLength) {
+      tv[this._trapIdx] = 0;
     }
   }
 
   _readWasmTrap(): PlasmaTrapError | null {
-    const fn = this.exports.__blood_last_trap_ptr;
-    if (typeof fn !== "function") return null;
-    const ptr = fn() >>> 0;
-    if (ptr === 0) return null;
-    const buf = this.exports.memory.buffer;
-    if (ptr + 16 > buf.byteLength) return null;
-    const dv = new DataView(buf);
-    const code = dv.getInt32(ptr, true);
+    const tv = this._syncTrapView();
+    if (tv === null || this._trapPtr + 16 > tv.byteLength) return null;
+    const idx = this._trapIdx;
+    const code = tv[idx];
     if (code === 0) return null;
-    const line = dv.getInt32(ptr + 4, true);
-    const msgPtrOrSite = dv.getUint32(ptr + 8, true);
-    const msgLen = dv.getUint32(ptr + 12, true);
-    dv.setInt32(ptr, 0, true);
+    const line = tv[idx + 1];
+    const msgPtrOrSite = tv[idx + 2] >>> 0;
+    const msgLen = tv[idx + 3] >>> 0;
+    tv[idx] = 0;
     let msg: string;
-    if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= buf.byteLength) {
-      msg = textDecoder.decode(new Uint8Array(buf, msgPtrOrSite, msgLen));
+    if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= tv.byteLength) {
+      msg = textDecoder.decode(new Uint8Array(this.exports.memory.buffer, msgPtrOrSite, msgLen));
     } else {
       const kind = PLASMA_TRAP_NAMES[code] ?? `trap_${code}`;
       const loc = line > 0 ? ` at line ${line}` : (msgPtrOrSite !== 0 ? ` (site 0x${msgPtrOrSite.toString(16)})` : "");

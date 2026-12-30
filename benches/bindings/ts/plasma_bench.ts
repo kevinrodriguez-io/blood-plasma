@@ -247,9 +247,17 @@ export interface PlasmaBenchWasmExports {
 
 export class PlasmaBenchModule {
   readonly exports: PlasmaBenchWasmExports;
+  private readonly _trapPtr: number;
+  private readonly _trapIdx: number;
+  private _memBuf: ArrayBuffer | null = null;
+  private _trapI32: Int32Array | null = null;
   constructor(instance: WebAssembly.Instance) {
     this.exports = instance.exports as unknown as PlasmaBenchWasmExports;
     this.exports.__wasm_call_ctors?.();
+    const _tpFn = this.exports.__blood_last_trap_ptr;
+    const _tp = typeof _tpFn === "function" ? (_tpFn() >>> 0) : 0;
+    this._trapPtr = (_tp !== 0 && (_tp & 3) === 0) ? _tp : 0;
+    this._trapIdx = this._trapPtr >>> 2;
     const got = BigInt.asUintN(64, this._callWasm(() => this.exports.plasma_bench_abi_hash()));
     if (got !== PLASMA_ABI_HASH) {
       throw new Error(`Blood Plasma ABI mismatch: expected 0x${PLASMA_ABI_HASH.toString(16)}, got 0x${got.toString(16)}`);
@@ -284,34 +292,36 @@ export class PlasmaBenchModule {
     return PlasmaBenchModule.loadUrl(url, imports);
   }
 
-  _clearWasmTrap(): void {
-    const fn = this.exports.__blood_last_trap_ptr;
-    if (typeof fn !== "function") return;
-    const ptr = fn() >>> 0;
-    if (ptr === 0) return;
+  _syncTrapView(): Int32Array | null {
+    if (this._trapPtr === 0) return null;
     const buf = this.exports.memory.buffer;
-    if (ptr + 16 <= buf.byteLength) {
-      new DataView(buf).setInt32(ptr, 0, true);
+    if (this._memBuf !== buf) {
+      this._memBuf = buf;
+      this._trapI32 = new Int32Array(buf);
+    }
+    return this._trapI32;
+  }
+
+  _clearWasmTrap(): void {
+    const tv = this._syncTrapView();
+    if (tv !== null && this._trapPtr + 16 <= tv.byteLength) {
+      tv[this._trapIdx] = 0;
     }
   }
 
   _readWasmTrap(): PlasmaTrapError | null {
-    const fn = this.exports.__blood_last_trap_ptr;
-    if (typeof fn !== "function") return null;
-    const ptr = fn() >>> 0;
-    if (ptr === 0) return null;
-    const buf = this.exports.memory.buffer;
-    if (ptr + 16 > buf.byteLength) return null;
-    const dv = new DataView(buf);
-    const code = dv.getInt32(ptr, true);
+    const tv = this._syncTrapView();
+    if (tv === null || this._trapPtr + 16 > tv.byteLength) return null;
+    const idx = this._trapIdx;
+    const code = tv[idx];
     if (code === 0) return null;
-    const line = dv.getInt32(ptr + 4, true);
-    const msgPtrOrSite = dv.getUint32(ptr + 8, true);
-    const msgLen = dv.getUint32(ptr + 12, true);
-    dv.setInt32(ptr, 0, true);
+    const line = tv[idx + 1];
+    const msgPtrOrSite = tv[idx + 2] >>> 0;
+    const msgLen = tv[idx + 3] >>> 0;
+    tv[idx] = 0;
     let msg: string;
-    if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= buf.byteLength) {
-      msg = textDecoder.decode(new Uint8Array(buf, msgPtrOrSite, msgLen));
+    if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= tv.byteLength) {
+      msg = textDecoder.decode(new Uint8Array(this.exports.memory.buffer, msgPtrOrSite, msgLen));
     } else {
       const kind = PLASMA_TRAP_NAMES[code] ?? `trap_${code}`;
       const loc = line > 0 ? ` at line ${line}` : (msgPtrOrSite !== 0 ? ` (site 0x${msgPtrOrSite.toString(16)})` : "");
@@ -401,7 +411,21 @@ export class PlasmaBenchModule {
 
   /** Tier 0 direct register call (target: < 2 ns in C/Rust/Swift). */
   addCents(a: bigint, b: bigint): bigint {
-    return this._callWasm(() => (this.exports.plasma_bench_add_cents as (...a: unknown[]) => bigint)(a, b));
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: bigint;
+    try {
+      _res = (this.exports.plasma_bench_add_cents as (...a: unknown[]) => bigint)(a, b);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return _res;
   }
 
   /** Tier 1 zero-copy AoS `@repr(C)` slice summation (1,000 & 10,000 structs). */
@@ -487,7 +511,21 @@ export class PlasmaBenchModule {
 
   /** Builds a `std.SoA` columnar book of `count` candles inside Blood. */
   createSoaCandleBook(count: number): SoaCandleBook {
-    return new SoaCandleBook(this, BigInt.asUintN(64, this._callWasm(() => (this.exports.plasma_bench_soa_candle_book_new as (...a: unknown[]) => bigint)(count))));
+    const _m = this;
+    _m._clearWasmTrap();
+    let _res: bigint;
+    try {
+      _res = (this.exports.plasma_bench_soa_candle_book_new as (...a: unknown[]) => bigint)(count);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return new SoaCandleBook(this, BigInt.asUintN(64, _res));
   }
 }
 
@@ -502,7 +540,21 @@ export class SoaCandleBook {
   [Symbol.dispose](): void { this.close(); }
   /** Sums `(close - open)` directly over Blood's `@derive(std.SoA)` columnar storage. */
   sumSpread(): number {
-    return this.mod._callWasm(() => (this.mod.exports.plasma_bench_soa_candle_book_sum_spread as (...a: unknown[]) => number)(this.handle));
+    const _m = this.mod;
+    _m._clearWasmTrap();
+    let _res: number;
+    try {
+      _res = (this.mod.exports.plasma_bench_soa_candle_book_sum_spread as (...a: unknown[]) => number)(this.handle);
+    }
+    catch (_err) {
+      if (_err instanceof PlasmaTrapError) throw _err;
+      const _trap = _m._readWasmTrap();
+      if (_trap !== null) throw _trap;
+      throw _err;
+    }
+    const _trap = _m._readWasmTrap();
+    if (_trap !== null) throw _trap;
+    return _res;
   }
 }
 

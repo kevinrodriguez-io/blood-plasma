@@ -210,7 +210,7 @@ if command -v wasmtime >/dev/null 2>&1; then
     assert_wasmtime_u64 "$CONFORMANCE_WASM" "conformance_echo_i64" "0x8000000000000000" -9223372036854775808
     assert_wasmtime_u64 "$CONFORMANCE_WASM" "conformance_echo_u64" "0xffffffffffffffff" -1
     if [ -f "$TARGET/pulse_plasma.wasm" ]; then
-        assert_wasmtime_u64 "$TARGET/pulse_plasma.wasm" "pulse_abi_hash" "0xee946bd187c30abb"
+        assert_wasmtime_u64 "$TARGET/pulse_plasma.wasm" "pulse_abi_hash" "0xdf9431b2297b3890"
         assert_wasmtime_u64 "$TARGET/pulse_plasma.wasm" "pulse_priority_score" "0x5a" 9 9
     elif [ "$STRICT" -eq 1 ]; then
         echo "FAIL: pulse_plasma.wasm missing in --strict mode" >&2
