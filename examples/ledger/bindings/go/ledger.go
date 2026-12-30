@@ -235,9 +235,10 @@ func dec_account_snapshot(r *wireReader) AccountSnapshot {
 	out.Owner = r.readStr()
 	out.BalanceCents = r.readI64()
 	if r.enterDepth() {
-		n_0 := int(r.readU32()); if r.err == nil { s_0 := make([]string, n_0)
-		for i_0 := 0; i_0 < n_0 && r.err == nil; i_0++ {
-			s_0[i_0] = r.readStr()
+		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := int(n_0); if cap_0 > 4096 { cap_0 = 4096 }; s_0 := make([]string, 0, cap_0)
+		for i_0 := uint64(0); i_0 < n_0 && r.err == nil; i_0++ { var el_0 string
+			el_0 = r.readStr()
+			if r.err == nil { s_0 = append(s_0, el_0) }
 		}
 		out.Notes = s_0 }
 		r.leaveDepth()

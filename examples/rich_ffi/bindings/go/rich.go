@@ -47,12 +47,18 @@ func (w *wireWriter) writeStr(s string) { w.writeU32(uint32(len(s))); w.buf = ap
 func (w *wireWriter) writeBytes(b []byte) { w.writeU32(uint32(len(b))); w.buf = append(w.buf, b...) }
 func (w *wireWriter) writeTimestamp(t time.Time) {
 	sec := t.Unix()
-	if sec < -9223372036 || sec > 9223372036 {
+	nsec := int64(t.Nanosecond())
+	if sec > 9223372036 || (sec == 9223372036 && nsec > 854775807) ||
+		sec < -9223372037 || (sec == -9223372037 && nsec < 145224192) {
 		w.setErr(fmt.Errorf("plasma timestamp out of int64 nanosecond range: %v", t))
 		w.writeI64(0)
 		return
 	}
-	w.writeI64(sec*1_000_000_000 + int64(t.Nanosecond()))
+	if sec == -9223372037 {
+		w.writeI64(-9223372036*1_000_000_000 + (nsec - 1_000_000_000))
+		return
+	}
+	w.writeI64(sec*1_000_000_000 + nsec)
 }
 func (w *wireWriter) writeUuid(u [16]byte) { w.buf = append(w.buf, u[:]...) }
 func (w *wireWriter) writeUrl(u *url.URL) { if u == nil { w.writeStr("") } else { w.writeStr(u.String()) } }
@@ -133,7 +139,9 @@ type OwnedSlice[T any] struct {
 	dropFn func(uint64)
 }
 
-func (s *OwnedSlice[T]) Slice() []T {
+// UnsafeSlice returns an unlocked raw view into Blood memory.
+// Deprecated: Do not mutate or retain past Close(), and do not race with Close(); prefer WithSlice or Copy.
+func (s *OwnedSlice[T]) UnsafeSlice() []T {
 	if s == nil { return nil }
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -335,21 +343,24 @@ func (s *ParticleSoA) Len() int {
 	return s.length
 }
 // X coordinate in meters.
-func (s *ParticleSoA) X() []float64 {
+// Deprecated: unlocked raw view; prefer WithView or CopyView to avoid races with Close().
+func (s *ParticleSoA) UnsafeX() []float64 {
 	if s == nil { return nil }
 	s.mu.RLock(); defer s.mu.RUnlock()
 	if s.length == 0 || s.col_x == nil || s.handle == 0 { return nil }
 	return unsafe.Slice((*float64)(s.col_x), s.length)
 }
 // Y coordinate in meters.
-func (s *ParticleSoA) Y() []float64 {
+// Deprecated: unlocked raw view; prefer WithView or CopyView to avoid races with Close().
+func (s *ParticleSoA) UnsafeY() []float64 {
 	if s == nil { return nil }
 	s.mu.RLock(); defer s.mu.RUnlock()
 	if s.length == 0 || s.col_y == nil || s.handle == 0 { return nil }
 	return unsafe.Slice((*float64)(s.col_y), s.length)
 }
 // Particle mass in kilograms.
-func (s *ParticleSoA) Mass() []float32 {
+// Deprecated: unlocked raw view; prefer WithView or CopyView to avoid races with Close().
+func (s *ParticleSoA) UnsafeMass() []float32 {
 	if s == nil { return nil }
 	s.mu.RLock(); defer s.mu.RUnlock()
 	if s.length == 0 || s.col_mass == nil || s.handle == 0 { return nil }
@@ -359,7 +370,8 @@ func (s *ParticleSoA) viewLocked() ParticleSoAView {
 	if s.length == 0 || s.handle == 0 { return ParticleSoAView{} }
 	return ParticleSoAView{X: unsafe.Slice((*float64)(s.col_x), s.length), Y: unsafe.Slice((*float64)(s.col_y), s.length), Mass: unsafe.Slice((*float32)(s.col_mass), s.length)}
 }
-func (s *ParticleSoA) View() ParticleSoAView {
+// UnsafeView returns an unlocked raw SoAView. Deprecated: prefer WithView or CopyView.
+func (s *ParticleSoA) UnsafeView() ParticleSoAView {
 	if s == nil { return ParticleSoAView{} }
 	s.mu.RLock(); defer s.mu.RUnlock()
 	return s.viewLocked()
@@ -368,6 +380,12 @@ func (s *ParticleSoA) WithView(fn func(ParticleSoAView)) {
 	if s == nil { fn(ParticleSoAView{}); return }
 	s.mu.RLock(); defer s.mu.RUnlock()
 	fn(s.viewLocked())
+}
+func (s *ParticleSoA) CopyView() ParticleSoAView {
+	if s == nil { return ParticleSoAView{} }
+	s.mu.RLock(); defer s.mu.RUnlock()
+	v := s.viewLocked()
+	return ParticleSoAView{X: append([]float64(nil), v.X...), Y: append([]float64(nil), v.Y...), Mass: append([]float32(nil), v.Mass...)}
 }
 func (s *ParticleSoA) Close() error {
 	if s == nil { return nil }
@@ -408,21 +426,24 @@ func (s *EntitySoA) Len() int {
 	return s.length
 }
 // Entity position vector.
-func (s *EntitySoA) Pos() []Vec2 {
+// Deprecated: unlocked raw view; prefer WithView or CopyView to avoid races with Close().
+func (s *EntitySoA) UnsafePos() []Vec2 {
 	if s == nil { return nil }
 	s.mu.RLock(); defer s.mu.RUnlock()
 	if s.length == 0 || s.col_pos == nil || s.handle == 0 { return nil }
 	return unsafe.Slice((*Vec2)(s.col_pos), s.length)
 }
 // Entity severity tag.
-func (s *EntitySoA) Severity() []Severity {
+// Deprecated: unlocked raw view; prefer WithView or CopyView to avoid races with Close().
+func (s *EntitySoA) UnsafeSeverity() []Severity {
 	if s == nil { return nil }
 	s.mu.RLock(); defer s.mu.RUnlock()
 	if s.length == 0 || s.col_severity == nil || s.handle == 0 { return nil }
 	return unsafe.Slice((*Severity)(s.col_severity), s.length)
 }
 // Entity numeric identifier.
-func (s *EntitySoA) Id() []uint32 {
+// Deprecated: unlocked raw view; prefer WithView or CopyView to avoid races with Close().
+func (s *EntitySoA) UnsafeId() []uint32 {
 	if s == nil { return nil }
 	s.mu.RLock(); defer s.mu.RUnlock()
 	if s.length == 0 || s.col_id == nil || s.handle == 0 { return nil }
@@ -432,7 +453,8 @@ func (s *EntitySoA) viewLocked() EntitySoAView {
 	if s.length == 0 || s.handle == 0 { return EntitySoAView{} }
 	return EntitySoAView{Pos: unsafe.Slice((*Vec2)(s.col_pos), s.length), Severity: unsafe.Slice((*Severity)(s.col_severity), s.length), Id: unsafe.Slice((*uint32)(s.col_id), s.length)}
 }
-func (s *EntitySoA) View() EntitySoAView {
+// UnsafeView returns an unlocked raw SoAView. Deprecated: prefer WithView or CopyView.
+func (s *EntitySoA) UnsafeView() EntitySoAView {
 	if s == nil { return EntitySoAView{} }
 	s.mu.RLock(); defer s.mu.RUnlock()
 	return s.viewLocked()
@@ -441,6 +463,12 @@ func (s *EntitySoA) WithView(fn func(EntitySoAView)) {
 	if s == nil { fn(EntitySoAView{}); return }
 	s.mu.RLock(); defer s.mu.RUnlock()
 	fn(s.viewLocked())
+}
+func (s *EntitySoA) CopyView() EntitySoAView {
+	if s == nil { return EntitySoAView{} }
+	s.mu.RLock(); defer s.mu.RUnlock()
+	v := s.viewLocked()
+	return EntitySoAView{Pos: append([]Vec2(nil), v.Pos...), Severity: append([]Severity(nil), v.Severity...), Id: append([]uint32(nil), v.Id...)}
 }
 func (s *EntitySoA) Close() error {
 	if s == nil { return nil }
@@ -600,31 +628,32 @@ func dec_event_record(r *wireReader) EventRecord {
 	out.Coord.F0 = r.readI64()
 	out.Coord.F1 = r.readStr()
 	if r.enterDepth() {
-		n_0 := int(r.readU32()); if r.err == nil { m_0 := make(map[string][]*int64, n_0)
-		for i_0 := 0; i_0 < n_0 && r.err == nil; i_0++ { var mk_0 string; var mv_0 []*int64
+		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := int(n_0); if cap_0 > 4096 { cap_0 = 4096 }; m_0 := make(map[string][]*int64, cap_0)
+		for i_0 := uint64(0); i_0 < n_0 && r.err == nil; i_0++ { var mk_0 string; var mv_0 []*int64
 			mk_0 = r.readStr()
 			if r.enterDepth() {
-				n_1 := int(r.readU32()); if r.err == nil { s_1 := make([]*int64, n_1)
-				for i_1 := 0; i_1 < n_1 && r.err == nil; i_1++ {
+				n_1 := uint64(r.readU32()); if r.err == nil { cap_1 := int(n_1); if cap_1 > 4096 { cap_1 = 4096 }; s_1 := make([]*int64, 0, cap_1)
+				for i_1 := uint64(0); i_1 < n_1 && r.err == nil; i_1++ { var el_1 *int64
 					if r.readU8() != 0 && r.enterDepth() { var ov_2 int64
 						ov_2 = r.readI64()
-						s_1[i_1] = &ov_2
+						el_1 = &ov_2
 						r.leaveDepth()
 					}
+					if r.err == nil { s_1 = append(s_1, el_1) }
 				}
 				mv_0 = s_1 }
 				r.leaveDepth()
 			}
-			m_0[mk_0] = mv_0
+			if r.err == nil { m_0[mk_0] = mv_0 }
 		}
 		out.Nested = m_0 }
 		r.leaveDepth()
 	}
 	if r.enterDepth() {
-		n_0 := int(r.readU32()); if r.err == nil { s_0 := make(map[string]struct{}, n_0)
-		for i_0 := 0; i_0 < n_0 && r.err == nil; i_0++ { var el_0 string
+		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := int(n_0); if cap_0 > 4096 { cap_0 = 4096 }; s_0 := make(map[string]struct{}, cap_0)
+		for i_0 := uint64(0); i_0 < n_0 && r.err == nil; i_0++ { var el_0 string
 			el_0 = r.readStr()
-			s_0[el_0] = struct{}{}
+			if r.err == nil { s_0[el_0] = struct{}{} }
 		}
 		out.Tags = s_0 }
 		r.leaveDepth()

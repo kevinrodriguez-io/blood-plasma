@@ -132,6 +132,32 @@ assert temp_mv.readonly and math.isclose(temp_mv[3], 4.5)
 temp_mv.release()
 gc.collect()
 
+# Deferred drop after close() / exiting `with` while a memoryview is still held (ZERO UAF!)
+with lib.make_f64_ramp(4) as closed_ramp:
+    held_mv = closed_ramp.memoryview()
+# `closed_ramp.close()` has now executed; Blood memory MUST remain alive until `held_mv` is released!
+gc.collect()
+assert math.isclose(held_mv[3], 4.5)
+try:
+    closed_ramp.memoryview()
+    raise AssertionError("calling memoryview() after close() must raise ValueError")
+except ValueError:
+    pass
+held_mv.release()
+gc.collect()
+
+with lib.make_particles(4) as closed_batch:
+    held_x = closed_batch.x
+gc.collect()
+assert math.isclose(held_x[3], 7.0)
+try:
+    _ = closed_batch.x
+    raise AssertionError("accessing ParticleSoA column after close() must raise ValueError")
+except ValueError:
+    pass
+held_x.release()
+gc.collect()
+
 with lib.make_f64_ramp(0) as empty_ramp:
     assert len(empty_ramp) == 0 and len(empty_ramp.memoryview()) == 0
 

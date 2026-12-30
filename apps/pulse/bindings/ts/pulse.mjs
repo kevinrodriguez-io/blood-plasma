@@ -28,10 +28,31 @@ export class PlasmaWireWriter {
   writeStr(s) { const b = textEncoder.encode(s); this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeBytes(b) { this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeUuid(s) {
+    if (!/^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$/.test(s)) {
+      throw new RangeError(`Invalid UUID: ${s}`);
+    }
     const hex = s.replace(/-/g, "");
-    if (!/^[0-9a-fA-F]{32}$/.test(hex)) throw new RangeError(`Invalid UUID: ${s}`);
     this.ensure(16);
     for (let i = 0; i < 16; i++) this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  writeDuration(ms) {
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Duration must be finite");
+    const whole = Math.trunc(ms);
+    const frac = Math.round((ms - whole) * 1_000_000);
+    const ns = BigInt(whole) * 1_000_000n + BigInt(frac);
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Duration out of i64 nanosecond range: ${ms}ms`);
+    }
+    this.writeI64(ns);
+  }
+  writeTimestamp(d) {
+    const ms = d.getTime();
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Timestamp must be a valid Date");
+    const ns = BigInt(Math.trunc(ms)) * 1_000_000n;
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Timestamp out of i64 nanosecond range: ${d.toISOString()}`);
+    }
+    this.writeI64(ns);
   }
   finish() { return this.buf.subarray(0, this.pos); }
 }

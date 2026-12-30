@@ -130,7 +130,7 @@ pub fn gen_c_header(c: Contract) -> str {
         emit_doc_block(mut w, append_doc_note(rf.doc, "Refinement invariant: ${rf.predicate}"))
         w.line("typedef ${base_c} ${m.pfx}_${rf.name};")
         let isuf = match rf.base.kind {
-            .U64 => "ULL"
+            .U64 | .Instant => "ULL"
             .I64 => "LL"
             .U32 => "u"
             _ => ""

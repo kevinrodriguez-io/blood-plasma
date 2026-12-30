@@ -5,8 +5,10 @@
 #define PULSE_PLASMA_HPP
 
 #include "pulse.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <compare>
 #include <cstdint>
 #include <cstring>
 #include <map>

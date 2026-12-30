@@ -28,10 +28,31 @@ export class PlasmaWireWriter {
   writeStr(s) { const b = textEncoder.encode(s); this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeBytes(b) { this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeUuid(s) {
+    if (!/^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$/.test(s)) {
+      throw new RangeError(`Invalid UUID: ${s}`);
+    }
     const hex = s.replace(/-/g, "");
-    if (!/^[0-9a-fA-F]{32}$/.test(hex)) throw new RangeError(`Invalid UUID: ${s}`);
     this.ensure(16);
     for (let i = 0; i < 16; i++) this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  writeDuration(ms) {
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Duration must be finite");
+    const whole = Math.trunc(ms);
+    const frac = Math.round((ms - whole) * 1_000_000);
+    const ns = BigInt(whole) * 1_000_000n + BigInt(frac);
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Duration out of i64 nanosecond range: ${ms}ms`);
+    }
+    this.writeI64(ns);
+  }
+  writeTimestamp(d) {
+    const ms = d.getTime();
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Timestamp must be a valid Date");
+    const ns = BigInt(Math.trunc(ms)) * 1_000_000n;
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Timestamp out of i64 nanosecond range: ${d.toISOString()}`);
+    }
+    this.writeI64(ns);
   }
   finish() { return this.buf.subarray(0, this.pos); }
 }
@@ -277,8 +298,8 @@ export function dec_entity(r) {
 export function enc_event_record(w, v) {
   w.writeUuid(v.id);
   w.writeStr((v.endpoint).href);
-  w.writeI64((() => { const _ms = v.latency; if (!Number.isFinite(_ms)) throw new RangeError("Blood Plasma Duration must be finite"); return BigInt(Math.round(_ms * 1_000_000)); })());
-  w.writeI64((() => { const _ms = (v.recordedAt).getTime(); if (!Number.isFinite(_ms)) throw new RangeError("Blood Plasma Timestamp must be valid"); return BigInt(Math.trunc(_ms)) * 1_000_000n; })());
+  w.writeDuration(v.latency);
+  w.writeTimestamp(v.recordedAt);
   w.writeU64(v.monotonic);
   w.writeI64(v.coord[0]);
   w.writeStr(v.coord[1]);
@@ -544,21 +565,27 @@ export class RichModule {
   weightedXSum(particles) {
     const _allocs = [];
     try {
-      if (particles.y.length !== particles.x.length || particles.mass.length !== particles.x.length) throw new RangeError("ParticleSoAView column length mismatch");
+      if (ArrayBuffer.isView(particles.x) && !(particles.x instanceof Float64Array)) throw new TypeError("Expected Float64Array or array for ParticleSoAView.x");
+      const _cnt_p0_x = particles.x.length;
+      if (ArrayBuffer.isView(particles.y) && !(particles.y instanceof Float64Array)) throw new TypeError("Expected Float64Array or array for ParticleSoAView.y");
+      const _cnt_p0_y = particles.y.length;
+      if (ArrayBuffer.isView(particles.mass) && !(particles.mass instanceof Float32Array)) throw new TypeError("Expected Float32Array or array for ParticleSoAView.mass");
+      const _cnt_p0_mass = particles.mass.length;
+      if (_cnt_p0_y !== _cnt_p0_x || _cnt_p0_mass !== _cnt_p0_x) throw new RangeError("ParticleSoAView column length mismatch");
       let _ptr_p0_x = 0;
-      if (particles.x.length > 0) {
-        if (ArrayBuffer.isView(particles.x) && particles.x.buffer === this.exports.memory.buffer) {
+      if (_cnt_p0_x > 0) {
+        if (particles.x instanceof Float64Array && particles.x.buffer === this.exports.memory.buffer && (particles.x.byteOffset % 8) === 0) {
           _ptr_p0_x = particles.x.byteOffset >>> 0;
-        } else if (ArrayBuffer.isView(particles.x)) {
+        } else if (particles.x instanceof Float64Array) {
           const _blen_p0_x = particles.x.byteLength;
           _ptr_p0_x = this.exports.blood_alloc(_blen_p0_x, 16) >>> 0;
           if (_ptr_p0_x === 0) throw new Error("Plasma WASM allocation failed");
           _allocs.push([_ptr_p0_x, _blen_p0_x]);
           new Uint8Array(this.exports.memory.buffer, _ptr_p0_x, _blen_p0_x).set(new Uint8Array(particles.x.buffer, particles.x.byteOffset, _blen_p0_x));
         } else {
-          const _raw_p0_x = new Uint8Array(particles.x.length * 8);
+          const _raw_p0_x = new Uint8Array(_cnt_p0_x * 8);
           const _dv_p0_x = new DataView(_raw_p0_x.buffer);
-          for (let _i = 0; _i < particles.x.length; _i++) {
+          for (let _i = 0; _i < _cnt_p0_x; _i++) {
             _dv_p0_x.setFloat64(_i * 8, particles.x[_i], true);
           }
           _ptr_p0_x = this.exports.blood_alloc(_raw_p0_x.length, 16) >>> 0;
@@ -568,19 +595,19 @@ export class RichModule {
         }
       }
       let _ptr_p0_y = 0;
-      if (particles.y.length > 0) {
-        if (ArrayBuffer.isView(particles.y) && particles.y.buffer === this.exports.memory.buffer) {
+      if (_cnt_p0_y > 0) {
+        if (particles.y instanceof Float64Array && particles.y.buffer === this.exports.memory.buffer && (particles.y.byteOffset % 8) === 0) {
           _ptr_p0_y = particles.y.byteOffset >>> 0;
-        } else if (ArrayBuffer.isView(particles.y)) {
+        } else if (particles.y instanceof Float64Array) {
           const _blen_p0_y = particles.y.byteLength;
           _ptr_p0_y = this.exports.blood_alloc(_blen_p0_y, 16) >>> 0;
           if (_ptr_p0_y === 0) throw new Error("Plasma WASM allocation failed");
           _allocs.push([_ptr_p0_y, _blen_p0_y]);
           new Uint8Array(this.exports.memory.buffer, _ptr_p0_y, _blen_p0_y).set(new Uint8Array(particles.y.buffer, particles.y.byteOffset, _blen_p0_y));
         } else {
-          const _raw_p0_y = new Uint8Array(particles.y.length * 8);
+          const _raw_p0_y = new Uint8Array(_cnt_p0_y * 8);
           const _dv_p0_y = new DataView(_raw_p0_y.buffer);
-          for (let _i = 0; _i < particles.y.length; _i++) {
+          for (let _i = 0; _i < _cnt_p0_y; _i++) {
             _dv_p0_y.setFloat64(_i * 8, particles.y[_i], true);
           }
           _ptr_p0_y = this.exports.blood_alloc(_raw_p0_y.length, 16) >>> 0;
@@ -590,19 +617,19 @@ export class RichModule {
         }
       }
       let _ptr_p0_mass = 0;
-      if (particles.mass.length > 0) {
-        if (ArrayBuffer.isView(particles.mass) && particles.mass.buffer === this.exports.memory.buffer) {
+      if (_cnt_p0_mass > 0) {
+        if (particles.mass instanceof Float32Array && particles.mass.buffer === this.exports.memory.buffer && (particles.mass.byteOffset % 4) === 0) {
           _ptr_p0_mass = particles.mass.byteOffset >>> 0;
-        } else if (ArrayBuffer.isView(particles.mass)) {
+        } else if (particles.mass instanceof Float32Array) {
           const _blen_p0_mass = particles.mass.byteLength;
           _ptr_p0_mass = this.exports.blood_alloc(_blen_p0_mass, 16) >>> 0;
           if (_ptr_p0_mass === 0) throw new Error("Plasma WASM allocation failed");
           _allocs.push([_ptr_p0_mass, _blen_p0_mass]);
           new Uint8Array(this.exports.memory.buffer, _ptr_p0_mass, _blen_p0_mass).set(new Uint8Array(particles.mass.buffer, particles.mass.byteOffset, _blen_p0_mass));
         } else {
-          const _raw_p0_mass = new Uint8Array(particles.mass.length * 4);
+          const _raw_p0_mass = new Uint8Array(_cnt_p0_mass * 4);
           const _dv_p0_mass = new DataView(_raw_p0_mass.buffer);
-          for (let _i = 0; _i < particles.mass.length; _i++) {
+          for (let _i = 0; _i < _cnt_p0_mass; _i++) {
             _dv_p0_mass.setFloat32(_i * 4, particles.mass[_i], true);
           }
           _ptr_p0_mass = this.exports.blood_alloc(_raw_p0_mass.length, 16) >>> 0;
@@ -611,7 +638,7 @@ export class RichModule {
           new Uint8Array(this.exports.memory.buffer, _ptr_p0_mass, _raw_p0_mass.length).set(_raw_p0_mass);
         }
       }
-      return this.exports.rich_weighted_x_sum(_ptr_p0_x, particles.x.length, _ptr_p0_y, particles.y.length, _ptr_p0_mass, particles.mass.length);
+      return this.exports.rich_weighted_x_sum(_ptr_p0_x, _cnt_p0_x, _ptr_p0_y, _cnt_p0_y, _ptr_p0_mass, _cnt_p0_mass);
     } finally {
       for (const [_p, _sz] of _allocs) this.exports.blood_free(_p, _sz);
     }
@@ -639,34 +666,57 @@ export class RichModule {
   sumActiveEntityX(entities) {
     const _allocs = [];
     try {
-      if (entities.severity.length !== entities.pos.length || entities.id.length !== entities.pos.length) throw new RangeError("EntitySoAView column length mismatch");
+      let _cnt_p0_pos = 0;
+      if (entities.pos instanceof Uint8Array) {
+        if ((entities.pos.byteLength % 16) !== 0) throw new RangeError("EntitySoAView.pos byteLength must be a multiple of 16");
+        _cnt_p0_pos = entities.pos.byteLength / 16;
+      } else if (ArrayBuffer.isView(entities.pos)) {
+        throw new TypeError("Expected Uint8Array or Vec2[] for EntitySoAView.pos");
+      } else {
+        _cnt_p0_pos = entities.pos.length;
+      }
+      if (ArrayBuffer.isView(entities.severity) && !(entities.severity instanceof Uint32Array)) throw new TypeError("Expected Uint32Array or array for EntitySoAView.severity");
+      const _cnt_p0_severity = entities.severity.length;
+      if (ArrayBuffer.isView(entities.id) && !(entities.id instanceof Uint32Array)) throw new TypeError("Expected Uint32Array or array for EntitySoAView.id");
+      const _cnt_p0_id = entities.id.length;
+      if (_cnt_p0_severity !== _cnt_p0_pos || _cnt_p0_id !== _cnt_p0_pos) throw new RangeError("EntitySoAView column length mismatch");
       let _ptr_p0_pos = 0;
-      if (entities.pos.length > 0) {
-        const _raw_p0_pos = new Uint8Array(entities.pos.length * 16);
-        const _dv_p0_pos = new DataView(_raw_p0_pos.buffer);
-        for (let _i = 0; _i < entities.pos.length; _i++) {
-          _dv_p0_pos.setFloat64((_i * 16) + 0, entities.pos[_i].x, true);
-          _dv_p0_pos.setFloat64((_i * 16) + 8, entities.pos[_i].y, true);
+      if (_cnt_p0_pos > 0) {
+        if (entities.pos instanceof Uint8Array && entities.pos.buffer === this.exports.memory.buffer && (entities.pos.byteOffset % 8) === 0) {
+          _ptr_p0_pos = entities.pos.byteOffset >>> 0;
+        } else if (entities.pos instanceof Uint8Array) {
+          const _blen_p0_pos = entities.pos.byteLength;
+          _ptr_p0_pos = this.exports.blood_alloc(_blen_p0_pos, 16) >>> 0;
+          if (_ptr_p0_pos === 0) throw new Error("Plasma WASM allocation failed");
+          _allocs.push([_ptr_p0_pos, _blen_p0_pos]);
+          new Uint8Array(this.exports.memory.buffer, _ptr_p0_pos, _blen_p0_pos).set(entities.pos);
+        } else {
+          const _raw_p0_pos = new Uint8Array(_cnt_p0_pos * 16);
+          const _dv_p0_pos = new DataView(_raw_p0_pos.buffer);
+          for (let _i = 0; _i < _cnt_p0_pos; _i++) {
+            _dv_p0_pos.setFloat64((_i * 16) + 0, entities.pos[_i].x, true);
+            _dv_p0_pos.setFloat64((_i * 16) + 8, entities.pos[_i].y, true);
+          }
+          _ptr_p0_pos = this.exports.blood_alloc(_raw_p0_pos.length, 16) >>> 0;
+          if (_ptr_p0_pos === 0) throw new Error("Plasma WASM allocation failed");
+          _allocs.push([_ptr_p0_pos, _raw_p0_pos.length]);
+          new Uint8Array(this.exports.memory.buffer, _ptr_p0_pos, _raw_p0_pos.length).set(_raw_p0_pos);
         }
-        _ptr_p0_pos = this.exports.blood_alloc(_raw_p0_pos.length, 16) >>> 0;
-        if (_ptr_p0_pos === 0) throw new Error("Plasma WASM allocation failed");
-        _allocs.push([_ptr_p0_pos, _raw_p0_pos.length]);
-        new Uint8Array(this.exports.memory.buffer, _ptr_p0_pos, _raw_p0_pos.length).set(_raw_p0_pos);
       }
       let _ptr_p0_severity = 0;
-      if (entities.severity.length > 0) {
-        if (ArrayBuffer.isView(entities.severity) && entities.severity.buffer === this.exports.memory.buffer) {
+      if (_cnt_p0_severity > 0) {
+        if (entities.severity instanceof Uint32Array && entities.severity.buffer === this.exports.memory.buffer && (entities.severity.byteOffset % 4) === 0) {
           _ptr_p0_severity = entities.severity.byteOffset >>> 0;
-        } else if (ArrayBuffer.isView(entities.severity)) {
+        } else if (entities.severity instanceof Uint32Array) {
           const _blen_p0_severity = entities.severity.byteLength;
           _ptr_p0_severity = this.exports.blood_alloc(_blen_p0_severity, 16) >>> 0;
           if (_ptr_p0_severity === 0) throw new Error("Plasma WASM allocation failed");
           _allocs.push([_ptr_p0_severity, _blen_p0_severity]);
           new Uint8Array(this.exports.memory.buffer, _ptr_p0_severity, _blen_p0_severity).set(new Uint8Array(entities.severity.buffer, entities.severity.byteOffset, _blen_p0_severity));
         } else {
-          const _raw_p0_severity = new Uint8Array(entities.severity.length * 4);
+          const _raw_p0_severity = new Uint8Array(_cnt_p0_severity * 4);
           const _dv_p0_severity = new DataView(_raw_p0_severity.buffer);
-          for (let _i = 0; _i < entities.severity.length; _i++) {
+          for (let _i = 0; _i < _cnt_p0_severity; _i++) {
             _dv_p0_severity.setUint32(_i * 4, entities.severity[_i], true);
           }
           _ptr_p0_severity = this.exports.blood_alloc(_raw_p0_severity.length, 16) >>> 0;
@@ -676,19 +726,19 @@ export class RichModule {
         }
       }
       let _ptr_p0_id = 0;
-      if (entities.id.length > 0) {
-        if (ArrayBuffer.isView(entities.id) && entities.id.buffer === this.exports.memory.buffer) {
+      if (_cnt_p0_id > 0) {
+        if (entities.id instanceof Uint32Array && entities.id.buffer === this.exports.memory.buffer && (entities.id.byteOffset % 4) === 0) {
           _ptr_p0_id = entities.id.byteOffset >>> 0;
-        } else if (ArrayBuffer.isView(entities.id)) {
+        } else if (entities.id instanceof Uint32Array) {
           const _blen_p0_id = entities.id.byteLength;
           _ptr_p0_id = this.exports.blood_alloc(_blen_p0_id, 16) >>> 0;
           if (_ptr_p0_id === 0) throw new Error("Plasma WASM allocation failed");
           _allocs.push([_ptr_p0_id, _blen_p0_id]);
           new Uint8Array(this.exports.memory.buffer, _ptr_p0_id, _blen_p0_id).set(new Uint8Array(entities.id.buffer, entities.id.byteOffset, _blen_p0_id));
         } else {
-          const _raw_p0_id = new Uint8Array(entities.id.length * 4);
+          const _raw_p0_id = new Uint8Array(_cnt_p0_id * 4);
           const _dv_p0_id = new DataView(_raw_p0_id.buffer);
-          for (let _i = 0; _i < entities.id.length; _i++) {
+          for (let _i = 0; _i < _cnt_p0_id; _i++) {
             _dv_p0_id.setUint32(_i * 4, entities.id[_i], true);
           }
           _ptr_p0_id = this.exports.blood_alloc(_raw_p0_id.length, 16) >>> 0;
@@ -697,7 +747,7 @@ export class RichModule {
           new Uint8Array(this.exports.memory.buffer, _ptr_p0_id, _raw_p0_id.length).set(_raw_p0_id);
         }
       }
-      return this.exports.rich_sum_active_entity_x(_ptr_p0_pos, entities.pos.length, _ptr_p0_severity, entities.severity.length, _ptr_p0_id, entities.id.length);
+      return this.exports.rich_sum_active_entity_x(_ptr_p0_pos, _cnt_p0_pos, _ptr_p0_severity, _cnt_p0_severity, _ptr_p0_id, _cnt_p0_id);
     } finally {
       for (const [_p, _sz] of _allocs) this.exports.blood_free(_p, _sz);
     }

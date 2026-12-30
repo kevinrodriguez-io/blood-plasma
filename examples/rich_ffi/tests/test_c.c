@@ -111,6 +111,16 @@ int main(void) {
 
         double wsum = rich_weighted_x_sum(xs, (size_t)soa.len, ys, (size_t)soa.len, ms, (size_t)soa.len);
         expect_near(wsum, 50.0);
+        assert(blood_last_trap_code() == 0);
+
+        /* Raw C SoAView column-length mismatch must trigger Blood's trap barrier (non-zero trap code, no silent 0.0!) */
+        (void)rich_weighted_x_sum(xs, 2u, ys, 1u, ms, 2u);
+        assert(blood_last_trap_code() != 0);
+
+        /* Subsequent valid call clears trap state and succeeds cleanly */
+        expect_near(rich_weighted_x_sum(xs, (size_t)soa.len, ys, (size_t)soa.len, ms, (size_t)soa.len), 50.0);
+        assert(blood_last_trap_code() == 0);
+
         assert(rich_particle_soa_drop(soa.handle) == 1u);
     }
 

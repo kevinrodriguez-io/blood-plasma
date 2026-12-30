@@ -774,4 +774,32 @@ test "Issue #6 adversarial validation: OwnedSlice/SoA restrictions, tuple arity 
     let mk = lower_contract(ck)
     assert mk.owned_slice_elems.len() == 2
     assert mk.owned_slice_elems[0].key != mk.owned_slice_elems[1].key
+
+    // 11. Single-level Option<OwnedSlice<T>> / Option<P.SoA> accepted; nested Option<Option<...>> rejected
+    let ok_opt_zc = parse_blood_source("""
+        namespace optzc_ok
+        @repr(C) @derive(Copy, Eq, std.SoA, plasma_rt.Data)
+        pub struct P { pub x: f64 }
+        @derive(plasma_rt.Export)
+        pub fn maybe_slice() -> Option<plasma_rt.OwnedSlice<f64>> { .None }
+        @derive(plasma_rt.Export)
+        pub fn maybe_soa() -> Option<P.SoA> { .None }
+        """, "optzc_ok")?
+    assert ok_opt_zc.functions.len() == 2
+
+    let bad_opt2_slice = try parse_blood_source("""
+        namespace optzc_bad1
+        @derive(plasma_rt.Export)
+        pub fn bad() -> Option<Option<plasma_rt.OwnedSlice<f64>>> { .None }
+        """, "optzc_bad1")
+    assert bad_opt2_slice.is_err()
+
+    let bad_opt2_soa = try parse_blood_source("""
+        namespace optzc_bad2
+        @repr(C) @derive(Copy, Eq, std.SoA, plasma_rt.Data)
+        pub struct P { pub x: f64 }
+        @derive(plasma_rt.Export)
+        pub fn bad() -> Option<Option<P.SoA>> { .None }
+        """, "optzc_bad2")
+    assert bad_opt2_soa.is_err()
 }

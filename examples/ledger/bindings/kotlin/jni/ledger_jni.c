@@ -205,6 +205,11 @@ JNIEXPORT jlong JNICALL Java_blood_ledger_LedgerNative_ledger_1fee_1bps(JNIEnv *
 
 JNIEXPORT jdouble JNICALL Java_blood_ledger_LedgerNative_ledger_1candle_1mid(JNIEnv *env, jclass cls, jbyteArray c) {
     (void)cls;
+    if (!c || (*env)->GetArrayLength(env, c) < (jsize)sizeof(ledger_Candle)) {
+        jclass _ex = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+        if (_ex) (*env)->ThrowNew(env, _ex, "Invalid byte buffer length for ledger_Candle");
+        return (jdouble)0;
+    }
     ledger_Candle c_val;
     (*env)->GetByteArrayRegion(env, c, 0, (jsize)sizeof(ledger_Candle), (jbyte *)&c_val);
     if ((*env)->ExceptionCheck(env)) {

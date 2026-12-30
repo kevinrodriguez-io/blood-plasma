@@ -89,6 +89,18 @@ internal class PlasmaWireWriter(initialCap: Int = 256) {
     fun writeStr(s: String) { val b = s.toByteArray(StandardCharsets.UTF_8); writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
     fun writeBytes(b: ByteArray) { writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
     fun writeI64BE(v: Long) { ensure(8); ByteBuffer.wrap(buf, pos, 8).order(ByteOrder.BIG_ENDIAN).putLong(v); pos += 8 }
+{{#if has_duration}}
+    fun writeDurationNanos(d: Duration) {
+        if (d.isInfinite()) throw IllegalArgumentException("Blood Plasma Duration must be finite")
+        val ns = d.inWholeNanoseconds
+        if (ns == Long.MAX_VALUE || ns == Long.MIN_VALUE) {
+            if (d != Long.MAX_VALUE.nanoseconds && d != Long.MIN_VALUE.nanoseconds) {
+                throw IllegalArgumentException("Blood Plasma Duration out of Long nanosecond range: $d")
+            }
+        }
+        writeI64(ns)
+    }
+{{/if}}
     fun toByteArray(): ByteArray = buf.copyOf(pos)
 }
 
@@ -407,7 +419,7 @@ pub fn gen_kotlin(c: Contract) -> str {
     w.close("}")
     w.blank()
 
-    w.emit_block(KT_WIRE_RUNTIME_TMPL)
+    w.emit_template(KT_WIRE_RUNTIME_TMPL, vars)
     w.blank()
     if m.has_async || m.has_streams || m.has_watch_objects {
         w.open("private val plasmaExecutor = Executors.newCachedThreadPool { r ->")
@@ -948,6 +960,13 @@ priv fn emit_jni_fn_impl(mut w: CodeWriter, c: Contract, jni_cls: str, pfx: str,
             } else if p.ty.kind == .Record {
                 if cnt > 0 { args.push_str(", ") }
                 let rec_c = "${pfx}_${p.ty.name}"
+                w.open("if (!${p.name} || (*env)->GetArrayLength(env, ${p.name}) < (jsize)sizeof(${rec_c})) {")
+                w.line("jclass _ex = (*env)->FindClass(env, \"java/lang/IllegalArgumentException\");")
+                w.line("if (_ex) (*env)->ThrowNew(env, _ex, \"Invalid byte buffer length for ${rec_c}\");")
+                for ra in raw_arrs { w.line("free(${ra}_buf);") }
+                emit_jni_svc_teardown(mut w, svcs)
+                w.line("return${err_ret};")
+                w.close("}")
                 w.line("${rec_c} ${p.name}_val;")
                 w.line("(*env)->GetByteArrayRegion(env, ${p.name}, 0, (jsize)sizeof(${rec_c}), (jbyte *)&${p.name}_val);")
                 w.open("if ((*env)->ExceptionCheck(env)) {")
@@ -1124,18 +1143,24 @@ priv fn emit_kt_owned_slice_class(mut w: CodeWriter, mod_pascal: str) {
     w.line("return block(${mod_pascal}Native.directBuffer(ptr, size.toLong() * elemBytes.toLong()).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer())")
     w.close("} finally { rl.unlock() }")
     w.close("}")
-    w.open("fun asByteBuffer(): ByteBuffer {")
+    w.open("fun copyBytes(): ByteArray = withByteBuffer { bb ->")
+    w.line("val out = ByteArray(bb.remaining())")
+    w.line("bb.duplicate().get(out)")
+    w.line("out")
+    w.close("}")
+    w.line("@Deprecated(\"Use withByteBuffer or copyBytes for race-free scoped access\")")
+    w.open("fun unsafeByteBuffer(): ByteBuffer {")
     w.line("val rl = rwLock.readLock(); rl.lock()")
     w.open("try {")
     w.line("check(open) { \"PlasmaOwnedSlice has been closed\" }")
     w.line("return ${mod_pascal}Native.directBuffer(ptr, size.toLong() * elemBytes.toLong()).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()")
     w.close("} finally { rl.unlock() }")
     w.close("}")
-    w.line("fun asDoubleBuffer(): java.nio.DoubleBuffer = asByteBuffer().asDoubleBuffer()")
-    w.line("fun asFloatBuffer(): java.nio.FloatBuffer = asByteBuffer().asFloatBuffer()")
-    w.line("fun asIntBuffer(): java.nio.IntBuffer = asByteBuffer().asIntBuffer()")
-    w.line("fun asLongBuffer(): java.nio.LongBuffer = asByteBuffer().asLongBuffer()")
-    w.line("fun asShortBuffer(): java.nio.ShortBuffer = asByteBuffer().asShortBuffer()")
+    w.line("@Deprecated(\"Use withByteBuffer\") fun unsafeDoubleBuffer(): java.nio.DoubleBuffer = unsafeByteBuffer().asDoubleBuffer()")
+    w.line("@Deprecated(\"Use withByteBuffer\") fun unsafeFloatBuffer(): java.nio.FloatBuffer = unsafeByteBuffer().asFloatBuffer()")
+    w.line("@Deprecated(\"Use withByteBuffer\") fun unsafeIntBuffer(): java.nio.IntBuffer = unsafeByteBuffer().asIntBuffer()")
+    w.line("@Deprecated(\"Use withByteBuffer\") fun unsafeLongBuffer(): java.nio.LongBuffer = unsafeByteBuffer().asLongBuffer()")
+    w.line("@Deprecated(\"Use withByteBuffer\") fun unsafeShortBuffer(): java.nio.ShortBuffer = unsafeByteBuffer().asShortBuffer()")
     w.open("override fun close() {")
     w.line("val wl = rwLock.writeLock(); wl.lock()")
     w.line("val shouldDrop = try { if (open && handle != 0L) { open = false; true } else { open = false; false } } finally { wl.unlock() }")
@@ -1147,14 +1172,16 @@ priv fn emit_kt_owned_slice_class(mut w: CodeWriter, mod_pascal: str) {
 
 priv fn emit_kt_refined_type(mut w: CodeWriter, rf: RefinedDef) {
     let bt = kt_type(rf.base)
-    let (var_expr, isuf, fsuf) = match rf.base.kind {
-        .U8 | .U16 | .U32 | .U64 => ("value.toULong()", "uL", "")
-        .I8 | .I16 | .I32 | .I64 => ("value.toLong()", "L", "")
-        .F32 => ("value.toDouble()", "", "")
-        .F64 => ("value.toDouble()", "", "")
-        _ => ("value", "", "")
+    let (var_expr, isuf, fsuf, len_e) = match rf.base.kind {
+        .U8 | .U16 | .U32 | .U64 | .Instant => ("value.toULong()", "uL", "", "")
+        .I8 | .I16 | .I32 | .I64 => ("value.toLong()", "L", "", "")
+        .F32 => ("value.toDouble()", "", "", "")
+        .F64 => ("value.toDouble()", "", "", "")
+        .Str => ("value", "", "", "value.toByteArray(StandardCharsets.UTF_8).size")
+        .Bytes | .VecOf | .SetOf | .MapOf => ("value", "", "", "value.size")
+        _ => ("value", "", "", "")
     }
-    let pred = translate_refinement_pred(rf.predicate, var_expr, rf.base, .CLike, isuf, fsuf)
+    let pred = translate_refinement_pred(rf.predicate, var_expr, rf.base, .CLike, isuf, fsuf, len_e)
     emit_doc_block(mut w, append_doc_note(rf.doc, "Refinement invariant: `${rf.predicate}`"))
     w.open("data class ${rf.name}(val value: ${bt}) {")
     w.open("init {")
@@ -1207,16 +1234,15 @@ priv fn emit_kt_soa_types(mut w: CodeWriter, m: LoweredModule, lsoa: LoweredSoA)
     w.line("private val rwLock = java.util.concurrent.locks.ReentrantReadWriteLock()")
     w.line("private var open = true")
     w.line("fun isEmpty(): Boolean = size == 0")
+    w.open("inner class Scope internal constructor() {")
+    w.line("internal var active = true")
     for f in r.fields {
         let eb = kt_elem_bytes(m.c, f.ty)
         let fnm = to_camel(f.name)
         emit_doc_block(mut w, f.doc)
         w.open("fun ${fnm}Buffer(): ByteBuffer {")
-        w.line("val rl = rwLock.readLock(); rl.lock()")
-        w.open("try {")
-        w.line("check(open) { \"${lsoa.name}SoA has been closed\" }")
+        w.line("check(active) { \"${lsoa.name}SoA.Scope is no longer active\" }")
         w.line("return ${m.mod_pascal}Native.directBuffer(col_${f.name}, size.toLong() * ${eb}L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()")
-        w.close("} finally { rl.unlock() }")
         w.close("}")
         if f.ty.kind == .F64 {
             w.line("fun ${fnm}Doubles(): java.nio.DoubleBuffer = ${fnm}Buffer().asDoubleBuffer()")
@@ -1228,13 +1254,27 @@ priv fn emit_kt_soa_types(mut w: CodeWriter, m: LoweredModule, lsoa: LoweredSoA)
             w.line("fun ${fnm}Longs(): java.nio.LongBuffer = ${fnm}Buffer().asLongBuffer()")
         }
     }
-    w.open("fun <R> withBuffers(block: (${lsoa.name}SoA) -> R): R {")
+    w.close("}")
+    w.open("fun <R> withBuffers(block: (Scope) -> R): R {")
     w.line("val rl = rwLock.readLock(); rl.lock()")
+    w.line("val scope = Scope()")
     w.open("try {")
     w.line("check(open) { \"${lsoa.name}SoA has been closed\" }")
-    w.line("return block(this)")
-    w.close("} finally { rl.unlock() }")
+    w.line("return block(scope)")
+    w.close("} finally { scope.active = false; rl.unlock() }")
     w.close("}")
+    for f in r.fields {
+        let eb = kt_elem_bytes(m.c, f.ty)
+        let fnm = to_camel(f.name)
+        w.line("@Deprecated(\"Use withBuffers for race-free scoped access\")")
+        w.open("fun unsafe${to_pascal(f.name)}Buffer(): ByteBuffer {")
+        w.line("val rl = rwLock.readLock(); rl.lock()")
+        w.open("try {")
+        w.line("check(open) { \"${lsoa.name}SoA has been closed\" }")
+        w.line("return ${m.mod_pascal}Native.directBuffer(col_${f.name}, size.toLong() * ${eb}L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()")
+        w.close("} finally { rl.unlock() }")
+        w.close("}")
+    }
     w.open("override fun close() {")
     w.line("val wl = rwLock.writeLock(); wl.lock()")
     w.line("val shouldDrop = try { if (open && handle != 0L) { open = false; true } else { open = false; false } } finally { wl.unlock() }")
@@ -1378,7 +1418,7 @@ priv fn emit_kt_write(mut w: CodeWriter, m: LoweredModule, expr: str, t: TypeRef
         .F64 => w.line("w.writeF64(${expr})")
         .Str => w.line("w.writeStr(${expr})")
         .Bytes => w.line("w.writeBytes(${expr})")
-        .Duration => w.line("w.writeI64(${expr}.inWholeNanoseconds)")
+        .Duration => w.line("w.writeDurationNanos(${expr})")
         .Timestamp => w.line("w.writeI64(Math.addExact(Math.multiplyExact((${expr}).epochSecond, 1_000_000_000L), (${expr}).nano.toLong()))")
         .Uuid => {
             w.line("w.writeI64BE(${expr}.mostSignificantBits)")

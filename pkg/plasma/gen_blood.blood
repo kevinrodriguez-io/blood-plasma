@@ -1195,21 +1195,14 @@ priv fn emit_blood_wire_match_res(mut w: CodeWriter, res_expr: str) {
     w.close("}")
 }
 
-priv fn emit_blood_soa_view_len_guard(mut w: CodeWriter, c: Contract, params: Vec<ParamDef>, ret_expr: str) {
+priv fn emit_blood_soa_view_len_guard(mut w: CodeWriter, c: Contract, params: Vec<ParamDef>) {
     for p in params {
         if p.ty.kind != .SoAView { continue }
         let .Some(r) = c.find_record(p.ty.name) else { continue }
         if r.fields.len() < 2 { continue }
         let f0 = r.fields[0].name
-        let cond = std.text.Builder.new()
         for fi in 1..r.fields.len() {
-            if fi > 1 { cond.push_str(" || ") }
-            cond.push_str("${p.name}_${r.fields[fi].name}.len() != ${p.name}_${f0}.len()")
-        }
-        if ret_expr.is_empty() {
-            w.line("if ${cond.finish()} { return }")
-        } else {
-            w.line("if ${cond.finish()} { return ${ret_expr} }")
+            w.line("assert ${p.name}_${r.fields[fi].name}.len() == ${p.name}_${f0}.len()")
         }
     }
 }
@@ -1262,7 +1255,7 @@ priv fn emit_blood_fn_export(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn)
         let call = "${f.name}(${emit_blood_direct_args(c, f.params)})"
         w.line("@export(\"${f.c_symbol}\")")
         w.open("pub fn ${f.c_symbol}(${p_str})${r_str} {")
-        emit_blood_soa_view_len_guard(mut w, c, f.params, if lf.is_void { "" } else { blood_zero_literal(f.ret) })
+        emit_blood_soa_view_len_guard(mut w, c, f.params)
         if needs_zc {
             emit_blood_zc_keep_refs(mut w, m, f.ret)
             w.open("provide { _PlasmaZeroCopyPtr } {")
@@ -1477,7 +1470,7 @@ priv fn emit_blood_method_export(mut w: CodeWriter, mod_: LoweredModule, lo: Low
             let p_str = emit_blood_direct_params(c, m.params, svcs, false)
             w.line("@export(\"${m.c_symbol}\")")
             w.open("pub fn ${m.c_symbol}(${p_str}) -> u64 {")
-            emit_blood_soa_view_len_guard(mut w, c, m.params, "0")
+            emit_blood_soa_view_len_guard(mut w, c, m.params)
             if svcs.is_empty() {
                 w.line("let obj = ${o.name}.${m.name}(${emit_blood_direct_args(c, m.params)})")
             } else {
@@ -1665,7 +1658,7 @@ priv fn emit_blood_method_export(mut w: CodeWriter, mod_: LoweredModule, lo: Low
         let call = "${o.name}.${m.name}(${box_recv}${sep}${dargs})"
         w.line("@export(\"${m.c_symbol}\")")
         w.open("pub fn ${m.c_symbol}(${p_str})${r_str} {")
-        emit_blood_soa_view_len_guard(mut w, c, m.params, if lm.is_void { "" } else { blood_zero_literal(m.ret) })
+        emit_blood_soa_view_len_guard(mut w, c, m.params)
         if lm.is_void {
             w.line("let _did = ${box_fn}<${box_ty}, bool>(handle, { ${box_param} => ${call}; true }) ?? false")
             if lo.has_watch && m.kind == .MutMethod {
@@ -1680,7 +1673,7 @@ priv fn emit_blood_method_export(mut w: CodeWriter, mod_: LoweredModule, lo: Low
                 emit_blood_watch_notify(mut w, o.name, false)
                 w.close("}")
             }
-            w.line("_res_opt ?? ${blood_zero_literal(m.ret)}")
+            w.line("_res_opt ?? ${blood_zero_literal(c, m.ret)}")
         }
         w.close("}")
         w.blank()
@@ -1804,7 +1797,7 @@ priv fn emit_blood_shared_obj_method_export(
         let call = "${o.name}.${m.name}(${recv_arg}${sep}${dargs})"
         w.line("@export(\"${m.c_symbol}\")")
         w.open("pub fn ${m.c_symbol}(${p_str})${r_str} {")
-        emit_blood_soa_view_len_guard(mut w, c, m.params, if lm.is_void { "" } else { blood_zero_literal(m.ret) })
+        emit_blood_soa_view_len_guard(mut w, c, m.params)
         w.open("match plasma_rt.shared_obj_take<${o.name}>(handle) {")
         w.open(".Taken { cell: _plasma_cell, value: obj } => {")
         if !svcs.is_empty() { w.line("let _plasma_cb_st = plasma_rt.cb_status_new()") }
@@ -1832,7 +1825,7 @@ priv fn emit_blood_shared_obj_method_export(
             w.line("res")
         }
         w.close("}")
-        w.line(if lm.is_void { "_ => ()" } else { "_ => ${blood_zero_literal(m.ret)}" })
+        w.line(if lm.is_void { "_ => ()" } else { "_ => ${blood_zero_literal(c, m.ret)}" })
         w.close("}")
         w.close("}")
         w.blank()
@@ -1985,7 +1978,7 @@ priv fn emit_blood_service_method_export(
         let call = "${o.name}.${m.name}(${lease_recv}${sep}${dargs})"
         w.line("@export(\"${m.c_symbol}\")")
         w.open("pub fn ${m.c_symbol}(${p_str})${r_str} {")
-        emit_blood_soa_view_len_guard(mut w, c, m.params, if lm.is_void { "" } else { blood_zero_literal(m.ret) })
+        emit_blood_soa_view_len_guard(mut w, c, m.params)
         w.open("match std.hot.try_box_lease<${box_ty}>(handle, std.hot.box_key<${box_ty}>()) {")
         w.open(".Claimed { value: _plasma_pair } => {")
         w.line("let (_plasma_lease, ${box_var}) = move _plasma_pair")
@@ -2010,7 +2003,7 @@ priv fn emit_blood_service_method_export(
             w.line("res")
         }
         w.close("}")
-        w.line(if lm.is_void { "_ => ()" } else { "_ => ${blood_zero_literal(m.ret)}" })
+        w.line(if lm.is_void { "_ => ()" } else { "_ => ${blood_zero_literal(c, m.ret)}" })
         w.close("}")
         w.close("}")
         w.blank()
@@ -2652,10 +2645,24 @@ priv fn emit_blood_stream_sink_export(
     w.blank()
 }
 
-priv fn blood_zero_literal(t: TypeRef) -> str {
+priv fn blood_zero_literal(c: Contract, t: TypeRef) -> str {
     match t.kind {
         .Bool => "false"
         .F32 | .F64 => "0.0"
+        .Record => {
+            if c.find_record(t.name) is .Some(r) {
+                let b = std.text.Builder.new()
+                b.push_str("${r.name} { ")
+                for i in 0..r.fields.len() {
+                    if i > 0 { b.push_str(", ") }
+                    let f = r.fields[i]
+                    b.push_str("${f.name}: ${blood_zero_literal(c, f.ty)}")
+                }
+                b.push_str(" }")
+                return b.finish()
+            }
+            "0"
+        }
         _ => "0"
     }
 }

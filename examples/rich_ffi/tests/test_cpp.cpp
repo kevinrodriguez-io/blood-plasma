@@ -20,6 +20,11 @@ int main() {
     try { (void)rich::Ratio(1.25); } catch (const std::invalid_argument&) { threw_ratio = true; }
     assert(threw_ratio);
     assert(rich::echo_port(rich::Port(8443)) == 8443u);
+    // Verify refined types support C++20/23 operator<=> inside ordered containers (std::set / std::map)
+    std::set<rich::Port> port_set = { rich::Port(8443), rich::Port(80), rich::Port(443), rich::Port(443) };
+    assert(port_set.size() == 3 && port_set.begin()->value() == 80u);
+    std::map<rich::Port, int> port_map = { { rich::Port(443), 1 }, { rich::Port(8080), 2 } };
+    assert(port_map.at(rich::Port(443)) == 1 && port_map.at(rich::Port(8080)) == 2);
 
     // 2. EventRecord with ALL rich standard types + struct field defaults + default param (delta_ms=50)
     std::array<uint8_t, 16> uuid = {

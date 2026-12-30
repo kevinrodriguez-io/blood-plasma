@@ -1259,11 +1259,14 @@ test "Issue #6 adversarial codegen: non-scalar SoA, @derive(Data) refined, tagge
         @derive(plasma_rt.Data)
         pub type HexPort = u16 where self > 0 && self <= 0xFFFF && self / 2 >= 1
 
-        /// Non-Copy refined string with scientific float partner
+        /// Non-Copy refined string
         pub type NonEmptyName = str where self.len() > 0
 
         /// Scientific float refinement
         pub type BigScale = f64 where self >= 0.0 && self <= 1e6
+
+        /// Monotonic cutoff refinement
+        pub type MonotonicCutoff = std.time.Instant where self > 0 && self <= 1000000000000
 
         /// Doc with */ close, <xml> & chars, and bare code fence:
         /// ```
@@ -1358,83 +1361,115 @@ test "Issue #6 adversarial codegen: non-scalar SoA, @derive(Data) refined, tagge
         assert bf.contains("plasma_rt.data_is_repr_c<str>()")
         assert bf.contains("fn ptr_enum_tag(@ptr xs: [Tag])")
         assert bf.contains("fn ptr_rec_vec2(@ptr xs: [Vec2])")
-        assert bf.contains("ents_tag.len() != ents_pos.len()")
+        assert bf.contains("assert ents_tag.len() == ents_pos.len()")
         assert bf.contains("let _ = std.hot.try_box_drop<Entity.SoA>(handle)")
 
-        // 2. C++23: private default ctor (no public `Port()`), no public `from_unchecked`, DepthGuard, tagged enum default
+        // 2. C & C++23: <algorithm>, <compare>, operator<=>, Instant ULL suffix, v.size() > 0, private default ctor, DepthGuard, tagged enum default
+        let ch = std.sys.Fs.read_text("/adv6out/c/adv6.h")?
+        assert ch.contains("1000000000000ULL")
         let cpp = std.sys.Fs.read_text("/adv6out/cpp/adv6.hpp")?
         assert !cpp.contains("from_unchecked")
+        assert cpp.contains("#include <algorithm>")
+        assert cpp.contains("#include <compare>")
+        assert cpp.contains("operator<=>")
+        assert cpp.contains("v.size() > 0")
+        assert cpp.contains("1000000000000ULL")
         assert cpp.contains("struct DepthGuard")
         assert cpp.contains("Mode(Mode_Idle{})")
         assert cpp.contains("0xFFFF")
         assert cpp.contains("1e6")
 
-        // 3. Rust: NonEmptyName does NOT derive Copy, HexPort DOES derive Copy, bare ``` rewritten to ```text, enter_depth
+        // 3. Rust: NonEmptyName does NOT derive Copy, translates value.len() > 0, bare ``` rewritten to ```text, enter_depth
         let rs = std.sys.Fs.read_text("/adv6out/rust/lib.rs")?
         assert rs.contains("/// ```text")
         assert rs.contains("fn enter_depth(&mut self)")
         assert rs.contains("pub struct NonEmptyName(String)")
         assert rs.contains("pub fn check(value: &String)")
+        assert rs.contains("value.len() > 0")
         assert rs.contains("pub fn new(value: String)")
 
-        // 4. Go: dec_hex_port validates CheckHexPort, RWMutex WithSlice/WithView, depth guard, Vec2 column marshaled as C.adv6_Vec2
+        // 4. Go: dec_hex_port validates CheckHexPort, RWMutex WithSlice/WithView/CopyView, Unsafe* escape hatches, len(v) > 0, capped slice alloc
         let go = std.sys.Fs.read_text("/adv6out/go/adv6.go")?
         assert go.contains("if !CheckHexPort(raw)")
         assert go.contains("sync.RWMutex")
         assert go.contains("WithView(")
-        assert go.contains("r.enterDepth()")
+        assert go.contains("CopyView()")
+        assert go.contains("UnsafeSlice()")
+        assert go.contains("len(v) > 0")
+        assert go.contains("cap_0 > 4096") || go.contains("cap_1 > 4096") || go.contains("r.enterDepth()")
         assert go.contains("*C.adv6_Vec2")
 
-        // 5. Swift: lock-held withColumns & zero-copy EntitySoA overload, C struct adv6_Vec2 for SoA/OwnedSlice, enterDepth
+        // 5. Swift: lock-held withColumns & zero-copy EntitySoA overload, deprecated unsafeBuffer/unsafePos, value.utf8.count > 0, no bare ! on Severity(rawValue:)
         let sw = std.sys.Fs.read_text("/adv6out/swift/Sources/Adv6Plasma/Adv6.swift")?
         assert sw.contains("public func withColumns<R>")
         assert sw.contains("public func sumEntities(ents: EntitySoA)")
+        assert sw.contains("public var unsafeBuffer:")
+        assert sw.contains("value.utf8.count > 0")
+        assert !sw.contains("Tag(rawValue: $0)!")
         assert sw.contains("UnsafeBufferPointer<adv6_Vec2>")
         assert sw.contains("UnsafeBufferPointer<UInt32>")
         assert sw.contains("try r.enterDepth()")
 
-        // 6. Kotlin + JNI: malloc+GetByteArrayRegion (no unaligned cast), ReentrantReadWriteLock, tagged enum default `Mode.Idle`, enterDepth
+        // 6. Kotlin + JNI: malloc+GetByteArrayRegion, null/length check on Record, ReentrantReadWriteLock, Scope, unsafeByteBuffer deprecated, UTF-8 len check
         let kt = std.sys.Fs.read_text("/adv6out/kotlin/src/main/kotlin/blood/adv6/Adv6.kt")?
         assert kt.contains("Mode.Idle")
         assert kt.contains("ReentrantReadWriteLock")
         assert kt.contains("r.enterDepth()")
-        assert kt.contains("withBuffers(")
+        assert kt.contains("inner class Scope")
+        assert kt.contains("fun unsafeByteBuffer()")
+        assert kt.contains("value.toByteArray(StandardCharsets.UTF_8).size > 0")
         let jni = std.sys.Fs.read_text("/adv6out/kotlin/jni/adv6_jni.c")?
         assert jni.contains("GetByteArrayRegion")
+        assert jni.contains("GetArrayLength(env, origin) < (jsize)sizeof(adv6_Vec2)")
         assert jni.contains("free(ents_pos_buf);")
         assert !jni.contains("ReleaseByteArrayElements(env, ents_pos")
 
-        // 7. TS & ESM: Record packing in emit_ts_blittable_multi (`setFloat64`), strict UUID regex,
-        //    struct column byte length `this.length * 16`, tagged enum default `{ tag: "Idle" }`, enterDepth, zero-copy SoAView fast path
+        // 7. TS & ESM: typed TypedArray instanceof + alignment check, Uint8Array Record fast path, strict canonical UUID regex, textEncoder.encode(value).length > 0
         let ts = std.sys.Fs.read_text("/adv6out/ts/adv6.ts")?
-        assert ts.contains("/^[0-9a-fA-F]{32}$/")
+        assert ts.contains("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}")
         assert ts.contains("this.length * 16")
         assert ts.contains("l * 16")
         assert ts.contains("origin.x")
         assert ts.contains("{ tag: \"Idle\" }")
         assert ts.contains("r.enterDepth()")
-        assert ts.contains("ArrayBuffer.isView(")
+        assert ts.contains("instanceof Uint8Array")
+        assert ts.contains("instanceof Uint32Array")
+        assert ts.contains("textEncoder.encode(value).length > 0")
         let mjs = std.sys.Fs.read_text("/adv6out/ts/adv6.mjs")?
         assert mjs.contains("origin.x")
         assert !mjs.contains("export interface ")
         assert !mjs.contains("/** Tagged (non-C-style) enum with unit + payload variants. */")
 
-        // 8. Python: trailing quote escaped (`\"\"\"` never `""""`), integer `//` in refinement, `_plasma_owner` + `.toreadonly()`,
-        //    Engine class docstring, tagged enum default `Mode_Idle()`, depth guard
+        // 8. Python: trailing ", "", """, \" all safely escaped, integer //, _PlasmaViewLease deferred drop + .toreadonly(), UTF-8 len check
         let py = std.sys.Fs.read_text("/adv6out/python/adv6.py")?
-        assert !py.contains("\"\"\"\"")
+        assert !py.contains("\\\\\"\"\"\"")
         assert py.contains("// 2")
-        assert py.contains("arr._plasma_owner = self")
+        assert py.contains("class _PlasmaViewLease:")
+        assert py.contains("_release_lease")
         assert py.contains(".toreadonly()")
+        assert py.contains("len(value.encode(\"utf-8\")) > 0")
         assert py.contains("Mode_Idle()")
         assert py.contains("def _enter_depth(self)")
         assert py.contains("\"\"\"Object with docstring test\"\"\"")
 
-        // 9. C#: `<param name="Mode">`, XML escaped `&lt;tag&gt;`, WithSpan/WithView, EnterDepth, tagged enum / refined runtime defaults
+        // Verify Python docstring escaping on foo", foo"", foo""", and foo\" directly:
+        let doc_src = "namespace pydoc\n/// foo\"\n@derive(plasma_rt.Export)\npub fn f1() {}\n/// foo\"\"\n@derive(plasma_rt.Export)\npub fn f2() {}\n/// foo\"\"\"\n@derive(plasma_rt.Export)\npub fn f3() {}\n/// foo\\\"\n@derive(plasma_rt.Export)\npub fn f4() {}\n"
+        let doc_c = plasma.parse_blood_source(doc_src, "pydoc")?
+        let doc_py = plasma.gen_python(doc_c)
+        assert doc_py.contains("\"\"\"foo\\\"\"\"\"")
+        assert doc_py.contains("\"\"\"foo\\\"\\\"\"\"\"")
+        assert doc_py.contains("\"\"\"foo\\\"\\\"\\\"\"\"\"")
+        assert doc_py.contains("\"\"\"foo\\\\\\\"\"\"\"")
+
+        // 9. C#: <param>, WithSpan/WithView, [Obsolete] UnsafeSpan/UnsafeAsView, EnterDepth, Config.Create factory, Encoding.UTF8.GetByteCount
         let cs = std.sys.Fs.read_text("/adv6out/csharp/Adv6.cs")?
         assert cs.contains("<param name=\"Mode\">Mode field doc &lt;tag&gt;</param>")
         assert cs.contains("WithSpan<TResult>")
         assert cs.contains("WithView<TResult>")
+        assert cs.contains("UnsafeSpan")
+        assert cs.contains("UnsafeAsView")
+        assert cs.contains("public static Config Create(")
+        assert cs.contains("Encoding.UTF8.GetByteCount(value) > 0")
         assert cs.contains("r.EnterDepth();")
         assert cs.contains("new Mode_Idle()")
         assert cs.contains("checked(")

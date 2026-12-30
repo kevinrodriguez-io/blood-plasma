@@ -127,7 +127,8 @@ public sealed class PlasmaOwnedSlice<T> : IDisposable where T : unmanaged
     public int Length { get { lock (_lock) return _len; } }
     public int Capacity => _cap;
     public bool IsEmpty => Length == 0;
-    public unsafe ReadOnlySpan<T> Span
+    [Obsolete("Use WithSpan or ToArray for race-free scoped access")]
+    public unsafe ReadOnlySpan<T> UnsafeSpan
     {
         get
         {
@@ -458,7 +459,45 @@ pub fn gen_csharp(c: Contract) -> str {
                 w.line("public readonly record struct ${r.name}(${ps.finish()});")
             }
         } else {
-            w.line("public sealed record ${r.name}(${ps.finish()});")
+            let has_rt_defs = false
+            for f in r.fields {
+                if format_cs_default(m.c, f.default_val, f.ty).is_none() && format_cs_runtime_default(m.c, f.default_val, f.ty).is_some() {
+                    has_rt_defs = true
+                }
+            }
+            if has_rt_defs {
+                w.line("public sealed record ${r.name}(${ps.finish()})")
+                w.open("{")
+                let fp = std.text.Builder.new()
+                let fa = std.text.Builder.new()
+                let f_rt_start = cs_first_field_runtime_default_idx(m.c, r.fields)
+                for i in 0..r.fields.len() {
+                    if i > 0 { fp.push_str(", "); fa.push_str(", ") }
+                    let f = r.fields[i]
+                    let pn = to_camel(f.name)
+                    if i >= f_rt_start {
+                        if format_cs_default(m.c, f.default_val, f.ty) is .Some(lit) {
+                            fp.push_str("${cs_type(f.ty)} ${pn} = ${lit}")
+                            fa.push_str(pn)
+                        } else if format_cs_runtime_default(m.c, f.default_val, f.ty) is .Some(rt_expr) {
+                            let opt_t = if f.ty.kind == .Opt { cs_type(f.ty) } else { "${cs_type(f.ty)}?" }
+                            fp.push_str("${opt_t} ${pn} = null")
+                            fa.push_str("${pn} ?? ${rt_expr}")
+                        } else {
+                            fp.push_str("${cs_type(f.ty)} ${pn}")
+                            fa.push_str(pn)
+                        }
+                    } else {
+                        fp.push_str("${cs_type(f.ty)} ${pn}")
+                        fa.push_str(pn)
+                    }
+                }
+                w.line("/// <summary>Factory applying Blood runtime default values (such as refined types and empty containers).</summary>")
+                w.line("public static ${r.name} Create(${fp.finish()}) => new(${fa.finish()});")
+                w.close("}")
+            } else {
+                w.line("public sealed record ${r.name}(${ps.finish()});")
+            }
         }
     }
     w.blank()
@@ -573,6 +612,18 @@ priv fn cs_first_param_default_idx(c: Contract, params: Vec<ParamDef>, allow_def
     idx
 }
 
+priv fn cs_first_field_runtime_default_idx(c: Contract, fields: Vec<FieldDef>) -> u64 {
+    let idx = fields.len()
+    while idx > 0 {
+        if format_cs_runtime_default(c, fields[idx - 1].default_val, fields[idx - 1].ty).is_some() {
+            idx -= 1
+        } else {
+            break
+        }
+    }
+    idx
+}
+
 priv fn cs_first_runtime_default_idx(c: Contract, params: Vec<ParamDef>, allow_defaults: bool) -> u64 {
     if !allow_defaults { return params.len() }
     let idx = params.len()
@@ -589,7 +640,7 @@ priv fn cs_first_runtime_default_idx(c: Contract, params: Vec<ParamDef>, allow_d
 priv fn emit_cs_refined_type(mut w: CodeWriter, rf: RefinedDef) {
     let bt = cs_type(rf.base)
     let isuf = match rf.base.kind {
-        .U64 => "UL"
+        .U64 | .Instant => "UL"
         .I64 => "L"
         .U32 => "u"
         _ => ""
@@ -599,7 +650,13 @@ priv fn emit_cs_refined_type(mut w: CodeWriter, rf: RefinedDef) {
         .F64 => "d"
         _ => ""
     }
-    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .CLike, isuf, fsuf)
+    let len_e = match rf.base.kind {
+        .Str => "Encoding.UTF8.GetByteCount(value)"
+        .Bytes => "value.Length"
+        .VecOf | .SetOf | .MapOf => "value.Count"
+        _ => ""
+    }
+    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .CLike, isuf, fsuf, len_e)
     emit_doc_csharp(mut w, append_doc_note(rf.doc, "Refinement invariant: ${rf.predicate}"))
     w.line("public readonly record struct ${rf.name}")
     w.open("{")
@@ -661,7 +718,8 @@ priv fn emit_cs_soa_types(mut w: CodeWriter, mod_pascal: str, lsoa: LoweredSoA) 
     for f in r.fields {
         let ct = cs_type(f.ty)
         emit_doc_csharp(mut w, f.doc)
-        w.open("public unsafe ReadOnlySpan<${ct}> ${to_pascal(f.name)} {")
+        w.line("[Obsolete(\"Use WithView for race-free scoped access\")]")
+        w.open("public unsafe ReadOnlySpan<${ct}> Unsafe${to_pascal(f.name)} {")
         w.open("get {")
         w.open("lock (_lock) {")
         w.line("if (_len == 0 || _col_${f.name} == 0 || _handle == 0) return ReadOnlySpan<${ct}>.Empty;")
@@ -678,7 +736,8 @@ priv fn emit_cs_soa_types(mut w: CodeWriter, mod_pascal: str, lsoa: LoweredSoA) 
         va.push_str("(_len > 0 && _col_${fl.name} != 0 && _handle != 0) ? new ReadOnlySpan<${ct}>((void*)(nuint)_col_${fl.name}, _len) : ReadOnlySpan<${ct}>.Empty")
     }
     let va_s = va.finish()
-    w.open("public unsafe ${lsoa.name}SoAView AsView() {")
+    w.line("[Obsolete(\"Use WithView for race-free scoped access\")]")
+    w.open("public unsafe ${lsoa.name}SoAView UnsafeAsView() {")
     w.line("lock (_lock) return new ${lsoa.name}SoAView(${va_s});")
     w.close("}")
     w.open("public unsafe TResult WithView<TResult>(ViewFunc<TResult> fn) {")
@@ -1223,12 +1282,13 @@ priv fn emit_cs_soa_view_checks(mut w: CodeWriter, c: Contract, params: Vec<Para
     }
 }
 
-priv fn emit_cs_runtime_default_overloads(mut w: CodeWriter, c: Contract, mods: str, ret_ty: str, name: str, params: Vec<ParamDef>, svcs: Vec<str>) {
+priv fn emit_cs_runtime_default_overloads(mut w: CodeWriter, c: Contract, doc: str, mods: str, ret_ty: str, name: str, params: Vec<ParamDef>, svcs: Vec<str>) {
     if !svcs.is_empty() { return }
     let lit_start = cs_first_param_default_idx(c, params, true)
     let rt_start = cs_first_runtime_default_idx(c, params, true)
     if rt_start >= lit_start { return }
     for arity in rt_start..lit_start {
+        emit_doc_csharp(mut w, doc)
         let ps = std.text.Builder.new()
         let args = std.text.Builder.new()
         for i in 0..params.len() {
@@ -1290,7 +1350,7 @@ priv fn emit_cs_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     }
     emit_cs_svc_close(mut w, lf.svcs)
     w.close("}")
-    emit_cs_runtime_default_overloads(mut w, m.c, "public static unsafe", cs_type(f.ret), to_pascal(f.name), f.params, lf.svcs)
+    emit_cs_runtime_default_overloads(mut w, m.c, f.doc, "public static unsafe", cs_type(f.ret), to_pascal(f.name), f.params, lf.svcs)
     w.blank()
 }
 
@@ -1329,7 +1389,7 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
             }
             emit_cs_svc_close(mut w, lm.svcs)
             w.close("}")
-            emit_cs_runtime_default_overloads(mut w, m.c, "public static unsafe", lo.name, cname, md.params, lm.svcs)
+            emit_cs_runtime_default_overloads(mut w, m.c, md.doc, "public static unsafe", lo.name, cname, md.params, lm.svcs)
         } else if lm.is_async {
             emit_cs_async_start_helper(mut w, native_pfx, md.c_symbol, true)
             let sep = if aps.is_empty() { "" } else { ", " }
@@ -1366,7 +1426,7 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
             }
             emit_cs_svc_close(mut w, lm.svcs)
             w.close("}")
-            emit_cs_runtime_default_overloads(mut w, m.c, "public unsafe", cs_type(md.ret), to_pascal(md.name), md.params, lm.svcs)
+            emit_cs_runtime_default_overloads(mut w, m.c, md.doc, "public unsafe", cs_type(md.ret), to_pascal(md.name), md.params, lm.svcs)
             if md.kind == .Stream {
                 let sep = if aps.is_empty() { "" } else { ", " }
                 let ct_p = safe_injected_param(md.params, "ct", "cancellationToken")

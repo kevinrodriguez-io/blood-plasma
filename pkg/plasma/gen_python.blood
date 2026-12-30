@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import ctypes
 import struct
+{{#if has_zero_copy}}
+import threading
+{{/if}}
 {{#if has_time}}
 from datetime import datetime, timedelta, timezone
 {{/if}}
@@ -119,30 +122,61 @@ class PlasmaWireReader:
     def read_uuid(self) -> uuid.UUID:
         b = self.data[self.pos:self.pos + 16]; self.pos += 16; return uuid.UUID(bytes=b)
 {{/if}}
+{{#if has_zero_copy}}
+
+class _PlasmaViewLease:
+    __slots__ = ("_owner",)
+    def __init__(self, owner: Any) -> None: self._owner = owner
+    def __del__(self) -> None:
+        o = self._owner
+        if o is not None:
+            self._owner = None
+            o._release_lease()
+{{/if}}
 {{#if has_owned_slices}}
 
 class OwnedSlice:
-    """Zero-copy memoryview/NumPy-compatible view over Blood-owned memory (`plasma_rt.OwnedSlice<T>`)."""
-    __slots__ = ("_ptr", "_length", "_capacity", "_handle", "_ctype", "_drop_fn")
+    """Zero-copy read-only memoryview/NumPy-compatible view over Blood-owned memory (`plasma_rt.OwnedSlice<T>`).
+    Defers Blood memory release until all exported `memoryview`s are released/GC'd so `close()` cannot cause UAF."""
+    __slots__ = ("_ptr", "_length", "_capacity", "_handle", "_ctype", "_drop_fn", "_lock", "_closed", "_active_views")
     def __init__(self, ptr: int, length: int, capacity: int, handle: int, ctype: Any, drop_fn: Any) -> None:
         self._ptr = ptr; self._length = length; self._capacity = capacity
         self._handle = handle; self._ctype = ctype; self._drop_fn = drop_fn
-    def __len__(self) -> int: return self._length
+        self._lock = threading.Lock(); self._closed = False; self._active_views = 0
+    def __len__(self) -> int:
+        with self._lock: return 0 if self._closed else self._length
     @property
     def capacity(self) -> int: return self._capacity
     def memoryview(self) -> memoryview:
         fmt = getattr(self._ctype, "_type_", None)
-        if self._length == 0 or self._ptr == 0 or self._handle == 0:
-            return (memoryview(b"").cast(fmt) if fmt else memoryview((self._ctype * 0)())).toreadonly()
-        arr = (self._ctype * self._length).from_address(self._ptr)
-        arr._plasma_owner = self
-        mv = memoryview(arr)
-        return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
-    def to_list(self) -> list[Any]: return list(self.memoryview())
+        with self._lock:
+            if self._closed: raise ValueError("OwnedSlice has been closed")
+            if self._length == 0 or self._ptr == 0 or self._handle == 0:
+                return (memoryview(b"").cast(fmt) if fmt else memoryview((self._ctype * 0)())).toreadonly()
+            arr = (self._ctype * self._length).from_address(self._ptr)
+            self._active_views += 1
+            arr._plasma_lease = _PlasmaViewLease(self)
+            mv = memoryview(arr)
+            return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
+    def to_list(self) -> list[Any]:
+        with self.memoryview() as mv:
+            return list(mv)
+    def _release_lease(self) -> None:
+        h = 0
+        with self._lock:
+            if self._active_views > 0: self._active_views -= 1
+            if self._closed and self._active_views == 0 and self._handle != 0:
+                h = self._handle; self._handle = 0; self._ptr = 0; self._length = 0
+        if h != 0 and self._drop_fn is not None:
+            self._drop_fn(h)
     def close(self) -> None:
-        if self._handle != 0 and self._drop_fn is not None:
-            self._drop_fn(self._handle)
-        self._handle = 0; self._ptr = 0; self._length = 0
+        h = 0
+        with self._lock:
+            self._closed = True
+            if self._active_views == 0 and self._handle != 0:
+                h = self._handle; self._handle = 0; self._ptr = 0; self._length = 0
+        if h != 0 and self._drop_fn is not None:
+            self._drop_fn(h)
     def __enter__(self) -> OwnedSlice: return self
     def __exit__(self, *_: object) -> None: self.close()
     def __del__(self) -> None: self.close()
@@ -819,9 +853,9 @@ priv fn emit_py_soa_types(mut w: CodeWriter, lsoa: LoweredSoA) {
     w.blank()
 
     w.open("class ${lsoa.name}SoA:")
-    emit_doc_py_docstring(mut w, append_doc_note(r.doc, "Zero-copy memoryview/NumPy-compatible Structure-of-Arrays container (`${r.name}.SoA`)."))
+    emit_doc_py_docstring(mut w, append_doc_note(r.doc, "Zero-copy read-only memoryview/NumPy-compatible Structure-of-Arrays container (`${r.name}.SoA`). Defers drop until all exported column views are released."))
     let slots = std.text.Builder.new()
-    slots.push_str("\"_length\", \"_handle\", \"_drop_fn\"")
+    slots.push_str("\"_length\", \"_handle\", \"_drop_fn\", \"_lock\", \"_closed\", \"_active_views\"")
     for f in r.fields { slots.push_str(", \"_col_${f.name}\"") }
     w.line("__slots__ = (${slots.finish()})")
     let ip = std.text.Builder.new()
@@ -829,30 +863,56 @@ priv fn emit_py_soa_types(mut w: CodeWriter, lsoa: LoweredSoA) {
     for f in r.fields { ip.push_str(", col_${f.name}: int") }
     w.open("def __init__(${ip.finish()}) -> None:")
     w.line("self._length = length; self._handle = handle; self._drop_fn = drop_fn")
+    w.line("self._lock = threading.Lock(); self._closed = False; self._active_views = 0")
     for f in r.fields { w.line("self._col_${f.name} = col_${f.name}") }
     w.dedent()
-    w.line("def __len__(self) -> int: return self._length")
+    w.open("def __len__(self) -> int:")
+    w.line("with self._lock: return 0 if self._closed else self._length")
+    w.dedent()
     for f in r.fields {
         let ct = py_ctype(f.ty)
         w.line("@property")
         w.open("def ${f.name}(self) -> memoryview:")
         emit_doc_py_docstring(mut w, f.doc)
         w.line("fmt = getattr(${ct}, \"_type_\", None)")
+        w.open("with self._lock:")
+        w.line("if self._closed: raise ValueError(\"${lsoa.name}SoA has been closed\")")
         w.open("if self._length == 0 or self._col_${f.name} == 0 or self._handle == 0:")
         w.line("return (memoryview(b\"\").cast(fmt) if fmt else memoryview((${ct} * 0)())).toreadonly()")
         w.dedent()
         w.line("arr = (${ct} * self._length).from_address(self._col_${f.name})")
-        w.line("arr._plasma_owner = self")
+        w.line("self._active_views += 1")
+        w.line("arr._plasma_lease = _PlasmaViewLease(self)")
         w.line("mv = memoryview(arr)")
         w.line("return (mv.cast(\"B\").cast(fmt) if fmt else mv).toreadonly()")
         w.dedent()
+        w.dedent()
     }
-    w.open("def close(self) -> None:")
-    w.open("if self._handle != 0 and self._drop_fn is not None:")
-    w.line("self._drop_fn(self._handle)")
-    w.dedent()
-    w.line("self._handle = 0; self._length = 0")
+    w.open("def _release_lease(self) -> None:")
+    w.line("h = 0")
+    w.open("with self._lock:")
+    w.line("if self._active_views > 0: self._active_views -= 1")
+    w.open("if self._closed and self._active_views == 0 and self._handle != 0:")
+    w.line("h = self._handle; self._handle = 0; self._length = 0")
     for f in r.fields { w.line("self._col_${f.name} = 0") }
+    w.dedent()
+    w.dedent()
+    w.open("if h != 0 and self._drop_fn is not None:")
+    w.line("self._drop_fn(h)")
+    w.dedent()
+    w.dedent()
+    w.open("def close(self) -> None:")
+    w.line("h = 0")
+    w.open("with self._lock:")
+    w.line("self._closed = True")
+    w.open("if self._active_views == 0 and self._handle != 0:")
+    w.line("h = self._handle; self._handle = 0; self._length = 0")
+    for f in r.fields { w.line("self._col_${f.name} = 0") }
+    w.dedent()
+    w.dedent()
+    w.open("if h != 0 and self._drop_fn is not None:")
+    w.line("self._drop_fn(h)")
+    w.dedent()
     w.dedent()
     w.line("def __enter__(self) -> ${lsoa.name}SoA: return self")
     w.line("def __exit__(self, *_: object) -> None: self.close()")

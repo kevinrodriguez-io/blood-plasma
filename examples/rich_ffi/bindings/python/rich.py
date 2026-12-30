@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import struct
+import threading
 from datetime import datetime, timedelta, timezone
 import uuid
 from dataclasses import dataclass, field
@@ -96,28 +97,57 @@ class PlasmaWireReader:
     def read_uuid(self) -> uuid.UUID:
         b = self.data[self.pos:self.pos + 16]; self.pos += 16; return uuid.UUID(bytes=b)
 
+class _PlasmaViewLease:
+    __slots__ = ("_owner",)
+    def __init__(self, owner: Any) -> None: self._owner = owner
+    def __del__(self) -> None:
+        o = self._owner
+        if o is not None:
+            self._owner = None
+            o._release_lease()
+
 class OwnedSlice:
-    """Zero-copy memoryview/NumPy-compatible view over Blood-owned memory (`plasma_rt.OwnedSlice<T>`)."""
-    __slots__ = ("_ptr", "_length", "_capacity", "_handle", "_ctype", "_drop_fn")
+    """Zero-copy read-only memoryview/NumPy-compatible view over Blood-owned memory (`plasma_rt.OwnedSlice<T>`).
+    Defers Blood memory release until all exported `memoryview`s are released/GC'd so `close()` cannot cause UAF."""
+    __slots__ = ("_ptr", "_length", "_capacity", "_handle", "_ctype", "_drop_fn", "_lock", "_closed", "_active_views")
     def __init__(self, ptr: int, length: int, capacity: int, handle: int, ctype: Any, drop_fn: Any) -> None:
         self._ptr = ptr; self._length = length; self._capacity = capacity
         self._handle = handle; self._ctype = ctype; self._drop_fn = drop_fn
-    def __len__(self) -> int: return self._length
+        self._lock = threading.Lock(); self._closed = False; self._active_views = 0
+    def __len__(self) -> int:
+        with self._lock: return 0 if self._closed else self._length
     @property
     def capacity(self) -> int: return self._capacity
     def memoryview(self) -> memoryview:
         fmt = getattr(self._ctype, "_type_", None)
-        if self._length == 0 or self._ptr == 0 or self._handle == 0:
-            return (memoryview(b"").cast(fmt) if fmt else memoryview((self._ctype * 0)())).toreadonly()
-        arr = (self._ctype * self._length).from_address(self._ptr)
-        arr._plasma_owner = self
-        mv = memoryview(arr)
-        return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
-    def to_list(self) -> list[Any]: return list(self.memoryview())
+        with self._lock:
+            if self._closed: raise ValueError("OwnedSlice has been closed")
+            if self._length == 0 or self._ptr == 0 or self._handle == 0:
+                return (memoryview(b"").cast(fmt) if fmt else memoryview((self._ctype * 0)())).toreadonly()
+            arr = (self._ctype * self._length).from_address(self._ptr)
+            self._active_views += 1
+            arr._plasma_lease = _PlasmaViewLease(self)
+            mv = memoryview(arr)
+            return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
+    def to_list(self) -> list[Any]:
+        with self.memoryview() as mv:
+            return list(mv)
+    def _release_lease(self) -> None:
+        h = 0
+        with self._lock:
+            if self._active_views > 0: self._active_views -= 1
+            if self._closed and self._active_views == 0 and self._handle != 0:
+                h = self._handle; self._handle = 0; self._ptr = 0; self._length = 0
+        if h != 0 and self._drop_fn is not None:
+            self._drop_fn(h)
     def close(self) -> None:
-        if self._handle != 0 and self._drop_fn is not None:
-            self._drop_fn(self._handle)
-        self._handle = 0; self._ptr = 0; self._length = 0
+        h = 0
+        with self._lock:
+            self._closed = True
+            if self._active_views == 0 and self._handle != 0:
+                h = self._handle; self._handle = 0; self._ptr = 0; self._length = 0
+        if h != 0 and self._drop_fn is not None:
+            self._drop_fn(h)
     def __enter__(self) -> OwnedSlice: return self
     def __exit__(self, *_: object) -> None: self.close()
     def __del__(self) -> None: self.close()
@@ -250,52 +280,78 @@ class ParticleSoAView:
 
 class ParticleSoA:
     """2D physical particle stored in zero-copy Structure-of-Arrays column layout.
-    Zero-copy memoryview/NumPy-compatible Structure-of-Arrays container (`Particle.SoA`).
+    Zero-copy read-only memoryview/NumPy-compatible Structure-of-Arrays container (`Particle.SoA`). Defers drop until all exported column views are released.
     """
-    __slots__ = ("_length", "_handle", "_drop_fn", "_col_x", "_col_y", "_col_mass")
+    __slots__ = ("_length", "_handle", "_drop_fn", "_lock", "_closed", "_active_views", "_col_x", "_col_y", "_col_mass")
     def __init__(self, length: int, handle: int, drop_fn: Any, col_x: int, col_y: int, col_mass: int) -> None:
         self._length = length; self._handle = handle; self._drop_fn = drop_fn
+        self._lock = threading.Lock(); self._closed = False; self._active_views = 0
         self._col_x = col_x
         self._col_y = col_y
         self._col_mass = col_mass
-    def __len__(self) -> int: return self._length
+    def __len__(self) -> int:
+        with self._lock: return 0 if self._closed else self._length
     @property
     def x(self) -> memoryview:
         """X coordinate in meters."""
         fmt = getattr(ctypes.c_double, "_type_", None)
-        if self._length == 0 or self._col_x == 0 or self._handle == 0:
-            return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_double * 0)())).toreadonly()
-        arr = (ctypes.c_double * self._length).from_address(self._col_x)
-        arr._plasma_owner = self
-        mv = memoryview(arr)
-        return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
+        with self._lock:
+            if self._closed: raise ValueError("ParticleSoA has been closed")
+            if self._length == 0 or self._col_x == 0 or self._handle == 0:
+                return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_double * 0)())).toreadonly()
+            arr = (ctypes.c_double * self._length).from_address(self._col_x)
+            self._active_views += 1
+            arr._plasma_lease = _PlasmaViewLease(self)
+            mv = memoryview(arr)
+            return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     @property
     def y(self) -> memoryview:
         """Y coordinate in meters."""
         fmt = getattr(ctypes.c_double, "_type_", None)
-        if self._length == 0 or self._col_y == 0 or self._handle == 0:
-            return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_double * 0)())).toreadonly()
-        arr = (ctypes.c_double * self._length).from_address(self._col_y)
-        arr._plasma_owner = self
-        mv = memoryview(arr)
-        return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
+        with self._lock:
+            if self._closed: raise ValueError("ParticleSoA has been closed")
+            if self._length == 0 or self._col_y == 0 or self._handle == 0:
+                return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_double * 0)())).toreadonly()
+            arr = (ctypes.c_double * self._length).from_address(self._col_y)
+            self._active_views += 1
+            arr._plasma_lease = _PlasmaViewLease(self)
+            mv = memoryview(arr)
+            return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     @property
     def mass(self) -> memoryview:
         """Particle mass in kilograms."""
         fmt = getattr(ctypes.c_float, "_type_", None)
-        if self._length == 0 or self._col_mass == 0 or self._handle == 0:
-            return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_float * 0)())).toreadonly()
-        arr = (ctypes.c_float * self._length).from_address(self._col_mass)
-        arr._plasma_owner = self
-        mv = memoryview(arr)
-        return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
+        with self._lock:
+            if self._closed: raise ValueError("ParticleSoA has been closed")
+            if self._length == 0 or self._col_mass == 0 or self._handle == 0:
+                return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_float * 0)())).toreadonly()
+            arr = (ctypes.c_float * self._length).from_address(self._col_mass)
+            self._active_views += 1
+            arr._plasma_lease = _PlasmaViewLease(self)
+            mv = memoryview(arr)
+            return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
+    def _release_lease(self) -> None:
+        h = 0
+        with self._lock:
+            if self._active_views > 0: self._active_views -= 1
+            if self._closed and self._active_views == 0 and self._handle != 0:
+                h = self._handle; self._handle = 0; self._length = 0
+                self._col_x = 0
+                self._col_y = 0
+                self._col_mass = 0
+        if h != 0 and self._drop_fn is not None:
+            self._drop_fn(h)
     def close(self) -> None:
-        if self._handle != 0 and self._drop_fn is not None:
-            self._drop_fn(self._handle)
-        self._handle = 0; self._length = 0
-        self._col_x = 0
-        self._col_y = 0
-        self._col_mass = 0
+        h = 0
+        with self._lock:
+            self._closed = True
+            if self._active_views == 0 and self._handle != 0:
+                h = self._handle; self._handle = 0; self._length = 0
+                self._col_x = 0
+                self._col_y = 0
+                self._col_mass = 0
+        if h != 0 and self._drop_fn is not None:
+            self._drop_fn(h)
     def __enter__(self) -> ParticleSoA: return self
     def __exit__(self, *_: object) -> None: self.close()
     def __del__(self) -> None: self.close()
@@ -314,52 +370,78 @@ class EntitySoAView:
 
 class EntitySoA:
     """Non-scalar Structure-of-Arrays struct combining nested `@repr(C)` struct and `@repr(u32)` enum columns.
-    Zero-copy memoryview/NumPy-compatible Structure-of-Arrays container (`Entity.SoA`).
+    Zero-copy read-only memoryview/NumPy-compatible Structure-of-Arrays container (`Entity.SoA`). Defers drop until all exported column views are released.
     """
-    __slots__ = ("_length", "_handle", "_drop_fn", "_col_pos", "_col_severity", "_col_id")
+    __slots__ = ("_length", "_handle", "_drop_fn", "_lock", "_closed", "_active_views", "_col_pos", "_col_severity", "_col_id")
     def __init__(self, length: int, handle: int, drop_fn: Any, col_pos: int, col_severity: int, col_id: int) -> None:
         self._length = length; self._handle = handle; self._drop_fn = drop_fn
+        self._lock = threading.Lock(); self._closed = False; self._active_views = 0
         self._col_pos = col_pos
         self._col_severity = col_severity
         self._col_id = col_id
-    def __len__(self) -> int: return self._length
+    def __len__(self) -> int:
+        with self._lock: return 0 if self._closed else self._length
     @property
     def pos(self) -> memoryview:
         """Entity position vector."""
         fmt = getattr(_C_Vec2, "_type_", None)
-        if self._length == 0 or self._col_pos == 0 or self._handle == 0:
-            return (memoryview(b"").cast(fmt) if fmt else memoryview((_C_Vec2 * 0)())).toreadonly()
-        arr = (_C_Vec2 * self._length).from_address(self._col_pos)
-        arr._plasma_owner = self
-        mv = memoryview(arr)
-        return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
+        with self._lock:
+            if self._closed: raise ValueError("EntitySoA has been closed")
+            if self._length == 0 or self._col_pos == 0 or self._handle == 0:
+                return (memoryview(b"").cast(fmt) if fmt else memoryview((_C_Vec2 * 0)())).toreadonly()
+            arr = (_C_Vec2 * self._length).from_address(self._col_pos)
+            self._active_views += 1
+            arr._plasma_lease = _PlasmaViewLease(self)
+            mv = memoryview(arr)
+            return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     @property
     def severity(self) -> memoryview:
         """Entity severity tag."""
         fmt = getattr(ctypes.c_uint32, "_type_", None)
-        if self._length == 0 or self._col_severity == 0 or self._handle == 0:
-            return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_uint32 * 0)())).toreadonly()
-        arr = (ctypes.c_uint32 * self._length).from_address(self._col_severity)
-        arr._plasma_owner = self
-        mv = memoryview(arr)
-        return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
+        with self._lock:
+            if self._closed: raise ValueError("EntitySoA has been closed")
+            if self._length == 0 or self._col_severity == 0 or self._handle == 0:
+                return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_uint32 * 0)())).toreadonly()
+            arr = (ctypes.c_uint32 * self._length).from_address(self._col_severity)
+            self._active_views += 1
+            arr._plasma_lease = _PlasmaViewLease(self)
+            mv = memoryview(arr)
+            return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     @property
     def id(self) -> memoryview:
         """Entity numeric identifier."""
         fmt = getattr(ctypes.c_uint32, "_type_", None)
-        if self._length == 0 or self._col_id == 0 or self._handle == 0:
-            return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_uint32 * 0)())).toreadonly()
-        arr = (ctypes.c_uint32 * self._length).from_address(self._col_id)
-        arr._plasma_owner = self
-        mv = memoryview(arr)
-        return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
+        with self._lock:
+            if self._closed: raise ValueError("EntitySoA has been closed")
+            if self._length == 0 or self._col_id == 0 or self._handle == 0:
+                return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_uint32 * 0)())).toreadonly()
+            arr = (ctypes.c_uint32 * self._length).from_address(self._col_id)
+            self._active_views += 1
+            arr._plasma_lease = _PlasmaViewLease(self)
+            mv = memoryview(arr)
+            return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
+    def _release_lease(self) -> None:
+        h = 0
+        with self._lock:
+            if self._active_views > 0: self._active_views -= 1
+            if self._closed and self._active_views == 0 and self._handle != 0:
+                h = self._handle; self._handle = 0; self._length = 0
+                self._col_pos = 0
+                self._col_severity = 0
+                self._col_id = 0
+        if h != 0 and self._drop_fn is not None:
+            self._drop_fn(h)
     def close(self) -> None:
-        if self._handle != 0 and self._drop_fn is not None:
-            self._drop_fn(self._handle)
-        self._handle = 0; self._length = 0
-        self._col_pos = 0
-        self._col_severity = 0
-        self._col_id = 0
+        h = 0
+        with self._lock:
+            self._closed = True
+            if self._active_views == 0 and self._handle != 0:
+                h = self._handle; self._handle = 0; self._length = 0
+                self._col_pos = 0
+                self._col_severity = 0
+                self._col_id = 0
+        if h != 0 and self._drop_fn is not None:
+            self._drop_fn(h)
     def __enter__(self) -> EntitySoA: return self
     def __exit__(self, *_: object) -> None: self.close()
     def __del__(self) -> None: self.close()

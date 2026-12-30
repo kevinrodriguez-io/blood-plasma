@@ -102,6 +102,7 @@ public static partial class RichPlasma
         if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_io_err_or_parse_err(ref r);
         return r.ReadStr();
     }
+    /// <summary>Demonstrates Blood multi-error rows (`fails { ParseErr, IoErr }`) and refinement defaults.</summary>
     public static unsafe string ParseAndConnect(string input) => ParseAndConnect(input, new Port((ushort)443));
 
     /// <summary>Verifies a refined `Port` value at FFI entry and returns its raw `u16`.</summary>
@@ -316,7 +317,8 @@ public sealed class PlasmaOwnedSlice<T> : IDisposable where T : unmanaged
     public int Length { get { lock (_lock) return _len; } }
     public int Capacity => _cap;
     public bool IsEmpty => Length == 0;
-    public unsafe ReadOnlySpan<T> Span
+    [Obsolete("Use WithSpan or ToArray for race-free scoped access")]
+    public unsafe ReadOnlySpan<T> UnsafeSpan
     {
         get
         {
@@ -436,7 +438,11 @@ public readonly record struct Entity(Vec2 Pos, Severity Severity, uint Id);
 /// <param name="Severity">Diagnostic severity level.</param>
 /// <param name="Note">Optional operator note.</param>
 /// <param name="Enabled">Whether telemetry emission is enabled.</param>
-public sealed record EventRecord(Guid Id, Uri Endpoint, TimeSpan Latency, DateTimeOffset RecordedAt, ulong Monotonic, (long, string) Coord, Dictionary<string, List<long?>> Nested, HashSet<string> Tags, Port Port, Ratio Ratio, Severity Severity = Severity.Info, string? Note = null, bool Enabled = true);
+public sealed record EventRecord(Guid Id, Uri Endpoint, TimeSpan Latency, DateTimeOffset RecordedAt, ulong Monotonic, (long, string) Coord, Dictionary<string, List<long?>> Nested, HashSet<string> Tags, Port Port, Ratio Ratio, Severity Severity = Severity.Info, string? Note = null, bool Enabled = true)
+{
+    /// <summary>Factory applying Blood runtime default values (such as refined types and empty containers).</summary>
+    public static EventRecord Create(Guid id, Uri endpoint, TimeSpan latency, DateTimeOffset recordedAt, ulong monotonic, (long, string) coord, Dictionary<string, List<long?>> nested, HashSet<string>? tags = null, Port? port = null, Ratio? ratio = null, Severity severity = Severity.Info, string? note = null, bool enabled = true) => new(id, endpoint, latency, recordedAt, monotonic, coord, nested, tags ?? new(), port ?? new Port((ushort)8080), ratio ?? new Ratio(0.5d), severity, note, enabled);
+}
 
 /// <summary>
 /// 2D physical particle stored in zero-copy Structure-of-Arrays column layout.
@@ -479,7 +485,8 @@ public sealed class ParticleSoA : IDisposable
     public int Length { get { lock (_lock) return _len; } }
     public bool IsEmpty => Length == 0;
     /// <summary>X coordinate in meters.</summary>
-    public unsafe ReadOnlySpan<double> X {
+    [Obsolete("Use WithView for race-free scoped access")]
+    public unsafe ReadOnlySpan<double> UnsafeX {
         get {
             lock (_lock) {
                 if (_len == 0 || _col_x == 0 || _handle == 0) return ReadOnlySpan<double>.Empty;
@@ -488,7 +495,8 @@ public sealed class ParticleSoA : IDisposable
         }
     }
     /// <summary>Y coordinate in meters.</summary>
-    public unsafe ReadOnlySpan<double> Y {
+    [Obsolete("Use WithView for race-free scoped access")]
+    public unsafe ReadOnlySpan<double> UnsafeY {
         get {
             lock (_lock) {
                 if (_len == 0 || _col_y == 0 || _handle == 0) return ReadOnlySpan<double>.Empty;
@@ -497,7 +505,8 @@ public sealed class ParticleSoA : IDisposable
         }
     }
     /// <summary>Particle mass in kilograms.</summary>
-    public unsafe ReadOnlySpan<float> Mass {
+    [Obsolete("Use WithView for race-free scoped access")]
+    public unsafe ReadOnlySpan<float> UnsafeMass {
         get {
             lock (_lock) {
                 if (_len == 0 || _col_mass == 0 || _handle == 0) return ReadOnlySpan<float>.Empty;
@@ -505,7 +514,8 @@ public sealed class ParticleSoA : IDisposable
             }
         }
     }
-    public unsafe ParticleSoAView AsView() {
+    [Obsolete("Use WithView for race-free scoped access")]
+    public unsafe ParticleSoAView UnsafeAsView() {
         lock (_lock) return new ParticleSoAView((_len > 0 && _col_x != 0 && _handle != 0) ? new ReadOnlySpan<double>((void*)(nuint)_col_x, _len) : ReadOnlySpan<double>.Empty, (_len > 0 && _col_y != 0 && _handle != 0) ? new ReadOnlySpan<double>((void*)(nuint)_col_y, _len) : ReadOnlySpan<double>.Empty, (_len > 0 && _col_mass != 0 && _handle != 0) ? new ReadOnlySpan<float>((void*)(nuint)_col_mass, _len) : ReadOnlySpan<float>.Empty);
     }
     public unsafe TResult WithView<TResult>(ViewFunc<TResult> fn) {
@@ -566,7 +576,8 @@ public sealed class EntitySoA : IDisposable
     public int Length { get { lock (_lock) return _len; } }
     public bool IsEmpty => Length == 0;
     /// <summary>Entity position vector.</summary>
-    public unsafe ReadOnlySpan<Vec2> Pos {
+    [Obsolete("Use WithView for race-free scoped access")]
+    public unsafe ReadOnlySpan<Vec2> UnsafePos {
         get {
             lock (_lock) {
                 if (_len == 0 || _col_pos == 0 || _handle == 0) return ReadOnlySpan<Vec2>.Empty;
@@ -575,7 +586,8 @@ public sealed class EntitySoA : IDisposable
         }
     }
     /// <summary>Entity severity tag.</summary>
-    public unsafe ReadOnlySpan<Severity> Severity {
+    [Obsolete("Use WithView for race-free scoped access")]
+    public unsafe ReadOnlySpan<Severity> UnsafeSeverity {
         get {
             lock (_lock) {
                 if (_len == 0 || _col_severity == 0 || _handle == 0) return ReadOnlySpan<Severity>.Empty;
@@ -584,7 +596,8 @@ public sealed class EntitySoA : IDisposable
         }
     }
     /// <summary>Entity numeric identifier.</summary>
-    public unsafe ReadOnlySpan<uint> Id {
+    [Obsolete("Use WithView for race-free scoped access")]
+    public unsafe ReadOnlySpan<uint> UnsafeId {
         get {
             lock (_lock) {
                 if (_len == 0 || _col_id == 0 || _handle == 0) return ReadOnlySpan<uint>.Empty;
@@ -592,7 +605,8 @@ public sealed class EntitySoA : IDisposable
             }
         }
     }
-    public unsafe EntitySoAView AsView() {
+    [Obsolete("Use WithView for race-free scoped access")]
+    public unsafe EntitySoAView UnsafeAsView() {
         lock (_lock) return new EntitySoAView((_len > 0 && _col_pos != 0 && _handle != 0) ? new ReadOnlySpan<Vec2>((void*)(nuint)_col_pos, _len) : ReadOnlySpan<Vec2>.Empty, (_len > 0 && _col_severity != 0 && _handle != 0) ? new ReadOnlySpan<Severity>((void*)(nuint)_col_severity, _len) : ReadOnlySpan<Severity>.Empty, (_len > 0 && _col_id != 0 && _handle != 0) ? new ReadOnlySpan<uint>((void*)(nuint)_col_id, _len) : ReadOnlySpan<uint>.Empty);
     }
     public unsafe TResult WithView<TResult>(ViewFunc<TResult> fn) {

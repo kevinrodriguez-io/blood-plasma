@@ -335,6 +335,12 @@ JNIEXPORT jdouble JNICALL Java_blood_rich_RichNative_rich_1sum_1active_1entity_1
 JNIEXPORT jdouble JNICALL Java_blood_rich_RichNative_rich_1scale_1vec2_1and_1sum(JNIEnv *env, jclass cls, jbyteArray origin, jbyteArray xs) {
     (void)cls;
     void *xs_buf = NULL;
+    if (!origin || (*env)->GetArrayLength(env, origin) < (jsize)sizeof(rich_Vec2)) {
+        jclass _ex = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+        if (_ex) (*env)->ThrowNew(env, _ex, "Invalid byte buffer length for rich_Vec2");
+        free(xs_buf);
+        return (jdouble)0;
+    }
     rich_Vec2 origin_val;
     (*env)->GetByteArrayRegion(env, origin, 0, (jsize)sizeof(rich_Vec2), (jbyte *)&origin_val);
     if ((*env)->ExceptionCheck(env)) {

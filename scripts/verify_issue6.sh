@@ -25,8 +25,9 @@ rustc --edition 2021 "$TESTS/test_rust.rs" \
 "$TARGET/test_rich_rust"
 
 echo "==> 4. Swift 6"
-mkdir -p /tmp/swift-module-cache
-swiftc -swift-version 6 -disable-sandbox -module-cache-path /tmp/swift-module-cache \
+SWIFT_CACHE="$TARGET/swift-module-cache"
+mkdir -p "$SWIFT_CACHE"
+swiftc -swift-version 6 -disable-sandbox -module-cache-path "$SWIFT_CACHE" \
   -I "$BINDINGS/swift/Sources/CRichPlasma" \
   "$BINDINGS/swift/Sources/RichPlasma/Rich.swift" "$TESTS/test_swift.swift" \
   -L "$TARGET" -lrich_plasma -Xlinker -rpath -Xlinker "$TARGET" -o "$TARGET/test_rich_swift"
@@ -63,6 +64,17 @@ mkdir -p "$TARGET/rich_jni_classes"
 echo "==> 8. TypeScript + Browser ESM (.ts & .mjs over live WASM32)"
 node "$TESTS/test_ts_wasm.ts"
 node "$TESTS/test_mjs_wasm.mjs"
+
+if command -v rustdoc >/dev/null 2>&1; then
+  echo "==> 9. Rustdoc doctest check"
+  rustdoc --edition 2021 --test "$BINDINGS/rust/lib.rs" \
+    --extern rich_plasma="$TARGET/librich_plasma.rlib" \
+    -L native="$TARGET" -L dependency="$TARGET"
+fi
+if command -v wasm-tools >/dev/null 2>&1; then
+  echo "==> 10. WIT schema validation (wasm-tools)"
+  wasm-tools component wit "$BINDINGS/wit/rich.wit" >/dev/null
+fi
 
 echo ""
 echo "ALL ISSUE #6 LIVE CROSS-LANGUAGE TESTS PASSED!"

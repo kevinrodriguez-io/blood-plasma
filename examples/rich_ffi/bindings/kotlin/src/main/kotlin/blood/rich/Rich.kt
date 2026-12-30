@@ -74,6 +74,16 @@ internal class PlasmaWireWriter(initialCap: Int = 256) {
     fun writeStr(s: String) { val b = s.toByteArray(StandardCharsets.UTF_8); writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
     fun writeBytes(b: ByteArray) { writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
     fun writeI64BE(v: Long) { ensure(8); ByteBuffer.wrap(buf, pos, 8).order(ByteOrder.BIG_ENDIAN).putLong(v); pos += 8 }
+    fun writeDurationNanos(d: Duration) {
+        if (d.isInfinite()) throw IllegalArgumentException("Blood Plasma Duration must be finite")
+        val ns = d.inWholeNanoseconds
+        if (ns == Long.MAX_VALUE || ns == Long.MIN_VALUE) {
+            if (d != Long.MAX_VALUE.nanoseconds && d != Long.MIN_VALUE.nanoseconds) {
+                throw IllegalArgumentException("Blood Plasma Duration out of Long nanosecond range: $d")
+            }
+        }
+        writeI64(ns)
+    }
     fun toByteArray(): ByteArray = buf.copyOf(pos)
 }
 
@@ -114,18 +124,24 @@ class PlasmaOwnedSlice internal constructor(
             return block(RichNative.directBuffer(ptr, size.toLong() * elemBytes.toLong()).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer())
         } finally { rl.unlock() }
     }
-    fun asByteBuffer(): ByteBuffer {
+    fun copyBytes(): ByteArray = withByteBuffer { bb ->
+        val out = ByteArray(bb.remaining())
+        bb.duplicate().get(out)
+        out
+    }
+    @Deprecated("Use withByteBuffer or copyBytes for race-free scoped access")
+    fun unsafeByteBuffer(): ByteBuffer {
         val rl = rwLock.readLock(); rl.lock()
         try {
             check(open) { "PlasmaOwnedSlice has been closed" }
             return RichNative.directBuffer(ptr, size.toLong() * elemBytes.toLong()).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
         } finally { rl.unlock() }
     }
-    fun asDoubleBuffer(): java.nio.DoubleBuffer = asByteBuffer().asDoubleBuffer()
-    fun asFloatBuffer(): java.nio.FloatBuffer = asByteBuffer().asFloatBuffer()
-    fun asIntBuffer(): java.nio.IntBuffer = asByteBuffer().asIntBuffer()
-    fun asLongBuffer(): java.nio.LongBuffer = asByteBuffer().asLongBuffer()
-    fun asShortBuffer(): java.nio.ShortBuffer = asByteBuffer().asShortBuffer()
+    @Deprecated("Use withByteBuffer") fun unsafeDoubleBuffer(): java.nio.DoubleBuffer = unsafeByteBuffer().asDoubleBuffer()
+    @Deprecated("Use withByteBuffer") fun unsafeFloatBuffer(): java.nio.FloatBuffer = unsafeByteBuffer().asFloatBuffer()
+    @Deprecated("Use withByteBuffer") fun unsafeIntBuffer(): java.nio.IntBuffer = unsafeByteBuffer().asIntBuffer()
+    @Deprecated("Use withByteBuffer") fun unsafeLongBuffer(): java.nio.LongBuffer = unsafeByteBuffer().asLongBuffer()
+    @Deprecated("Use withByteBuffer") fun unsafeShortBuffer(): java.nio.ShortBuffer = unsafeByteBuffer().asShortBuffer()
     override fun close() {
         val wl = rwLock.writeLock(); wl.lock()
         val shouldDrop = try { if (open && handle != 0L) { open = false; true } else { open = false; false } } finally { wl.unlock() }
@@ -244,38 +260,57 @@ class ParticleSoA internal constructor(
     private val rwLock = java.util.concurrent.locks.ReentrantReadWriteLock()
     private var open = true
     fun isEmpty(): Boolean = size == 0
-    /** X coordinate in meters. */
-    fun xBuffer(): ByteBuffer {
+    inner class Scope internal constructor() {
+        internal var active = true
+        /** X coordinate in meters. */
+        fun xBuffer(): ByteBuffer {
+            check(active) { "ParticleSoA.Scope is no longer active" }
+            return RichNative.directBuffer(col_x, size.toLong() * 8L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
+        }
+        fun xDoubles(): java.nio.DoubleBuffer = xBuffer().asDoubleBuffer()
+        /** Y coordinate in meters. */
+        fun yBuffer(): ByteBuffer {
+            check(active) { "ParticleSoA.Scope is no longer active" }
+            return RichNative.directBuffer(col_y, size.toLong() * 8L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
+        }
+        fun yDoubles(): java.nio.DoubleBuffer = yBuffer().asDoubleBuffer()
+        /** Particle mass in kilograms. */
+        fun massBuffer(): ByteBuffer {
+            check(active) { "ParticleSoA.Scope is no longer active" }
+            return RichNative.directBuffer(col_mass, size.toLong() * 4L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
+        }
+        fun massFloats(): java.nio.FloatBuffer = massBuffer().asFloatBuffer()
+    }
+    fun <R> withBuffers(block: (Scope) -> R): R {
+        val rl = rwLock.readLock(); rl.lock()
+        val scope = Scope()
+        try {
+            check(open) { "ParticleSoA has been closed" }
+            return block(scope)
+        } finally { scope.active = false; rl.unlock() }
+    }
+    @Deprecated("Use withBuffers for race-free scoped access")
+    fun unsafeXBuffer(): ByteBuffer {
         val rl = rwLock.readLock(); rl.lock()
         try {
             check(open) { "ParticleSoA has been closed" }
             return RichNative.directBuffer(col_x, size.toLong() * 8L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
         } finally { rl.unlock() }
     }
-    fun xDoubles(): java.nio.DoubleBuffer = xBuffer().asDoubleBuffer()
-    /** Y coordinate in meters. */
-    fun yBuffer(): ByteBuffer {
+    @Deprecated("Use withBuffers for race-free scoped access")
+    fun unsafeYBuffer(): ByteBuffer {
         val rl = rwLock.readLock(); rl.lock()
         try {
             check(open) { "ParticleSoA has been closed" }
             return RichNative.directBuffer(col_y, size.toLong() * 8L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
         } finally { rl.unlock() }
     }
-    fun yDoubles(): java.nio.DoubleBuffer = yBuffer().asDoubleBuffer()
-    /** Particle mass in kilograms. */
-    fun massBuffer(): ByteBuffer {
+    @Deprecated("Use withBuffers for race-free scoped access")
+    fun unsafeMassBuffer(): ByteBuffer {
         val rl = rwLock.readLock(); rl.lock()
         try {
             check(open) { "ParticleSoA has been closed" }
             return RichNative.directBuffer(col_mass, size.toLong() * 4L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
-        } finally { rl.unlock() }
-    }
-    fun massFloats(): java.nio.FloatBuffer = massBuffer().asFloatBuffer()
-    fun <R> withBuffers(block: (ParticleSoA) -> R): R {
-        val rl = rwLock.readLock(); rl.lock()
-        try {
-            check(open) { "ParticleSoA has been closed" }
-            return block(this)
         } finally { rl.unlock() }
     }
     override fun close() {
@@ -312,36 +347,55 @@ class EntitySoA internal constructor(
     private val rwLock = java.util.concurrent.locks.ReentrantReadWriteLock()
     private var open = true
     fun isEmpty(): Boolean = size == 0
-    /** Entity position vector. */
-    fun posBuffer(): ByteBuffer {
+    inner class Scope internal constructor() {
+        internal var active = true
+        /** Entity position vector. */
+        fun posBuffer(): ByteBuffer {
+            check(active) { "EntitySoA.Scope is no longer active" }
+            return RichNative.directBuffer(col_pos, size.toLong() * 16L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
+        }
+        /** Entity severity tag. */
+        fun severityBuffer(): ByteBuffer {
+            check(active) { "EntitySoA.Scope is no longer active" }
+            return RichNative.directBuffer(col_severity, size.toLong() * 4L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
+        }
+        /** Entity numeric identifier. */
+        fun idBuffer(): ByteBuffer {
+            check(active) { "EntitySoA.Scope is no longer active" }
+            return RichNative.directBuffer(col_id, size.toLong() * 4L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
+        }
+        fun idInts(): java.nio.IntBuffer = idBuffer().asIntBuffer()
+    }
+    fun <R> withBuffers(block: (Scope) -> R): R {
+        val rl = rwLock.readLock(); rl.lock()
+        val scope = Scope()
+        try {
+            check(open) { "EntitySoA has been closed" }
+            return block(scope)
+        } finally { scope.active = false; rl.unlock() }
+    }
+    @Deprecated("Use withBuffers for race-free scoped access")
+    fun unsafePosBuffer(): ByteBuffer {
         val rl = rwLock.readLock(); rl.lock()
         try {
             check(open) { "EntitySoA has been closed" }
             return RichNative.directBuffer(col_pos, size.toLong() * 16L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
         } finally { rl.unlock() }
     }
-    /** Entity severity tag. */
-    fun severityBuffer(): ByteBuffer {
+    @Deprecated("Use withBuffers for race-free scoped access")
+    fun unsafeSeverityBuffer(): ByteBuffer {
         val rl = rwLock.readLock(); rl.lock()
         try {
             check(open) { "EntitySoA has been closed" }
             return RichNative.directBuffer(col_severity, size.toLong() * 4L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
         } finally { rl.unlock() }
     }
-    /** Entity numeric identifier. */
-    fun idBuffer(): ByteBuffer {
+    @Deprecated("Use withBuffers for race-free scoped access")
+    fun unsafeIdBuffer(): ByteBuffer {
         val rl = rwLock.readLock(); rl.lock()
         try {
             check(open) { "EntitySoA has been closed" }
             return RichNative.directBuffer(col_id, size.toLong() * 4L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()
-        } finally { rl.unlock() }
-    }
-    fun idInts(): java.nio.IntBuffer = idBuffer().asIntBuffer()
-    fun <R> withBuffers(block: (EntitySoA) -> R): R {
-        val rl = rwLock.readLock(); rl.lock()
-        try {
-            check(open) { "EntitySoA has been closed" }
-            return block(this)
         } finally { rl.unlock() }
     }
     override fun close() {
@@ -441,7 +495,7 @@ internal fun enc_event_record(w: PlasmaWireWriter, v: EventRecord) {
     w.writeI64BE(v.id.mostSignificantBits)
     w.writeI64BE(v.id.leastSignificantBits)
     w.writeStr(v.endpoint.toString())
-    w.writeI64(v.latency.inWholeNanoseconds)
+    w.writeDurationNanos(v.latency)
     w.writeI64(Math.addExact(Math.multiplyExact((v.recordedAt).epochSecond, 1_000_000_000L), (v.recordedAt).nano.toLong()))
     w.writeI64(v.monotonic.toLong())
     w.writeI64(v.coord.first)

@@ -1433,7 +1433,7 @@ priv fn validate_type_tree(
             }
         }
         .OwnedSlice => {
-            if !allow_zc_return || !at_top {
+            if !allow_zc_return {
                 fail ParseError {
                     file: ""
                     line: 0
@@ -1453,7 +1453,7 @@ priv fn validate_type_tree(
             }
         }
         .SoA => {
-            if !allow_zc_return || !at_top {
+            if !allow_zc_return {
                 fail ParseError {
                     file: ""
                     line: 0
@@ -1494,7 +1494,7 @@ priv fn validate_type_tree(
     }
     let child_allow_zc = allow_zc_return && at_top && t.kind == .Opt
     for a in t.args {
-        validate_type_tree(c, a, ctx, child_allow_zc, false, child_allow_zc)?
+        validate_type_tree(c, a, ctx, child_allow_zc, false, false)?
     }
 }
 

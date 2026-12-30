@@ -14,23 +14,24 @@ pub fn escape_xml_doc(s: str) -> str {
 }
 
 /// Escapes backslashes, triple quotes, and trailing quotes inside Python `"""..."""` docstrings
-/// so strings ending in `"` never produce `""""` SyntaxErrors.
+/// so strings ending in `"`, `""`, `"""`, or `\"` never produce Python SyntaxErrors.
 priv fn escape_py_docstring(s: str) -> str {
-    let escaped = s.replace("\\", "\\\\").replace("\"\"\"", "\\\"\\\"\\\"")
-    if escaped.ends_with("\"") {
-        let n = escaped.len()
-        let end = n
-        while end > 0 && escaped.byte(end - 1) == '"' {
-            end -= 1
-        }
-        let b = std.text.Builder.new()
-        b.push_str(escaped[0..end])
-        for _k in end..n {
-            b.push_str("\\\"")
-        }
-        return b.finish()
+    let s1 = s.replace("\\", "\\\\")
+    let n = s1.len()
+    let end = n
+    while end > 0 && s1.byte(end - 1) == '"' {
+        end -= 1
     }
-    escaped
+    if end == n {
+        return s1.replace("\"\"\"", "\\\"\\\"\\\"")
+    }
+    let head = s1[0..end].clone().replace("\"\"\"", "\\\"\\\"\\\"")
+    let b = std.text.Builder.new()
+    b.push_str(head)
+    for _k in end..n {
+        b.push_str("\\\"")
+    }
+    b.finish()
 }
 
 /// Escapes backslashes, backticks, and `${` interpolations for JS/TS template literals.
@@ -333,7 +334,12 @@ priv fn lex_pred(src: str) -> Option<Vec<PredToken>> {
             }
             let id = src[start..i]
             if id == "self" {
-                out.push(PredToken { kind: "self", text: "self" })
+                if i + 6 <= n && src[i..i + 6] == ".len()" {
+                    out.push(PredToken { kind: "self_len", text: "self.len()" })
+                    i += 6
+                } else {
+                    out.push(PredToken { kind: "self", text: "self" })
+                }
             } else if id == "true" || id == "false" {
                 out.push(PredToken { kind: "bool", text: id.clone() })
             } else {
@@ -357,6 +363,7 @@ pub fn translate_refinement_pred(
     lang: PredLang,
     int_suffix: str = "",
     float_suffix: str = "",
+    len_expr: str = "",
 ) -> str {
     let fallback = if lang == .Python { "True" } else { "true" }
     let .Some(toks) = lex_pred(pred) else { return fallback }
@@ -369,9 +376,19 @@ pub fn translate_refinement_pred(
     }
     if depth != 0 { return fallback }
 
+    let resolved_len = if !len_expr.is_empty() {
+        len_expr.clone()
+    } else if lang == .Python {
+        if base.kind == .Str { "len(${var_name}.encode(\"utf-8\"))" } else if base.kind is .Bytes | .VecOf | .SetOf | .MapOf { "len(${var_name})" } else { "" }
+    } else if lang == .Js {
+        if base.kind == .Str { "textEncoder.encode(${var_name}).length" } else if base.kind is .Bytes | .VecOf { "${var_name}.length" } else if base.kind is .SetOf | .MapOf { "${var_name}.size" } else { "" }
+    } else {
+        ""
+    }
+
     let is_bigint_js = lang == .Js && (base.kind == .I64 || base.kind == .U64 || base.kind == .Instant)
     let is_float_base = base.kind == .F32 || base.kind == .F64
-    let is_int_base = base.kind is .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64
+    let is_int_base = base.kind is .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 | .Instant
     let b = std.text.Builder.new()
     for i in 0..toks.len() {
         let t = toks[i]
@@ -382,6 +399,9 @@ pub fn translate_refinement_pred(
         }
         if t.kind == "self" {
             b.push_str(var_name)
+        } else if t.kind == "self_len" {
+            if resolved_len.is_empty() { return fallback }
+            b.push_str(resolved_len)
         } else if t.kind == "bool" {
             if lang == .Python {
                 b.push_str(if t.text == "true" { "True" } else { "False" })
@@ -616,7 +636,7 @@ pub fn format_cs_runtime_default(c: Contract, d: DefaultVal, ty: TypeRef) -> Opt
     if format_cs_default(c, d, ty) is .Some(lit) { return .Some(lit) }
     if ty.kind == .Refined {
         let .Some(rf) = c.find_refined(ty.name) else { return .None }
-        let .Some(inner) = format_cs_default(c, d, rf.base) else { return .None }
+        let .Some(inner) = format_cs_runtime_default(c, d, rf.base) else { return .None }
         return .Some("new ${ty.name}(${inner})")
     }
     match d.kind {

@@ -5,8 +5,10 @@
 #define LEDGER_PLASMA_HPP
 
 #include "ledger.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <compare>
 #include <cstdint>
 #include <cstring>
 #include <map>

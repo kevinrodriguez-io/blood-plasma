@@ -149,22 +149,51 @@ assert.throws(
   assert.equal(ents.severity[1], Severity.Warn);
   assert.equal(ents.severity[2], Severity.Fatal);
   assert.equal(ents.id[2], 102);
-  const esum = mod.sumActiveEntityX({
+
+  // High #1 proof: passing `ents.pos` (zero-copy Uint8Array over WASM memory.buffer) DIRECTLY into sumActiveEntityX!
+  const esumDirect = mod.sumActiveEntityX({
+    pos: ents.pos,
+    severity: ents.severity,
+    id: ents.id,
+  });
+  assert.ok(Math.abs(esumDirect - 12.0) < 1e-9, `expected 12.0 from direct ents.pos, got ${esumDirect}`);
+
+  // Also test detached Uint8Array copy and plain JS Vec2[] array
+  const esumCopy = mod.sumActiveEntityX(ents.copy());
+  assert.ok(Math.abs(esumCopy - 12.0) < 1e-9);
+  const esumArr = mod.sumActiveEntityX({
     pos: [{ x: 1, y: 0 }, { x: 11, y: 2 }, { x: 21, y: 4 }],
     severity: ents.severity,
     id: ents.id,
   });
-  assert.ok(Math.abs(esum - 12.0) < 1e-9);
+  assert.ok(Math.abs(esumArr - 12.0) < 1e-9);
+
+  // High #1 proof: wrong TypedArray / DataView / unaligned byteLength MUST throw TypeError/RangeError (no OOB!)
+  assert.throws(
+    () => mod.weightedXSum({ x: new Uint8Array(2) as unknown as Float64Array, y: new Float64Array(2), mass: new Float32Array(2) }),
+    TypeError
+  );
+  assert.throws(
+    () => mod.weightedXSum({ x: new DataView(new ArrayBuffer(16)) as unknown as Float64Array, y: new Float64Array(2), mass: new Float32Array(2) }),
+    TypeError
+  );
+  assert.throws(
+    () => mod.sumActiveEntityX({ pos: new Uint8Array(7), severity: new Uint32Array(1), id: new Uint32Array(1) }),
+    RangeError
+  );
 
   // Critical #4 regression proof: multi-param blittable Record + Slice packing on WASM32!
   const scaled = mod.scaleVec2AndSum({ x: 3.0, y: 4.0 }, [10.0, 20.0]);
   assert.ok(Math.abs(scaled - 37.0) < 1e-9);
 }
 
-// 9. Strict UUID hex check, pre-1970 negative Timestamp, finite Duration, and max wire depth > 64!
+// 9. Strict canonical UUID regex, pre-1970 negative Timestamp, i64 bounds on Duration/Timestamp, and max wire depth > 64!
 {
   const w = new PlasmaWireWriter();
   assert.throws(() => w.writeUuid("zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"), RangeError);
+  assert.throws(() => w.writeUuid("0-1-2-3-456789abcdef0123456789abcdef"), RangeError);
+  assert.throws(() => w.writeDuration(1e16), RangeError);
+  assert.throws(() => w.writeTimestamp(new Date(8.64e15)), RangeError);
   const pre1970 = new Date(-1500);
   const evPre = createEventRecord({
     id: uuid,

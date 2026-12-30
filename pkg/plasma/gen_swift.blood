@@ -350,7 +350,8 @@ public final class PlasmaOwnedSlice<T>: @unchecked Sendable {
     public var count: Int { lock.lock(); defer { lock.unlock() }; return _count }
     public var isEmpty: Bool { count == 0 }
 
-    public var buffer: UnsafeBufferPointer<T> {
+    @available(*, deprecated, message: "Use withUnsafeBufferPointer(_:) or copyArray() for race-free scoped access")
+    public var unsafeBuffer: UnsafeBufferPointer<T> {
         lock.lock()
         let p = ptr; let n = _count; let h = handle
         lock.unlock()
@@ -585,7 +586,8 @@ priv fn swift_type_has_tuple(c: Contract, t: TypeRef, depth: u64) -> bool {
 
 priv fn emit_swift_refined_type(mut w: CodeWriter, c: Contract, rf: RefinedDef) {
     let bt = swift_type(rf.base)
-    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .CLike)
+    let len_e = if rf.base.kind == .Str { "value.utf8.count" } else if rf.base.kind is .Bytes | .VecOf | .SetOf | .MapOf { "value.count" } else { "" }
+    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .CLike, "", "", len_e)
     let proto = if swift_type_has_tuple(c, rf.base, 0) { "Sendable" } else { "Sendable, Equatable, Hashable, Codable" }
     emit_doc_slash3(mut w, append_doc_note(rf.doc, "Refinement invariant: `${rf.predicate}`"))
     w.open("public struct ${rf.name}: ${proto} {")
@@ -653,7 +655,8 @@ priv fn emit_swift_soa_types(mut w: CodeWriter, pfx: str, lsoa: LoweredSoA) {
     for f in r.fields {
         let st = swift_c_elem_type(pfx, f.ty)
         emit_doc_slash3(mut w, f.doc)
-        w.open("public var ${to_camel(f.name)}: UnsafeBufferPointer<${st}> {")
+        w.line("@available(*, deprecated, message: \"Use withColumns(_:) or copyView() for race-free scoped access\")")
+        w.open("public var unsafe${to_pascal(f.name)}: UnsafeBufferPointer<${st}> {")
         w.line("lock.lock(); let n = _count; let h = handle; let p = col_${f.name}; lock.unlock()")
         w.line("guard n > 0, h != 0, let raw = UnsafeRawPointer(bitPattern: UInt(p)) else { return UnsafeBufferPointer(start: nil, count: 0) }")
         w.line("return UnsafeBufferPointer(start: raw.assumingMemoryBound(to: ${st}.self), count: n)")
@@ -687,7 +690,7 @@ priv fn emit_swift_soa_types(mut w: CodeWriter, pfx: str, lsoa: LoweredSoA) {
         if fl.ty.kind == .Record {
             va.push_str("${fnm}: Array(_c${i}).map { ${fl.ty.name}(fromC: $0) }")
         } else if fl.ty.kind == .Enum {
-            va.push_str("${fnm}: Array(_c${i}).map { ${fl.ty.name}(rawValue: $0)! }")
+            va.push_str("${fnm}: Array(_c${i}).map { guard let _v = ${fl.ty.name}(rawValue: $0) else { preconditionFailure(\"Invalid ${fl.ty.name} discriminant: \\($0)\") }; return _v }")
         } else {
             va.push_str("${fnm}: Array(_c${i})")
         }

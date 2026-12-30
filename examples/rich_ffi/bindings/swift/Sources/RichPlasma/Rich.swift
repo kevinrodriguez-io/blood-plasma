@@ -207,7 +207,8 @@ public final class PlasmaOwnedSlice<T>: @unchecked Sendable {
     public var count: Int { lock.lock(); defer { lock.unlock() }; return _count }
     public var isEmpty: Bool { count == 0 }
 
-    public var buffer: UnsafeBufferPointer<T> {
+    @available(*, deprecated, message: "Use withUnsafeBufferPointer(_:) or copyArray() for race-free scoped access")
+    public var unsafeBuffer: UnsafeBufferPointer<T> {
         lock.lock()
         let p = ptr; let n = _count; let h = handle
         lock.unlock()
@@ -399,19 +400,22 @@ public final class ParticleSoA: @unchecked Sendable {
     public var count: Int { lock.lock(); defer { lock.unlock() }; return _count }
     public var isEmpty: Bool { count == 0 }
     /// X coordinate in meters.
-    public var x: UnsafeBufferPointer<Double> {
+    @available(*, deprecated, message: "Use withColumns(_:) or copyView() for race-free scoped access")
+    public var unsafeX: UnsafeBufferPointer<Double> {
         lock.lock(); let n = _count; let h = handle; let p = col_x; lock.unlock()
         guard n > 0, h != 0, let raw = UnsafeRawPointer(bitPattern: UInt(p)) else { return UnsafeBufferPointer(start: nil, count: 0) }
         return UnsafeBufferPointer(start: raw.assumingMemoryBound(to: Double.self), count: n)
     }
     /// Y coordinate in meters.
-    public var y: UnsafeBufferPointer<Double> {
+    @available(*, deprecated, message: "Use withColumns(_:) or copyView() for race-free scoped access")
+    public var unsafeY: UnsafeBufferPointer<Double> {
         lock.lock(); let n = _count; let h = handle; let p = col_y; lock.unlock()
         guard n > 0, h != 0, let raw = UnsafeRawPointer(bitPattern: UInt(p)) else { return UnsafeBufferPointer(start: nil, count: 0) }
         return UnsafeBufferPointer(start: raw.assumingMemoryBound(to: Double.self), count: n)
     }
     /// Particle mass in kilograms.
-    public var mass: UnsafeBufferPointer<Float> {
+    @available(*, deprecated, message: "Use withColumns(_:) or copyView() for race-free scoped access")
+    public var unsafeMass: UnsafeBufferPointer<Float> {
         lock.lock(); let n = _count; let h = handle; let p = col_mass; lock.unlock()
         guard n > 0, h != 0, let raw = UnsafeRawPointer(bitPattern: UInt(p)) else { return UnsafeBufferPointer(start: nil, count: 0) }
         return UnsafeBufferPointer(start: raw.assumingMemoryBound(to: Float.self), count: n)
@@ -471,19 +475,22 @@ public final class EntitySoA: @unchecked Sendable {
     public var count: Int { lock.lock(); defer { lock.unlock() }; return _count }
     public var isEmpty: Bool { count == 0 }
     /// Entity position vector.
-    public var pos: UnsafeBufferPointer<rich_Vec2> {
+    @available(*, deprecated, message: "Use withColumns(_:) or copyView() for race-free scoped access")
+    public var unsafePos: UnsafeBufferPointer<rich_Vec2> {
         lock.lock(); let n = _count; let h = handle; let p = col_pos; lock.unlock()
         guard n > 0, h != 0, let raw = UnsafeRawPointer(bitPattern: UInt(p)) else { return UnsafeBufferPointer(start: nil, count: 0) }
         return UnsafeBufferPointer(start: raw.assumingMemoryBound(to: rich_Vec2.self), count: n)
     }
     /// Entity severity tag.
-    public var severity: UnsafeBufferPointer<UInt32> {
+    @available(*, deprecated, message: "Use withColumns(_:) or copyView() for race-free scoped access")
+    public var unsafeSeverity: UnsafeBufferPointer<UInt32> {
         lock.lock(); let n = _count; let h = handle; let p = col_severity; lock.unlock()
         guard n > 0, h != 0, let raw = UnsafeRawPointer(bitPattern: UInt(p)) else { return UnsafeBufferPointer(start: nil, count: 0) }
         return UnsafeBufferPointer(start: raw.assumingMemoryBound(to: UInt32.self), count: n)
     }
     /// Entity numeric identifier.
-    public var id: UnsafeBufferPointer<UInt32> {
+    @available(*, deprecated, message: "Use withColumns(_:) or copyView() for race-free scoped access")
+    public var unsafeId: UnsafeBufferPointer<UInt32> {
         lock.lock(); let n = _count; let h = handle; let p = col_id; lock.unlock()
         guard n > 0, h != 0, let raw = UnsafeRawPointer(bitPattern: UInt(p)) else { return UnsafeBufferPointer(start: nil, count: 0) }
         return UnsafeBufferPointer(start: raw.assumingMemoryBound(to: UInt32.self), count: n)
@@ -496,7 +503,7 @@ public final class EntitySoA: @unchecked Sendable {
         return try body(_b_pos, _b_severity, _b_id)
     }
     public func copyView() -> EntitySoAView {
-        withColumns { _c0, _c1, _c2 in EntitySoAView(pos: Array(_c0).map { Vec2(fromC: $0) }, severity: Array(_c1).map { Severity(rawValue: $0)! }, id: Array(_c2)) }
+        withColumns { _c0, _c1, _c2 in EntitySoAView(pos: Array(_c0).map { Vec2(fromC: $0) }, severity: Array(_c1).map { guard let _v = Severity(rawValue: $0) else { preconditionFailure("Invalid Severity discriminant: \($0)") }; return _v }, id: Array(_c2)) }
     }
     public func close() {
         lock.lock(); let h = handle; handle = 0; _count = 0

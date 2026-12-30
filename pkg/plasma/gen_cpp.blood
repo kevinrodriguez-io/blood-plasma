@@ -8,11 +8,13 @@ const CPP_PREAMBLE_AND_RUNTIME: str = r#"
 #define {{mod_screaming}}_PLASMA_HPP
 
 #include "{{pfx}}.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 {{#if has_time}}
 #include <chrono>
 {{/if}}
+#include <compare>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -517,27 +519,33 @@ priv fn cpp_param_type(t: TypeRef) -> str {
 priv fn emit_cpp_refined_type(mut w: CodeWriter, rf: RefinedDef) {
     let bt = cpp_type(rf.base)
     let isuf = match rf.base.kind {
-        .U64 => "ULL"
+        .U64 | .Instant => "ULL"
         .I64 => "LL"
         .U32 => "u"
         _ => ""
     }
     let fsuf = if rf.base.kind == .F32 { "f" } else { "" }
-    let pred = translate_refinement_pred(rf.predicate, "v", rf.base, .CLike, isuf, fsuf)
+    let len_e = if rf.base.kind is .Str | .Url | .Bytes | .VecOf | .SetOf | .MapOf { "v.size()" } else { "" }
+    let pred = translate_refinement_pred(rf.predicate, "v", rf.base, .CLike, isuf, fsuf, len_e)
+    let is_scalar = rf.base.is_scalar_value() || rf.base.kind is .Duration | .Timestamp | .Instant
+    let ce = if is_scalar { "constexpr " } else { "" }
+    let param_t = if is_scalar { bt.clone() } else { "const ${bt}&" }
+    let ret_t = if is_scalar { bt.clone() } else { "const ${bt}&" }
     emit_doc_block(mut w, append_doc_note(rf.doc, "Refinement invariant: ${rf.predicate}"))
     w.open("class ${rf.name} {")
     w.line("${bt} value_{};")
-    w.line("constexpr ${rf.name}() noexcept = default;")
+    w.line("${ce}${rf.name}() noexcept = default;")
     w.dedent()
     w.line("public:")
     w.indent()
     w.line("using value_type = ${bt};")
-    w.open("explicit ${rf.name}(${bt} v) : value_(v) {")
-    w.line("if (!check(v)) throw std::invalid_argument(\"${rf.name} refinement failed: ${escape_string_lit(rf.predicate)}\");")
+    w.open("explicit ${rf.name}(${param_t} v) : value_(v) {")
+    w.line("if (!check(value_)) throw std::invalid_argument(\"${rf.name} refinement failed: ${escape_string_lit(rf.predicate)}\");")
     w.close("}")
-    w.line("static constexpr bool check(${bt} v) noexcept { return ${pred}; }")
-    w.line("constexpr ${bt} value() const noexcept { return value_; }")
-    w.line("bool operator==(const ${rf.name}&) const = default;")
+    w.line("static ${ce}bool check(${param_t} v) noexcept { (void)v; return ${pred}; }")
+    w.line("${ce}${ret_t} value() const noexcept { return value_; }")
+    w.line("${ce}bool operator==(const ${rf.name}&) const = default;")
+    w.line("${ce}auto operator<=>(const ${rf.name}&) const = default;")
     w.close("};")
     w.blank()
 }

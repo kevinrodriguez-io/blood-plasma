@@ -715,7 +715,8 @@ priv fn emit_rust_refined_type(mut w: CodeWriter, rf: RefinedDef) {
         .F64 => "f64"
         _ => ""
     }
-    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .CLike, isuf, fsuf)
+    let len_e = if rf.base.kind is .Str | .Url | .Bytes | .VecOf | .SetOf | .MapOf { "value.len()" } else { "" }
+    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .CLike, isuf, fsuf, len_e)
     emit_doc_rust(mut w, append_doc_note(rf.doc, "Refinement invariant: `${rf.predicate}`"))
     let is_copy = rf.base.is_scalar_value() || rf.base.kind is .Duration | .Timestamp | .Instant | .Uuid
     let is_float = rf.base.kind is .F32 | .F64

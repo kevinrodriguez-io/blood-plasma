@@ -128,7 +128,7 @@ func TestRichIssue6Live(t *testing.T) {
 		}
 	}
 
-	// 5. Zero-copy OwnedSlice[float64] & OwnedSlice[uint8]
+	// 5. Zero-copy OwnedSlice[float64] & OwnedSlice[uint8] via race-free WithSlice / Copy
 	ramp, err := MakeF64Ramp(5)
 	if err != nil {
 		t.Fatal(err)
@@ -137,18 +137,19 @@ func TestRichIssue6Live(t *testing.T) {
 	if ramp.Len() != 5 {
 		t.Fatalf("ramp len=%d", ramp.Len())
 	}
-	near(t, ramp.Slice()[4], 6.0)
+	ramp.WithSlice(func(xs []float64) { near(t, xs[4], 6.0) })
 
 	pat, err := MakeU8Pattern(6)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pat.Close()
-	if len(pat.Slice()) != 6 || pat.Slice()[5] != 15 {
-		t.Fatalf("pat mismatch: %v", pat.Slice())
+	patCopy := pat.Copy()
+	if len(patCopy) != 6 || patCopy[5] != 15 {
+		t.Fatalf("pat mismatch: %v", patCopy)
 	}
 
-	// 6. Zero-copy ParticleSoA + ParticleSoAView round-trip
+	// 6. Zero-copy ParticleSoA + ParticleSoAView round-trip via WithView / CopyView
 	batch, err := MakeParticles(4)
 	if err != nil {
 		t.Fatal(err)
@@ -157,9 +158,10 @@ func TestRichIssue6Live(t *testing.T) {
 	if batch.Len() != 4 {
 		t.Fatalf("particles len=%d", batch.Len())
 	}
-	near(t, batch.X()[3], 7.0)
-	near(t, batch.Y()[1], -2.5)
-	near(t, float64(batch.Mass()[2]), 3.0)
+	copiedView := batch.CopyView()
+	near(t, copiedView.X[3], 7.0)
+	near(t, copiedView.Y[1], -2.5)
+	near(t, float64(copiedView.Mass[2]), 3.0)
 	batch.WithView(func(v ParticleSoAView) {
 		near(t, WeightedXSum(v), 50.0)
 	})
@@ -204,10 +206,10 @@ func TestRichIssue6Live(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ents.Close()
-	if ents.Len() != 3 || ents.Severity()[0] != SeverityInfo || ents.Severity()[2] != SeverityFatal || ents.Id()[2] != 102 {
-		t.Fatalf("entities mismatch: len=%d sev=%v id=%v", ents.Len(), ents.Severity(), ents.Id())
-	}
 	ents.WithView(func(ev EntitySoAView) {
+		if len(ev.Pos) != 3 || ev.Severity[0] != SeverityInfo || ev.Severity[2] != SeverityFatal || ev.Id[2] != 102 {
+			t.Fatalf("entities mismatch: len=%d sev=%v id=%v", len(ev.Pos), ev.Severity, ev.Id)
+		}
 		near(t, SumActiveEntityX(ev), 12.0)
 	})
 	near(t, ScaleVec2AndSum(Vec2{X: 3.0, Y: 4.0}, []float64{10.0, 20.0}), 37.0)
@@ -251,7 +253,7 @@ func TestRichIssue6Live(t *testing.T) {
 		wg.Wait()
 	}
 
-	// 10. Hostile wire depth > 64 rejected cleanly by Go wireReader + dec_port refinement guard
+	// 10. Hostile wire depth > 64, dec_port refinement guard, writeTimestamp exact boundary, and hostile 0xFFFFFFFF length!
 	var deep []byte
 	for i := 0; i < 70; i++ {
 		deep = binary.LittleEndian.AppendUint32(deep, 1)
@@ -267,5 +269,41 @@ func TestRichIssue6Live(t *testing.T) {
 	_ = dec_port(badPortR)
 	if badPortR.err == nil {
 		t.Fatal("expected dec_port to reject port=0")
+	}
+
+	// Exact int64 nanosecond boundaries for writeTimestamp
+	wMax := &wireWriter{}
+	wMax.writeTimestamp(time.Unix(9223372036, 854775807))
+	if wMax.err != nil {
+		t.Fatalf("expected MaxInt64 timestamp to succeed, got %v", wMax.err)
+	}
+	wOver := &wireWriter{}
+	wOver.writeTimestamp(time.Unix(9223372036, 854775808))
+	if wOver.err == nil {
+		t.Fatal("expected MaxInt64+1ns timestamp to fail with overflow error")
+	}
+	wMin := &wireWriter{}
+	wMin.writeTimestamp(time.Unix(-9223372037, 145224192))
+	if wMin.err != nil {
+		t.Fatalf("expected MinInt64 timestamp to succeed, got %v", wMin.err)
+	}
+	wUnder := &wireWriter{}
+	wUnder.writeTimestamp(time.Unix(-9223372037, 145224191))
+	if wUnder.err == nil {
+		t.Fatal("expected MinInt64-1ns timestamp to fail with overflow error")
+	}
+
+	// Hostile 0xFFFFFFFF container length must fail cleanly without OOM!
+	var hostile []byte
+	hostile = append(hostile, make([]byte, 16)...)         // uuid
+	hostile = binary.LittleEndian.AppendUint32(hostile, 0) // url len 0
+	hostile = append(hostile, make([]byte, 24)...)         // latency + recorded_at + monotonic
+	hostile = append(hostile, make([]byte, 8)...)          // coord.0
+	hostile = binary.LittleEndian.AppendUint32(hostile, 0) // coord.1 len 0
+	hostile = binary.LittleEndian.AppendUint32(hostile, 0xFFFFFFFF) // hostile nested map len!
+	hr := &wireReader{data: hostile}
+	_ = dec_event_record(hr)
+	if hr.err == nil {
+		t.Fatal("expected hostile 0xFFFFFFFF map length to fail with truncated error")
 	}
 }

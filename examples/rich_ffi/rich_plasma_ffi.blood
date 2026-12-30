@@ -521,7 +521,8 @@ pub fn rich_make_particles(in_buf: [u8], mut out_buf: [u8], mut out_written: u64
 
 @export("rich_weighted_x_sum")
 pub fn rich_weighted_x_sum(particles_x: [f64], particles_y: [f64], particles_mass: [f32]) -> f64 {
-    if particles_y.len() != particles_x.len() || particles_mass.len() != particles_x.len() { return 0.0 }
+    assert particles_y.len() == particles_x.len()
+    assert particles_mass.len() == particles_x.len()
     weighted_x_sum(Particle.SoA.View { x: particles_x, y: particles_y, mass: particles_mass })
 }
 
@@ -581,7 +582,8 @@ pub fn rich_make_entities(in_buf: [u8], mut out_buf: [u8], mut out_written: u64,
 
 @export("rich_sum_active_entity_x")
 pub fn rich_sum_active_entity_x(entities_pos: [Vec2], entities_severity: [Severity], entities_id: [u32]) -> f64 {
-    if entities_severity.len() != entities_pos.len() || entities_id.len() != entities_pos.len() { return 0.0 }
+    assert entities_severity.len() == entities_pos.len()
+    assert entities_id.len() == entities_pos.len()
     sum_active_entity_x(Entity.SoA.View { pos: entities_pos, severity: entities_severity, id: entities_id })
 }
 

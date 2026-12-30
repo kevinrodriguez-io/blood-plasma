@@ -56,10 +56,31 @@ export class PlasmaWireWriter {
   writeStr(s: string): void { const b = textEncoder.encode(s); this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeBytes(b: Uint8Array): void { this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeUuid(s: string): void {
+    if (!/^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$/.test(s)) {
+      throw new RangeError(`Invalid UUID: ${s}`);
+    }
     const hex = s.replace(/-/g, "");
-    if (!/^[0-9a-fA-F]{32}$/.test(hex)) throw new RangeError(`Invalid UUID: ${s}`);
     this.ensure(16);
     for (let i = 0; i < 16; i++) this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  writeDuration(ms: number): void {
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Duration must be finite");
+    const whole = Math.trunc(ms);
+    const frac = Math.round((ms - whole) * 1_000_000);
+    const ns = BigInt(whole) * 1_000_000n + BigInt(frac);
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Duration out of i64 nanosecond range: ${ms}ms`);
+    }
+    this.writeI64(ns);
+  }
+  writeTimestamp(d: Date): void {
+    const ms = d.getTime();
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Timestamp must be a valid Date");
+    const ns = BigInt(Math.trunc(ms)) * 1_000_000n;
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Timestamp out of i64 nanosecond range: ${d.toISOString()}`);
+    }
+    this.writeI64(ns);
   }
   finish(): Uint8Array { return this.buf.subarray(0, this.pos); }
 }
@@ -113,10 +134,31 @@ export class PlasmaWireWriter {
   writeStr(s) { const b = textEncoder.encode(s); this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeBytes(b) { this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeUuid(s) {
+    if (!/^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$/.test(s)) {
+      throw new RangeError(`Invalid UUID: ${s}`);
+    }
     const hex = s.replace(/-/g, "");
-    if (!/^[0-9a-fA-F]{32}$/.test(hex)) throw new RangeError(`Invalid UUID: ${s}`);
     this.ensure(16);
     for (let i = 0; i < 16; i++) this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  writeDuration(ms) {
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Duration must be finite");
+    const whole = Math.trunc(ms);
+    const frac = Math.round((ms - whole) * 1_000_000);
+    const ns = BigInt(whole) * 1_000_000n + BigInt(frac);
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Duration out of i64 nanosecond range: ${ms}ms`);
+    }
+    this.writeI64(ns);
+  }
+  writeTimestamp(d) {
+    const ms = d.getTime();
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Timestamp must be a valid Date");
+    const ns = BigInt(Math.trunc(ms)) * 1_000_000n;
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Timestamp out of i64 nanosecond range: ${d.toISOString()}`);
+    }
+    this.writeI64(ns);
   }
   finish() { return this.buf.subarray(0, this.pos); }
 }
@@ -1042,49 +1084,98 @@ priv fn emit_ts_blittable_multi(
         let pn = to_camel(p.name)
         if p.ty.kind == .SoAView {
             if c.find_record(p.ty.name) is .Some(r) {
+                // Validate column buffer types & compute normalized element counts first
+                for f in r.fields {
+                    let fnm = to_camel(f.name)
+                    let (fsz, _) = c.c_type_layout(f.ty)
+                    let ta = ts_typed_array_name(f.ty)
+                    let col_v = "${pn}.${fnm}"
+                    let tag = "p${pi}_${f.name}"
+                    if f.ty.kind == .Record {
+                        w.line("let _cnt_${tag} = 0;")
+                        w.open("if (${col_v} instanceof Uint8Array) {")
+                        w.line("if ((${col_v}.byteLength % ${fsz}) !== 0) throw new RangeError(\"${r.name}SoAView.${fnm} byteLength must be a multiple of ${fsz}\");")
+                        w.line("_cnt_${tag} = ${col_v}.byteLength / ${fsz};")
+                        w.close("} else if (ArrayBuffer.isView(${col_v})) {")
+                        w.indent()
+                        w.line("throw new TypeError(\"Expected Uint8Array or ${f.ty.name}[] for ${r.name}SoAView.${fnm}\");")
+                        w.close("} else {")
+                        w.indent()
+                        w.line("_cnt_${tag} = ${col_v}.length;")
+                        w.close("}")
+                    } else {
+                        w.line("if (ArrayBuffer.isView(${col_v}) && !(${col_v} instanceof ${ta})) throw new TypeError(\"Expected ${ta} or array for ${r.name}SoAView.${fnm}\");")
+                        w.line("const _cnt_${tag} = ${col_v}.length;")
+                    }
+                }
                 if r.fields.len() >= 2 {
-                    let f0 = to_camel(r.fields[0].name)
+                    let t0 = "p${pi}_${r.fields[0].name}"
                     let cond = std.text.Builder.new()
                     for fi in 1..r.fields.len() {
                         if fi > 1 { cond.push_str(" || ") }
-                        cond.push_str("${pn}.${to_camel(r.fields[fi].name)}.length !== ${pn}.${f0}.length")
+                        cond.push_str("_cnt_p${pi}_${r.fields[fi].name} !== _cnt_${t0}")
                     }
                     w.line("if (${cond.finish()}) throw new RangeError(\"${r.name}SoAView column length mismatch\");")
                 }
                 for f in r.fields {
                     if cnt > 0 { call_args.push_str(", ") }
                     let fnm = to_camel(f.name)
-                    let (fsz, _) = c.c_type_layout(f.ty)
+                    let (fsz, fal) = c.c_type_layout(f.ty)
+                    let align = if fal > 8 { fal } else { 16 }
+                    let ta = ts_typed_array_name(f.ty)
                     let col_v = "${pn}.${fnm}"
                     let tag = "p${pi}_${f.name}"
                     w.line("let _ptr_${tag} = 0;")
-                    w.open("if (${col_v}.length > 0) {")
-                    if f.ty.kind != .Record {
-                        // Zero-copy fast path when column is already a TypedArray over WASM linear memory!
-                        w.open("if (ArrayBuffer.isView(${col_v}) && ${col_v}.buffer === ${mod_expr}.exports.memory.buffer) {")
+                    w.open("if (_cnt_${tag} > 0) {")
+                    if f.ty.kind == .Record {
+                        // Zero-copy fast path for aligned Uint8Array backed by WASM linear memory (e.g. EntitySoA.pos)!
+                        w.open("if (${col_v} instanceof Uint8Array && ${col_v}.buffer === ${mod_expr}.exports.memory.buffer && (${col_v}.byteOffset % ${fal}) === 0) {")
                         w.line("_ptr_${tag} = ${col_v}.byteOffset >>> 0;")
-                        w.close("} else if (ArrayBuffer.isView(${col_v})) {")
+                        w.close("} else if (${col_v} instanceof Uint8Array) {")
                         w.indent()
                         w.line("const _blen_${tag} = ${col_v}.byteLength;")
-                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_blen_${tag}, 16) >>> 0;")
+                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_blen_${tag}, ${align}) >>> 0;")
+                        w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+                        w.line("_allocs.push([_ptr_${tag}, _blen_${tag}]);")
+                        w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _blen_${tag}).set(${col_v});")
+                        w.close("} else {")
+                        w.indent()
+                        w.line("const _raw_${tag} = new Uint8Array(_cnt_${tag} * ${fsz});")
+                        w.line("const _dv_${tag} = new DataView(_raw_${tag}.buffer);")
+                        w.open("for (let _i = 0; _i < _cnt_${tag}; _i++) {")
+                        emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "_i * ${fsz}", "${col_v}[_i]", f.ty)
+                        w.close("}")
+                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_raw_${tag}.length, ${align}) >>> 0;")
+                        w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+                        w.line("_allocs.push([_ptr_${tag}, _raw_${tag}.length]);")
+                        w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _raw_${tag}.length).set(_raw_${tag});")
+                        w.close("}")
+                    } else {
+                        // Zero-copy fast path when column is the exact matching TypedArray aligned over WASM linear memory!
+                        w.open("if (${col_v} instanceof ${ta} && ${col_v}.buffer === ${mod_expr}.exports.memory.buffer && (${col_v}.byteOffset % ${fal}) === 0) {")
+                        w.line("_ptr_${tag} = ${col_v}.byteOffset >>> 0;")
+                        w.close("} else if (${col_v} instanceof ${ta}) {")
+                        w.indent()
+                        w.line("const _blen_${tag} = ${col_v}.byteLength;")
+                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_blen_${tag}, ${align}) >>> 0;")
                         w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
                         w.line("_allocs.push([_ptr_${tag}, _blen_${tag}]);")
                         w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _blen_${tag}).set(new Uint8Array(${col_v}.buffer, ${col_v}.byteOffset, _blen_${tag}));")
                         w.close("} else {")
                         w.indent()
+                        w.line("const _raw_${tag} = new Uint8Array(_cnt_${tag} * ${fsz});")
+                        w.line("const _dv_${tag} = new DataView(_raw_${tag}.buffer);")
+                        w.open("for (let _i = 0; _i < _cnt_${tag}; _i++) {")
+                        emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "_i * ${fsz}", "${col_v}[_i]", f.ty)
+                        w.close("}")
+                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_raw_${tag}.length, ${align}) >>> 0;")
+                        w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+                        w.line("_allocs.push([_ptr_${tag}, _raw_${tag}.length]);")
+                        w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _raw_${tag}.length).set(_raw_${tag});")
+                        w.close("}")
                     }
-                    w.line("const _raw_${tag} = new Uint8Array(${col_v}.length * ${fsz});")
-                    w.line("const _dv_${tag} = new DataView(_raw_${tag}.buffer);")
-                    w.open("for (let _i = 0; _i < ${col_v}.length; _i++) {")
-                    emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "_i * ${fsz}", "${col_v}[_i]", f.ty)
                     w.close("}")
-                    w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_raw_${tag}.length, 16) >>> 0;")
-                    w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
-                    w.line("_allocs.push([_ptr_${tag}, _raw_${tag}.length]);")
-                    w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _raw_${tag}.length).set(_raw_${tag});")
-                    if f.ty.kind != .Record { w.close("}") }
-                    w.close("}")
-                    call_args.push_str("_ptr_${tag}, ${col_v}.length")
+                    call_args.push_str("_ptr_${tag}, _cnt_${tag}")
                     cnt += 1
                 }
             }
@@ -1706,8 +1797,8 @@ priv fn emit_ts_write(mut w: CodeWriter, m: LoweredModule, expr: str, t: TypeRef
         .F64 => w.line("w.writeF64(${expr});")
         .Str => w.line("w.writeStr(${expr});")
         .Bytes => w.line("w.writeBytes(${expr});")
-        .Duration => w.line("w.writeI64((() => { const _ms = ${expr}; if (!Number.isFinite(_ms)) throw new RangeError(\"Blood Plasma Duration must be finite\"); return BigInt(Math.round(_ms * 1_000_000)); })());")
-        .Timestamp => w.line("w.writeI64((() => { const _ms = (${expr}).getTime(); if (!Number.isFinite(_ms)) throw new RangeError(\"Blood Plasma Timestamp must be valid\"); return BigInt(Math.trunc(_ms)) * 1_000_000n; })());")
+        .Duration => w.line("w.writeDuration(${expr});")
+        .Timestamp => w.line("w.writeTimestamp(${expr});")
         .Uuid => w.line("w.writeUuid(${expr});")
         .Url => w.line("w.writeStr((${expr}).href);")
         .Record | .Enum | .Error | .Refined => w.line("enc_${to_snake(t.name)}(w, ${expr});")

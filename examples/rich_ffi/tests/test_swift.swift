@@ -99,15 +99,17 @@ do {
     emptyRamp.close()
 
     let pat = makeU8Pattern() // default n = 8
-    expect(pat.count == 8 && pat.buffer[5] == 15, "u8 pattern")
+    expect(pat.count == 8 && pat.withUnsafeBufferPointer { $0[5] } == 15, "u8 pattern")
     pat.close()
 
     // 6. Zero-copy ParticleSoA + direct ParticleSoA overload (no copy!) + ParticleSoAView round-trip
     let batch = makeParticles() // default count = 4
     expect(batch.count == 4, "particles count")
-    expect(abs(batch.x[3] - 7.0) < 1e-9, "particles.x[3]")
-    expect(abs(batch.y[1] - (-2.5)) < 1e-9, "particles.y[1]")
-    expect(abs(Double(batch.mass[2]) - 3.0) < 1e-6, "particles.mass[2]")
+    batch.withColumns { xs, ys, ms in
+        expect(abs(xs[3] - 7.0) < 1e-9, "particles.x[3]")
+        expect(abs(ys[1] - (-2.5)) < 1e-9, "particles.y[1]")
+        expect(abs(Double(ms[2]) - 3.0) < 1e-6, "particles.mass[2]")
+    }
     let wsumDirect = weightedXSum(particles: batch) // Zero-copy direct ParticleSoA overload!
     expect(abs(wsumDirect - 50.0) < 1e-9, "direct zero-copy weightedXSum == 50.0")
     let wsum = weightedXSum(particles: batch.copyView())

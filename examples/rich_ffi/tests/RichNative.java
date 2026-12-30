@@ -100,6 +100,14 @@ public class RichNative {
         double scaled = rich_scale_vec2_and_sum(origArr, xsArr);
         if (Math.abs(scaled - 37.0) > 1e-9) throw new AssertionError("scale_vec2_and_sum expected 37.0, got " + scaled);
 
+        // Short/null byte[] for @repr(C) Record param must throw IllegalArgumentException (no OOB read!)
+        boolean threwShort = false;
+        try { rich_scale_vec2_and_sum(new byte[4], xsArr); } catch (IllegalArgumentException ex) { threwShort = true; }
+        if (!threwShort) throw new AssertionError("Expected IllegalArgumentException for truncated Vec2 buffer");
+        boolean threwNull = false;
+        try { rich_scale_vec2_and_sum(null, xsArr); } catch (IllegalArgumentException ex) { threwNull = true; }
+        if (!threwNull) throw new AssertionError("Expected IllegalArgumentException for null Vec2 buffer");
+
         System.out.println("PASS: JVM/Kotlin JNI Issue #6 live test (NewDirectByteBuffer OwnedSlice, non-scalar std.SoA, aligned copy & refinement guard)!");
     }
 }

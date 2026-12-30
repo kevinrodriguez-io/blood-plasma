@@ -5,9 +5,11 @@
 #define RICH_PLASMA_HPP
 
 #include "rich.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <compare>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -169,11 +171,12 @@ class Port {
 public:
     using value_type = uint16_t;
     explicit Port(uint16_t v) : value_(v) {
-        if (!check(v)) throw std::invalid_argument("Port refinement failed: self > 0 && self <= 65535");
+        if (!check(value_)) throw std::invalid_argument("Port refinement failed: self > 0 && self <= 65535");
     }
-    static constexpr bool check(uint16_t v) noexcept { return v > 0 && v <= 65535; }
+    static constexpr bool check(uint16_t v) noexcept { (void)v; return v > 0 && v <= 65535; }
     constexpr uint16_t value() const noexcept { return value_; }
-    bool operator==(const Port&) const = default;
+    constexpr bool operator==(const Port&) const = default;
+    constexpr auto operator<=>(const Port&) const = default;
 };
 
 /**
@@ -186,11 +189,12 @@ class Ratio {
 public:
     using value_type = double;
     explicit Ratio(double v) : value_(v) {
-        if (!check(v)) throw std::invalid_argument("Ratio refinement failed: self >= 0.0 && self <= 1.0");
+        if (!check(value_)) throw std::invalid_argument("Ratio refinement failed: self >= 0.0 && self <= 1.0");
     }
-    static constexpr bool check(double v) noexcept { return v >= 0.0 && v <= 1.0; }
+    static constexpr bool check(double v) noexcept { (void)v; return v >= 0.0 && v <= 1.0; }
     constexpr double value() const noexcept { return value_; }
-    bool operator==(const Ratio&) const = default;
+    constexpr bool operator==(const Ratio&) const = default;
+    constexpr auto operator<=>(const Ratio&) const = default;
 };
 
 /** 2D physical particle stored in zero-copy Structure-of-Arrays column layout. */

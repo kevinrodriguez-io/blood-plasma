@@ -47,15 +47,19 @@ assert.ok(Math.abs(mod.weightedXSum({ x: batch.x, y: batch.y, mass: batch.mass }
 assert.equal(batch.copy().x[3], 7.0);
 batch.close();
 
-// Non-scalar Entity.SoA + multi-param blittable Record packing in zero-transpile ESM!
+// Non-scalar Entity.SoA (zero-copy direct `ents.pos`!) + wrong-TypedArray guard + multi-param blittable Record packing!
 const ents = mod.makeEntities(3);
 assert.equal(ents.pos.byteLength, 3 * 16);
 assert.ok(Math.abs(mod.sumActiveEntityX({
-  pos: [{ x: 1, y: 0 }, { x: 11, y: 2 }, { x: 21, y: 4 }],
+  pos: ents.pos,
   severity: ents.severity,
   id: ents.id,
 }) - 12.0) < 1e-9);
 ents.close();
+assert.throws(
+  () => mod.weightedXSum({ x: new Uint8Array(2), y: new Float64Array(2), mass: new Float32Array(2) }),
+  TypeError
+);
 assert.ok(Math.abs(mod.scaleVec2AndSum({ x: 3.0, y: 4.0 }, [10.0, 20.0]) - 37.0) < 1e-9);
 assert.throws(() => mod.weightedXSum({ x: [1, 2], y: [1], mass: [1, 1] }), RangeError);
 
