@@ -79,8 +79,7 @@ pub fn sync_obj_mark_poisoned<T: std.Storable + std.Portable + std.Shareable>(ha
     })
 }
 
-/// Acquires an O(1) zero-copy `Shared<T>` read reference from a plain `SyncObjectBox<T>`,
-/// atomically bumping `readers.active` inside `cell` before releasing `cell`.
+/// Acquires an O(1) zero-copy `Shared<T>` read reference from a plain `SyncObjectBox<T>`.
 pub fn handle_acquire_read<T: std.Storable + std.Portable + std.Shareable>(handle: u64) -> SharedObjRead<T> {
     if handle == 0 { return .Invalid }
     let quad_opt = hot_with_shared<
@@ -131,7 +130,6 @@ pub fn handle_acquire_read<T: std.Storable + std.Portable + std.Shareable>(handl
         }
         match st.value {
             .Some(arc) => {
-                reader_inc_active(readers)
                 (STATUS_OK, .Some(std.sync.Shared.share(arc)))
             }
             .None => {

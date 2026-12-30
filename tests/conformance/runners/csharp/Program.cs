@@ -131,6 +131,16 @@ static class ConformanceProgram
         Task.Run(() => { for (int i = 0; i < 500; i++) _ = ctr.Add(1); }).GetAwaiter().GetResult();
         Check(ctr.Value() == 1010, "handoff add");
         Check(ctr.Label() == "cs:1010", "label");
+        // Concurrent same-handle mutation + reads: 4 tasks x 250 Add(1)
+        Parallel.For(0, 4, _ =>
+        {
+            for (int i = 0; i < 250; i++)
+            {
+                _ = ctr.Add(1);
+                if ((i & 31) == 0) _ = ctr.Value();
+            }
+        });
+        Check(ctr.Value() == 2010, "concurrent same-handle add");
         Check(ctr.AppendNote(uni) == 1UL, "append note");
         var notes = ctr.Notes();
         Check(notes.Count == 1 && notes[0] == uni, "notes");

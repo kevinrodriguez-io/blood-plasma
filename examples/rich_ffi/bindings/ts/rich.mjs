@@ -569,9 +569,10 @@ export class RichModule {
     let spillHandled = false;
     try {
       if (input.length > 0) {
-        inPtr = e.blood_alloc(input.length, 16) >>> 0;
+        const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;
+        inPtr = e.blood_alloc(inSrc.length, 16) >>> 0;
         if (inPtr === 0) throw new Error("Plasma WASM allocation failed (input)");
-        new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+        new Uint8Array(e.memory.buffer, inPtr, inSrc.length).set(inSrc);
       }
       outPtr = e.blood_alloc(outCap, 16) >>> 0;
       metaPtr = e.blood_alloc(16, 8) >>> 0;
@@ -713,10 +714,11 @@ export class RichModule {
           _ptr_p0_x = particles.x.byteOffset >>> 0;
         } else if (particles.x instanceof Float64Array) {
           const _blen_p0_x = particles.x.byteLength;
+          const _src_p0_x = particles.x.buffer === this.exports.memory.buffer ? new Uint8Array(particles.x.buffer, particles.x.byteOffset, _blen_p0_x).slice() : new Uint8Array(particles.x.buffer, particles.x.byteOffset, _blen_p0_x);
           _ptr_p0_x = this.exports.blood_alloc(_blen_p0_x, 16) >>> 0;
           if (_ptr_p0_x === 0) throw new Error("Plasma WASM allocation failed");
           _allocs.push([_ptr_p0_x, _blen_p0_x]);
-          new Uint8Array(this.exports.memory.buffer, _ptr_p0_x, _blen_p0_x).set(new Uint8Array(particles.x.buffer, particles.x.byteOffset, _blen_p0_x));
+          new Uint8Array(this.exports.memory.buffer, _ptr_p0_x, _blen_p0_x).set(_src_p0_x);
         } else {
           const _raw_p0_x = new Uint8Array(_cnt_p0_x * 8);
           const _dv_p0_x = new DataView(_raw_p0_x.buffer);
@@ -735,10 +737,11 @@ export class RichModule {
           _ptr_p0_y = particles.y.byteOffset >>> 0;
         } else if (particles.y instanceof Float64Array) {
           const _blen_p0_y = particles.y.byteLength;
+          const _src_p0_y = particles.y.buffer === this.exports.memory.buffer ? new Uint8Array(particles.y.buffer, particles.y.byteOffset, _blen_p0_y).slice() : new Uint8Array(particles.y.buffer, particles.y.byteOffset, _blen_p0_y);
           _ptr_p0_y = this.exports.blood_alloc(_blen_p0_y, 16) >>> 0;
           if (_ptr_p0_y === 0) throw new Error("Plasma WASM allocation failed");
           _allocs.push([_ptr_p0_y, _blen_p0_y]);
-          new Uint8Array(this.exports.memory.buffer, _ptr_p0_y, _blen_p0_y).set(new Uint8Array(particles.y.buffer, particles.y.byteOffset, _blen_p0_y));
+          new Uint8Array(this.exports.memory.buffer, _ptr_p0_y, _blen_p0_y).set(_src_p0_y);
         } else {
           const _raw_p0_y = new Uint8Array(_cnt_p0_y * 8);
           const _dv_p0_y = new DataView(_raw_p0_y.buffer);
@@ -757,10 +760,11 @@ export class RichModule {
           _ptr_p0_mass = particles.mass.byteOffset >>> 0;
         } else if (particles.mass instanceof Float32Array) {
           const _blen_p0_mass = particles.mass.byteLength;
+          const _src_p0_mass = particles.mass.buffer === this.exports.memory.buffer ? new Uint8Array(particles.mass.buffer, particles.mass.byteOffset, _blen_p0_mass).slice() : new Uint8Array(particles.mass.buffer, particles.mass.byteOffset, _blen_p0_mass);
           _ptr_p0_mass = this.exports.blood_alloc(_blen_p0_mass, 16) >>> 0;
           if (_ptr_p0_mass === 0) throw new Error("Plasma WASM allocation failed");
           _allocs.push([_ptr_p0_mass, _blen_p0_mass]);
-          new Uint8Array(this.exports.memory.buffer, _ptr_p0_mass, _blen_p0_mass).set(new Uint8Array(particles.mass.buffer, particles.mass.byteOffset, _blen_p0_mass));
+          new Uint8Array(this.exports.memory.buffer, _ptr_p0_mass, _blen_p0_mass).set(_src_p0_mass);
         } else {
           const _raw_p0_mass = new Uint8Array(_cnt_p0_mass * 4);
           const _dv_p0_mass = new DataView(_raw_p0_mass.buffer);
@@ -821,10 +825,11 @@ export class RichModule {
           _ptr_p0_pos = entities.pos.byteOffset >>> 0;
         } else if (entities.pos instanceof Uint8Array) {
           const _blen_p0_pos = entities.pos.byteLength;
+          const _src_p0_pos = entities.pos.buffer === this.exports.memory.buffer ? entities.pos.slice() : entities.pos;
           _ptr_p0_pos = this.exports.blood_alloc(_blen_p0_pos, 16) >>> 0;
           if (_ptr_p0_pos === 0) throw new Error("Plasma WASM allocation failed");
           _allocs.push([_ptr_p0_pos, _blen_p0_pos]);
-          new Uint8Array(this.exports.memory.buffer, _ptr_p0_pos, _blen_p0_pos).set(entities.pos);
+          new Uint8Array(this.exports.memory.buffer, _ptr_p0_pos, _blen_p0_pos).set(_src_p0_pos);
         } else {
           const _raw_p0_pos = new Uint8Array(_cnt_p0_pos * 16);
           const _dv_p0_pos = new DataView(_raw_p0_pos.buffer);
@@ -844,10 +849,11 @@ export class RichModule {
           _ptr_p0_severity = entities.severity.byteOffset >>> 0;
         } else if (entities.severity instanceof Uint32Array) {
           const _blen_p0_severity = entities.severity.byteLength;
+          const _src_p0_severity = entities.severity.buffer === this.exports.memory.buffer ? new Uint8Array(entities.severity.buffer, entities.severity.byteOffset, _blen_p0_severity).slice() : new Uint8Array(entities.severity.buffer, entities.severity.byteOffset, _blen_p0_severity);
           _ptr_p0_severity = this.exports.blood_alloc(_blen_p0_severity, 16) >>> 0;
           if (_ptr_p0_severity === 0) throw new Error("Plasma WASM allocation failed");
           _allocs.push([_ptr_p0_severity, _blen_p0_severity]);
-          new Uint8Array(this.exports.memory.buffer, _ptr_p0_severity, _blen_p0_severity).set(new Uint8Array(entities.severity.buffer, entities.severity.byteOffset, _blen_p0_severity));
+          new Uint8Array(this.exports.memory.buffer, _ptr_p0_severity, _blen_p0_severity).set(_src_p0_severity);
         } else {
           const _raw_p0_severity = new Uint8Array(_cnt_p0_severity * 4);
           const _dv_p0_severity = new DataView(_raw_p0_severity.buffer);
@@ -866,10 +872,11 @@ export class RichModule {
           _ptr_p0_id = entities.id.byteOffset >>> 0;
         } else if (entities.id instanceof Uint32Array) {
           const _blen_p0_id = entities.id.byteLength;
+          const _src_p0_id = entities.id.buffer === this.exports.memory.buffer ? new Uint8Array(entities.id.buffer, entities.id.byteOffset, _blen_p0_id).slice() : new Uint8Array(entities.id.buffer, entities.id.byteOffset, _blen_p0_id);
           _ptr_p0_id = this.exports.blood_alloc(_blen_p0_id, 16) >>> 0;
           if (_ptr_p0_id === 0) throw new Error("Plasma WASM allocation failed");
           _allocs.push([_ptr_p0_id, _blen_p0_id]);
-          new Uint8Array(this.exports.memory.buffer, _ptr_p0_id, _blen_p0_id).set(new Uint8Array(entities.id.buffer, entities.id.byteOffset, _blen_p0_id));
+          new Uint8Array(this.exports.memory.buffer, _ptr_p0_id, _blen_p0_id).set(_src_p0_id);
         } else {
           const _raw_p0_id = new Uint8Array(_cnt_p0_id * 4);
           const _dv_p0_id = new DataView(_raw_p0_id.buffer);

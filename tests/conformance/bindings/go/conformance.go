@@ -520,10 +520,10 @@ func dec_nested_envelope(r *wireReader) NestedEnvelope {
 	var out NestedEnvelope
 	if r.readU8() != 0 && r.enterDepth() { var ov_0 []map[string]PayloadEnum
 		if r.enterDepth() {
-			n_1 := uint64(r.readU32()); if r.err == nil { cap_1 := int(n_1); if cap_1 > 4096 { cap_1 = 4096 }; s_1 := make([]map[string]PayloadEnum, 0, cap_1)
+			n_1 := uint64(r.readU32()); if r.err == nil { cap_1 := 4096; if n_1 < 4096 { cap_1 = int(n_1) }; s_1 := make([]map[string]PayloadEnum, 0, cap_1)
 			for i_1 := uint64(0); i_1 < n_1 && r.err == nil; i_1++ { var el_1 map[string]PayloadEnum
 				if r.enterDepth() {
-					n_2 := uint64(r.readU32()); if r.err == nil { cap_2 := int(n_2); if cap_2 > 4096 { cap_2 = 4096 }; m_2 := make(map[string]PayloadEnum, cap_2)
+					n_2 := uint64(r.readU32()); if r.err == nil { cap_2 := 4096; if n_2 < 4096 { cap_2 = int(n_2) }; m_2 := make(map[string]PayloadEnum, cap_2)
 					for i_2 := uint64(0); i_2 < n_2 && r.err == nil; i_2++ { var mk_2 string; var mv_2 PayloadEnum
 						mk_2 = r.readStr()
 						mv_2 = dec_payload_enum(r)
@@ -1131,7 +1131,7 @@ func (o *StressCounter) Notes() ([]string, error) {
 	r := &wireReader{data: bytes}
 	var res []string
 	if r.enterDepth() {
-		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := int(n_0); if cap_0 > 4096 { cap_0 = 4096 }; s_0 := make([]string, 0, cap_0)
+		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := 4096; if n_0 < 4096 { cap_0 = int(n_0) }; s_0 := make([]string, 0, cap_0)
 		for i_0 := uint64(0); i_0 < n_0 && r.err == nil; i_0++ { var el_0 string
 			el_0 = r.readStr()
 			if r.err == nil { s_0 = append(s_0, el_0) }

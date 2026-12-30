@@ -464,9 +464,10 @@ export class LedgerModule {
     let spillHandled = false;
     try {
       if (input.length > 0) {
-        inPtr = e.blood_alloc(input.length, 16) >>> 0;
+        const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;
+        inPtr = e.blood_alloc(inSrc.length, 16) >>> 0;
         if (inPtr === 0) throw new Error("Plasma WASM allocation failed (input)");
-        new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+        new Uint8Array(e.memory.buffer, inPtr, inSrc.length).set(inSrc);
       }
       outPtr = e.blood_alloc(outCap, 16) >>> 0;
       metaPtr = e.blood_alloc(16, 8) >>> 0;
@@ -763,15 +764,21 @@ export class LedgerModule {
    * and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
    */
   auditedTransfer(owner: string, amount: bigint, auditSink?: AuditSink): string {
-    return this._withSvc_audit_sink(auditSink, (vt_audit_sink) => {
-      const w = new PlasmaWireWriter();
-      w.writeStr(owner);
-      w.writeI64(amount);
-      const out = this.callWire("ledger_audited_transfer", w.finish(), undefined, [vt_audit_sink]);
-      const r = new PlasmaWireReader(out);
-      if (r.readU8() !== 0) throw dec_ledger_error(r);
-      return r.readStr();
-    });
+    this._directCbThrown = false;
+    try {
+      return this._withSvc_audit_sink(auditSink, (vt_audit_sink) => {
+        const w = new PlasmaWireWriter();
+        w.writeStr(owner);
+        w.writeI64(amount);
+        const out = this.callWire("ledger_audited_transfer", w.finish(), undefined, [vt_audit_sink]);
+        const r = new PlasmaWireReader(out);
+        this._directCbThrown = false;
+        if (r.readU8() !== 0) throw dec_ledger_error(r);
+        return r.readStr();
+      });
+    } finally {
+      this._directCbThrown = false;
+    }
   }
 
   /**
@@ -919,6 +926,7 @@ export class Ledger {
    * re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
    */
   depositAudited(amount: bigint, memo: string, auditSink?: AuditSink): string {
+    this.mod._directCbThrown = false;
     try {
       return this.mod._withSvc_audit_sink(auditSink, (vt_audit_sink) => {
         const w = new PlasmaWireWriter();
@@ -926,6 +934,7 @@ export class Ledger {
         w.writeStr(memo);
         const out = this.mod.callWire("ledger_ledger_deposit_audited", w.finish(), this.handle, [vt_audit_sink]);
         const r = new PlasmaWireReader(out);
+        this.mod._directCbThrown = false;
         if (r.readU8() !== 0) throw dec_ledger_error(r);
         return r.readStr();
       });

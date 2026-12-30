@@ -294,6 +294,13 @@ int main(void) {
     pthread_join(hth2, NULL);
     assert(conformance_stress_counter_value(h) == 1100);
 
+    /* Concurrent same-handle mutation + reads: 4 OS threads x 250 add(1) on shared handle */
+    pthread_t cth[4];
+    handoff_arg cha = { .h = h, .iters = 250 };
+    for (int i = 0; i < 4; i++) assert(pthread_create(&cth[i], NULL, handoff_add_worker, &cha) == 0);
+    for (int i = 0; i < 4; i++) pthread_join(cth[i], NULL);
+    assert(conformance_stress_counter_value(h) == 2100);
+
     /* 4 OS threads operating on independent handles in parallel with zero host locks */
     pthread_t th[4];
     parallel_arg pa[4];
@@ -308,7 +315,7 @@ int main(void) {
     uint8_t cad[8];
     write_i64_le(cad, 5);
     assert(conformance_stress_counter_checked_add(h, cad, sizeof(cad), scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
-    assert(spill == 0 && scratch[0] == 0 && (int64_t)read_u64_le(scratch + 1) == 1105);
+    assert(spill == 0 && scratch[0] == 0 && (int64_t)read_u64_le(scratch + 1) == 2105);
     write_i64_le(cad, -1);
     assert(conformance_stress_counter_checked_add(h, cad, sizeof(cad), scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
     assert(spill == 0 && scratch[0] == 1 && read_u32_le(scratch + 1) == CONFORMANCE_CONFORMANCE_ERROR_NEGATIVE_INPUT);

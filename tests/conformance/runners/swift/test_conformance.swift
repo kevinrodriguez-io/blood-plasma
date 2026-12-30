@@ -141,6 +141,19 @@ struct SwiftConformanceTest {
         serialGroup.wait()
         precondition(ctr.value() == 1010)
         precondition(ctr.label() == "swift:1010")
+        // Concurrent same-handle mutation + reads: 4 threads x 250 add(1) on shared handle
+        let sharedGroup = DispatchGroup()
+        let sharedQ = DispatchQueue(label: "plasma.conformance.shared", attributes: .concurrent)
+        for _ in 0..<4 {
+            sharedQ.async(group: sharedGroup) {
+                for i in 0..<250 {
+                    _ = ctr.add(delta: 1)
+                    if (i & 31) == 0 { _ = ctr.value() }
+                }
+            }
+        }
+        sharedGroup.wait()
+        precondition(ctr.value() == 2010)
         precondition(ctr.appendNote(note: uni) == 1)
         precondition(ctr.notes() == [uni])
 

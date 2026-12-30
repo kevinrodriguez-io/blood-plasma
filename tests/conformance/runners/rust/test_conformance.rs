@@ -247,6 +247,23 @@ fn main() {
     .unwrap();
     assert_eq!(unsafe { conformance_stress_counter_value(raw_h) }, 1010);
 
+    // Concurrent same-handle mutation + reads across 4 OS threads (4 x 250 add(1) = +1000)
+    let mut shared_threads = Vec::new();
+    for _ in 0..4 {
+        shared_threads.push(thread::spawn(move || {
+            for i in 0..250 {
+                let _ = unsafe { conformance_stress_counter_add(raw_h, 1) };
+                if (i & 31) == 0 {
+                    let _ = unsafe { conformance_stress_counter_value(raw_h) };
+                }
+            }
+        }));
+    }
+    for th in shared_threads {
+        th.join().unwrap();
+    }
+    assert_eq!(unsafe { conformance_stress_counter_value(raw_h) }, 2010);
+
     // Double-close safe (first returns 1, second returns 0) + use-after-close returns STATUS_BAD_HANDLE (2)
     assert_eq!(unsafe { conformance_stress_counter_drop(raw_h) }, 1);
     assert_eq!(unsafe { conformance_stress_counter_drop(raw_h) }, 0);

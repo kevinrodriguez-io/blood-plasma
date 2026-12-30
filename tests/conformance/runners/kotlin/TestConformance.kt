@@ -133,6 +133,23 @@ fun main(args: Array<String>) {
     }
     checkCond(ctr.value() == 1010L, "handoff value=${ctr.value()}")
     checkCond(ctr.label() == "kt:1010", "label")
+    // Concurrent same-handle mutation + reads: 4 threads x 250 add(1)
+    val sharedErrors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+    val sharedThreads = List(4) {
+        Thread {
+            try {
+                for (i in 0 until 250) {
+                    ctr.add(1L)
+                    if ((i and 31) == 0) ctr.value()
+                }
+            } catch (t: Throwable) {
+                sharedErrors.add(t)
+            }
+        }.also { it.start() }
+    }
+    sharedThreads.forEach { it.join() }
+    if (sharedErrors.isNotEmpty()) throw sharedErrors.first()
+    checkCond(ctr.value() == 2010L, "concurrent same-handle value=${ctr.value()}")
     checkCond(ctr.appendNote(uni) == 1uL, "appendNote")
     checkCond(ctr.notes() == listOf(uni), "notes")
 

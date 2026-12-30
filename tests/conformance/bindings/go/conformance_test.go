@@ -192,6 +192,24 @@ func TestConformanceUniversal(t *testing.T) {
 	if lbl, err := ctr.Label(); err != nil || lbl != "go:1010" {
 		t.Fatalf("Label = %q %v", lbl, err)
 	}
+	// Concurrent same-handle mutation + reads under -race: 4 goroutines x 250 Add(1)
+	var sharedWG sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		sharedWG.Add(1)
+		go func() {
+			defer sharedWG.Done()
+			for i := 0; i < 250; i++ {
+				_ = ctr.Add(1)
+				if (i & 31) == 0 {
+					_ = ctr.Value()
+				}
+			}
+		}()
+	}
+	sharedWG.Wait()
+	if ctr.Value() != 2010 {
+		t.Fatalf("concurrent same-handle Value = %d, want 2010", ctr.Value())
+	}
 	if n, err := ctr.AppendNote(uni); err != nil || n != 1 {
 		t.Fatalf("AppendNote = %d %v", n, err)
 	}

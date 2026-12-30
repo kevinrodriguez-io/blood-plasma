@@ -597,6 +597,12 @@ priv fn emit_purego_service_callbacks(mut w: CodeWriter, m: LoweredModule) {
         for op in s.ops {
             let mname = to_pascal(op.name)
             if op.pass_mode == .Direct {
+                let has_rec_cb = op.ret.kind == .Record || for p in op.params { if p.ty.kind == .Record { break true } } else { false }
+                if has_rec_cb {
+                    w.line("// Direct struct-by-value callback ${s.name}.${op.name} is not supported by purego.NewCallback; use cgo or Wire mode.")
+                    w.line("lib.cb_${sn}_${op.name} = 0")
+                    continue
+                }
                 let ps = std.text.Builder.new()
                 let args = std.text.Builder.new()
                 ps.push_str("ctx uint64")
@@ -709,6 +715,14 @@ priv fn emit_purego_service_callbacks(mut w: CodeWriter, m: LoweredModule) {
         w.line("id := lib.nextSvcId")
         w.line("lib.reg_${sn}[id] = impl")
         w.line("lib.svcMu.Unlock()")
+        for op in s.ops {
+            if op.pass_mode == .Direct {
+                let has_rec_cb = op.ret.kind == .Record || for p in op.params { if p.ty.kind == .Record { break true } } else { false }
+                if has_rec_cb {
+                    w.line("if lib.cb_${sn}_${op.name} == 0 { lib.svcMu.Lock(); delete(lib.reg_${sn}, id); lib.svcMu.Unlock(); panic(\"Blood Plasma purego does not support Direct struct-by-value callback ${s.name}.${op.name}; use cgo or Wire mode\") }")
+                }
+            }
+        }
         w.open("vt := &puregoVTable_${s.name}{")
         w.line("ctx: id,")
         for op in s.ops { w.line("fn_${op.name}: lib.cb_${sn}_${op.name},") }
@@ -877,9 +891,10 @@ priv fn emit_purego_read_assign(mut w: CodeWriter, lib_expr: str, target: str, t
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.open("{")
-                w.line("n_${d} := int(r.readU32()); s_${d} := make([]${purego_type(t.args[0])}, n_${d})")
-                w.open("for i_${d} := 0; i_${d} < n_${d}; i_${d}++ {")
-                emit_purego_read_assign(mut w, lib_expr, "s_${d}[i_${d}]", t.args[0], d + 1)
+                w.line("n_${d} := uint64(r.readU32()); cap_${d} := 4096; if n_${d} < 4096 { cap_${d} = int(n_${d}) }; s_${d} := make([]${purego_type(t.args[0])}, 0, cap_${d})")
+                w.open("for i_${d} := uint64(0); i_${d} < n_${d}; i_${d}++ { var el_${d} ${purego_type(t.args[0])}")
+                emit_purego_read_assign(mut w, lib_expr, "el_${d}", t.args[0], d + 1)
+                w.line("s_${d} = append(s_${d}, el_${d})")
                 w.close("}")
                 w.line("${target} = s_${d}")
                 w.close("}")
@@ -896,8 +911,8 @@ priv fn emit_purego_read_assign(mut w: CodeWriter, lib_expr: str, target: str, t
         .MapOf => {
             if t.args.len() >= 2 {
                 w.open("{")
-                w.line("n_${d} := int(r.readU32()); m_${d} := make(map[${purego_type(t.args[0])}]${purego_type(t.args[1])}, n_${d})")
-                w.open("for i_${d} := 0; i_${d} < n_${d}; i_${d}++ { var mk_${d} ${purego_type(t.args[0])}; var mv_${d} ${purego_type(t.args[1])}")
+                w.line("n_${d} := uint64(r.readU32()); cap_${d} := 4096; if n_${d} < 4096 { cap_${d} = int(n_${d}) }; m_${d} := make(map[${purego_type(t.args[0])}]${purego_type(t.args[1])}, cap_${d})")
+                w.open("for i_${d} := uint64(0); i_${d} < n_${d}; i_${d}++ { var mk_${d} ${purego_type(t.args[0])}; var mv_${d} ${purego_type(t.args[1])}")
                 emit_purego_read_assign(mut w, lib_expr, "mk_${d}", t.args[0], d + 1)
                 emit_purego_read_assign(mut w, lib_expr, "mv_${d}", t.args[1], d + 1)
                 w.line("m_${d}[mk_${d}] = mv_${d}")

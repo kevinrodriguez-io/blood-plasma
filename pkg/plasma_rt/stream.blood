@@ -708,8 +708,8 @@ pub fn observable_unwatch<T: std.Storable + std.Portable + std.Shareable>(obj_ha
 // ---------------------------------------------------------------------------
 // Deferred-drop, O(1) zero-copy parallel-reader / trap-poison-aware object box.
 //
-// - Read-only methods acquire a `Shared<T>` refcount bump + increment `readers.active`
-//   atomically inside `cell`'s mutex (O(1), no `Clone` bound, zero copy), release `cell`,
+// - Read-only methods acquire a `Shared<T>` refcount bump atomically inside `cell`'s mutex
+//   (O(1), no `Clone` bound, zero copy), release `cell`,
 //   and run outside `cell` under one of 8 CAS-reserved `ReaderTracker` unwind stripes
 //   (up to 8 concurrent parallel readers; CAS reservation guarantees no second reader can
 //   ever touch a stripe poisoned by a trapped reader). Because Blood 0.0.26 traps unwind
@@ -732,7 +732,6 @@ pub fn observable_unwatch<T: std.Storable + std.Portable + std.Shareable>(obj_ha
 /// `Mutex.is_poisoned()` (writers never lock stripes, eliminating busy-spins & poison-cascades).
 pub struct ReaderTracker {
     priv next: std.sync.Atomic<u64>
-    priv active: std.sync.Atomic<u64>
     priv done: std.sync.Channel<()>
     priv b0: std.sync.Atomic<u64>
     priv b1: std.sync.Atomic<u64>
@@ -755,7 +754,6 @@ pub struct ReaderTracker {
 pub fn reader_tracker_new() -> std.sync.Shared<ReaderTracker> {
     std.sync.Shared.new(ReaderTracker {
         next: std.sync.Atomic.new<u64>(0u64)
-        active: std.sync.Atomic.new<u64>(0u64)
         done: std.sync.Channel.new<()>(1u64)
         b0: std.sync.Atomic.new<u64>(0u64)
         b1: std.sync.Atomic.new<u64>(0u64)
@@ -779,7 +777,7 @@ pub fn reader_tracker_new() -> std.sync.Shared<ReaderTracker> {
 pub fn reader_tracker_release(move rt: std.sync.Shared<ReaderTracker>) {
     std.sync.Shared.release_with(move rt, { move t =>
         let ReaderTracker {
-            next: _, active: _, done,
+            next: _, done,
             b0: _, b1: _, b2: _, b3: _, b4: _, b5: _, b6: _, b7: _,
             s0, s1, s2, s3, s4, s5, s6, s7,
         } = move t
@@ -806,12 +804,6 @@ pub fn reader_any_poisoned(rt: std.sync.Shared<ReaderTracker>) -> bool {
             || obj_unit_guard_is_poisoned(t.s5)
             || obj_unit_guard_is_poisoned(t.s6)
             || obj_unit_guard_is_poisoned(t.s7)
-    })
-}
-
-pub fn reader_inc_active(rt: std.sync.Shared<ReaderTracker>) {
-    std.sync.Shared.with(rt, { t =>
-        let _ = t.active.fetch_add(1u64, .AcqRel)
     })
 }
 
@@ -894,11 +886,10 @@ pub fn reader_leave_stripe(rt: std.sync.Shared<ReaderTracker>, slot: i64) {
     })
 }
 
-/// Completes a read-only call AFTER `Shared.release(move arc)`: decrements `active`, wakes any
-/// parked writer (or 9th+ reader) immediately via `done`, and releases the tracker reference.
+/// Completes a read-only call AFTER `Shared.release(move arc)`: wakes any parked writer
+/// (or 9th+ reader) immediately via `done`, and releases the tracker reference.
 pub fn reader_finish_read(move rt: std.sync.Shared<ReaderTracker>) {
     std.sync.Shared.with(rt, { t =>
-        let _ = t.active.fetch_sub(1u64, .AcqRel)
         let _ = t.done.try_send(())
     })
     reader_tracker_release(move rt)
@@ -1139,8 +1130,7 @@ pub fn shared_obj_mark_poisoned<T: std.Storable + std.Portable + std.Shareable>(
     })
 }
 
-/// Acquires an O(1) zero-copy `Shared<T>` read reference from a `SharedObjectBox<T>`,
-/// atomically bumping `readers.active` inside `cell` before releasing `cell`.
+/// Acquires an O(1) zero-copy `Shared<T>` read reference from a `SharedObjectBox<T>`.
 pub fn shared_obj_acquire_read<T: std.Storable + std.Portable + std.Shareable>(handle: u64) -> SharedObjRead<T> {
     if handle == 0 { return .Invalid }
     let quad_opt = hot_with_shared<
@@ -1191,7 +1181,6 @@ pub fn shared_obj_acquire_read<T: std.Storable + std.Portable + std.Shareable>(h
         }
         match st.value {
             .Some(arc) => {
-                reader_inc_active(readers)
                 (STATUS_OK, .Some(std.sync.Shared.share(arc)))
             }
             .None => {

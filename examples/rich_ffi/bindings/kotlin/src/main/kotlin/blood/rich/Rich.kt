@@ -122,13 +122,11 @@ internal class PlasmaWireWriter(initialCap: Int = 256) {
     fun writeI64BE(v: Long) { ensure(8); ByteBuffer.wrap(buf, pos, 8).order(ByteOrder.BIG_ENDIAN).putLong(v); pos += 8 }
     fun writeDurationNanos(d: Duration) {
         if (d.isInfinite()) throw IllegalArgumentException("Blood Plasma Duration must be finite")
-        val ns = d.inWholeNanoseconds
-        if (ns == Long.MAX_VALUE || ns == Long.MIN_VALUE) {
-            if (d != Long.MAX_VALUE.nanoseconds && d != Long.MIN_VALUE.nanoseconds) {
-                throw IllegalArgumentException("Blood Plasma Duration out of Long nanosecond range: $d")
-            }
+        val ms = d.inWholeMilliseconds
+        if (ms > 9_223_372_036_854L || ms < -9_223_372_036_854L) {
+            throw IllegalArgumentException("Blood Plasma Duration out of Long nanosecond range: $d")
         }
-        writeI64(ns)
+        writeI64(d.inWholeNanoseconds)
     }
     fun toByteArray(): ByteArray = buf.copyOf(pos)
 }

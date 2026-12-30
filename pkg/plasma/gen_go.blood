@@ -1260,7 +1260,7 @@ priv fn emit_go_read_assign(mut w: CodeWriter, m: LoweredModule, target: str, t:
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.open("if r.enterDepth() {")
-                w.line("n_${d} := uint64(r.readU32()); if r.err == nil { cap_${d} := int(n_${d}); if cap_${d} > 4096 { cap_${d} = 4096 }; s_${d} := make([]${go_type(t.args[0])}, 0, cap_${d})")
+                w.line("n_${d} := uint64(r.readU32()); if r.err == nil { cap_${d} := 4096; if n_${d} < 4096 { cap_${d} = int(n_${d}) }; s_${d} := make([]${go_type(t.args[0])}, 0, cap_${d})")
                 w.open("for i_${d} := uint64(0); i_${d} < n_${d} && r.err == nil; i_${d}++ { var el_${d} ${go_type(t.args[0])}")
                 emit_go_read_assign(mut w, m, "el_${d}", t.args[0], d + 1)
                 w.line("if r.err == nil { s_${d} = append(s_${d}, el_${d}) }")
@@ -1273,7 +1273,7 @@ priv fn emit_go_read_assign(mut w: CodeWriter, m: LoweredModule, target: str, t:
         .SetOf => {
             if t.args.len() > 0 {
                 w.open("if r.enterDepth() {")
-                w.line("n_${d} := uint64(r.readU32()); if r.err == nil { cap_${d} := int(n_${d}); if cap_${d} > 4096 { cap_${d} = 4096 }; s_${d} := make(map[${go_type(t.args[0])}]struct{}, cap_${d})")
+                w.line("n_${d} := uint64(r.readU32()); if r.err == nil { cap_${d} := 4096; if n_${d} < 4096 { cap_${d} = int(n_${d}) }; s_${d} := make(map[${go_type(t.args[0])}]struct{}, cap_${d})")
                 w.open("for i_${d} := uint64(0); i_${d} < n_${d} && r.err == nil; i_${d}++ { var el_${d} ${go_type(t.args[0])}")
                 emit_go_read_assign(mut w, m, "el_${d}", t.args[0], d + 1)
                 w.line("if r.err == nil { s_${d}[el_${d}] = struct{}{} }")
@@ -1336,7 +1336,7 @@ priv fn emit_go_read_assign(mut w: CodeWriter, m: LoweredModule, target: str, t:
         .MapOf => {
             if t.args.len() >= 2 {
                 w.open("if r.enterDepth() {")
-                w.line("n_${d} := uint64(r.readU32()); if r.err == nil { cap_${d} := int(n_${d}); if cap_${d} > 4096 { cap_${d} = 4096 }; m_${d} := make(map[${go_type(t.args[0])}]${go_type(t.args[1])}, cap_${d})")
+                w.line("n_${d} := uint64(r.readU32()); if r.err == nil { cap_${d} := 4096; if n_${d} < 4096 { cap_${d} = int(n_${d}) }; m_${d} := make(map[${go_type(t.args[0])}]${go_type(t.args[1])}, cap_${d})")
                 w.open("for i_${d} := uint64(0); i_${d} < n_${d} && r.err == nil; i_${d}++ { var mk_${d} ${go_type(t.args[0])}; var mv_${d} ${go_type(t.args[1])}")
                 emit_go_read_assign(mut w, m, "mk_${d}", t.args[0], d + 1)
                 emit_go_read_assign(mut w, m, "mv_${d}", t.args[1], d + 1)

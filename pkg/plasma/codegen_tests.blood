@@ -1844,3 +1844,52 @@ test "PR #15 review hardening: contract parsing, rt-prefix ABI hash, poison stat
         assert mjs.contains("let spillHandled = false")
     }
 }
+
+test "Issues #18/#19/#20 regressions: TS _directCbThrown scoping, copy-before-alloc, Go 32-bit cap clamp, purego Direct Record guard, Kotlin Duration ms guard" {
+    let src = """
+        namespace fu1820
+
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum FuErr { Bad }
+
+        @repr(C) @derive(Copy, Eq, Show, plasma_rt.Data)
+        pub struct Pair {
+            pub a: i64
+            pub b: i64
+        }
+
+        @derive(plasma_rt.Service)
+        pub service RecCb {
+            fn ping(x: i64) -> i64
+            fn mk(p: Pair) -> Pair
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn call_with_cb(x: i64) -> i64 needs { RecCb } fails { FuErr } {
+            let _ = x
+            0
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn echo_items(xs: Vec<i64>) -> Vec<i64> { xs }
+
+        @derive(plasma_rt.Export)
+        pub fn echo_dur(d: std.time.Duration) -> std.time.Duration { d }
+    """
+    let c = plasma.parse_blood_source(src, "fu1820")?
+    let ts = plasma.gen_ts(c)
+    assert ts.contains("this._directCbThrown = false;")
+    assert ts.contains("} finally {")
+    assert ts.contains("const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;")
+    let mjs = plasma.gen_js_esm(c)
+    assert mjs.contains("this._directCbThrown = false;")
+    assert mjs.contains("const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;")
+    let go = plasma.gen_go(c)
+    assert go.contains("cap_0 := 4096; if n_0 < 4096 { cap_0 = int(n_0) }")
+    let pg = plasma.gen_go_purego(c)
+    assert pg.contains("cap_0 := 4096; if n_0 < 4096 { cap_0 = int(n_0) }")
+    assert pg.contains("lib.cb_rec_cb_mk = purego.NewCallback(func(ctx uint64, inPtr *byte")
+    let kt = plasma.gen_kotlin(c)
+    assert kt.contains("val ms = d.inWholeMilliseconds")
+    assert kt.contains("9_223_372_036_854L")
+}

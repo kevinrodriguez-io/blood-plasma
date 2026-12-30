@@ -379,9 +379,10 @@ export class PulseModule {
     let spillHandled = false;
     try {
       if (input.length > 0) {
-        inPtr = e.blood_alloc(input.length, 16) >>> 0;
+        const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;
+        inPtr = e.blood_alloc(inSrc.length, 16) >>> 0;
         if (inPtr === 0) throw new Error("Plasma WASM allocation failed (input)");
-        new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+        new Uint8Array(e.memory.buffer, inPtr, inSrc.length).set(inSrc);
       }
       outPtr = e.blood_alloc(outCap, 16) >>> 0;
       metaPtr = e.blood_alloc(16, 8) >>> 0;

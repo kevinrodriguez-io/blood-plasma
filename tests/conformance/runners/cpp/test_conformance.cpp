@@ -129,6 +129,20 @@ int main() {
     }
     assert(ctr.value() == 1010);
     assert(ctr.label() == "cpp:1010");
+    /* Concurrent same-handle mutation + reads: 4 OS threads x 250 add(1) on shared handle */
+    {
+        std::vector<std::thread> shared_threads;
+        for (int t = 0; t < 4; ++t) {
+            shared_threads.emplace_back([&ctr]() {
+                for (int i = 0; i < 250; ++i) {
+                    (void)ctr.add(1);
+                    if ((i & 31) == 0) (void)ctr.value();
+                }
+            });
+        }
+        for (auto &th : shared_threads) th.join();
+        assert(ctr.value() == 2010);
+    }
     assert(ctr.append_note(uni) == 1);
     assert(ctr.notes().size() == 1 && ctr.notes()[0] == uni);
 

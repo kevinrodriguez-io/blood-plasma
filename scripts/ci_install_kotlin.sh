@@ -2,8 +2,8 @@
 # Installs the pinned Kotlin compiler release with SHA-256 verification.
 set -euo pipefail
 
-KOTLIN_VERSION="${KOTLIN_VERSION:-2.1.0}"
-KOTLIN_SHA256="${KOTLIN_SHA256:-b6698d5728ad8f9edcdd01617d638073191d8a03139cc538a391b4e3759ad297}"
+KOTLIN_VERSION="${KOTLIN_VERSION:?KOTLIN_VERSION must be set}"
+KOTLIN_SHA256="${KOTLIN_SHA256:?KOTLIN_SHA256 must be set}"
 INSTALL_ROOT="${KOTLIN_INSTALL_ROOT:-$HOME/.kotlin}"
 
 TMP_KT="$(mktemp -d "${TMPDIR:-/tmp}/kotlin-install-XXXXXX")"

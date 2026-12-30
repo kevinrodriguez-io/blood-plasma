@@ -1803,7 +1803,7 @@ priv fn normalize_staged_mtimes(stage_dir: str, entries: Vec<str>, dry_run: bool
 {
     if dry_run || entries.is_empty() || std.os.target() == .Windows { return }
     let .Some(touch_bin) = std.sys.which("touch", .BinaryOnly) else { return }
-    let args: Vec<str> = ["-t", "202001010000.00"]
+    let args: Vec<str> = ["-t", "202001010000.00", "--"]
     for e in entries { args.push(e.clone()) }
     let ignored_cmds: Vec<str> = []
     let _ = try run_tool(touch_bin, args, stage_dir, [("TZ", "UTC")], false, mut ignored_cmds)
@@ -1811,7 +1811,10 @@ priv fn normalize_staged_mtimes(stage_dir: str, entries: Vec<str>, dry_run: bool
 
 priv fn fs_is_file_ok(path: str) -> bool needs { std.sys.Fs } {
     let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
-    st.kind == .File
+    if st.kind != .File { return false }
+    if std.os.target() == .Windows || st.mode == 0u16 { return true }
+    // POSIX S_IXUSR | S_IXGRP | S_IXOTH (0111 == 0x49)
+    (st.mode & 0x49u16) != 0u16
 }
 
 priv fn fs_exists_ok(path: str) -> bool needs { std.sys.Fs } {
