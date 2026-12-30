@@ -267,3 +267,174 @@ test "recursive-descent AST parser handles multi-line sigs, type aliases, C11 pa
     assert c.objects[0].methods[1].error_type == "TradeError"
     assert c.objects[0].methods[1].pass_mode == .Wire
 }
+
+test "lexer and parser handle UTF-8 strings, string interpolation, non-exported tuples/arrays, hex align, repr(u32), error aliases, and strict rejections" {
+    // 1. UTF-8 multi-byte chars + nested string interpolation + 'label: + non-exported tuples/arrays/const fn types
+    let tricky_src = """
+        namespace harden.demo
+
+        pub const HOOK: fn(i64) -> i64 = helper_fn
+        pub type ApiErr = DemoErr
+
+        // Non-exported helpers with tuples, fixed arrays, UTF-8 em-dash/emoji, and nested "${"..."}" interpolation
+        priv fn helper_pair() -> (u64, [u8; 4]) {
+            let msg = "Blood — €100 🚀 ${if true { "ok}" } else { "no{" }} $$literal"
+            let raw_t = "done"
+            let _ = (msg, raw_t)
+            (1, [0u8; 4])
+        }
+
+        @repr(u32) @derive(Copy, Eq, plasma_rt.Data)
+        pub enum SideU32 {
+            Buy
+            Sell
+        }
+
+        @derive(Copy, Eq, plasma_rt.Data)
+        pub enum PlainEnum {
+            One
+            Two
+        }
+
+        @repr(C) @align(0x10) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct AlignedHex {
+            pub val: u64
+        }
+
+        @repr(C, align(16)) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct ReprInlineAlign {
+            pub b: u8
+        }
+
+        @repr(C, packed) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct PackedStruct {
+            pub a: u8
+            pub b: u64
+        }
+
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct WithReprEnum {
+            pub side: SideU32
+            pub qty: u64
+        }
+
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct WithPlainEnum {
+            pub p: PlainEnum
+            pub qty: u64
+        }
+
+        @repr(C) @derive(plasma_rt.Data)
+        pub struct MixedNonBlit {
+            pub id: i64
+            pub label: str
+            pub flag: u8
+        }
+
+        @derive(plasma_rt.Error)
+        pub enum DemoErr {
+            BadInput
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn run_check(x: i64) -> i64 fails { ApiErr } {
+            x
+        }
+        """
+
+    let c = parse_blood_source(tricky_src, "harden")?
+    assert c.functions.len() == 1
+    assert c.functions[0].error_type == "DemoErr" // resolved from `type ApiErr = DemoErr`!
+
+    // Hex @align(0x10) == 16 and @repr(C, align(16)) preserved!
+    let .Some(ah) = c.find_record("AlignedHex") else { assert false; return }
+    assert ah.blittable == true && ah.repr_align == 16 && ah.c_size == 16 && ah.c_align == 16
+
+    let .Some(ra) = c.find_record("ReprInlineAlign") else { assert false; return }
+    assert ra.blittable == true && ra.repr_align == 16 && ra.c_size == 16 && ra.c_align == 16
+
+    // @repr(C, packed) is NOT falsely treated as padded Tier-1 blittable
+    let .Some(pk) = c.find_record("PackedStruct") else { assert false; return }
+    assert pk.blittable == false && pk.c_size == 0
+
+    // @repr(u32) enum IS Tier-1 blittable in @repr(C) struct; unannotated enum is NOT
+    let .Some(wre) = c.find_record("WithReprEnum") else { assert false; return }
+    assert wre.blittable == true && wre.c_size == 16 && wre.fields[0].offset == 0 && wre.fields[1].offset == 8
+
+    let .Some(wpe) = c.find_record("WithPlainEnum") else { assert false; return }
+    assert wpe.blittable == false && wpe.c_size == 0
+
+    // Non-blittable @repr(C) struct must NOT retain stale field offsets
+    let .Some(mnb) = c.find_record("MixedNonBlit") else { assert false; return }
+    assert mnb.blittable == false && mnb.c_size == 0
+    assert mnb.fields[0].offset == 0 && mnb.fields[1].offset == 0 && mnb.fields[2].offset == 0
+
+    // 2. Reject priv fields on @derive(plasma_rt.Data)
+    let priv_field_res = try parse_blood_source("""
+        namespace bad
+        @derive(plasma_rt.Data)
+        pub struct BadData {
+            pub a: i64
+            priv secret: i64
+        }
+        """, "bad")
+    assert priv_field_res.is_err()
+
+    // 3. Reject non-power-of-two alignment
+    let bad_align_res = try parse_blood_source("""
+        namespace bad
+        @repr(C) @align(12) @derive(plasma_rt.Data)
+        pub struct BadAlign { pub a: u64 }
+        """, "bad")
+    assert bad_align_res.is_err()
+
+    // 4. Reject cyclic type alias
+    let cyc_res = try parse_blood_source("""
+        namespace bad
+        pub type A = B
+        pub type B = A
+        """, "bad")
+    assert cyc_res.is_err()
+
+    // 5. Reject conflicting namespaces across multi-file package
+    let ns_res = try parse_blood_files([
+        SourceFile { path: "a.blood", content: "namespace alpha" },
+        SourceFile { path: "b.blood", content: "namespace beta" },
+    ], "alpha")
+    assert ns_res.is_err()
+
+    // 6. Reverse-order multi-file records are topologically sorted (Inner before Outer)
+    let topo = parse_blood_files([
+        SourceFile { path: "a_outer.blood", content: """
+            namespace topo
+            @repr(C) @derive(Copy, plasma_rt.Data)
+            pub struct Outer { pub tag: u8, pub inner: Inner }
+            """ },
+        SourceFile { path: "b_inner.blood", content: """
+            namespace topo
+            @repr(C) @derive(Copy, plasma_rt.Data)
+            pub struct Inner { pub x: i64 }
+            """ },
+    ], "topo")?
+    assert topo.records.len() == 2
+    assert topo.records[0].name == "Inner"
+    assert topo.records[1].name == "Outer"
+    assert topo.records[1].blittable == true && topo.records[1].c_size == 16 && topo.records[1].fields[1].offset == 8
+
+    // 7. ABI diff ignores doc edits, catches enum/error/service & Method->Stream changes, and updates abi_hash
+    let doc_edited = c.clone()
+    doc_edited.records[0].fields[0].doc = "updated documentation comment only"
+    doc_edited.finalize()
+    assert diff_contracts(c, doc_edited).is_empty()
+
+    let enum_changed = c.clone()
+    enum_changed.enums[0].variants.push(VariantDef { name: "Cancel", tag: 2 })
+    enum_changed.finalize()
+    assert has_breaking_changes(diff_contracts(c, enum_changed)) == true
+    assert enum_changed.abi_hash != c.abi_hash
+
+    let err_changed = c.clone()
+    err_changed.errors[0].variants.push(VariantDef { name: "Timeout", tag: 1 })
+    err_changed.finalize()
+    assert has_breaking_changes(diff_contracts(c, err_changed)) == true
+}

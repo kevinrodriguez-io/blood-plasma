@@ -72,13 +72,17 @@ pub fn gen_kotlin(c: Contract) -> str {
     emit_kt_wire_runtime(mut out)
 
     for r in c.records {
-        out.push_line("data class ${r.name}(")
-        for i in 0..r.fields.len() {
-            let f = r.fields[i]
-            let comma = if i + 1 < r.fields.len() { "," } else { "" }
-            out.push_line("    val ${to_camel(f.name)}: ${kt_type(f.ty)}${comma}")
+        if r.fields.is_empty() {
+            out.push_line("object ${r.name}")
+        } else {
+            out.push_line("data class ${r.name}(")
+            for i in 0..r.fields.len() {
+                let f = r.fields[i]
+                let comma = if i + 1 < r.fields.len() { "," } else { "" }
+                out.push_line("    val ${to_camel(f.name)}: ${kt_type(f.ty)}${comma}")
+            }
+            out.push_line(")")
         }
-        out.push_line(")")
         out.push_line("")
     }
 

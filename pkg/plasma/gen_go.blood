@@ -47,17 +47,36 @@ pub fn gen_go(c: Contract) -> str {
         }
         out.push_line("}")
         if r.blittable && r.c_size > 0 {
-            out.push_line("var (")
-            out.push_line("\t_ [0]struct{} = [unsafe.Sizeof(${r.name}{}) - ${r.c_size}]struct{}{}")
-            out.push_line("\t_ [0]struct{} = [${r.c_size} - unsafe.Sizeof(${r.name}{})]struct{}{}")
-            out.push_line("\t_ [0]struct{} = [unsafe.Alignof(${r.name}{}) - ${r.c_align}]struct{}{}")
-            out.push_line("\t_ [0]struct{} = [${r.c_align} - unsafe.Alignof(${r.name}{})]struct{}{}")
-            for f in r.fields {
-                let gf = to_pascal(f.name)
-                out.push_line("\t_ [0]struct{} = [unsafe.Offsetof(${r.name}{}.${gf}) - ${f.offset}]struct{}{}")
-                out.push_line("\t_ [0]struct{} = [${f.offset} - unsafe.Offsetof(${r.name}{}.${gf})]struct{}{}")
+            if go_record_is_overaligned(c, r) {
+                out.push_line("var (")
+                out.push_line("\t_ [0]struct{} = [unsafe.Sizeof(C.${pfx}_${r.name}{}) - ${r.c_size}]struct{}{}")
+                out.push_line("\t_ [0]struct{} = [${r.c_size} - unsafe.Sizeof(C.${pfx}_${r.name}{})]struct{}{}")
+                out.push_line(")")
+                out.push_line("func toC_${to_snake(r.name)}(v ${r.name}) C.${pfx}_${r.name} {")
+                out.push_line("\treturn C.${pfx}_${r.name}{")
+                for f in r.fields {
+                    let gf = to_pascal(f.name)
+                    if f.ty.kind == .Record {
+                        out.push_line("\t\t${f.name}: toC_${to_snake(f.ty.name)}(v.${gf}),")
+                    } else {
+                        out.push_line("\t\t${f.name}: ${go_cgo_type(f.ty)}(v.${gf}),")
+                    }
+                }
+                out.push_line("\t}")
+                out.push_line("}")
+            } else {
+                out.push_line("var (")
+                out.push_line("\t_ [0]struct{} = [unsafe.Sizeof(${r.name}{}) - ${r.c_size}]struct{}{}")
+                out.push_line("\t_ [0]struct{} = [${r.c_size} - unsafe.Sizeof(${r.name}{})]struct{}{}")
+                out.push_line("\t_ [0]struct{} = [unsafe.Alignof(${r.name}{}) - ${r.c_align}]struct{}{}")
+                out.push_line("\t_ [0]struct{} = [${r.c_align} - unsafe.Alignof(${r.name}{})]struct{}{}")
+                for f in r.fields {
+                    let gf = to_pascal(f.name)
+                    out.push_line("\t_ [0]struct{} = [unsafe.Offsetof(${r.name}{}.${gf}) - ${f.offset}]struct{}{}")
+                    out.push_line("\t_ [0]struct{} = [${f.offset} - unsafe.Offsetof(${r.name}{}.${gf})]struct{}{}")
+                }
+                out.push_line(")")
             }
-            out.push_line(")")
         }
         out.push_line("")
     }
@@ -98,7 +117,7 @@ pub fn gen_go(c: Contract) -> str {
     for e in c.errors { emit_go_error_codec(mut out, e) }
 
     // Standalone Functions
-    for f in c.functions { emit_go_fn(mut out, pfx, f) }
+    for f in c.functions { emit_go_fn(mut out, c, pfx, f) }
 
     // Objects
     for o in c.objects { emit_go_object(mut out, pfx, o) }
@@ -292,7 +311,7 @@ priv fn emit_go_write(mut out: std.text.Builder, ind: str, expr: str, t: TypeRef
         .Bytes => out.push_line("${ind}w.writeBytes(${expr})")
         .Record => out.push_line("${ind}enc_${to_snake(t.name)}(w, ${expr})")
         .Enum => out.push_line("${ind}enc_${to_snake(t.name)}(w, ${expr})")
-        .VecOf => {
+        .VecOf | .Slice => {
             if t.args.len() > 0 {
                 out.push_line("${ind}w.writeU32(uint32(len(${expr})))")
                 out.push_line("${ind}for _, it_${d} := range ${expr} {")
@@ -305,6 +324,15 @@ priv fn emit_go_write(mut out: std.text.Builder, ind: str, expr: str, t: TypeRef
                 out.push_line("${ind}if ${expr} != nil { w.writeU8(1)")
                 emit_go_write(mut out, "${ind}\t", "*${expr}", t.args[0], d + 1)
                 out.push_line("${ind}} else { w.writeU8(0) }")
+            }
+        }
+        .MapOf => {
+            if t.args.len() >= 2 {
+                out.push_line("${ind}w.writeU32(uint32(len(${expr})))")
+                out.push_line("${ind}for k_${d}, v_${d} := range ${expr} {")
+                emit_go_write(mut out, "${ind}\t", "k_${d}", t.args[0], d + 1)
+                emit_go_write(mut out, "${ind}\t", "v_${d}", t.args[1], d + 1)
+                out.push_line("${ind}}")
             }
         }
         _ => {}
@@ -344,11 +372,34 @@ priv fn emit_go_read_assign(mut out: std.text.Builder, ind: str, target: str, t:
                 out.push_line("${ind}\t${target} = &ov_${d} }")
             }
         }
+        .MapOf => {
+            if t.args.len() >= 2 {
+                out.push_line("${ind}{ n_${d} := int(r.readU32()); m_${d} := make(map[${go_type(t.args[0])}]${go_type(t.args[1])}, n_${d})")
+                out.push_line("${ind}  for i_${d} := 0; i_${d} < n_${d}; i_${d}++ { var mk_${d} ${go_type(t.args[0])}; var mv_${d} ${go_type(t.args[1])}")
+                emit_go_read_assign(mut out, "${ind}\t", "mk_${d}", t.args[0], d + 1)
+                emit_go_read_assign(mut out, "${ind}\t", "mv_${d}", t.args[1], d + 1)
+                out.push_line("${ind}\tm_${d}[mk_${d}] = mv_${d} }; ${target} = m_${d} }")
+            }
+        }
         _ => {}
     }
 }
 
-priv fn emit_go_fn(mut out: std.text.Builder, pfx: str, f: FnDef) {
+priv fn go_record_is_overaligned(c: Contract, r: RecordDef) -> bool {
+    let nat_align: u64 = 1
+    for f in r.fields {
+        let (_, fal) = c.c_type_layout(f.ty)
+        if fal > nat_align { nat_align = fal }
+        if f.ty.kind == .Record {
+            if c.find_record(f.ty.name) is .Some(sub) && go_record_is_overaligned(c, sub) {
+                return true
+            }
+        }
+    }
+    r.repr_align > nat_align
+}
+
+priv fn emit_go_fn(mut out: std.text.Builder, c: Contract, pfx: str, f: FnDef) {
     let fname = to_pascal(f.name)
     let ps = go_param_sig(f.params)
     if f.pass_mode == .Direct {
@@ -378,16 +429,30 @@ priv fn emit_go_fn(mut out: std.text.Builder, pfx: str, f: FnDef) {
             let pn = to_camel(p.name)
             if p.ty.kind == .Slice && p.ty.args.len() > 0 && p.ty.args[0].kind == .Record {
                 let rec = p.ty.args[0].name
-                out.push_line("\tvar p_${pn} *C.${pfx}_${rec}")
-                out.push_line("\tif len(${pn}) > 0 { p_${pn} = (*C.${pfx}_${rec})(unsafe.Pointer(&${pn}[0])) }")
-                args.push_str("p_${pn}, C.size_t(len(${pn}))")
+                let over = c.find_record(rec) is .Some(rd) && go_record_is_overaligned(c, rd)
+                if over {
+                    out.push_line("\tcarr_${pn} := make([]C.${pfx}_${rec}, len(${pn}))")
+                    out.push_line("\tfor i := range ${pn} { carr_${pn}[i] = toC_${to_snake(rec)}(${pn}[i]) }")
+                    out.push_line("\tvar p_${pn} *C.${pfx}_${rec}")
+                    out.push_line("\tif len(carr_${pn}) > 0 { p_${pn} = &carr_${pn}[0] }")
+                    args.push_str("p_${pn}, C.size_t(len(carr_${pn}))")
+                } else {
+                    out.push_line("\tvar p_${pn} *C.${pfx}_${rec}")
+                    out.push_line("\tif len(${pn}) > 0 { p_${pn} = (*C.${pfx}_${rec})(unsafe.Pointer(&${pn}[0])) }")
+                    args.push_str("p_${pn}, C.size_t(len(${pn}))")
+                }
             } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
                 let ct = go_cgo_type(p.ty.args[0])
                 out.push_line("\tvar p_${pn} *${ct}")
                 out.push_line("\tif len(${pn}) > 0 { p_${pn} = (*${ct})(unsafe.Pointer(&${pn}[0])) }")
                 args.push_str("p_${pn}, C.size_t(len(${pn}))")
             } else if p.ty.kind == .Record {
-                out.push_line("\tc_${pn} := *(*C.${pfx}_${p.ty.name})(unsafe.Pointer(&${pn}))")
+                let over = c.find_record(p.ty.name) is .Some(rd) && go_record_is_overaligned(c, rd)
+                if over {
+                    out.push_line("\tc_${pn} := toC_${to_snake(p.ty.name)}(${pn})")
+                } else {
+                    out.push_line("\tc_${pn} := *(*C.${pfx}_${p.ty.name})(unsafe.Pointer(&${pn}))")
+                }
                 args.push_str("c_${pn}")
             } else {
                 args.push_str("${go_cgo_type(p.ty)}(${pn})")

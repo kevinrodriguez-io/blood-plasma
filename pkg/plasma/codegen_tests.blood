@@ -168,3 +168,85 @@ test "multi-file directory scanning in MemFs skips package/test/generated files"
         assert c.functions[1].pass_mode == .Direct
     }
 }
+
+test "codegen handles nested @repr(C) structs, @align(4)/@align(16), Map<K,V>, bool returns, and 0-param Wire guards" {
+    let c = plasma.parse_blood_files([
+        plasma.SourceFile { path: "a_outer.blood", content: """
+            namespace complex
+            @repr(C) @align(4) @derive(Copy, Eq, plasma_rt.Data)
+            pub struct UnderAligned {
+                pub x: i64
+            }
+            @repr(C) @align(16) @derive(Copy, Eq, plasma_rt.Data)
+            pub struct OverAligned {
+                pub a: u64
+            }
+            @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+            pub struct OuterPair {
+                pub head: u8
+                pub inner: InnerTick
+            }
+            @derive(plasma_rt.Data)
+            pub struct Bag {
+                pub scores: Map<str, i64>
+            }
+            @derive(plasma_rt.Export)
+            pub fn is_ok() -> bool { true }
+            @derive(plasma_rt.Export)
+            pub fn take_over(xs: [OverAligned]) -> u64 { 0 }
+            @derive(plasma_rt.Export)
+            pub fn sum_pairs(xs: [OuterPair]) -> i64 { 0 }
+            @derive(plasma_rt.Export)
+            pub fn empty_bag() -> Bag { Bag { scores: Map.new() } }
+            """ },
+        plasma.SourceFile { path: "b_inner.blood", content: """
+            namespace complex
+            @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+            pub struct InnerTick {
+                pub flag: u8
+                pub price: i64
+            }
+            """ },
+    ], "complex")?
+
+    provide { std.sys.MemFs } {
+        let _ = write_bundle(c, "/cx", ["all"], false)?
+
+        // C11 header: InnerTick emitted before OuterPair; UnderAligned omits invalid PLASMA_ALIGNAS(4); OverAligned emits PLASMA_ALIGNAS(16)
+        let ch = std.sys.Fs.read_text("/cx/c/complex.h")?
+        assert ch.contains("PLASMA_ALIGNAS(16) uint64_t a;")
+        assert !ch.contains("PLASMA_ALIGNAS(4)")
+        assert ch.contains("PLASMA_STATIC_ASSERT(sizeof(complex_OuterPair) == 24u")
+        assert ch.contains("PLASMA_STATIC_ASSERT(offsetof(complex_OuterPair, inner) == 8u")
+
+        // Blood glue: 0-param Wire export rejects non-empty input buffer
+        let bf = std.sys.Fs.read_text("/cx/blood/complex_plasma_ffi.blood")?
+        assert bf.contains("if !in_buf.is_empty()")
+
+        // Swift: recursive toC()/init(fromC:) for nested OuterPair.inner
+        let sw = std.sys.Fs.read_text("/cx/swift/Sources/ComplexPlasma/Complex.swift")?
+        assert sw.contains("inner: inner.toC()")
+        assert sw.contains("inner: InnerTick(fromC: raw.inner)")
+
+        // Python: recursive _to_c() for nested OuterPair.inner
+        let py = std.sys.Fs.read_text("/cx/python/complex.py")?
+        assert py.contains("self.inner._to_c()")
+
+        // Go: OverAligned uses C.complex_OverAligned assertion + toC_over_aligned converter + Map codec
+        let go = std.sys.Fs.read_text("/cx/go/complex.go")?
+        assert go.contains("unsafe.Sizeof(C.complex_OverAligned{}) - 16")
+        assert go.contains("func toC_over_aligned(")
+        assert go.contains("make(map[string]int64")
+
+        // C#: [return: MarshalAs(UnmanagedType.I1)] for bool return, Size = 16 for OverAligned, PlasmaHelpers.ReadDict
+        let cs = std.sys.Fs.read_text("/cx/csharp/Complex.cs")?
+        assert cs.contains("[return: MarshalAs(UnmanagedType.I1)] internal static partial bool complex_is_ok()")
+        assert cs.contains("[StructLayout(LayoutKind.Sequential, Size = 16)]")
+        assert cs.contains("PlasmaHelpers.ReadDict")
+
+        // TS/WASM: exact C11 padded DataView packing for OuterPair (24 bytes, inner.price at offset 8+8)
+        let ts = std.sys.Fs.read_text("/cx/ts/complex.ts")?
+        assert ts.contains("new Uint8Array(xs.length * 24)")
+        assert ts.contains("dv.setBigInt64(((_bi * 24) + 8) + 8")
+    }
+}

@@ -125,6 +125,7 @@ pub struct RecordDef {
     pub name: str
     pub fields: Vec<FieldDef> = []
     pub repr_c: bool = false
+    pub repr_packed: bool = false
     pub repr_align: u64 = 0
     pub blittable: bool = false
     pub c_size: u64 = 0
@@ -145,6 +146,7 @@ pub struct EnumDef {
     pub name: str
     pub variants: Vec<VariantDef> = []
     pub is_c_style: bool = true
+    pub repr_u32: bool = false
     pub is_error: bool = false
     pub doc: str = ""
 }
@@ -276,7 +278,15 @@ pub fn Contract.find_object(c: Contract, name: str) -> Option<view ObjectDef> {
     .None
 }
 
-/// Checks if a type is a flat C-blittable scalar or POD record.
+/// Looks up a service definition by name.
+pub fn Contract.find_service(c: Contract, name: str) -> Option<view ServiceDef> {
+    for i in 0..c.services.len() {
+        if c.services[i].name == name { return c.services.get_view(i) }
+    }
+    .None
+}
+
+/// Checks if a type is a flat C-blittable scalar, `@repr(u32)` C-style enum, or POD `@repr(C)` record.
 pub fn Contract.is_blittable_type(c: Contract, t: TypeRef) -> bool {
     if t.is_scalar_value() { return true }
     if t.kind == .Record {
@@ -284,14 +294,14 @@ pub fn Contract.is_blittable_type(c: Contract, t: TypeRef) -> bool {
         return false
     }
     if t.kind == .Enum {
-        if c.find_enum(t.name) is .Some(e) { return e.is_c_style }
+        if c.find_enum(t.name) is .Some(e) { return e.is_c_style && e.repr_u32 }
         return false
     }
     false
 }
 
-/// Computes C11 ABI `(size, align)` in bytes for a scalar, C-style enum, or blittable `@repr(C)` record.
-/// Returns `(0, 0)` if the type is not C-blittable.
+/// Computes C11 ABI `(size, align)` in bytes for a scalar, `@repr(u32)` C-style enum,
+/// or blittable `@repr(C)` record. Returns `(0, 0)` if the type is not C-blittable.
 pub fn Contract.c_type_layout(c: Contract, t: TypeRef) -> (u64, u64) {
     match t.kind {
         .Bool | .I8 | .U8 => (1, 1)
@@ -299,7 +309,7 @@ pub fn Contract.c_type_layout(c: Contract, t: TypeRef) -> (u64, u64) {
         .I32 | .U32 | .F32 => (4, 4)
         .I64 | .U64 | .F64 => (8, 8)
         .Enum => {
-            if c.find_enum(t.name) is .Some(e) && e.is_c_style { (4, 4) } else { (0, 0) }
+            if c.find_enum(t.name) is .Some(e) && e.is_c_style && e.repr_u32 { (4, 4) } else { (0, 0) }
         }
         .Record => {
             if c.find_record(t.name) is .Some(r) && r.blittable { (r.c_size, r.c_align) } else { (0, 0) }
@@ -308,10 +318,50 @@ pub fn Contract.c_type_layout(c: Contract, t: TypeRef) -> (u64, u64) {
     }
 }
 
+priv fn is_power_of_two(v: u64) -> bool {
+    v > 0 && (v & (v - 1)) == 0
+}
+
 priv fn align_up(offset: u64, align: u64) -> u64 {
     if align <= 1 { return offset }
     let rem = offset % align
     if rem == 0 { offset } else { offset + (align - rem) }
+}
+
+/// Detects cyclic `pub type` aliases (both direct `A -> B -> A` and generic `L -> Vec<L>`).
+/// Returns the offending alias name if a cycle exists.
+pub fn Contract.find_cyclic_alias(c: Contract) -> Option<str> {
+    for a in c.aliases {
+        let stack: Vec<str> = [a.name.clone()]
+        if type_has_alias_cycle(c, a.target, mut stack) {
+            return .Some(a.name.clone())
+        }
+    }
+    .None
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for s in xs {
+        if s == target { return true }
+    }
+    false
+}
+
+priv fn type_has_alias_cycle(c: Contract, t: TypeRef, mut stack: Vec<str>) -> bool {
+    if t.kind == .Record || t.kind == .Enum || t.kind == .Object || t.kind == .Error {
+        let leaf = leaf_name(t.name)
+        if vec_contains_str(stack, leaf) { return true }
+        if c.find_alias(leaf) is .Some(al) {
+            stack.push(leaf)
+            let cyc = type_has_alias_cycle(c, al.target, mut stack)
+            let _ = stack.pop() ?? ""
+            if cyc { return true }
+        }
+    }
+    for arg in t.args {
+        if type_has_alias_cycle(c, arg, mut stack) { return true }
+    }
+    false
 }
 
 /// Classifies the lowest safe pass mode for a single type in parameter/return position.
@@ -381,9 +431,76 @@ priv fn resolve_type_ref(c: Contract, mut t: TypeRef, depth: u64) {
     }
 }
 
-/// Resolves type aliases and user type references, computes blittability & exact C11 layout
-/// (`c_size`, `c_align`, per-field `offset`), assigns canonical C symbols & 3-tier pass modes,
-/// and calculates the deterministic 64-bit ABI hash.
+priv fn resolve_error_alias(c: Contract, raw_err: str) -> str {
+    let cur = leaf_name(raw_err)
+    let depth: u64 = 0
+    while depth < 16 {
+        if c.find_alias(cur) is .Some(al) {
+            if al.target.kind is .Record | .Enum | .Error {
+                cur = leaf_name(al.target.name)
+                depth += 1
+                continue
+            }
+        }
+        break
+    }
+    cur
+}
+
+/// Topologically orders `c.records` so nested record dependencies appear before dependents
+/// (preserving declaration order for independent records).
+priv fn topo_sort_records(mut records: Vec<RecordDef>) {
+    let n = records.len()
+    if n <= 1 { return }
+    let emitted: Vec<bool> = []
+    for _i in 0..n { emitted.push(false) }
+    let sorted: Vec<RecordDef> = []
+
+    let progress = true
+    while sorted.len() < n && progress {
+        progress = false
+        for i in 0..n {
+            if emitted[i] { continue }
+            let deps_ready = true
+            for f in records[i].fields {
+                if !type_record_deps_emitted(f.ty, records, emitted, i) {
+                    deps_ready = false
+                    break
+                }
+            }
+            if deps_ready {
+                emitted[i] = true
+                sorted.push(records[i].clone())
+                progress = true
+            }
+        }
+    }
+    // Append any remaining records (e.g. mutually recursive Wire records) in original order
+    for i in 0..n {
+        if !emitted[i] {
+            sorted.push(records[i].clone())
+        }
+    }
+    records = sorted
+}
+
+priv fn type_record_deps_emitted(t: TypeRef, records: Vec<RecordDef>, emitted: Vec<bool>, self_idx: u64) -> bool {
+    if t.kind == .Record {
+        for idx in 0..records.len() {
+            if idx != self_idx && records[idx].name == t.name {
+                if !emitted[idx] { return false }
+            }
+        }
+    }
+    for arg in t.args {
+        if !type_record_deps_emitted(arg, records, emitted, self_idx) { return false }
+    }
+    true
+}
+
+/// Resolves type aliases (including error aliases) and user type references, topologically sorts
+/// records, computes blittability & exact C11 layout (`c_size`, `c_align`, per-field `offset`),
+/// assigns canonical C symbols & 3-tier pass modes, and calculates the deterministic 64-bit ABI hash.
 pub fn Contract.finalize(mut c: Contract) {
     // 1. Expand aliases and resolve named types across all items
     let snap = c.clone()
@@ -423,7 +540,7 @@ pub fn Contract.finalize(mut c: Contract) {
         }
         resolve_type_ref(snap2, mut c.functions[i].ret, 0)
         if !c.functions[i].error_type.is_empty() {
-            c.functions[i].error_type = leaf_name(c.functions[i].error_type)
+            c.functions[i].error_type = resolve_error_alias(snap2, c.functions[i].error_type)
         }
     }
     for i in 0..c.objects.len() {
@@ -433,7 +550,7 @@ pub fn Contract.finalize(mut c: Contract) {
             }
             resolve_type_ref(snap2, mut c.objects[i].methods[j].ret, 0)
             if !c.objects[i].methods[j].error_type.is_empty() {
-                c.objects[i].methods[j].error_type = leaf_name(c.objects[i].methods[j].error_type)
+                c.objects[i].methods[j].error_type = resolve_error_alias(snap2, c.objects[i].methods[j].error_type)
             }
         }
     }
@@ -443,10 +560,16 @@ pub fn Contract.finalize(mut c: Contract) {
                 resolve_type_ref(snap2, mut c.services[i].ops[j].params[k].ty, 0)
             }
             resolve_type_ref(snap2, mut c.services[i].ops[j].ret, 0)
+            if !c.services[i].ops[j].error_type.is_empty() {
+                c.services[i].ops[j].error_type = resolve_error_alias(snap2, c.services[i].ops[j].error_type)
+            }
         }
     }
 
-    // 2. Fixed-point blittability + exact C11 layout (`c_size`, `c_align`, field `offset`)
+    // 2. Topologically sort records so C/C++/Python declarations always precede dependents
+    topo_sort_records(mut c.records)
+
+    // 3. Fixed-point blittability + exact C11 layout (`c_size`, `c_align`, field `offset`)
     for i in 0..c.records.len() {
         c.records[i].blittable = false
         c.records[i].c_size = 0
@@ -455,45 +578,62 @@ pub fn Contract.finalize(mut c: Contract) {
             c.records[i].fields[j].offset = 0
         }
     }
-    for _pass in 0..8 {
+    let changed = true
+    let iter: u64 = 0
+    while changed && iter <= c.records.len() + 2 {
+        changed = false
+        iter += 1
         let cur = c.clone()
         for i in 0..c.records.len() {
-            if !c.records[i].repr_c || c.records[i].fields.is_empty() {
+            let valid_align = c.records[i].repr_align == 0 || is_power_of_two(c.records[i].repr_align)
+            if !c.records[i].repr_c || c.records[i].repr_packed || !valid_align || c.records[i].fields.is_empty() {
+                continue
+            }
+            let all_ok = true
+            let cur_off: u64 = 0
+            let max_align: u64 = 1
+            let tmp_offsets: Vec<u64> = []
+            for j in 0..c.records[i].fields.len() {
+                let (fsz, fal) = cur.c_type_layout(c.records[i].fields[j].ty)
+                if fsz == 0 || fal == 0 {
+                    all_ok = false
+                    break
+                }
+                cur_off = align_up(cur_off, fal)
+                tmp_offsets.push(cur_off)
+                cur_off += fsz
+                if fal > max_align { max_align = fal }
+            }
+            if all_ok {
+                if c.records[i].repr_align > max_align {
+                    max_align = c.records[i].repr_align
+                }
+                let final_sz = align_up(cur_off, max_align)
+                if !c.records[i].blittable || c.records[i].c_size != final_sz || c.records[i].c_align != max_align {
+                    changed = true
+                }
+                c.records[i].blittable = true
+                c.records[i].c_align = max_align
+                c.records[i].c_size = final_sz
+                for j in 0..tmp_offsets.len() {
+                    if c.records[i].fields[j].offset != tmp_offsets[j] {
+                        c.records[i].fields[j].offset = tmp_offsets[j]
+                        changed = true
+                    }
+                }
+            } else {
+                // Ensure non-blittable structs never retain stale offsets
                 c.records[i].blittable = false
                 c.records[i].c_size = 0
                 c.records[i].c_align = 0
-            } else {
-                let all_ok = true
-                let cur_off: u64 = 0
-                let max_align: u64 = 1
                 for j in 0..c.records[i].fields.len() {
-                    let (fsz, fal) = cur.c_type_layout(c.records[i].fields[j].ty)
-                    if fsz == 0 || fal == 0 {
-                        all_ok = false
-                    } else {
-                        cur_off = align_up(cur_off, fal)
-                        c.records[i].fields[j].offset = cur_off
-                        cur_off += fsz
-                        if fal > max_align { max_align = fal }
-                    }
-                }
-                if all_ok {
-                    if c.records[i].repr_align > max_align {
-                        max_align = c.records[i].repr_align
-                    }
-                    c.records[i].blittable = true
-                    c.records[i].c_align = max_align
-                    c.records[i].c_size = align_up(cur_off, max_align)
-                } else {
-                    c.records[i].blittable = false
-                    c.records[i].c_size = 0
-                    c.records[i].c_align = 0
+                    c.records[i].fields[j].offset = 0
                 }
             }
         }
     }
 
-    // 3. Assign C export symbol names & 3-tier pass modes
+    // 4. Assign C export symbol names & 3-tier pass modes
     let prefix = to_snake(c.module_name)
     let resolved = c.clone()
     for i in 0..c.functions.len() {
@@ -517,6 +657,9 @@ pub fn Contract.finalize(mut c: Contract) {
             }
             if c.objects[i].methods[j].kind == .Stream {
                 c.objects[i].methods[j].pass_mode = .Wire
+            } else if c.objects[i].methods[j].kind != .Constructor && c.objects[i].methods[j].ret.kind == .Record {
+                // Instance methods returning records use Wire so bad-handle returns STATUS_BAD_HANDLE cleanly
+                c.objects[i].methods[j].pass_mode = .Wire
             } else {
                 c.objects[i].methods[j].pass_mode = classify_sig(
                     resolved,
@@ -528,9 +671,26 @@ pub fn Contract.finalize(mut c: Contract) {
         }
     }
 
-    // 4. Deterministic 64-bit ABI hash (includes exact C11 layout size/align/offsets)
+    // 5. Deterministic 64-bit ABI hash (includes layout, pass modes, method kinds, async, services)
     c.abi_hash = compute_abi_hash(c)
     c.abi_hash_hex = std.text.fmt_hex_u64(c.abi_hash, 16)
+}
+
+priv fn pass_mode_code(m: PassMode) -> u8 {
+    match m {
+        .Direct => 0
+        .Blittable => 1
+        .Wire => 2
+    }
+}
+
+priv fn method_kind_code(k: MethodKind) -> u8 {
+    match k {
+        .Constructor => 0
+        .Method => 1
+        .MutMethod => 2
+        .Stream => 3
+    }
 }
 
 /// Computes the canonical 64-bit FNV-1a ABI fingerprint of a finalized Contract.
@@ -543,7 +703,9 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
     for r in c.records {
         h.write_str("R")
         h.write_str(r.name)
+        h.write_byte(if r.repr_c { 1 } else { 0 })
         h.write_byte(if r.blittable { 1 } else { 0 })
+        h.write_u64(r.repr_align)
         h.write_u64(r.c_size)
         h.write_u64(r.c_align)
         for f in r.fields {
@@ -555,6 +717,8 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
     for e in c.enums {
         h.write_str("E")
         h.write_str(e.name)
+        h.write_byte(if e.is_c_style { 1 } else { 0 })
+        h.write_byte(if e.repr_u32 { 1 } else { 0 })
         for v in e.variants {
             h.write_str(v.name)
             h.write_u64(v.tag.to_u64())
@@ -579,8 +743,12 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
     for f in c.functions {
         h.write_str("F")
         h.write_str(f.c_symbol)
+        h.write_byte(pass_mode_code(f.pass_mode))
+        h.write_byte(if f.is_async { 1 } else { 0 })
         h.write_str(f.ret.signature_key())
         h.write_str(f.error_type)
+        h.write_u64(f.needs_services.len())
+        for svc in f.needs_services { h.write_str(svc) }
         for p in f.params {
             h.write_str(p.name)
             h.write_str(p.ty.signature_key())
@@ -589,11 +757,17 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
     for o in c.objects {
         h.write_str("O")
         h.write_str(o.name)
+        h.write_byte(if o.observable { 1 } else { 0 })
         for m in o.methods {
             h.write_str("M")
             h.write_str(m.c_symbol)
+            h.write_byte(method_kind_code(m.kind))
+            h.write_byte(pass_mode_code(m.pass_mode))
+            h.write_byte(if m.is_async { 1 } else { 0 })
             h.write_str(m.ret.signature_key())
             h.write_str(m.error_type)
+            h.write_u64(m.needs_services.len())
+            for svc in m.needs_services { h.write_str(svc) }
             for p in m.params {
                 h.write_str(p.name)
                 h.write_str(p.ty.signature_key())
@@ -606,6 +780,7 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
         for op in s.ops {
             h.write_str(op.name)
             h.write_str(op.ret.signature_key())
+            h.write_str(op.error_type)
             for p in op.params {
                 h.write_str(p.name)
                 h.write_str(p.ty.signature_key())
@@ -630,7 +805,28 @@ pub struct AbiChange {
     pub detail: str
 }
 
-/// Compares two canonical `Contract` snapshots for CI breaking-change detection.
+priv fn fields_abi_equal(a: Vec<FieldDef>, b: Vec<FieldDef>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].ty != b[i].ty || a[i].offset != b[i].offset {
+            return false
+        }
+    }
+    true
+}
+
+priv fn variants_abi_equal(a: Vec<VariantDef>, b: Vec<VariantDef>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].tag != b[i].tag || !fields_abi_equal(a[i].fields, b[i].fields) {
+            return false
+        }
+    }
+    true
+}
+
+/// Compares two canonical `Contract` snapshots for CI breaking-change detection
+/// (ignoring documentation-only changes).
 pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
     let changes: Vec<AbiChange> = []
 
@@ -639,11 +835,14 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
         for nf in new.functions {
             if nf.c_symbol == f.c_symbol {
                 found = true
-                if nf.ret != f.ret || nf.params != f.params || nf.error_type != f.error_type || nf.pass_mode != f.pass_mode {
+                if nf.ret != f.ret || nf.params != f.params || nf.error_type != f.error_type
+                    || nf.pass_mode != f.pass_mode || nf.is_async != f.is_async
+                    || nf.needs_services != f.needs_services
+                {
                     changes.push(AbiChange {
                         kind: .Breaking
                         symbol: f.c_symbol.clone()
-                        detail: "function signature or pass mode changed"
+                        detail: "function signature, effects, or pass mode changed"
                     })
                 }
             }
@@ -669,32 +868,114 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
             })
         }
     }
+
     for r in old.records {
         let .Some(nr) = new.find_record(r.name) else {
             changes.push(AbiChange { kind: .Breaking, symbol: r.name.clone(), detail: "record removed" })
             continue
         }
-        if nr.fields != r.fields || nr.blittable != r.blittable || nr.c_size != r.c_size || nr.c_align != r.c_align {
+        if !fields_abi_equal(nr.fields, r.fields) || nr.blittable != r.blittable || nr.c_size != r.c_size || nr.c_align != r.c_align {
             changes.push(AbiChange { kind: .Breaking, symbol: r.name.clone(), detail: "record fields or C11 ABI layout changed" })
         }
     }
+    for nr in new.records {
+        if old.find_record(nr.name).is_none() {
+            changes.push(AbiChange { kind: .Compatible, symbol: nr.name.clone(), detail: "record added" })
+        }
+    }
+
+    for e in old.enums {
+        let .Some(ne) = new.find_enum(e.name) else {
+            changes.push(AbiChange { kind: .Breaking, symbol: e.name.clone(), detail: "enum removed" })
+            continue
+        }
+        if ne.is_error || ne.is_c_style != e.is_c_style || ne.repr_u32 != e.repr_u32 || !variants_abi_equal(ne.variants, e.variants) {
+            changes.push(AbiChange { kind: .Breaking, symbol: e.name.clone(), detail: "enum variants or ABI representation changed" })
+        }
+    }
+    for ne in new.enums {
+        if old.find_enum(ne.name).is_none() {
+            changes.push(AbiChange { kind: .Compatible, symbol: ne.name.clone(), detail: "enum added" })
+        }
+    }
+
+    for e in old.errors {
+        let .Some(ne) = new.find_error(e.name) else {
+            changes.push(AbiChange { kind: .Breaking, symbol: e.name.clone(), detail: "error enum removed" })
+            continue
+        }
+        if !variants_abi_equal(ne.variants, e.variants) {
+            changes.push(AbiChange { kind: .Breaking, symbol: e.name.clone(), detail: "error enum variants changed" })
+        }
+    }
+    for ne in new.errors {
+        if old.find_error(ne.name).is_none() {
+            changes.push(AbiChange { kind: .Compatible, symbol: ne.name.clone(), detail: "error enum added" })
+        }
+    }
+
+    for s in old.services {
+        let .Some(ns) = new.find_service(s.name) else {
+            changes.push(AbiChange { kind: .Breaking, symbol: s.name.clone(), detail: "service removed" })
+            continue
+        }
+        for op in s.ops {
+            let found = false
+            for nop in ns.ops {
+                if nop.name == op.name {
+                    found = true
+                    if nop.params != op.params || nop.ret != op.ret || nop.error_type != op.error_type {
+                        changes.push(AbiChange { kind: .Breaking, symbol: "${s.name}.${op.name}", detail: "service op signature changed" })
+                    }
+                }
+            }
+            if !found {
+                changes.push(AbiChange { kind: .Breaking, symbol: "${s.name}.${op.name}", detail: "service op removed" })
+            }
+        }
+        for nop in ns.ops {
+            let existed = false
+            for op in s.ops {
+                if op.name == nop.name { existed = true }
+            }
+            if !existed {
+                changes.push(AbiChange { kind: .Breaking, symbol: "${s.name}.${nop.name}", detail: "service op added (breaks foreign implementers)" })
+            }
+        }
+    }
+
     for o in old.objects {
         let .Some(no) = new.find_object(o.name) else {
             changes.push(AbiChange { kind: .Breaking, symbol: o.name.clone(), detail: "object removed" })
             continue
+        }
+        if no.observable != o.observable {
+            changes.push(AbiChange { kind: .Breaking, symbol: o.name.clone(), detail: "object observable flag changed" })
         }
         for m in o.methods {
             let found = false
             for nm in no.methods {
                 if nm.c_symbol == m.c_symbol {
                     found = true
-                    if nm.params != m.params || nm.ret != m.ret || nm.error_type != m.error_type {
-                        changes.push(AbiChange { kind: .Breaking, symbol: m.c_symbol.clone(), detail: "method signature changed" })
+                    if nm.kind != m.kind || nm.pass_mode != m.pass_mode || nm.params != m.params
+                        || nm.ret != m.ret || nm.error_type != m.error_type
+                        || nm.is_async != m.is_async || nm.needs_services != m.needs_services
+                    {
+                        changes.push(AbiChange { kind: .Breaking, symbol: m.c_symbol.clone(), detail: "method kind, signature, or pass mode changed" })
                     }
                 }
             }
             if !found {
                 changes.push(AbiChange { kind: .Breaking, symbol: m.c_symbol.clone(), detail: "object method removed" })
+            }
+        }
+        for nm in no.methods {
+            let existed = false
+            for m in o.methods {
+                if m.c_symbol == nm.c_symbol { existed = true }
+            }
+            if !existed {
+                changes.push(AbiChange { kind: .Compatible, symbol: nm.c_symbol.clone(), detail: "object method added" })
             }
         }
     }

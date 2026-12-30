@@ -51,10 +51,249 @@ priv fn is_hex_digit(b: u8) -> bool {
     is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
+priv fn is_bin_digit(b: u8) -> bool {
+    b == '0' || b == '1'
+}
+
+priv fn is_oct_digit(b: u8) -> bool {
+    b >= '0' && b <= '7'
+}
+
+/// Returns byte length of the UTF-8 codepoint starting at `source.byte(i)` (at least 1).
+priv fn utf8_char_len(source: str, i: u64) -> u64 {
+    let n = source.len()
+    if i >= n { return 0 }
+    let end = i + 1
+    while end < n && (source.byte(end) & 0xC0) == 0x80 {
+        end += 1
+    }
+    end - i
+}
+
+/// Checks if a `'` at `i` begins a valid char/byte literal (`'x'`, `'\n'`, `'€'`) rather than
+/// a loop label or stray apostrophe (`'outer:`). Returns the byte index immediately AFTER the
+/// closing `'`, or `0` if this is not a closed char literal.
+priv fn match_char_literal_end(source: str, i: u64) -> u64 {
+    let n = source.len()
+    if i + 2 >= n || source.byte(i) != 39 { return 0 }
+    let b1 = source.byte(i + 1)
+    if b1 == '\n' || b1 == '\r' || b1 == 39 { return 0 }
+    if b1 == '\\' {
+        // Escaped char: '\n', '\'', '\\', '\xHH', '\u{...}'
+        if i + 3 < n && source.byte(i + 3) == 39 {
+            return i + 4
+        }
+        // Scan up to 10 bytes on the same line for hex/unicode escape closing quote
+        let j = i + 2
+        let limit = if i + 12 < n { i + 12 } else { n }
+        while j < limit {
+            let c = source.byte(j)
+            if c == '\n' || c == '\r' { return 0 }
+            if c == 39 { return j + 1 }
+            j += 1
+        }
+        return 0
+    }
+    // Single UTF-8 scalar followed immediately by closing `'`
+    let clen = utf8_char_len(source, i + 1)
+    let close_idx = i + 1 + clen
+    if close_idx < n && source.byte(close_idx) == 39 {
+        return close_idx + 1
+    }
+    0
+}
+
+/// Advances past a `//` line comment (not consuming `\n`).
+priv fn skip_line_comment(source: str, mut i: u64, mut col: u64) {
+    let n = source.len()
+    while i < n && source.byte(i) != '\n' {
+        i += 1
+        col += 1
+    }
+}
+
+/// Advances past a nested `/* ... */` block comment starting at `/*`.
+priv fn skip_block_comment(source: str, mut i: u64, mut line: u64, mut col: u64) {
+    let n = source.len()
+    i += 2
+    col += 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let c = source.byte(i)
+        if c == '/' && i + 1 < n && source.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+            col += 2
+        } else if c == '*' && i + 1 < n && source.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+            col += 2
+        } else if c == '\n' {
+            i += 1
+            line += 1
+            col = 1
+        } else {
+            i += 1
+            col += 1
+        }
+    }
+}
+
+/// Scans a regular `"..."` string starting right at the opening `"`.
+/// Properly handles escapes (`\"`, `\\`, `\n`, UTF-8 bytes via `push_byte`), `$$` literal `$`,
+/// and nested `${ ... }` interpolation expressions (including nested strings and braces!).
+priv fn scan_string_lit(source: str, mut i: u64, mut line: u64, mut col: u64, collect: bool) -> str {
+    let n = source.len()
+    i += 1
+    col += 1
+    let sb = std.text.Builder.new()
+    while i < n {
+        let c = source.byte(i)
+        if c == '\\' && i + 1 < n {
+            let esc = source.byte(i + 1)
+            if esc < 128 {
+                if collect {
+                    if esc == 'n' {
+                        sb.push_byte('\n')
+                    } else if esc == 'r' {
+                        sb.push_byte('\r')
+                    } else if esc == 't' {
+                        sb.push_byte('\t')
+                    } else if esc == '"' {
+                        sb.push_byte('"')
+                    } else if esc == '\\' {
+                        sb.push_byte('\\')
+                    } else {
+                        sb.push_byte(esc)
+                    }
+                }
+                i += 2
+                col += 2
+            } else {
+                let clen = utf8_char_len(source, i + 1)
+                if collect { sb.push_str(source[i + 1..i + 1 + clen]) }
+                i += 1 + clen
+                col += 2
+            }
+        } else if c == '$' && i + 1 < n && source.byte(i + 1) == '$' {
+            if collect { sb.push_byte('$') }
+            i += 2
+            col += 2
+        } else if c == '$' && i + 1 < n && source.byte(i + 1) == '{' {
+            let interp_start = i
+            skip_interp_braces(source, mut i, mut line, mut col)
+            if collect { sb.push_str(source[interp_start..i]) }
+        } else if c == '"' {
+            i += 1
+            col += 1
+            break
+        } else if c == '\n' {
+            if collect { sb.push_byte('\n') }
+            i += 1
+            line += 1
+            col = 1
+        } else {
+            let clen = utf8_char_len(source, i)
+            if collect { sb.push_str(source[i..i + clen]) }
+            i += clen
+            col += 1
+        }
+    }
+    if collect { sb.finish() } else { "" }
+}
+
+/// Scans a triple-quoted `"""..."""` string starting at the opening `"""`.
+/// Handles `\"` escapes, `$$`, and `${ ... }` interpolations cleanly.
+priv fn scan_triple_string_lit(source: str, mut i: u64, mut line: u64, mut col: u64, collect: bool) -> str {
+    let n = source.len()
+    i += 3
+    col += 3
+    let s_start = i
+    while i < n {
+        let c = source.byte(i)
+        if c == '\\' && i + 1 < n {
+            let next_c = source.byte(i + 1)
+            if next_c == '\n' {
+                i += 2
+                line += 1
+                col = 1
+            } else {
+                i += 2
+                col += 2
+            }
+        } else if c == '$' && i + 1 < n && source.byte(i + 1) == '$' {
+            i += 2
+            col += 2
+        } else if c == '$' && i + 1 < n && source.byte(i + 1) == '{' {
+            skip_interp_braces(source, mut i, mut line, mut col)
+        } else if c == '"' && i + 2 < n && source.byte(i + 1) == '"' && source.byte(i + 2) == '"' {
+            let s_end = i
+            i += 3
+            col += 3
+            return if collect { source[s_start..s_end].clone() } else { "" }
+        } else if c == '\n' {
+            i += 1
+            line += 1
+            col = 1
+        } else {
+            i += 1
+            col += 1
+        }
+    }
+    if collect { source[s_start..i].clone() } else { "" }
+}
+
+/// Advances past a `${ ... }` string interpolation expression, respecting nested strings,
+/// triple-quoted strings, char literals, comments, and balanced `{ ... }` blocks.
+priv fn skip_interp_braces(source: str, mut i: u64, mut line: u64, mut col: u64) {
+    let n = source.len()
+    // Consume `${`
+    i += 2
+    col += 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let c = source.byte(i)
+        if c == '\n' {
+            i += 1
+            line += 1
+            col = 1
+        } else if c == '/' && i + 1 < n && source.byte(i + 1) == '/' {
+            skip_line_comment(source, mut i, mut col)
+        } else if c == '/' && i + 1 < n && source.byte(i + 1) == '*' {
+            skip_block_comment(source, mut i, mut line, mut col)
+        } else if c == '"' && i + 2 < n && source.byte(i + 1) == '"' && source.byte(i + 2) == '"' {
+            let _ = scan_triple_string_lit(source, mut i, mut line, mut col, false)
+        } else if c == '"' {
+            let _ = scan_string_lit(source, mut i, mut line, mut col, false)
+        } else if c == 39 {
+            let cend = match_char_literal_end(source, i)
+            if cend > 0 {
+                col += (cend - i)
+                i = cend
+            } else {
+                i += 1
+                col += 1
+            }
+        } else if c == '{' {
+            depth += 1
+            i += 1
+            col += 1
+        } else if c == '}' {
+            depth -= 1
+            i += 1
+            col += 1
+        } else {
+            i += 1
+            col += 1
+        }
+    }
+}
+
 /// Tokenizes Blood source text into a stream of `Token`s ending with `TokKind.Eof`.
-/// Properly handles `///` doc comments, `//` line comments, nested `/* ... */` block
-/// comments, `"..."` strings with escapes, `"""..."""` raw/multiline strings,
-/// `'...'` byte/char literals, raw identifiers (`r#ident`), and `->`.
+/// Safely handles UTF-8 multi-byte characters, `///` doc comments, `//` line comments,
+/// nested `/* ... */` block comments, `"..."` and `"""..."""` strings with `${ ... }`
+/// interpolations and `$$` escapes, `'x'` char literals without confusing `'label:`,
+/// raw identifiers (`r#ident`), hex/bin/oct/dec integer literals, and `->`.
 pub fn lex_blood(source: str) -> Vec<Token> {
     let out: Vec<Token> = []
     let n = source.len()
@@ -86,45 +325,18 @@ pub fn lex_blood(source: str) -> Vec<Token> {
                 i += 3
                 col += 3
                 let doc_start = i
-                while i < n && source.byte(i) != '\n' {
-                    i += 1
-                    col += 1
-                }
-                let doc_text = source[doc_start..i].trim()
+                skip_line_comment(source, mut i, mut col)
+                let doc_text = source[doc_start..i].trim().clone()
                 out.push(Token { kind: .DocComment, text: doc_text, line: start_line, col: start_col })
             } else {
-                while i < n && source.byte(i) != '\n' {
-                    i += 1
-                    col += 1
-                }
+                skip_line_comment(source, mut i, mut col)
             }
             continue
         }
 
         // Nested block comments `/* ... */`
         if b == '/' && i + 1 < n && source.byte(i + 1) == '*' {
-            i += 2
-            col += 2
-            let depth: u64 = 1
-            while i < n && depth > 0 {
-                let c = source.byte(i)
-                if c == '/' && i + 1 < n && source.byte(i + 1) == '*' {
-                    depth += 1
-                    i += 2
-                    col += 2
-                } else if c == '*' && i + 1 < n && source.byte(i + 1) == '/' {
-                    depth -= 1
-                    i += 2
-                    col += 2
-                } else if c == '\n' {
-                    i += 1
-                    line += 1
-                    col = 1
-                } else {
-                    i += 1
-                    col += 1
-                }
-            }
+            skip_block_comment(source, mut i, mut line, mut col)
             continue
         }
 
@@ -132,26 +344,8 @@ pub fn lex_blood(source: str) -> Vec<Token> {
         if b == '"' && i + 2 < n && source.byte(i + 1) == '"' && source.byte(i + 2) == '"' {
             let start_line = line
             let start_col = col
-            i += 3
-            col += 3
-            let s_start = i
-            while i < n {
-                if source.byte(i) == '"' && i + 2 < n && source.byte(i + 1) == '"' && source.byte(i + 2) == '"' {
-                    let s_end = i
-                    i += 3
-                    col += 3
-                    out.push(Token { kind: .StrLit, text: source[s_start..s_end].clone(), line: start_line, col: start_col })
-                    break
-                }
-                if source.byte(i) == '\n' {
-                    i += 1
-                    line += 1
-                    col = 1
-                } else {
-                    i += 1
-                    col += 1
-                }
-            }
+            let s = scan_triple_string_lit(source, mut i, mut line, mut col, true)
+            out.push(Token { kind: .StrLit, text: s, line: start_line, col: start_col })
             continue
         }
 
@@ -159,71 +353,26 @@ pub fn lex_blood(source: str) -> Vec<Token> {
         if b == '"' {
             let start_line = line
             let start_col = col
-            i += 1
-            col += 1
-            let sb = std.text.Builder.new()
-            while i < n {
-                let c = source.byte(i)
-                if c == '\\' && i + 1 < n {
-                    let esc = source.byte(i + 1)
-                    if esc == 'n' {
-                        sb.push_str("\n")
-                    } else if esc == 'r' {
-                        sb.push_str("\r")
-                    } else if esc == 't' {
-                        sb.push_str("\t")
-                    } else if esc == '"' {
-                        sb.push_str("\"")
-                    } else if esc == '\\' {
-                        sb.push_str("\\")
-                    } else {
-                        sb.push_str(source[i + 1..i + 2])
-                    }
-                    i += 2
-                    col += 2
-                } else if c == '"' {
-                    i += 1
-                    col += 1
-                    break
-                } else if c == '\n' {
-                    sb.push_str("\n")
-                    i += 1
-                    line += 1
-                    col = 1
-                } else {
-                    sb.push_str(source[i..i + 1])
-                    i += 1
-                    col += 1
-                }
-            }
-            out.push(Token { kind: .StrLit, text: sb.finish(), line: start_line, col: start_col })
+            let s = scan_string_lit(source, mut i, mut line, mut col, true)
+            out.push(Token { kind: .StrLit, text: s, line: start_line, col: start_col })
             continue
         }
 
-        // Char / byte literal `'x'` or `'\''` (prevents `'{'` / `'"'` in bodies from confusing parser)
+        // Char / byte literal `'x'` or `'\''` (without swallowing `'label:` loop labels)
         if b == 39 {
             let start_line = line
             let start_col = col
-            let lit_start = i
-            i += 1
-            col += 1
-            while i < n {
-                let c = source.byte(i)
-                if c == '\\' && i + 1 < n {
-                    i += 2
-                    col += 2
-                } else if c == 39 {
-                    i += 1
-                    col += 1
-                    break
-                } else if c == '\n' {
-                    break
-                } else {
-                    i += 1
-                    col += 1
-                }
+            let cend = match_char_literal_end(source, i)
+            if cend > 0 {
+                let text = source[i..cend].clone()
+                col += (cend - i)
+                i = cend
+                out.push(Token { kind: .Other, text, line: start_line, col: start_col })
+            } else {
+                out.push(Token { kind: .Other, text: "'", line: start_line, col: start_col })
+                i += 1
+                col += 1
             }
-            out.push(Token { kind: .Other, text: source[lit_start..i].clone(), line: start_line, col: start_col })
             continue
         }
 
@@ -255,7 +404,7 @@ pub fn lex_blood(source: str) -> Vec<Token> {
             continue
         }
 
-        // Integer literal (decimal or 0x hex)
+        // Integer literal (decimal, 0x hex, 0b binary, 0o octal)
         if is_digit(b) {
             let start_line = line
             let start_col = col
@@ -267,6 +416,20 @@ pub fn lex_blood(source: str) -> Vec<Token> {
                     i += 1
                     col += 1
                 }
+            } else if b == '0' && i + 1 < n && (source.byte(i + 1) == 'b' || source.byte(i + 1) == 'B') {
+                i += 2
+                col += 2
+                while i < n && (is_bin_digit(source.byte(i)) || source.byte(i) == '_') {
+                    i += 1
+                    col += 1
+                }
+            } else if b == '0' && i + 1 < n && (source.byte(i + 1) == 'o' || source.byte(i + 1) == 'O') {
+                i += 2
+                col += 2
+                while i < n && (is_oct_digit(source.byte(i)) || source.byte(i) == '_') {
+                    i += 1
+                    col += 1
+                }
             } else {
                 while i < n && (is_digit(source.byte(i)) || source.byte(i) == '_') {
                     i += 1
@@ -274,7 +437,7 @@ pub fn lex_blood(source: str) -> Vec<Token> {
                 }
             }
             let num_end = i
-            // Skip optional numeric type suffix (e.g. `u64`, `i32`)
+            // Skip optional numeric type suffix (e.g. `u64`, `i32`, `f64`)
             if i < n && (source.byte(i) == 'u' || source.byte(i) == 'i' || source.byte(i) == 'f') {
                 while i < n && is_ident_cont(source.byte(i)) {
                     i += 1
@@ -293,7 +456,7 @@ pub fn lex_blood(source: str) -> Vec<Token> {
             continue
         }
 
-        // Single-character punctuation
+        // Single-character punctuation or full UTF-8 codepoint fallback
         let kind = match b {
             '@' => TokKind.At
             '(' => TokKind.LParen
@@ -311,8 +474,9 @@ pub fn lex_blood(source: str) -> Vec<Token> {
             '=' => TokKind.Eq
             _ => TokKind.Other
         }
-        out.push(Token { kind, text: source[i..i + 1].clone(), line, col })
-        i += 1
+        let clen = utf8_char_len(source, i)
+        out.push(Token { kind, text: source[i..i + clen].clone(), line, col })
+        i += clen
         col += 1
     }
 

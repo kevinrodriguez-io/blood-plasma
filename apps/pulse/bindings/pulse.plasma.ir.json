@@ -3,8 +3,8 @@
   "module_name": "pulse",
   "blood_namespace": "pulse",
   "version": "0.1.0",
-  "abi_hash": 13958552733431503818,
-  "abi_hash_hex": "c1b6bdc166be1bca",
+  "abi_hash": 7690435997224770882,
+  "abi_hash_hex": "6ab9eacb36759d42",
   "aliases": [],
   "records": [
     {
@@ -42,6 +42,7 @@
         }
       ],
       "repr_c": true,
+      "repr_packed": false,
       "repr_align": 0,
       "blittable": true,
       "c_size": 24,
@@ -119,6 +120,7 @@
         }
       ],
       "repr_c": false,
+      "repr_packed": false,
       "repr_align": 0,
       "blittable": false,
       "c_size": 0,
@@ -176,6 +178,7 @@
         }
       ],
       "repr_c": false,
+      "repr_packed": false,
       "repr_align": 0,
       "blittable": false,
       "c_size": 0,
@@ -207,6 +210,7 @@
         }
       ],
       "is_c_style": true,
+      "repr_u32": false,
       "is_error": false,
       "doc": "Lifecycle state of a Pulse task."
     }
@@ -267,6 +271,7 @@
         }
       ],
       "is_c_style": false,
+      "repr_u32": false,
       "is_error": true,
       "doc": "Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc."
     }
