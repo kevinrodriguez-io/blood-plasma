@@ -30,8 +30,14 @@ pub fn emit_wit(c: Contract) -> str {
         for lm in lo.methods {
             let md = lm.def
             let p_str = wit_params(md.params)
-            if md.kind == .Constructor {
+            if md.kind == .Constructor && lm.is_async {
+                w.line("${to_kebab(md.name)}: static async func(${p_str})${wit_return(TypeRef.named(.Object, lo.name), md.error_type)};")
+            } else if md.kind == .Constructor {
                 w.line("constructor(${p_str});")
+            } else if lm.is_stream {
+                w.line("${to_kebab(md.name)}: func(${p_str}) -> ${wit_stream_ret(md.ret)};")
+            } else if lm.is_async {
+                w.line("${to_kebab(md.name)}: async func(${p_str})${wit_return(md.ret, md.error_type)};")
             } else {
                 w.line("${to_kebab(md.name)}: func(${p_str})${wit_return(md.ret, md.error_type)};")
             }
@@ -42,7 +48,13 @@ pub fn emit_wit(c: Contract) -> str {
 
     for lf in m.functions {
         let f = lf.def
-        w.line("${to_kebab(f.name)}: func(${wit_params(f.params)})${wit_return(f.ret, f.error_type)};")
+        if lf.is_stream {
+            w.line("${to_kebab(f.name)}: func(${wit_params(f.params)}) -> ${wit_stream_ret(f.ret)};")
+        } else if lf.is_async {
+            w.line("${to_kebab(f.name)}: async func(${wit_params(f.params)})${wit_return(f.ret, f.error_type)};")
+        } else {
+            w.line("${to_kebab(f.name)}: func(${wit_params(f.params)})${wit_return(f.ret, f.error_type)};")
+        }
     }
 
     w.close("}")
@@ -114,14 +126,24 @@ priv fn wit_params(params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
+priv fn wit_stream_ret(t: TypeRef) -> str {
+    if t.kind == .Unit { return "stream" }
+    "stream<${wit_ret_type(t)}>"
+}
+
 priv fn wit_return(ret: TypeRef, err: str) -> str {
     if !err.is_empty() {
         let ek = to_kebab(err)
         if ret.kind == .Unit { return " -> result<_, ${ek}>" }
-        return " -> result<${wit_type(ret)}, ${ek}>"
+        return " -> result<${wit_ret_type(ret)}, ${ek}>"
     }
     if ret.kind == .Unit { return "" }
-    " -> ${wit_type(ret)}"
+    " -> ${wit_ret_type(ret)}"
+}
+
+priv fn wit_ret_type(t: TypeRef) -> str {
+    if t.kind == .Object { return to_kebab(t.name) }
+    wit_type(t)
 }
 
 priv fn collect_wit_type_refs(t: TypeRef, mut names: Vec<str>) {

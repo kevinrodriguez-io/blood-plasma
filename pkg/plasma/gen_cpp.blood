@@ -9,14 +9,17 @@ const CPP_PREAMBLE_AND_RUNTIME: str = r#"
 
 #include "{{pfx}}.h"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -90,6 +93,165 @@ inline std::vector<uint8_t> call_wire(Call &&fn) {
     return out;
 }
 } // namespace detail
+{{#if has_async}}
+
+struct CancelledError : public std::runtime_error {
+    CancelledError() : std::runtime_error("Blood Plasma async operation cancelled") {}
+};
+
+template <typename T>
+class AsyncTask {
+    enum class State : uint8_t { Idle, Awaiting, Done };
+    mutable std::mutex mu_;
+    uint64_t handle_ = 0;
+    State state_ = State::Idle;
+    T (*decode_)(std::span<const uint8_t>) = nullptr;
+public:
+    AsyncTask(uint64_t h, T (*dec)(std::span<const uint8_t>)) noexcept
+        : handle_(h), state_(h == 0 ? State::Done : State::Idle), decode_(dec) {}
+    AsyncTask(const AsyncTask&) = delete;
+    AsyncTask& operator=(const AsyncTask&) = delete;
+    AsyncTask(AsyncTask&& other) noexcept {
+        std::lock_guard<std::mutex> lk(other.mu_);
+        handle_ = std::exchange(other.handle_, 0);
+        state_ = std::exchange(other.state_, State::Done);
+        decode_ = other.decode_;
+    }
+    AsyncTask& operator=(AsyncTask&& other) noexcept {
+        if (this != &other) {
+            reset();
+            std::scoped_lock lk(mu_, other.mu_);
+            handle_ = std::exchange(other.handle_, 0);
+            state_ = std::exchange(other.state_, State::Done);
+            decode_ = other.decode_;
+        }
+        return *this;
+    }
+    ~AsyncTask() noexcept { reset(); }
+    void cancel() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (handle_ != 0 && state_ != State::Done) {
+            ::{{pfx}}_async_cancel(handle_);
+        }
+    }
+    void reset() noexcept {
+        uint64_t to_free = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (handle_ == 0 || state_ == State::Done) return;
+            if (state_ == State::Awaiting) {
+                ::{{pfx}}_async_cancel(handle_);
+                return;
+            }
+            to_free = std::exchange(handle_, 0);
+            state_ = State::Done;
+        }
+        if (to_free != 0) ::{{pfx}}_async_free(to_free);
+    }
+    uint64_t raw_handle() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return handle_;
+    }
+    T get() {
+        uint64_t h = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (handle_ == 0 || state_ != State::Idle) {
+                throw std::runtime_error("Blood Plasma async task already consumed or failed to start");
+            }
+            h = handle_;
+            state_ = State::Awaiting;
+        }
+        std::array<uint8_t, 4096> scratch{};
+        uint64_t written = 0, spill = 0;
+        uint32_t st = ::{{pfx}}_async_await(h, scratch.data(), scratch.size(), &written, &spill);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            handle_ = 0;
+            state_ = State::Done;
+        }
+        if (st == PLASMA_STATUS_CANCELLED) {
+            if (spill != 0) ::{{pfx}}_buf_free(spill);
+            throw CancelledError();
+        }
+        if (st != PLASMA_STATUS_OK) {
+            if (spill != 0) ::{{pfx}}_buf_free(spill);
+            throw std::runtime_error("plasma async FFI failed with status " + std::to_string(st));
+        }
+        std::vector<uint8_t> out;
+        if (spill == 0) {
+            out.assign(scratch.begin(), scratch.begin() + static_cast<size_t>(written));
+        } else {
+            try { out.resize(static_cast<size_t>(written)); } catch (...) { ::{{pfx}}_buf_free(spill); throw; }
+            ::{{pfx}}_buf_drain(spill, out.data(), out.size());
+        }
+        if constexpr (std::is_void_v<T>) {
+            decode_(out);
+            return;
+        } else {
+            return decode_(out);
+        }
+    }
+};
+{{/if}}
+{{#if has_sink_streams}}
+
+template <typename T>
+class PushStream {
+    std::atomic<uint64_t> sub_{0};
+    T (*decode_)(std::span<const uint8_t>) = nullptr;
+public:
+    PushStream(uint64_t sub, T (*dec)(std::span<const uint8_t>)) noexcept : sub_(sub), decode_(dec) {}
+    PushStream(const PushStream&) = delete;
+    PushStream& operator=(const PushStream&) = delete;
+    PushStream(PushStream&& other) noexcept
+        : sub_(other.sub_.exchange(0, std::memory_order_acq_rel)),
+          decode_(other.decode_) {}
+    PushStream& operator=(PushStream&& other) noexcept {
+        if (this != &other) {
+            reset();
+            sub_.store(other.sub_.exchange(0, std::memory_order_acq_rel), std::memory_order_release);
+            decode_ = other.decode_;
+        }
+        return *this;
+    }
+    ~PushStream() noexcept { reset(); }
+    void close() const noexcept {
+        uint64_t s = sub_.load(std::memory_order_acquire);
+        if (s != 0) ::{{pfx}}_stream_close(s);
+    }
+    void reset() noexcept {
+        uint64_t s = sub_.exchange(0, std::memory_order_acq_rel);
+        if (s != 0) {
+            ::{{pfx}}_stream_close(s);
+            ::{{pfx}}_stream_free(s);
+        }
+    }
+    std::optional<T> next() {
+        uint64_t s = sub_.load(std::memory_order_acquire);
+        if (s == 0) return std::nullopt;
+        std::array<uint8_t, 4096> scratch{};
+        uint64_t written = 0, spill = 0;
+        uint32_t st = ::{{pfx}}_stream_next(s, scratch.data(), scratch.size(), &written, &spill);
+        if (st == PLASMA_STREAM_POLL_ERROR) {
+            if (spill != 0) ::{{pfx}}_buf_free(spill);
+            throw std::runtime_error("Blood Plasma stream spill allocation failed");
+        }
+        if (st != PLASMA_STREAM_POLL_ITEM) {
+            if (spill != 0) ::{{pfx}}_buf_free(spill);
+            return std::nullopt;
+        }
+        std::vector<uint8_t> out;
+        if (spill == 0) {
+            out.assign(scratch.begin(), scratch.begin() + static_cast<size_t>(written));
+        } else {
+            try { out.resize(static_cast<size_t>(written)); } catch (...) { ::{{pfx}}_buf_free(spill); throw; }
+            ::{{pfx}}_buf_drain(spill, out.data(), out.size());
+        }
+        return decode_(out);
+    }
+};
+{{/if}}
 "#
 
 const CPP_OBJECT_HEADER_TMPL: str = r#"
@@ -196,7 +358,7 @@ pub fn gen_cpp(c: Contract) -> str {
 
     // Standalone functions & RAII Move-only Object handles
     for lf in m.functions { emit_cpp_function(mut w, lf) }
-    for lo in m.objects { emit_cpp_object(mut w, lo) }
+    for lo in m.objects { emit_cpp_object(mut w, m, lo) }
 
     w.line("} // namespace ${m.pfx}")
     w.line("#endif // ${m.mod_screaming}_PLASMA_HPP")
@@ -645,10 +807,74 @@ priv fn emit_cpp_wire_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>,
     }
 }
 
+priv fn emit_cpp_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
+    let ok_ty = if !ctor_cls.is_empty() { ctor_cls.clone() } else { cpp_type(ret) }
+    w.line("detail::WireWriter w;")
+    for p in params { emit_cpp_write(mut w, p.name, p.ty, 0) }
+    w.line("uint64_t h = ::${c_sym}_start(${cpp_wire_vt_prefix(svcs, handle_expr)}w.buf.data(), w.buf.size());")
+    w.open("return AsyncTask<${ok_ty}>(h, +[](std::span<const uint8_t> bytes) -> ${ok_ty} {")
+    w.line("detail::WireReader r{bytes.data(), bytes.size(), 0};")
+    if !error_type.is_empty() {
+        w.line("if (r.read_u8() != 0) throw detail::decode_${to_snake(error_type)}(r);")
+    }
+    if !ctor_cls.is_empty() {
+        w.line("return ${ctor_cls}(r.read_le<uint64_t>());")
+    } else if ret.kind != .Unit {
+        w.line("${ok_ty} res{};")
+        emit_cpp_read_assign(mut w, "res", ret, 0)
+        w.line("return res;")
+    } else {
+        w.line("(void)r;")
+    }
+    w.close("});")
+}
+
+priv fn cpp_stream_elem_type(t: TypeRef) -> str {
+    if t.kind == .Unit { return "std::monostate" }
+    cpp_type(t)
+}
+
+priv fn emit_cpp_sink_stream_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef, cap_param: str) {
+    let it = cpp_stream_elem_type(item_ty)
+    w.line("detail::WireWriter w;")
+    for p in params { emit_cpp_write(mut w, p.name, p.ty, 0) }
+    w.line("uint64_t sub = ::${c_sym}_subscribe(${cpp_wire_vt_prefix(svcs, handle_expr)}w.buf.data(), w.buf.size(), ${cap_param});")
+    w.open("return PushStream<${it}>(sub, +[](std::span<const uint8_t> bytes) -> ${it} {")
+    if item_ty.kind == .Unit {
+        w.line("(void)bytes;")
+        w.line("return std::monostate{};")
+    } else {
+        w.line("detail::WireReader r{bytes.data(), bytes.size(), 0};")
+        w.line("${it} item{};")
+        emit_cpp_read_assign(mut w, "item", item_ty, 0)
+        w.line("return item;")
+    }
+    w.close("});")
+}
+
 priv fn emit_cpp_function(mut w: CodeWriter, lf: LoweredFn) {
     let f = lf.def
     let ps = cpp_param_sig_with_svcs(f.params, lf.svcs)
     let rt = cpp_type(f.ret)
+    if lf.is_async {
+        w.open("inline AsyncTask<${rt}> ${f.name}(${ps}) {")
+        for s in lf.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
+        emit_cpp_async_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
+        w.close("}")
+        w.blank()
+        return
+    }
+    if lf.uses_stream_sink {
+        let sep = if ps.is_empty() { "" } else { ", " }
+        let cap_p = safe_injected_param(f.params, "capacity", "stream_capacity")
+        let elem_t = cpp_stream_elem_type(f.ret)
+        w.open("inline PushStream<${elem_t}> ${f.name}(${ps}${sep}uint32_t ${cap_p} = 64u) {")
+        for s in lf.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
+        emit_cpp_sink_stream_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.ret, cap_p)
+        w.close("}")
+        w.blank()
+        return
+    }
     w.open("inline ${rt} ${f.name}(${ps}) {")
     for s in lf.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
     if f.pass_mode != .Wire {
@@ -663,15 +889,40 @@ priv fn emit_cpp_function(mut w: CodeWriter, lf: LoweredFn) {
     w.blank()
 }
 
-priv fn emit_cpp_object(mut w: CodeWriter, lo: LoweredObject) {
+priv fn emit_cpp_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
     w.emit_template(CPP_OBJECT_HEADER_TMPL, tmpl_vars([tmpl_kv("obj", lo.name), tmpl_kv("drop_sym", lo.drop_sym)]))
     w.blank()
     w.indent()
+    if lo.has_watch {
+        w.open("class Watcher {")
+        w.line("uint64_t obj_handle_ = 0;")
+        w.line("std::atomic<uint64_t> watch_handle_{0};")
+        w.dedent()
+        w.line("public:")
+        w.indent()
+        w.line("Watcher(uint64_t obj_h, uint64_t wh) noexcept : obj_handle_(obj_h), watch_handle_(wh) {}")
+        w.line("Watcher(const Watcher&) = delete;")
+        w.line("Watcher& operator=(const Watcher&) = delete;")
+        w.line("Watcher(Watcher&& o) noexcept : obj_handle_(std::exchange(o.obj_handle_, 0)), watch_handle_(o.watch_handle_.exchange(0, std::memory_order_acq_rel)) {}")
+        w.line("Watcher& operator=(Watcher&& o) noexcept { if (this != &o) { close(); obj_handle_ = std::exchange(o.obj_handle_, 0); watch_handle_.store(o.watch_handle_.exchange(0, std::memory_order_acq_rel), std::memory_order_release); } return *this; }")
+        w.line("~Watcher() noexcept { close(); }")
+        w.line("uint64_t wait_next() const noexcept { uint64_t wh = watch_handle_.load(std::memory_order_acquire); return wh ? ::${m.sym_watch_next}(wh) : 0; }")
+        w.line("void close() noexcept { uint64_t wh = watch_handle_.exchange(0, std::memory_order_acq_rel); if (wh != 0) { ::${lo.unwatch_sym}(obj_handle_, wh); } }")
+        w.close("};")
+        w.line("Watcher watch() const noexcept { return Watcher(handle_, ::${lo.watch_sym}(handle_)); }")
+    }
     for lm in lo.methods {
         let md = lm.def
         let ps = cpp_param_sig_with_svcs(md.params, lm.svcs)
         if md.kind == .Constructor {
             let ctor_name = if md.name == "new" { "create" } else { md.name.clone() }
+            if lm.is_async {
+                w.open("static AsyncTask<${lo.name}> ${ctor_name}(${ps}) {")
+                for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
+                emit_cpp_async_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
+                w.close("}")
+                continue
+            }
             w.open("static ${lo.name} ${ctor_name}(${ps}) {")
             for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
             if md.pass_mode != .Wire {
@@ -679,6 +930,21 @@ priv fn emit_cpp_object(mut w: CodeWriter, lo: LoweredObject) {
             } else {
                 emit_cpp_wire_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
             }
+            w.close("}")
+        } else if lm.is_async {
+            let rt = cpp_type(md.ret)
+            let cq = if md.kind == .MutMethod { "" } else { " const" }
+            w.open("AsyncTask<${rt}> ${md.name}(${ps})${cq} {")
+            for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
+            emit_cpp_async_body(mut w, md.c_symbol, md.params, lm.svcs, "handle_", md.error_type, md.ret, "")
+            w.close("}")
+        } else if lm.uses_stream_sink {
+            let elem_t = cpp_stream_elem_type(md.ret)
+            let sep = if ps.is_empty() { "" } else { ", " }
+            let cap_p = safe_injected_param(md.params, "capacity", "stream_capacity")
+            w.open("PushStream<${elem_t}> ${md.name}(${ps}${sep}uint32_t ${cap_p} = 64u) const {")
+            for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
+            emit_cpp_sink_stream_body(mut w, md.c_symbol, md.params, lm.svcs, "handle_", md.ret, cap_p)
             w.close("}")
         } else {
             let rt = cpp_type(md.ret)

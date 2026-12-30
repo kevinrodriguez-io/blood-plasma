@@ -7,6 +7,21 @@ const RUST_PREAMBLE_TMPL: str = r#"
 
 use std::collections::BTreeMap;
 use std::fmt;
+{{#if has_async}}
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
+{{else}}
+{{#if has_streams}}
+use std::sync::atomic::{AtomicU64, Ordering};
+{{else}}
+{{#if has_watch_objects}}
+use std::sync::atomic::{AtomicU64, Ordering};
+{{/if}}
+{{/if}}
+{{/if}}
 
 pub const PLASMA_ABI_HASH: u64 = 0x{{abi_hash_hex}}_u64;
 pub const PLASMA_WIRE_VERSION: u32 = 1;
@@ -75,6 +90,271 @@ fn call_wire<F>(f: F) -> Vec<u8> where F: FnOnce(*mut u8, usize, *mut u64, *mut 
     unsafe { ffi::{{pfx}}_buf_drain(spill, out.as_mut_ptr(), out.len()); }
     out
 }
+{{#if has_async}}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NoError;
+
+impl fmt::Display for NoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no error")
+    }
+}
+
+impl std::error::Error for NoError {}
+
+#[derive(Debug, PartialEq)]
+pub enum PlasmaAsyncError<E> {
+    Cancelled,
+    Status(u32),
+    Error(E),
+}
+
+impl<E: fmt::Display> fmt::Display for PlasmaAsyncError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "Blood Plasma async operation cancelled"),
+            Self::Status(st) => write!(f, "Blood Plasma async FFI error (status {})", st),
+            Self::Error(e) => write!(f, "{}", e),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for PlasmaAsyncError<E> {}
+
+fn await_async_raw(handle: u64) -> Result<Vec<u8>, u32> {
+    let mut scratch = [0u8; 4096];
+    let mut written: u64 = 0;
+    let mut spill: u64 = 0;
+    let st = unsafe { ffi::{{pfx}}_async_await(handle, scratch.as_mut_ptr(), scratch.len(), &mut written, &mut spill) };
+    if st != 0 {
+        if spill != 0 { unsafe { ffi::{{pfx}}_buf_free(spill); } }
+        return Err(st);
+    }
+    if spill == 0 { return Ok(scratch[..written as usize].to_vec()); }
+    let mut out = vec![0u8; written as usize];
+    unsafe { ffi::{{pfx}}_buf_drain(spill, out.as_mut_ptr(), out.len()); }
+    Ok(out)
+}
+
+struct PlasmaFutureState<R> {
+    result: Option<R>,
+    waker: Option<Waker>,
+    completed: bool,
+}
+
+pub struct PlasmaFuture<T, E> {
+    handle: Arc<AtomicU64>,
+    started: bool,
+    completed: bool,
+    waiter: Option<std::thread::JoinHandle<()>>,
+    state: Arc<(Mutex<PlasmaFutureState<Result<T, PlasmaAsyncError<E>>>>, Condvar)>,
+    decoder: fn(Vec<u8>) -> Result<T, PlasmaAsyncError<E>>,
+}
+
+impl<T: Send + 'static, E: Send + 'static> PlasmaFuture<T, E> {
+    fn new(handle: u64, decoder: fn(Vec<u8>) -> Result<T, PlasmaAsyncError<E>>) -> Self {
+        Self {
+            handle: Arc::new(AtomicU64::new(handle)),
+            started: false,
+            completed: false,
+            waiter: None,
+            state: Arc::new((Mutex::new(PlasmaFutureState { result: None, waker: None, completed: false }), Condvar::new())),
+            decoder,
+        }
+    }
+
+    pub fn cancel(&self) {
+        let h = self.handle.load(Ordering::Acquire);
+        if h != 0 {
+            unsafe { ffi::{{pfx}}_async_cancel(h); }
+        }
+    }
+
+    pub fn block_on(mut self) -> Result<T, PlasmaAsyncError<E>> {
+        if self.completed {
+            return Err(PlasmaAsyncError::Status(3));
+        }
+        if self.started {
+            let res = {
+                let (mu, cv) = &*self.state;
+                let mut st = mu.lock().unwrap();
+                loop {
+                    if let Some(res) = st.result.take() {
+                        break res;
+                    }
+                    if st.completed {
+                        break Err(PlasmaAsyncError::Status(3));
+                    }
+                    st = cv.wait(st).unwrap();
+                }
+            };
+            self.completed = true;
+            self.handle.store(0, Ordering::Release);
+            if let Some(jh) = self.waiter.take() { let _ = jh.join(); }
+            return res;
+        }
+        self.completed = true;
+        let h = self.handle.swap(0, Ordering::AcqRel);
+        if h == 0 { return Err(PlasmaAsyncError::Status(3)); }
+        match await_async_raw(h) {
+            Ok(bytes) => (self.decoder)(bytes),
+            Err(6) => Err(PlasmaAsyncError::Cancelled),
+            Err(st) => Err(PlasmaAsyncError::Status(st)),
+        }
+    }
+}
+
+impl<T: Send + 'static, E: Send + 'static> Future for PlasmaFuture<T, E> {
+    type Output = Result<T, PlasmaAsyncError<E>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        if this.completed {
+            return Poll::Ready(Err(PlasmaAsyncError::Status(3)));
+        }
+        {
+            let mut st = this.state.0.lock().unwrap();
+            if let Some(res) = st.result.take() {
+                drop(st);
+                this.completed = true;
+                this.handle.store(0, Ordering::Release);
+                if let Some(jh) = this.waiter.take() { let _ = jh.join(); }
+                return Poll::Ready(res);
+            }
+            if st.completed {
+                drop(st);
+                this.completed = true;
+                this.handle.store(0, Ordering::Release);
+                if let Some(jh) = this.waiter.take() { let _ = jh.join(); }
+                return Poll::Ready(Err(PlasmaAsyncError::Status(3)));
+            }
+            st.waker = Some(cx.waker().clone());
+        }
+        if !this.started {
+            let h = this.handle.load(Ordering::Acquire);
+            if h == 0 {
+                this.completed = true;
+                return Poll::Ready(Err(PlasmaAsyncError::Status(3)));
+            }
+            let state = Arc::clone(&this.state);
+            let handle_ref = Arc::clone(&this.handle);
+            let decoder = this.decoder;
+            match std::thread::Builder::new().spawn(move || {
+                let raw = await_async_raw(h);
+                handle_ref.store(0, Ordering::Release);
+                let res = match raw {
+                    Ok(bytes) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder(bytes)))
+                        .unwrap_or_else(|_| Err(PlasmaAsyncError::Status(5))),
+                    Err(6) => Err(PlasmaAsyncError::Cancelled),
+                    Err(st) => Err(PlasmaAsyncError::Status(st)),
+                };
+                let waker = {
+                    let mut st = state.0.lock().unwrap();
+                    st.result = Some(res);
+                    st.completed = true;
+                    state.1.notify_all();
+                    st.waker.take()
+                };
+                if let Some(w) = waker { w.wake(); }
+            }) {
+                Ok(jh) => {
+                    this.started = true;
+                    this.waiter = Some(jh);
+                }
+                Err(_) => {
+                    this.completed = true;
+                    let fh = this.handle.swap(0, Ordering::AcqRel);
+                    if fh != 0 { unsafe { ffi::{{pfx}}_async_free(fh); } }
+                    return Poll::Ready(Err(PlasmaAsyncError::Status(5)));
+                }
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl<T, E> Drop for PlasmaFuture<T, E> {
+    fn drop(&mut self) {
+        let h = self.handle.swap(0, Ordering::AcqRel);
+        if h != 0 {
+            if self.started {
+                unsafe { ffi::{{pfx}}_async_cancel(h); }
+            } else {
+                unsafe { ffi::{{pfx}}_async_free(h); }
+            }
+        }
+        if let Some(jh) = self.waiter.take() {
+            let _ = jh.join();
+        }
+    }
+}
+{{/if}}
+{{#if has_sink_streams}}
+
+pub struct PlasmaStream<T> {
+    sub_handle: AtomicU64,
+    decoder: fn(Vec<u8>) -> T,
+}
+
+unsafe impl<T: Send> Send for PlasmaStream<T> {}
+unsafe impl<T: Send> Sync for PlasmaStream<T> {}
+
+impl<T> PlasmaStream<T> {
+    fn new(sub_handle: u64, decoder: fn(Vec<u8>) -> T) -> Self {
+        Self { sub_handle: AtomicU64::new(sub_handle), decoder }
+    }
+
+    pub fn close(&self) {
+        let h = self.sub_handle.load(Ordering::Acquire);
+        if h != 0 {
+            unsafe { ffi::{{pfx}}_stream_close(h); }
+        }
+    }
+
+    pub fn next_item(&self) -> Option<T> {
+        let h = self.sub_handle.load(Ordering::Acquire);
+        if h == 0 { return None; }
+        let mut scratch = [0u8; 4096];
+        let mut written: u64 = 0;
+        let mut spill: u64 = 0;
+        let st = unsafe { ffi::{{pfx}}_stream_next(h, scratch.as_mut_ptr(), scratch.len(), &mut written, &mut spill) };
+        if st == 3 {
+            if spill != 0 { unsafe { ffi::{{pfx}}_buf_free(spill); } }
+            panic!("Blood Plasma stream spill allocation failed");
+        }
+        if st != 1 {
+            if spill != 0 { unsafe { ffi::{{pfx}}_buf_free(spill); } }
+            return None;
+        }
+        let bytes = if spill == 0 {
+            scratch[..written as usize].to_vec()
+        } else {
+            let mut out = vec![0u8; written as usize];
+            unsafe { ffi::{{pfx}}_buf_drain(spill, out.as_mut_ptr(), out.len()); }
+            out
+        };
+        Some((self.decoder)(bytes))
+    }
+}
+
+impl<T> Iterator for PlasmaStream<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<Self::Item> { self.next_item() }
+}
+
+impl<T> Drop for PlasmaStream<T> {
+    fn drop(&mut self) {
+        let h = self.sub_handle.swap(0, Ordering::AcqRel);
+        if h != 0 {
+            unsafe {
+                ffi::{{pfx}}_stream_close(h);
+                ffi::{{pfx}}_stream_free(h);
+            }
+        }
+    }
+}
+{{/if}}
 "#
 
 const RUST_CB_FINISH_TMPL: str = r#"
@@ -182,14 +462,44 @@ pub fn gen_rust(c: Contract) -> str {
     w.line("pub fn ${m.sym_buf_drain}(handle: u64, dst_ptr: *mut u8, dst_len: usize) -> u64;")
     w.line("pub fn ${m.sym_buf_free}(handle: u64) -> u32;")
     w.line("pub fn ${m.sym_buf_create}(ptr: *const u8, len: usize) -> u64;")
+    if m.has_async {
+        w.line("pub fn ${m.sym_async_cancel}(handle: u64) -> u32;")
+        w.line("pub fn ${m.sym_async_await}(handle: u64, out_ptr: *mut u8, out_cap: usize, out_written: *mut u64, out_handle: *mut u64) -> u32;")
+        w.line("pub fn ${m.sym_async_poll}(handle: u64, out_ptr: *mut u8, out_cap: usize, out_written: *mut u64, out_handle: *mut u64) -> u32;")
+        w.line("pub fn ${m.sym_async_free}(handle: u64) -> u32;")
+    }
+    if m.has_sink_streams {
+        w.line("pub fn ${m.sym_stream_next}(sub_handle: u64, out_ptr: *mut u8, out_cap: usize, out_written: *mut u64, out_handle: *mut u64) -> u32;")
+        w.line("pub fn ${m.sym_stream_try_next}(sub_handle: u64, out_ptr: *mut u8, out_cap: usize, out_written: *mut u64, out_handle: *mut u64) -> u32;")
+        w.line("pub fn ${m.sym_stream_close}(sub_handle: u64) -> u32;")
+        w.line("pub fn ${m.sym_stream_free}(sub_handle: u64) -> u32;")
+    }
+    if m.has_watch_objects {
+        w.line("pub fn ${m.sym_watch_next}(watch_handle: u64) -> u64;")
+        w.line("pub fn ${m.sym_watch_try_next}(watch_handle: u64) -> u64;")
+    }
     for lf in m.functions {
-        emit_rust_extern_decl(mut w, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
+        if lf.is_async {
+            emit_rust_extern_async_start(mut w, lf.def.c_symbol, lf.svcs, false)
+        } else if lf.uses_stream_sink {
+            emit_rust_extern_stream_sub(mut w, lf.def.c_symbol, lf.svcs, false)
+        } else {
+            emit_rust_extern_decl(mut w, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
+        }
     }
     for lo in m.objects {
         w.line("pub fn ${lo.drop_sym}(handle: u64) -> u32;")
+        if lo.has_watch {
+            w.line("pub fn ${lo.watch_sym}(handle: u64) -> u64;")
+            w.line("pub fn ${lo.unwatch_sym}(handle: u64, watch_handle: u64) -> u32;")
+        }
         for lm in lo.methods {
             let md = lm.def
-            if md.kind == .Constructor {
+            if lm.is_async {
+                emit_rust_extern_async_start(mut w, md.c_symbol, lm.svcs, md.kind != .Constructor)
+            } else if lm.uses_stream_sink {
+                emit_rust_extern_stream_sub(mut w, md.c_symbol, lm.svcs, true)
+            } else if md.kind == .Constructor {
                 if md.pass_mode != .Wire {
                     w.line("pub fn ${md.c_symbol}(${rust_extern_params(md.params, lm.svcs, false)}) -> u64;")
                 } else {
@@ -213,7 +523,7 @@ pub fn gen_rust(c: Contract) -> str {
     for e in m.c.errors { emit_rust_enum_codec(mut w, e) }
     for ls in m.services { emit_rust_service(mut w, m.pfx, ls) }
     for lf in m.functions { emit_rust_fn(mut w, lf) }
-    for lo in m.objects { emit_rust_object(mut w, lo) }
+    for lo in m.objects { emit_rust_object(mut w, m, lo) }
 
     w.finish()
 }
@@ -309,6 +619,20 @@ priv fn rust_extern_params(params: Vec<ParamDef>, svcs: Vec<str>, include_handle
         count += 1
     }
     b.finish()
+}
+
+priv fn emit_rust_extern_async_start(mut w: CodeWriter, sym: str, svcs: Vec<str>, include_handle: bool) {
+    let pfx_args = std.text.Builder.new()
+    if include_handle { pfx_args.push_str("handle: u64, ") }
+    for s in svcs { pfx_args.push_str("vt_${to_snake(s)}: *const ${s}_VTable, ") }
+    w.line("pub fn ${sym}_start(${pfx_args.finish()}in_ptr: *const u8, in_len: usize) -> u64;")
+}
+
+priv fn emit_rust_extern_stream_sub(mut w: CodeWriter, sym: str, svcs: Vec<str>, include_handle: bool) {
+    let pfx_args = std.text.Builder.new()
+    if include_handle { pfx_args.push_str("handle: u64, ") }
+    for s in svcs { pfx_args.push_str("vt_${to_snake(s)}: *const ${s}_VTable, ") }
+    w.line("pub fn ${sym}_subscribe(${pfx_args.finish()}in_ptr: *const u8, in_len: usize, capacity: u32) -> u64;")
 }
 
 priv fn emit_rust_extern_wire(mut w: CodeWriter, sym: str, svcs: Vec<str>, include_handle: bool) {
@@ -650,8 +974,80 @@ priv fn emit_rust_wire_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>
     }
 }
 
+priv fn emit_rust_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
+    let ok_ty = if !ctor_cls.is_empty() { ctor_cls.clone() } else { rust_type(ret) }
+    let err_ty = if error_type.is_empty() { "NoError" } else { error_type.clone() }
+    if params.is_empty() {
+        w.line("let w = WireWriter::new();")
+    } else {
+        w.line("let mut w_buf = WireWriter::new();")
+        w.line("let w = &mut w_buf;")
+        for p in params { emit_rust_write(mut w, p.name, p.ty, false, 0) }
+    }
+    w.line("let handle = unsafe { ffi::${c_sym}_start(${rust_wire_vt_prefix(svcs, handle_expr)}w.buf.as_ptr(), w.buf.len()) };")
+    w.open("PlasmaFuture::new(handle, |bytes| -> Result<${ok_ty}, PlasmaAsyncError<${err_ty}>> {")
+    if !error_type.is_empty() || !ctor_cls.is_empty() || ret.kind != .Unit {
+        w.line("let mut r = WireReader::new(&bytes);")
+        if !error_type.is_empty() {
+            w.line("if r.read_u8() != 0 { return Err(PlasmaAsyncError::Error(dec_${to_snake(error_type)}(&mut r))); }")
+        }
+        if !ctor_cls.is_empty() {
+            w.line("Ok(${ctor_cls} { handle: r.read_u64() })")
+        } else if ret.kind == .Unit {
+            w.line("Ok(())")
+        } else {
+            w.line("let r = &mut r;")
+            w.line("Ok(${rust_read_expr(ret)})")
+        }
+    } else {
+        w.line("let _ = bytes;")
+        w.line("Ok(())")
+    }
+    w.close("})")
+}
+
+priv fn emit_rust_sink_stream_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef, cap_param: str) {
+    if params.is_empty() {
+        w.line("let w = WireWriter::new();")
+    } else {
+        w.line("let mut w_buf = WireWriter::new();")
+        w.line("let w = &mut w_buf;")
+        for p in params { emit_rust_write(mut w, p.name, p.ty, false, 0) }
+    }
+    w.line("let sub = unsafe { ffi::${c_sym}_subscribe(${rust_wire_vt_prefix(svcs, handle_expr)}w.buf.as_ptr(), w.buf.len(), ${cap_param}) };")
+    w.open("PlasmaStream::new(sub, |bytes| -> ${rust_type(item_ty)} {")
+    if item_ty.kind == .Unit {
+        w.line("let _ = bytes;")
+    } else {
+        w.line("let mut r_obj = WireReader::new(&bytes);")
+        w.line("let r = &mut r_obj;")
+        w.line(rust_read_expr(item_ty))
+    }
+    w.close("})")
+}
+
 priv fn emit_rust_fn(mut w: CodeWriter, lf: LoweredFn) {
     let f = lf.def
+    if lf.is_async {
+        let err_ty = if f.error_type.is_empty() { "NoError" } else { f.error_type.clone() }
+        w.open("pub fn ${f.name}(${rust_param_sig_with_svcs(f.params, lf.svcs)}) -> PlasmaFuture<${rust_type(f.ret)}, ${err_ty}> {")
+        emit_rust_svc_vtables(mut w, lf.svcs)
+        emit_rust_async_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
+        w.close("}")
+        w.blank()
+        return
+    }
+    if lf.uses_stream_sink {
+        let base_ps = rust_param_sig_with_svcs(f.params, lf.svcs)
+        let sep = if base_ps.is_empty() { "" } else { ", " }
+        let cap_p = safe_injected_param(f.params, "capacity", "stream_capacity")
+        w.open("pub fn ${f.name}(${base_ps}${sep}${cap_p}: u32) -> PlasmaStream<${rust_type(f.ret)}> {")
+        emit_rust_svc_vtables(mut w, lf.svcs)
+        emit_rust_sink_stream_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.ret, cap_p)
+        w.close("}")
+        w.blank()
+        return
+    }
     w.open("pub fn ${f.name}(${rust_param_sig_with_svcs(f.params, lf.svcs)})${rust_ret_sig(f.ret, f.error_type)} {")
     emit_rust_svc_vtables(mut w, lf.svcs)
     if f.pass_mode != .Wire {
@@ -669,13 +1065,51 @@ priv fn emit_rust_fn(mut w: CodeWriter, lf: LoweredFn) {
     w.blank()
 }
 
-priv fn emit_rust_object(mut w: CodeWriter, lo: LoweredObject) {
+priv fn emit_rust_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
+    if lo.has_watch {
+        w.open("pub struct ${lo.name}Watcher {")
+        w.line("obj_handle: u64,")
+        w.line("watch_handle: AtomicU64,")
+        w.close("}")
+        w.line("unsafe impl Send for ${lo.name}Watcher {}")
+        w.line("unsafe impl Sync for ${lo.name}Watcher {}")
+        w.open("impl ${lo.name}Watcher {")
+        w.open("pub fn wait_next(&self) -> u64 {")
+        w.line("let wh = self.watch_handle.load(Ordering::Acquire);")
+        w.line("if wh == 0 { return 0; }")
+        w.line("unsafe { ffi::${m.sym_watch_next}(wh) }")
+        w.close("}")
+        w.open("pub fn close(&self) {")
+        w.line("let wh = self.watch_handle.swap(0, Ordering::AcqRel);")
+        w.open("if wh != 0 {")
+        w.line("unsafe { ffi::${lo.unwatch_sym}(self.obj_handle, wh); }")
+        w.close("}")
+        w.close("}")
+        w.close("}")
+        w.open("impl Drop for ${lo.name}Watcher {")
+        w.line("fn drop(&mut self) { self.close(); }")
+        w.close("}")
+        w.blank()
+    }
     w.emit_template(RUST_OBJECT_HEADER_TMPL, tmpl_vars([tmpl_kv("obj", lo.name), tmpl_kv("drop_sym", lo.drop_sym)]))
     w.open("impl ${lo.name} {")
+    if lo.has_watch {
+        w.open("pub fn watch(&self) -> ${lo.name}Watcher {")
+        w.line("${lo.name}Watcher { obj_handle: self.handle, watch_handle: AtomicU64::new(unsafe { ffi::${lo.watch_sym}(self.handle) }) }")
+        w.close("}")
+    }
     for lm in lo.methods {
         let md = lm.def
         let ps = rust_param_sig_with_svcs(md.params, lm.svcs)
         if md.kind == .Constructor {
+            if lm.is_async {
+                let err_ty = if md.error_type.is_empty() { "NoError" } else { md.error_type.clone() }
+                w.open("pub fn ${md.name}(${ps}) -> PlasmaFuture<Self, ${err_ty}> {")
+                emit_rust_svc_vtables(mut w, lm.svcs)
+                emit_rust_async_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, "Self")
+                w.close("}")
+                continue
+            }
             let ret_s = if lm.has_error { " -> Result<Self, ${md.error_type}>" } else { " -> Self" }
             w.open("pub fn ${md.name}(${ps})${ret_s} {")
             emit_rust_svc_vtables(mut w, lm.svcs)
@@ -684,6 +1118,21 @@ priv fn emit_rust_object(mut w: CodeWriter, lo: LoweredObject) {
             } else {
                 emit_rust_wire_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, true)
             }
+            w.close("}")
+        } else if lm.is_async {
+            let sep = if ps.is_empty() { "" } else { ", " }
+            let recv = if md.kind == .MutMethod { "&mut self" } else { "&self" }
+            let err_ty = if md.error_type.is_empty() { "NoError" } else { md.error_type.clone() }
+            w.open("pub fn ${md.name}(${recv}${sep}${ps}) -> PlasmaFuture<${rust_type(md.ret)}, ${err_ty}> {")
+            emit_rust_svc_vtables(mut w, lm.svcs)
+            emit_rust_async_body(mut w, md.c_symbol, md.params, lm.svcs, "self.handle", md.error_type, md.ret, "")
+            w.close("}")
+        } else if lm.uses_stream_sink {
+            let sep = if ps.is_empty() { "" } else { ", " }
+            let cap_p = safe_injected_param(md.params, "capacity", "stream_capacity")
+            w.open("pub fn ${md.name}(&self${sep}${ps}, ${cap_p}: u32) -> PlasmaStream<${rust_type(md.ret)}> {")
+            emit_rust_svc_vtables(mut w, lm.svcs)
+            emit_rust_sink_stream_body(mut w, md.c_symbol, md.params, lm.svcs, "self.handle", md.ret, cap_p)
             w.close("}")
         } else {
             let sep = if ps.is_empty() { "" } else { ", " }

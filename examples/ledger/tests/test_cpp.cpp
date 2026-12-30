@@ -1,7 +1,9 @@
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 #include "ledger.hpp"
 
@@ -158,6 +160,67 @@ int main() {
     assert(recovered == "cpp:Bob:100|bal=1600");
     assert(acct.balance() == 1600);
 
-    std::cout << "PASS: C++23 live test (with bidirectional services, reverse spill, errors & re-entrancy)!\n";
+    // Zero-polling async, typed async errors, structured cancellation, push streams & watch
+    {
+        auto quote = ledger::fetch_quote_async("ETH", 5).get();
+        assert(quote == "QUOTE:ETH@5ms");
+
+        bool caught_async_err = false;
+        try {
+            (void)ledger::fetch_quote_async("", 0).get();
+        } catch (const ledger::LedgerError &e) {
+            assert(e.tag == ledger::LedgerError::Tag::InvalidAmount);
+            caught_async_err = true;
+        }
+        assert(caught_async_err);
+
+        auto t0 = std::chrono::steady_clock::now();
+        auto slow_task = ledger::fetch_quote_async("SLOW", 10000);
+        std::thread canceller([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            slow_task.cancel();
+        });
+        bool caught_cancel = false;
+        try {
+            (void)slow_task.get();
+        } catch (const ledger::CancelledError &) {
+            caught_cancel = true;
+        }
+        canceller.join();
+        assert(caught_cancel);
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        assert(elapsed_ms < 2000);
+
+        // Bounded push stream (capacity=2, count=5 -> exercises real backpressure)
+        auto stream = ledger::stream_ticks("BTC", 5, 0, 2);
+        std::vector<ledger::Candle> got;
+        while (auto item = stream.next()) {
+            got.push_back(*item);
+        }
+        assert(got.size() == 5);
+        assert(got[0].ts == 1 && got[4].ts == 5);
+
+        // Drop-while-in-flight RAII destructor teardown
+        auto t1 = std::chrono::steady_clock::now();
+        {
+            auto long_stream = ledger::stream_ticks("LONG", 1000, 50, 2);
+            auto first = long_stream.next();
+            assert(first.has_value() && first->ts == 1);
+        }
+        auto drop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+        assert(drop_ms < 2000);
+
+        // Observable push watch wakes blocked watcher immediately on deposit
+        auto watcher = acct.watch();
+        uint64_t pushed_rev = 0;
+        std::thread wth([&]() { pushed_rev = watcher.wait_next(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(acct.deposit(50, "cpp-watch") == 1650);
+        wth.join();
+        assert(pushed_rev > 0);
+        watcher.close();
+    }
+
+    std::cout << "PASS: C++23 live test (with services, zero-polling async, cancel, push streams & watch)!\n";
     return 0;
 }

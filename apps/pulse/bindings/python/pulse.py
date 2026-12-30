@@ -7,7 +7,7 @@ import struct
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Protocol, Sequence
+from typing import Any, AsyncIterator, Protocol, Sequence
 
 PLASMA_ABI_HASH: int = 0xee946bd187c30abb
 PLASMA_WIRE_VERSION: int = 1
@@ -178,6 +178,9 @@ class PulseLibrary:
     def __init__(self, lib_path: str | Path) -> None:
         self._lib = ctypes.CDLL(str(lib_path))
         self._lib.pulse_abi_hash.restype = ctypes.c_uint64
+        got = int(self._lib.pulse_abi_hash())
+        if got != PLASMA_ABI_HASH:
+            raise RuntimeError(f"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}")
         self._lib.pulse_wire_version.restype = ctypes.c_uint32
         self._lib.pulse_buf_drain.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
         self._lib.pulse_buf_drain.restype = ctypes.c_uint64
@@ -189,9 +192,10 @@ class PulseLibrary:
         self._lib.blood_last_trap_code.restype = ctypes.c_int32
         self._lib.blood_last_trap_msg.argtypes = []
         self._lib.blood_last_trap_msg.restype = ctypes.c_char_p
-        got = int(self._lib.pulse_abi_hash())
-        if got != PLASMA_ABI_HASH:
-            raise RuntimeError(f"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}")
+        self._lib.pulse_watch_next.argtypes = [ctypes.c_uint64]
+        self._lib.pulse_watch_next.restype = ctypes.c_uint64
+        self._lib.pulse_watch_try_next.argtypes = [ctypes.c_uint64]
+        self._lib.pulse_watch_try_next.restype = ctypes.c_uint64
         self._lib.pulse_priority_score.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
         self._lib.pulse_priority_score.restype = ctypes.c_uint32
         self._lib.pulse_summarize_samples.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
@@ -200,6 +204,10 @@ class PulseLibrary:
         self._lib.pulse_format_badge.restype = ctypes.c_uint32
         self._lib.pulse_pulse_board_drop.argtypes = [ctypes.c_uint64]
         self._lib.pulse_pulse_board_drop.restype = ctypes.c_uint32
+        self._lib.pulse_pulse_board_watch.argtypes = [ctypes.c_uint64]
+        self._lib.pulse_pulse_board_watch.restype = ctypes.c_uint64
+        self._lib.pulse_pulse_board_unwatch.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+        self._lib.pulse_pulse_board_unwatch.restype = ctypes.c_uint32
         self._lib.pulse_pulse_board_new.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
         self._lib.pulse_pulse_board_new.restype = ctypes.c_uint32
         self._lib.pulse_pulse_board_revision.argtypes = [ctypes.c_uint64]
@@ -279,6 +287,10 @@ class PulseBoard:
     def __enter__(self) -> PulseBoard: return self
     def __exit__(self, *_: object) -> None: self.close()
     def __del__(self) -> None: self.close()
+
+    def watch(self) -> int: return int(self._lib._lib.pulse_pulse_board_watch(self._handle))
+    def watch_next(self, watch_handle: int) -> int: return int(self._lib._lib.pulse_watch_next(watch_handle))
+    def unwatch(self, watch_handle: int) -> None: self._lib._lib.pulse_pulse_board_unwatch(self._handle, watch_handle)
 
     def revision(self) -> int:
         return self._lib._lib.pulse_pulse_board_revision(self._handle)

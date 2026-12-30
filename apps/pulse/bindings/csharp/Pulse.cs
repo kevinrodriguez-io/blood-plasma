@@ -34,10 +34,14 @@ public static partial class PulsePlasma
         [LibraryImport(LibName)] internal static partial ulong pulse_buf_drain(ulong handle, byte* dstPtr, nuint dstLen);
         [LibraryImport(LibName)] internal static partial uint pulse_buf_free(ulong handle);
         [LibraryImport(LibName)] internal static partial ulong pulse_buf_create(byte* ptr, nuint len);
+        [LibraryImport(LibName)] internal static partial ulong pulse_watch_next(ulong watchHandle);
+        [LibraryImport(LibName)] internal static partial ulong pulse_watch_try_next(ulong watchHandle);
         [LibraryImport(LibName)] internal static partial uint pulse_priority_score(uint urgency, uint impact);
         [LibraryImport(LibName)] internal static partial double pulse_summarize_samples(MetricSample* samplesPtr, nuint samplesLen);
         [LibraryImport(LibName)] internal static partial uint pulse_format_badge(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong outWritten, out ulong outHandle);
         [LibraryImport(LibName)] internal static partial uint pulse_pulse_board_drop(ulong handle);
+        [LibraryImport(LibName)] internal static partial ulong pulse_pulse_board_watch(ulong handle);
+        [LibraryImport(LibName)] internal static partial uint pulse_pulse_board_unwatch(ulong handle, ulong watchHandle);
         [LibraryImport(LibName)] internal static partial uint pulse_pulse_board_new(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong outWritten, out ulong outHandle);
         [LibraryImport(LibName)] internal static partial ulong pulse_pulse_board_revision(ulong handle);
         [LibraryImport(LibName)] internal static partial ulong pulse_pulse_board_task_count(ulong handle);
@@ -134,10 +138,10 @@ internal static class PlasmaHelpers
     }
 }
 
-internal static unsafe class PlasmaTransport
+internal static class PlasmaTransport
 {
-    public delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
-    public static byte[] CallWire(ReadOnlySpan<byte> input, WireInvoker invoker)
+    public unsafe delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
+    public static unsafe byte[] CallWire(ReadOnlySpan<byte> input, WireInvoker invoker)
     {
         byte* scratch = stackalloc byte[4096];
         fixed (byte* inPtr = input)
@@ -153,6 +157,8 @@ internal static unsafe class PlasmaTransport
             return outArr;
         }
     }
+    public static Task<T> RunBlocking<T>(Func<T> fn) =>
+        Task.Factory.StartNew(fn, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -263,7 +269,7 @@ internal static class PlasmaCodecs
     }
 }
 
-public sealed unsafe class PulseBoard : IDisposable
+public sealed class PulseBoard : IDisposable
 {
     private long _handle;
     internal PulseBoard(ulong handle) { _handle = (long)handle; }
@@ -276,7 +282,7 @@ public sealed unsafe class PulseBoard : IDisposable
     }
     ~PulseBoard() => Dispose();
 
-    public static PulseBoard Create(string name)
+    public static unsafe PulseBoard Create(string name)
     {
         var w = new PlasmaWireWriter();
         w.WriteStr(name);
@@ -284,19 +290,19 @@ public sealed unsafe class PulseBoard : IDisposable
         var r = new PlasmaWireReader(bytes);
         return new PulseBoard(r.ReadU64());
     }
-    public ulong Revision()
+    public unsafe ulong Revision()
     {
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(PulseBoard));
         return PulsePlasma.Native.pulse_pulse_board_revision(h);
     }
-    public ulong TaskCount()
+    public unsafe ulong TaskCount()
     {
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(PulseBoard));
         return PulsePlasma.Native.pulse_pulse_board_task_count(h);
     }
-    public TaskItem AddTask(string title, uint urgency, uint impact)
+    public unsafe TaskItem AddTask(string title, uint urgency, uint impact)
     {
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(PulseBoard));
@@ -309,7 +315,7 @@ public sealed unsafe class PulseBoard : IDisposable
         if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_pulse_error(ref r);
         return PlasmaCodecs.Dec_task_item(ref r);
     }
-    public TaskItem? ClaimNext(string workerName)
+    public unsafe TaskItem? ClaimNext(string workerName)
     {
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(PulseBoard));
@@ -319,7 +325,7 @@ public sealed unsafe class PulseBoard : IDisposable
         var r = new PlasmaWireReader(bytes);
         return (r.ReadU8() != 0 ? (TaskItem?) PlasmaCodecs.Dec_task_item(ref r) : (TaskItem?) null);
     }
-    public TaskItem CompleteTask(ulong id, double latencyUs)
+    public unsafe TaskItem CompleteTask(ulong id, double latencyUs)
     {
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(PulseBoard));
@@ -331,7 +337,7 @@ public sealed unsafe class PulseBoard : IDisposable
         if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_pulse_error(ref r);
         return PlasmaCodecs.Dec_task_item(ref r);
     }
-    public BoardSnapshot Snapshot()
+    public unsafe BoardSnapshot Snapshot()
     {
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(PulseBoard));
@@ -340,7 +346,7 @@ public sealed unsafe class PulseBoard : IDisposable
         var r = new PlasmaWireReader(bytes);
         return PlasmaCodecs.Dec_board_snapshot(ref r);
     }
-    public string SnapshotJson()
+    public unsafe string SnapshotJson()
     {
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(PulseBoard));

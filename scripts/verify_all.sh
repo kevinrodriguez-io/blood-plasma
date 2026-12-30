@@ -35,8 +35,8 @@ swiftc -swift-version 6 -disable-sandbox -module-cache-path /tmp/swift-module-ca
 echo "==> 5. Python 3 (ctypes)"
 python3 "$TESTS/test_python.py"
 
-echo "==> 6. Go (cgo)"
-(cd "$BINDINGS/go" && CGO_LDFLAGS="-L$TARGET -lledger_plasma -Wl,-rpath,$TARGET" go test -count=1 -v .)
+echo "==> 6. Go (cgo -race)"
+(cd "$BINDINGS/go" && CGO_LDFLAGS="-L$TARGET -lledger_plasma -Wl,-rpath,$TARGET" go test -race -count=1 -v .)
 
 echo "==> 7. JVM / Kotlin JNI Native Bridge"
 JAVA_HOME_DIR="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}"

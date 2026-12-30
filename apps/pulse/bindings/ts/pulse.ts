@@ -180,6 +180,8 @@ export interface PulseWasmExports {
   pulse_buf_drain(handle: bigint, dstPtr: number, dstLen: number): bigint;
   pulse_buf_free(handle: bigint): number;
   pulse_buf_create(ptr: number, len: number): bigint;
+  pulse_watch_next(watchHandle: bigint): bigint;
+  pulse_watch_try_next(watchHandle: bigint): bigint;
   [sym: string]: unknown;
 }
 
@@ -287,6 +289,9 @@ export class PulseBoard {
     if (this.handle !== 0n) { (this.mod.exports.pulse_pulse_board_drop as (h: bigint) => number)(this.handle); this.handle = 0n; }
   }
   [Symbol.dispose](): void { this.close(); }
+  watch(): bigint { return BigInt.asUintN(64, (this.mod.exports.pulse_pulse_board_watch as (h: bigint) => bigint)(this.handle)); }
+  watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod.exports.pulse_watch_try_next(watchHandle)); }
+  unwatch(watchHandle: bigint): void { (this.mod.exports.pulse_pulse_board_unwatch as (h: bigint, wh: bigint) => number)(this.handle, watchHandle); }
   revision(): bigint {
     return BigInt.asUintN(64, (this.mod.exports.pulse_pulse_board_revision as (...a: unknown[]) => bigint)(this.handle));
   }

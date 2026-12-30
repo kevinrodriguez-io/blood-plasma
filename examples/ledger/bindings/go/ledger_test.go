@@ -1,10 +1,12 @@
 package ledger
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 type testAuditSink struct {
@@ -167,4 +169,78 @@ func TestLedgerLive(t *testing.T) {
 	if err != nil || recovered != "go:Eve:100|bal=1750" || acct.Balance() != 1750 {
 		t.Fatalf("post-crash DepositAudited failed: %q err=%v bal=%d", recovered, err, acct.Balance())
 	}
+
+	// Zero-polling async with context.Context, structured timeout cancellation, bounded push streams & WatchEvents
+	quote, err := FetchQuoteAsync(context.Background(), "BTC", 5)
+	if err != nil || quote != "QUOTE:BTC@5ms" {
+		t.Fatalf("FetchQuoteAsync = %q err=%v", quote, err)
+	}
+	_, err = FetchQuoteAsync(context.Background(), "", 0)
+	var asyncErr *LedgerError
+	if !errors.As(err, &asyncErr) || asyncErr.Kind != "InvalidAmount" {
+		t.Fatalf("expected InvalidAmount from FetchQuoteAsync, got: %v", err)
+	}
+
+	t0 := time.Now()
+	cctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	_, err = FetchQuoteAsync(cctx, "SLOW", 10000)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on cancelled async, got: %v", err)
+	}
+	if time.Since(t0) > 2*time.Second {
+		t.Fatalf("async cancellation took too long: %v", time.Since(t0))
+	}
+
+	// Bounded push stream (capacity=2, count=5 -> exercises real backpressure)
+	tickCh, err := StreamTicks(context.Background(), "BTC", 5, 0, 2)
+	if err != nil {
+		t.Fatalf("StreamTicks: %v", err)
+	}
+	var gotTicks []Candle
+	for c := range tickCh {
+		gotTicks = append(gotTicks, c)
+	}
+	if len(gotTicks) != 5 || gotTicks[0].Ts != 1 || gotTicks[4].Ts != 5 {
+		t.Fatalf("unexpected StreamTicks output: %+v", gotTicks)
+	}
+
+	// Drop-while-in-flight cancellation on long stream
+	t1 := time.Now()
+	sctx, scancel := context.WithCancel(context.Background())
+	longCh, err := StreamTicks(sctx, "LONG", 1000, 50, 2)
+	if err != nil {
+		t.Fatalf("long StreamTicks: %v", err)
+	}
+	firstTick := <-longCh
+	if firstTick.Ts != 1 {
+		t.Fatalf("unexpected first tick: %+v", firstTick)
+	}
+	scancel()
+	for range longCh {
+	}
+	if time.Since(t1) > 2*time.Second {
+		t.Fatalf("stream cancellation took too long: %v", time.Since(t1))
+	}
+
+	// Zero-polling WatchEvents wakes immediately on Deposit
+	wctx, wcancel := context.WithCancel(context.Background())
+	defer wcancel()
+	evCh := acct.WatchEvents(wctx)
+	initSnap := <-evCh
+	if initSnap.BalanceCents != 1750 {
+		t.Fatalf("unexpected initial watch snapshot: %+v", initSnap)
+	}
+	if _, err := acct.Deposit(50, "go-watch"); err != nil {
+		t.Fatalf("Deposit for watch: %v", err)
+	}
+	select {
+	case nextSnap := <-evCh:
+		if nextSnap.BalanceCents != 1800 {
+			t.Fatalf("unexpected pushed watch snapshot: %+v", nextSnap)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for pushed WatchEvents snapshot")
+	}
+	wcancel()
 }

@@ -29,6 +29,16 @@ pub fn pulse_buf_create(data: [u8]) -> u64 {
     plasma_rt.create_spill(data)
 }
 
+@export("pulse_watch_next")
+pub fn pulse_watch_next(watch_handle: u64) -> u64 {
+    plasma_rt.watch_next(watch_handle)
+}
+
+@export("pulse_watch_try_next")
+pub fn pulse_watch_try_next(watch_handle: u64) -> u64 {
+    plasma_rt.watch_try_next(watch_handle)
+}
+
 @export("pulse_priority_score")
 pub fn pulse_priority_score(urgency: u32, impact: u32) -> u32 {
     priority_score(urgency, impact)
@@ -73,7 +83,17 @@ pub fn pulse_format_badge(in_buf: [u8], mut out_buf: [u8], mut out_written: u64,
 
 @export("pulse_pulse_board_drop")
 pub fn pulse_pulse_board_drop(handle: u64) -> u32 {
-    if plasma_rt.handle_drop<PulseBoard>(handle) { 1 } else { 0 }
+    if plasma_rt.handle_drop_observable<PulseBoard>(handle) { 1 } else { 0 }
+}
+
+@export("pulse_pulse_board_watch")
+pub fn pulse_pulse_board_watch(handle: u64) -> u64 {
+    plasma_rt.observable_watch<PulseBoard>(handle)
+}
+
+@export("pulse_pulse_board_unwatch")
+pub fn pulse_pulse_board_unwatch(handle: u64, watch_handle: u64) -> u32 {
+    if plasma_rt.observable_unwatch<PulseBoard>(handle, watch_handle) { 1 } else { 0 }
 }
 
 priv fn _body_pulse_pulse_board_new(data: [u8]) -> Vec<u8> fails { plasma_rt.WireError } {
@@ -82,7 +102,7 @@ priv fn _body_pulse_pulse_board_new(data: [u8]) -> Vec<u8> fails { plasma_rt.Wir
     cur.expect_eof(data)?
     let w = plasma_rt.WireWriter.new()
     let obj = PulseBoard.new(p_name)
-    w.write_u64(plasma_rt.handle_new(move obj))
+    w.write_u64(plasma_rt.handle_new_observable(move obj))
     w.into_vec()
 }
 
@@ -100,12 +120,14 @@ pub fn pulse_pulse_board_new(in_buf: [u8], mut out_buf: [u8], mut out_written: u
 
 @export("pulse_pulse_board_revision")
 pub fn pulse_pulse_board_revision(handle: u64) -> u64 {
-    std.hot.try_with_box<PulseBoard, u64>(handle, { obj: PulseBoard => PulseBoard.revision(obj) }) ?? 0
+    let _res_opt = std.hot.try_with_box<plasma_rt.ObservableBox<PulseBoard>, u64>(handle, { _pbox: plasma_rt.ObservableBox<PulseBoard> => PulseBoard.revision(_pbox.value) })
+    _res_opt ?? 0
 }
 
 @export("pulse_pulse_board_task_count")
 pub fn pulse_pulse_board_task_count(handle: u64) -> u64 {
-    std.hot.try_with_box<PulseBoard, u64>(handle, { obj: PulseBoard => PulseBoard.task_count(obj) }) ?? 0
+    let _res_opt = std.hot.try_with_box<plasma_rt.ObservableBox<PulseBoard>, u64>(handle, { _pbox: plasma_rt.ObservableBox<PulseBoard> => PulseBoard.task_count(_pbox.value) })
+    _res_opt ?? 0
 }
 
 priv fn _body_pulse_pulse_board_add_task(handle: u64, data: [u8]) -> Option<Vec<u8>> fails { plasma_rt.WireError } {
@@ -114,7 +136,7 @@ priv fn _body_pulse_pulse_board_add_task(handle: u64, data: [u8]) -> Option<Vec<
     let p_urgency: u32 = plasma_rt.Data.decode_wire(mut cur, data)?
     let p_impact: u32 = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let call_res: Option<Result<TaskItem, PulseError>> = std.hot.try_with_box_mut(handle, { mut obj: PulseBoard => try PulseBoard.add_task(mut obj, p_title, p_urgency, p_impact) })
+    let call_res: Option<Result<TaskItem, PulseError>> = std.hot.try_with_box_mut(handle, { mut _pbox: plasma_rt.ObservableBox<PulseBoard> => try PulseBoard.add_task(mut _pbox.value, p_title, p_urgency, p_impact) })
     let .Some(res) = call_res else { return .None }
     let w = plasma_rt.WireWriter.new()
     match res {
@@ -133,7 +155,12 @@ priv fn _body_pulse_pulse_board_add_task(handle: u64, data: [u8]) -> Option<Vec<
 @export("pulse_pulse_board_add_task")
 pub fn pulse_pulse_board_add_task(handle: u64, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {
     match try _body_pulse_pulse_board_add_task(handle, in_buf) {
-        .Ok(.Some(bytes)) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
+        .Ok(.Some(bytes)) => {
+            if !bytes.is_empty() && bytes[0] == 0 {
+                plasma_rt.observable_notify<PulseBoard>(handle)
+            }
+            plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
+        }
         .Ok(.None) => {
             out_written = 0
             out_handle = 0
@@ -151,7 +178,7 @@ priv fn _body_pulse_pulse_board_claim_next(handle: u64, data: [u8]) -> Option<Ve
     let cur = plasma_rt.WireCursor.new()
     let p_worker_name: str = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let call_res: Option<Option<TaskItem>> = std.hot.try_with_box_mut(handle, { mut obj: PulseBoard => PulseBoard.claim_next(mut obj, p_worker_name) })
+    let call_res: Option<Option<TaskItem>> = std.hot.try_with_box_mut(handle, { mut _pbox: plasma_rt.ObservableBox<PulseBoard> => PulseBoard.claim_next(mut _pbox.value, p_worker_name) })
     let .Some(val) = call_res else { return .None }
     let w = plasma_rt.WireWriter.new()
     plasma_rt.Data.encode_wire(val, mut w)
@@ -161,7 +188,10 @@ priv fn _body_pulse_pulse_board_claim_next(handle: u64, data: [u8]) -> Option<Ve
 @export("pulse_pulse_board_claim_next")
 pub fn pulse_pulse_board_claim_next(handle: u64, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {
     match try _body_pulse_pulse_board_claim_next(handle, in_buf) {
-        .Ok(.Some(bytes)) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
+        .Ok(.Some(bytes)) => {
+            plasma_rt.observable_notify<PulseBoard>(handle)
+            plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
+        }
         .Ok(.None) => {
             out_written = 0
             out_handle = 0
@@ -180,7 +210,7 @@ priv fn _body_pulse_pulse_board_complete_task(handle: u64, data: [u8]) -> Option
     let p_id: u64 = plasma_rt.Data.decode_wire(mut cur, data)?
     let p_latency_us: f64 = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let call_res: Option<Result<TaskItem, PulseError>> = std.hot.try_with_box_mut(handle, { mut obj: PulseBoard => try PulseBoard.complete_task(mut obj, p_id, p_latency_us) })
+    let call_res: Option<Result<TaskItem, PulseError>> = std.hot.try_with_box_mut(handle, { mut _pbox: plasma_rt.ObservableBox<PulseBoard> => try PulseBoard.complete_task(mut _pbox.value, p_id, p_latency_us) })
     let .Some(res) = call_res else { return .None }
     let w = plasma_rt.WireWriter.new()
     match res {
@@ -199,7 +229,12 @@ priv fn _body_pulse_pulse_board_complete_task(handle: u64, data: [u8]) -> Option
 @export("pulse_pulse_board_complete_task")
 pub fn pulse_pulse_board_complete_task(handle: u64, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {
     match try _body_pulse_pulse_board_complete_task(handle, in_buf) {
-        .Ok(.Some(bytes)) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
+        .Ok(.Some(bytes)) => {
+            if !bytes.is_empty() && bytes[0] == 0 {
+                plasma_rt.observable_notify<PulseBoard>(handle)
+            }
+            plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
+        }
         .Ok(.None) => {
             out_written = 0
             out_handle = 0
@@ -214,7 +249,7 @@ pub fn pulse_pulse_board_complete_task(handle: u64, in_buf: [u8], mut out_buf: [
 }
 
 priv fn _body_pulse_pulse_board_snapshot(handle: u64, data: [u8]) -> Option<Vec<u8>> {
-    let call_res: Option<BoardSnapshot> = std.hot.try_with_box(handle, { obj: PulseBoard => PulseBoard.snapshot(obj) })
+    let call_res: Option<BoardSnapshot> = std.hot.try_with_box(handle, { _pbox: plasma_rt.ObservableBox<PulseBoard> => PulseBoard.snapshot(_pbox.value) })
     let .Some(val) = call_res else { return .None }
     let w = plasma_rt.WireWriter.new()
     plasma_rt.Data.encode_wire(val, mut w)
@@ -229,7 +264,9 @@ pub fn pulse_pulse_board_snapshot(handle: u64, in_buf: [u8], mut out_buf: [u8], 
         return plasma_rt.STATUS_BAD_INPUT
     }
     match _body_pulse_pulse_board_snapshot(handle, in_buf) {
-        .Some(bytes) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
+        .Some(bytes) => {
+            plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
+        }
         .None => {
             out_written = 0
             out_handle = 0
@@ -239,7 +276,7 @@ pub fn pulse_pulse_board_snapshot(handle: u64, in_buf: [u8], mut out_buf: [u8], 
 }
 
 priv fn _body_pulse_pulse_board_snapshot_json(handle: u64, data: [u8]) -> Option<Vec<u8>> {
-    let call_res: Option<str> = std.hot.try_with_box(handle, { obj: PulseBoard => PulseBoard.snapshot_json(obj) })
+    let call_res: Option<str> = std.hot.try_with_box(handle, { _pbox: plasma_rt.ObservableBox<PulseBoard> => PulseBoard.snapshot_json(_pbox.value) })
     let .Some(val) = call_res else { return .None }
     let w = plasma_rt.WireWriter.new()
     plasma_rt.Data.encode_wire(val, mut w)
@@ -254,7 +291,9 @@ pub fn pulse_pulse_board_snapshot_json(handle: u64, in_buf: [u8], mut out_buf: [
         return plasma_rt.STATUS_BAD_INPUT
     }
     match _body_pulse_pulse_board_snapshot_json(handle, in_buf) {
-        .Some(bytes) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
+        .Some(bytes) => {
+            plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
+        }
         .None => {
             out_written = 0
             out_handle = 0

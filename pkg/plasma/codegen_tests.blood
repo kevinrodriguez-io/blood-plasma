@@ -557,3 +557,461 @@ test "service ops preserve [u8] and aliased [Byte] slices, promote service ctors
     let bad_res = try plasma.parse_blood_source(bad_src, "badsvc")
     assert bad_res.is_err()
 }
+
+test "zero-polling async, StreamSink<T> push streams, and Observable watch emit cleanly across all 11 targets" {
+    let src = """
+        namespace ticker
+
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct Tick {
+            pub seq: i64
+            pub price: f64
+        }
+
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum FeedErr {
+            InvalidSymbol
+        }
+
+        @derive(plasma_rt.Observable)
+        pub struct Feed {
+            priv last_price: f64
+        }
+
+        @derive(plasma_rt.Async)
+        pub fn fetch_price(sym: str, delay_ms: u64) -> f64 needs { std.tasks.Tasks } fails { FeedErr, std.tasks.Cancelled } {
+            if sym.is_empty() { fail .InvalidSymbol }
+            if delay_ms > 0 { std.tasks.sleep(std.time.millis(delay_ms.to_i64()))? }
+            100.0
+        }
+
+        @derive(plasma_rt.Stream)
+        pub fn stream_prices(sym: str, count: u32, sink: plasma_rt.StreamSink<Tick>) needs { std.tasks.Tasks } {
+            for i in 0..count.to_u64() {
+                if !sink.send(Tick { seq: i.to_i64(), price: 100.0 }) { break }
+            }
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Feed.new() -> Feed { Feed { last_price: 0.0 } }
+
+        @derive(plasma_rt.Export)
+        pub fn Feed.set_price(mut f: Feed, p: f64) { f.last_price = p }
+
+        @derive(plasma_rt.Export)
+        pub fn Feed.snapshot(f: Feed) -> Tick { Tick { seq: 1, price: f.last_price } }
+
+        @derive(plasma_rt.Stream)
+        pub fn Feed.updates(f: Feed) -> Tick { f.snapshot() }
+        """
+
+    let c = plasma.parse_blood_source(src, "ticker")?
+    assert c.functions.len() == 2
+    assert c.functions[0].is_async == true
+    assert c.functions[0].error_type == "FeedErr"
+    assert c.functions[0].fails_cancelled == true
+    assert c.functions[0].needs_tasks == true
+    assert c.functions[1].is_stream == true
+    assert c.functions[1].uses_stream_sink == true
+    assert c.functions[1].sink_param_pos == 2
+    assert c.functions[1].params.len() == 2
+    assert c.functions[1].ret.name == "Tick"
+
+    let m = plasma.lower_contract(c)
+    assert m.has_async == true
+    assert m.has_streams == true
+    assert m.has_sink_streams == true
+    assert m.has_watch_objects == true
+    assert m.objects[0].has_watch == true
+
+    provide { std.sys.MemFs } {
+        let _ = write_bundle(c, "/tkout", ["all"], true)?
+
+        // Blood scaffolding is 100% ZERO-std.Unsafe for async, push streams, and Observable watch!
+        let bf = std.sys.Fs.read_text("/tkout/blood/ticker_plasma_ffi.blood")?
+        assert !bf.contains("std.Unsafe")
+        assert bf.contains("@export(\"ticker_async_await\")")
+        assert bf.contains("@export(\"ticker_async_cancel\")")
+        assert bf.contains("@export(\"ticker_stream_next\")")
+        assert bf.contains("@export(\"ticker_stream_close\")")
+        assert bf.contains("@export(\"ticker_watch_next\")")
+        assert bf.contains("@export(\"ticker_fetch_price_start\")")
+        assert bf.contains("@export(\"ticker_stream_prices_subscribe\")")
+        assert bf.contains("@export(\"ticker_feed_watch\")")
+        assert bf.contains("plasma_rt.observable_notify<Feed>(handle)")
+
+        // C11, C++23, Rust, Swift 6, Kotlin/JNI, TS/ESM, Python, C#, Go, WIT
+        let ch = std.sys.Fs.read_text("/tkout/c/ticker.h")?
+        assert ch.contains("#define PLASMA_STATUS_CANCELLED 6u")
+        assert ch.contains("uint64_t ticker_fetch_price_start(")
+        assert ch.contains("uint64_t ticker_stream_prices_subscribe(")
+        assert ch.contains("uint64_t ticker_feed_watch(uint64_t handle);")
+
+        let cpp = std.sys.Fs.read_text("/tkout/cpp/ticker.hpp")?
+        assert cpp.contains("class AsyncTask")
+        assert cpp.contains("class PushStream")
+        assert cpp.contains("class Watcher")
+
+        let rs = std.sys.Fs.read_text("/tkout/rust/lib.rs")?
+        assert rs.contains("impl<T: Send + 'static, E: Send + 'static> Future for PlasmaFuture<T, E>")
+        assert rs.contains("pub struct PlasmaStream<T>")
+        assert rs.contains("pub struct FeedWatcher")
+
+        let sw = std.sys.Fs.read_text("/tkout/swift/Sources/TickerPlasma/Ticker.swift")?
+        assert sw.contains("withTaskCancellationHandler")
+        assert sw.contains("withCheckedThrowingContinuation")
+        assert sw.contains("public func streamPrices(")
+        assert sw.contains("ticker_watch_next")
+        assert !sw.contains("pollIntervalNs")
+
+        let kt = std.sys.Fs.read_text("/tkout/kotlin/src/main/kotlin/blood/ticker/Ticker.kt")?
+        assert kt.contains("suspend fun fetchPrice(")
+        assert kt.contains("suspendCancellableCoroutine")
+        assert kt.contains("callbackFlow")
+        assert kt.contains("trySendBlocking")
+        let jni = std.sys.Fs.read_text("/tkout/kotlin/jni/ticker_jni.c")?
+        assert jni.contains("java/util/concurrent/CancellationException")
+        assert jni.contains("_asyncAwait(")
+        assert jni.contains("_streamNext(")
+
+        let ts = std.sys.Fs.read_text("/tkout/ts/ticker.ts")?
+        assert ts.contains("async fetchPrice(")
+        assert ts.contains("AbortSignal")
+        assert ts.contains("async *streamPrices(")
+
+        let py = std.sys.Fs.read_text("/tkout/python/ticker.py")?
+        assert py.contains("async def fetch_price(")
+        assert py.contains("asyncio.CancelledError")
+        assert py.contains("async def _iter_stream(")
+
+        let cs = std.sys.Fs.read_text("/tkout/csharp/Ticker.cs")?
+        assert cs.contains("Task<double> FetchPrice(")
+        assert cs.contains("CancellationToken ct = default")
+        assert cs.contains("IAsyncEnumerable<Tick> StreamPrices(")
+
+        let go = std.sys.Fs.read_text("/tkout/go/ticker.go")?
+        assert go.contains("func FetchPrice(ctx context.Context")
+        assert go.contains("func StreamPrices(ctx context.Context")
+        assert go.contains("WatchUpdates(ctx context.Context")
+
+        let wit = std.sys.Fs.read_text("/tkout/wit/ticker.wit")?
+        assert wit.contains("async func")
+        assert wit.contains("stream<tick>")
+    }
+}
+
+test "Issue #3 parser validations reject invalid async/stream/service combinations and preserve Cancelled errors" {
+    // 1. Async + Stream combined is rejected
+    let r1 = try plasma.parse_blood_source("""
+        namespace bad1
+        @derive(plasma_rt.Async, plasma_rt.Stream)
+        pub fn both(sink: plasma_rt.StreamSink<i64>) {}
+        """, "bad1")
+    assert r1.is_err()
+
+    // 2. StreamSink without @derive(plasma_rt.Stream) is rejected
+    let r2 = try plasma.parse_blood_source("""
+        namespace bad2
+        @derive(plasma_rt.Export)
+        pub fn missing_stream(sink: plasma_rt.StreamSink<i64>) {}
+        """, "bad2")
+    assert r2.is_err()
+
+    // 3. Multiple StreamSink params rejected
+    let r3 = try plasma.parse_blood_source("""
+        namespace bad3
+        @derive(plasma_rt.Stream)
+        pub fn two_sinks(a: plasma_rt.StreamSink<i64>, b: plasma_rt.StreamSink<i64>) {}
+        """, "bad3")
+    assert r3.is_err()
+
+    // 4. Standalone @derive(plasma_rt.Stream) without StreamSink<T> rejected
+    let r4 = try plasma.parse_blood_source("""
+        namespace bad4
+        @derive(plasma_rt.Stream)
+        pub fn bare_stream() -> i64 { 1 }
+        """, "bad4")
+    assert r4.is_err()
+
+    // 5. Mutable-receiver @derive(plasma_rt.Stream) without StreamSink<T> rejected
+    let r5 = try plasma.parse_blood_source("""
+        namespace bad5
+        @derive(plasma_rt.Observable)
+        pub struct Box { priv n: i64 }
+        @derive(plasma_rt.Stream)
+        pub fn Box.updates(mut b: Box) -> i64 { b.n }
+        """, "bad5")
+    assert r5.is_err()
+
+    // 6. Static object @derive(plasma_rt.Stream) without StreamSink<T> rejected
+    let r6 = try plasma.parse_blood_source("""
+        namespace bad6
+        @derive(plasma_rt.Observable)
+        pub struct Box { priv n: i64 }
+        @derive(plasma_rt.Stream)
+        pub fn Box.static_updates() -> i64 { 1 }
+        """, "bad6")
+    assert r6.is_err()
+
+    // 7. Async combined with foreign @derive(plasma_rt.Service) rejected
+    let r7 = try plasma.parse_blood_source("""
+        namespace bad7
+        @derive(plasma_rt.Service)
+        pub service Hooks { fn ping() -> i64 }
+        @derive(plasma_rt.Async)
+        pub fn work() -> i64 needs { Hooks } { Hooks.ping() }
+        """, "bad7")
+    assert r7.is_err()
+
+    // 8. StreamSink combined with foreign @derive(plasma_rt.Service) rejected
+    let r8 = try plasma.parse_blood_source("""
+        namespace bad8
+        @derive(plasma_rt.Service)
+        pub service Hooks { fn ping() -> i64 }
+        @derive(plasma_rt.Stream)
+        pub fn work(sink: plasma_rt.StreamSink<i64>) needs { Hooks } { let _ = sink.send(Hooks.ping()) }
+        """, "bad8")
+    assert r8.is_err()
+
+    // 9. Object instance StreamSink<T> method rejected (prevents full-stream exclusive object lockout)
+    let r9 = try plasma.parse_blood_source("""
+        namespace bad9
+        @derive(plasma_rt.Object)
+        pub struct Box { priv n: i64 }
+        @derive(plasma_rt.Stream)
+        pub fn Box.tail(b: Box, sink: plasma_rt.StreamSink<i64>) { let _ = sink.send(b.n) }
+        """, "bad9")
+    assert r9.is_err()
+
+    // 10. StreamSink producer with domain fails { E } rejected (only std.tasks.Cancelled is permitted)
+    let r10 = try plasma.parse_blood_source("""
+        namespace bad10
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum StreamErr { Boom }
+        @derive(plasma_rt.Stream)
+        pub fn bad_prod(sink: plasma_rt.StreamSink<i64>) fails { StreamErr, std.tasks.Cancelled } {
+            let _ = sink.send(1)
+        }
+        """, "bad10")
+    assert r10.is_err()
+
+    // 11. Local @derive(plasma_rt.Error) enum named `Cancelled` works across forward declarations,
+    // multi-file packages, service ops, AND combined `fails { Cancelled, std.tasks.Cancelled }`!
+    let c_local = plasma.parse_blood_files([
+        plasma.SourceFile { path: "a_fns.blood", content: """
+            namespace localerr
+            @derive(plasma_rt.Service)
+            pub service Hooks {
+                fn check() -> i64 fails { Cancelled }
+            }
+            @derive(plasma_rt.Export)
+            pub fn sync_local() -> i64 fails { Cancelled } { fail .UserAbort }
+            @derive(plasma_rt.Async)
+            pub fn run_local() -> i64 fails { Cancelled } { fail .UserAbort }
+            @derive(plasma_rt.Async)
+            pub fn run_both() -> i64 needs { std.tasks.Tasks } fails { Cancelled, std.tasks.Cancelled } { fail .UserAbort }
+            """ },
+        plasma.SourceFile { path: "b_errors.blood", content: """
+            namespace localerr
+            @derive(Copy, Eq, Show, plasma_rt.Error)
+            pub enum Cancelled { UserAbort }
+            """ },
+    ], "localerr")?
+    assert c_local.services[0].ops[0].error_type == "Cancelled"
+    assert c_local.functions[0].error_type == "Cancelled"
+    assert c_local.functions[0].pass_mode == .Wire
+    assert c_local.functions[1].error_type == "Cancelled"
+    assert c_local.functions[1].fails_cancelled == false
+    assert c_local.functions[2].error_type == "Cancelled"
+    assert c_local.functions[2].fails_cancelled == true
+}
+
+test "Issue #3 adversarial review hardening: SharedObjectBox, async ctors, watch ABI diff, Unit streams, and backend safety" {
+    let src_v1 = """
+        namespace vaultx
+
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum VaultErr { Locked }
+
+        @derive(plasma_rt.Observable)
+        pub struct Vault {
+            priv count: i64
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Vault.new() -> Vault { Vault { count: 0 } }
+
+        @derive(plasma_rt.Async)
+        pub fn Vault.open(seed: i64) -> Vault needs { std.tasks.Tasks } fails { VaultErr, std.tasks.Cancelled } {
+            if seed < 0 { fail .Locked }
+            Vault { count: seed }
+        }
+
+        @derive(plasma_rt.Async)
+        pub fn Vault.audit(v: Vault) -> i64 needs { std.tasks.Tasks } { v.count }
+
+        @derive(plasma_rt.Export)
+        pub fn Vault.bump(mut v: Vault, delta: i64) -> i64 fails { VaultErr } {
+            if delta < 0 { fail .Locked }
+            v.count += delta
+            v.count
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Vault.snapshot(v: Vault) -> i64 { v.count }
+
+        @derive(plasma_rt.Stream)
+        pub fn Vault.pings(v: Vault) {}
+
+        @derive(plasma_rt.Async)
+        pub fn sum_async_slice(xs: [i64], ctx: i64, ct: i64, options: i64) -> i64 needs { std.tasks.Tasks } { 0 }
+
+        @derive(plasma_rt.Stream)
+        pub fn pulse_unit(capacity: u32, ctx: u32, ct: u32, options: u32, sink: plasma_rt.StreamSink<()>) needs { std.tasks.Tasks } {
+            let _ = sink.send(())
+        }
+
+        @derive(plasma_rt.Async)
+        pub fn ping_void() needs { std.tasks.Tasks } {}
+        """
+
+    let src_plain = """
+        namespace vaultx
+        @derive(plasma_rt.Object)
+        pub struct WatchDiffObj { priv n: i64 }
+        @derive(plasma_rt.Export)
+        pub fn WatchDiffObj.new() -> WatchDiffObj { WatchDiffObj { n: 0 } }
+        """
+    let src_obs = """
+        namespace vaultx
+        @derive(plasma_rt.Observable)
+        pub struct WatchDiffObj { priv n: i64 }
+        @derive(plasma_rt.Export)
+        pub fn WatchDiffObj.new() -> WatchDiffObj { WatchDiffObj { n: 0 } }
+        """
+
+    let cp = plasma.parse_blood_source(src_plain, "vaultx")?
+    let co = plasma.parse_blood_source(src_obs, "vaultx")?
+    assert plasma.lower_contract(co).objects[0].has_watch == true
+    let wdiffs = plasma.diff_contracts(cp, co)
+    let saw_watch_break = false
+    for d in wdiffs {
+        if d.kind == .Breaking && d.symbol == "WatchDiffObj" { saw_watch_break = true }
+    }
+    assert saw_watch_break
+
+    let c = plasma.parse_blood_source(src_v1, "vaultx")?
+    let m = plasma.lower_contract(c)
+    assert m.objects[0].has_async_or_sink == true
+    assert m.objects[0].has_watch == true
+    // Direct getter on a SharedObjectBox object is automatically promoted to Wire so .Busy/.Invalid never return silent 0
+    for lm in m.objects[0].methods {
+        if lm.def.name == "snapshot" { assert lm.def.pass_mode == .Wire }
+    }
+
+    provide { std.sys.MemFs } {
+        let _ = write_bundle(c, "/vxout", ["all"], true)?
+
+        // Blood glue: SharedObjectBox deferred drop, async ctor unboxed cancel guard, Ok-gated notify, RawStreamSink.fail
+        let bf = std.sys.Fs.read_text("/vxout/blood/vaultx_plasma_ffi.blood")?
+        assert !bf.contains("std.Unsafe")
+        assert bf.contains("plasma_rt.handle_new_shared_obj(move obj)")
+        assert bf.contains("plasma_rt.handle_drop_shared_obj<Vault>")
+        assert bf.contains("plasma_rt.shared_obj_take<Vault>")
+        assert bf.contains("plasma_rt.shared_obj_put(move _plasma_cell, move obj)")
+        assert bf.contains("if !bytes.is_empty() && bytes[0] == 0 {")
+        assert bf.contains("plasma_rt.shared_obj_notify<Vault>(handle)")
+        assert bf.contains("run_cancellable<Option<Result<Vault, VaultErr>>>")
+        assert bf.contains("w.write_u64(plasma_rt.handle_new_shared_obj(move val))")
+        assert bf.contains("plasma_rt.RawStreamSink.fail(move raw_sink)")
+
+        // C11: STREAM_POLL_ERROR
+        let ch = std.sys.Fs.read_text("/vxout/c/vaultx.h")?
+        assert ch.contains("#define PLASMA_STREAM_POLL_ERROR 3u")
+
+        // C++23: mutex state machine in AsyncTask, PushStream<std::monostate> (never PushStream<void>), collision-safe capacity
+        let cpp = std.sys.Fs.read_text("/vxout/cpp/vaultx.hpp")?
+        assert cpp.contains("mutable std::mutex mu_")
+        assert cpp.contains("PLASMA_STREAM_POLL_ERROR")
+        assert cpp.contains("PushStream<std::monostate>")
+        assert !cpp.contains("PushStream<void>")
+        assert cpp.contains("uint32_t stream_capacity = 64u")
+
+        // Rust: NoError, AtomicU64, catch_unwind, Condvar, Builder::new().spawn, JoinHandle waiter, stream_capacity
+        let rs = std.sys.Fs.read_text("/vxout/rust/lib.rs")?
+        assert rs.contains("pub struct NoError")
+        assert rs.contains("AtomicU64::new(")
+        assert rs.contains("std::panic::catch_unwind")
+        assert rs.contains("Condvar::new()")
+        assert rs.contains("std::thread::Builder::new().spawn")
+        assert rs.contains("waiter: Option<std::thread::JoinHandle<()>>")
+        assert rs.contains("stream_capacity: u32")
+
+        // Swift 6: unfolding bounded AsyncStream, lazy eventsStream, _trySnapshot, PlasmaAsyncDoneFlag, closeAndFreeAsync, streamCapacity
+        let sw = std.sys.Fs.read_text("/vxout/swift/Sources/VaultxPlasma/Vaultx.swift")?
+        assert sw.contains("AsyncStream<Void>(unfolding:")
+        assert sw.contains("AsyncStream<Void>(unfolding: { [weak self] in")
+        assert sw.contains("snapshotRawHandle()")
+        assert sw.contains("internal func _trySnapshot()")
+        assert sw.contains("guard let next = core._trySnapshot() else { return }")
+        assert sw.contains("PlasmaAsyncDoneFlag")
+        assert sw.contains("closeAndFreeAsync()")
+        assert sw.contains("streamCapacity: UInt32 = 64")
+
+        // Kotlin & JNI: send() in eventsFlow, started/freeOnce, dropCreatedIfLeaked, stopObserving, streamCapacity
+        let kt = std.sys.Fs.read_text("/vxout/kotlin/src/main/kotlin/blood/vaultx/Vaultx.kt")?
+        assert kt.contains("AtomicLong")
+        assert kt.contains("WeakReference")
+        assert kt.contains("send(pings())")
+        assert kt.contains("dropCreatedIfLeaked()")
+        assert kt.contains("if (started.compareAndSet(false, true)) freeOnce()")
+        assert kt.contains("fun stopObserving()")
+        assert kt.contains("streamCapacity: UInt = 64u")
+        let jni = std.sys.Fs.read_text("/vxout/kotlin/jni/vaultx_jni.c")?
+        assert jni.contains("PLASMA_STREAM_POLL_ERROR")
+
+        // Python: shield cancellation drain, aclose() propagation, run_in_executor stream_free, create_vault_open, stream_capacity
+        let py = std.sys.Fs.read_text("/vxout/python/vaultx.py")?
+        assert py.contains("asyncio.shield(fut)")
+        assert py.contains("await _it.aclose()")
+        assert py.contains("self._lib.vaultx_stream_free")
+        assert py.contains("async def create_vault_open(")
+        assert py.contains("stream_capacity: int = 64")
+
+        // C#: NO class-level unsafe, ReadOnlyMemory<long> (no CS4012), IAsyncEnumerable<PlasmaUnit> (no CS1547), RunBlocking, collision-safe params
+        let cs = std.sys.Fs.read_text("/vxout/csharp/Vaultx.cs")?
+        assert !cs.contains("static unsafe class PlasmaTransport")
+        assert !cs.contains("sealed unsafe class Vault")
+        assert !cs.contains("IAsyncEnumerable<void>")
+        assert cs.contains("IAsyncEnumerable<PlasmaUnit>")
+        assert cs.contains("ReadOnlyMemory<long> xs")
+        assert cs.contains("TaskCreationOptions.LongRunning")
+        assert cs.contains("uint streamCapacity = 64u")
+        assert cs.contains("CancellationToken cancellationToken = default")
+
+        // Go: atomic.Uint64 handle, newVaultHandle, context.AfterFunc, <-chan struct{}, collision-safe plasmaCtx/streamCapacity
+        let go = std.sys.Fs.read_text("/vxout/go/vaultx.go")?
+        assert go.contains("handle atomic.Uint64")
+        assert go.contains("func newVaultHandle(")
+        assert go.contains("context.AfterFunc")
+        assert go.contains("func NewVaultOpen(")
+        assert go.contains("<-chan struct{}")
+        assert go.contains("plasmaCtx context.Context")
+        assert go.contains("streamCapacity uint32")
+
+        // TS & ESM: unique createVaultOpen, deferred microtask before callAsyncStart, status === 0 yield, plasmaOptions
+        let ts = std.sys.Fs.read_text("/vxout/ts/vaultx.ts")?
+        assert ts.contains("let consumed = false")
+        assert ts.contains("status: number; frame: Uint8Array | null")
+        assert ts.contains("async createVaultOpen(")
+        assert ts.contains("if (polled.status === 0)")
+        assert ts.contains("plasmaOptions?: { signal?: AbortSignal")
+
+        // WIT: owned handle on async constructor (NOT borrow<vault>) and payload-less `-> stream;` (NOT `stream<_>`)
+        let wit = std.sys.Fs.read_text("/vxout/wit/vaultx.wit")?
+        assert wit.contains("open: static async func(seed: s64) -> result<vault, vault-err>;")
+        assert !wit.contains("borrow<vault>")
+        assert wit.contains("-> stream;")
+        assert !wit.contains("stream<_>")
+    }
+}

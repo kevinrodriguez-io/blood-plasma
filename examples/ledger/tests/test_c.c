@@ -1,8 +1,11 @@
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "ledger.h"
 
 typedef struct {
@@ -36,6 +39,47 @@ static int64_t read_i64_le(const uint8_t *p) {
     uint64_t u = 0;
     for (int i = 0; i < 8; i++) u |= ((uint64_t)p[i]) << (i * 8);
     return (int64_t)u;
+}
+
+static void write_u64_le(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)((v >> (i * 8)) & 0xffu);
+}
+
+static double read_f64_le(const uint8_t *p) {
+    uint64_t u = 0;
+    for (int i = 0; i < 8; i++) u |= ((uint64_t)p[i]) << (i * 8);
+    double d = 0.0;
+    memcpy(&d, &u, sizeof(d));
+    return d;
+}
+
+static double monotonic_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void sleep_ms(long ms) {
+    struct timespec req = { .tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L };
+    nanosleep(&req, NULL);
+}
+
+static void *cancel_async_thread(void *arg) {
+    uint64_t h = *(uint64_t *)arg;
+    sleep_ms(25);
+    assert(ledger_async_cancel(h) == 1u);
+    return NULL;
+}
+
+typedef struct {
+    ledger_Ledger_handle h;
+    uint64_t rev;
+} watch_arg;
+
+static void *watch_thread(void *arg) {
+    watch_arg *wa = (watch_arg *)arg;
+    wa->rev = ledger_watch_next(wa->h);
+    return NULL;
 }
 
 static int64_t c_fee_override(uint64_t ctx_raw, int64_t amount_cents) {
@@ -200,8 +244,79 @@ int main(void) {
     assert(out_buf[0] == 0);
     assert(ledger_ledger_balance(h) == 1500);
 
+    /* 6. Zero-polling async completion, structured cancellation (10s sleep -> < 1s),
+          bounded push stream backpressure, drop-while-in-flight, and Observable watch */
+    {
+        uint8_t q_in[32];
+        write_u32_le(q_in, 3);
+        memcpy(q_in + 4, "BTC", 3);
+        write_u64_le(q_in + 7, 5);
+        uint64_t ah = ledger_fetch_quote_async_start(q_in, 15);
+        assert(ah != 0);
+        uint64_t aw = 0, asp = 0;
+        assert(ledger_async_await(ah, out_buf, sizeof(out_buf), &aw, &asp) == PLASMA_STATUS_OK);
+        assert(asp == 0 && out_buf[0] == 0);
+        uint32_t qlen = read_u32_le(out_buf + 1);
+        assert(qlen == strlen("QUOTE:BTC@5ms") && memcmp(out_buf + 5, "QUOTE:BTC@5ms", qlen) == 0);
+
+        /* Concurrent cancellation of 10,000ms Blood sleep wakes immediately */
+        write_u64_le(q_in + 7, 10000);
+        double t0 = monotonic_sec();
+        uint64_t ch = ledger_fetch_quote_async_start(q_in, 15);
+        assert(ch != 0);
+        pthread_t ct;
+        assert(pthread_create(&ct, NULL, cancel_async_thread, &ch) == 0);
+        uint32_t cst = ledger_async_await(ch, out_buf, sizeof(out_buf), &aw, &asp);
+        pthread_join(ct, NULL);
+        assert(cst == PLASMA_STATUS_CANCELLED && aw == 0 && asp == 0);
+        assert(monotonic_sec() - t0 < 2.0);
+
+        /* Bounded push stream (capacity=2, count=5 -> exercises real backpressure) */
+        uint8_t s_in[32];
+        write_u32_le(s_in, 3);
+        memcpy(s_in + 4, "BTC", 3);
+        write_u32_le(s_in + 7, 5);
+        write_u64_le(s_in + 11, 0);
+        uint64_t sub = ledger_stream_ticks_subscribe(s_in, 19, 2u);
+        assert(sub != 0);
+        int count = 0;
+        while (1) {
+            uint32_t pst = ledger_stream_next(sub, out_buf, sizeof(out_buf), &aw, &asp);
+            if (pst == PLASMA_STREAM_POLL_CLOSED) break;
+            assert(pst == PLASMA_STREAM_POLL_ITEM && asp == 0 && aw == 24);
+            count++;
+            assert(read_i64_le(out_buf) == count);
+            assert(fabs(read_f64_le(out_buf + 8) - (100.0 + (double)(count - 1))) < 1e-9);
+        }
+        assert(count == 5);
+        assert(ledger_stream_free(sub) == 1u);
+
+        /* Drop-while-in-flight: long stream cancelled cleanly after 1 item */
+        write_u32_le(s_in + 7, 1000);
+        write_u64_le(s_in + 11, 50);
+        t0 = monotonic_sec();
+        uint64_t lsub = ledger_stream_ticks_subscribe(s_in, 19, 2u);
+        assert(lsub != 0);
+        assert(ledger_stream_next(lsub, out_buf, sizeof(out_buf), &aw, &asp) == PLASMA_STREAM_POLL_ITEM);
+        assert(ledger_stream_close(lsub) == 1u);
+        assert(ledger_stream_free(lsub) == 1u);
+        assert(monotonic_sec() - t0 < 2.0);
+
+        /* Observable push watch wakes blocked thread immediately on Ledger.deposit */
+        uint64_t wh = ledger_ledger_watch(h);
+        assert(wh != 0);
+        watch_arg wa = { .h = wh, .rev = 0 };
+        pthread_t wt;
+        assert(pthread_create(&wt, NULL, watch_thread, &wa) == 0);
+        sleep_ms(10);
+        assert(ledger_ledger_deposit(h, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+        pthread_join(wt, NULL);
+        assert(wa.rev > 0);
+        assert(ledger_ledger_unwatch(h, wh) == 1u);
+    }
+
     assert(ledger_ledger_drop(h) == 1u);
 
-    printf("PASS: C11 live test (with bidirectional services, reverse spill, errors & re-entrancy)!\n");
+    printf("PASS: C11 live test (with services, zero-polling async, cancel, push streams & watch)!\n");
     return 0;
 }

@@ -1,6 +1,28 @@
 extern crate ledger_plasma;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+struct ThreadWaker(std::thread::Thread);
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) { self.0.unpark(); }
+}
+
+fn drive_future<F: Future>(mut fut: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = unsafe { Pin::new_unchecked(&mut fut) };
+    loop {
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
 
 struct TestAuditSink {
     fee_calls: AtomicI64,
@@ -137,5 +159,74 @@ fn main() {
     assert_eq!(recovered, "rs:Carol:100|bal=1700");
     assert_eq!(acct.balance(), 1700);
 
-    println!("PASS: Rust live test (with bidirectional services, reverse spill & typed errors)!");
+    // Zero-polling Rust Future (with custom Waker!), typed async errors, Drop cancellation,
+    // bounded backpressured PlasmaStream, drop-while-in-flight, and Observable Watcher
+    let q = drive_future(ledger_plasma::fetch_quote_async("SOL", 5)).expect("async quote");
+    assert_eq!(q, "QUOTE:SOL@5ms");
+
+    let async_err = ledger_plasma::fetch_quote_async("", 0).block_on().unwrap_err();
+    assert_eq!(async_err, ledger_plasma::PlasmaAsyncError::Error(ledger_plasma::LedgerError::InvalidAmount));
+
+    // Drop-to-cancel mid-flight on 10,000ms Blood sleep completes in < 2s!
+    let t0 = Instant::now();
+    {
+        let mut slow = ledger_plasma::fetch_quote_async("SLOW", 10_000);
+        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(Pin::new(&mut slow).poll(&mut cx), Poll::Pending));
+        std::thread::sleep(Duration::from_millis(20));
+        drop(slow);
+    }
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Explicit cancel while polling via Future::poll returns PlasmaAsyncError::Cancelled in < 2s
+    let t_cancel = Instant::now();
+    let mut slow2 = ledger_plasma::fetch_quote_async("SLOW2", 10_000);
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(Pin::new(&mut slow2).poll(&mut cx), Poll::Pending));
+    std::thread::sleep(Duration::from_millis(20));
+    slow2.cancel();
+    let cancel_res = drive_future(slow2);
+    assert_eq!(cancel_res, Err(ledger_plasma::PlasmaAsyncError::Cancelled));
+    assert!(t_cancel.elapsed() < Duration::from_secs(2));
+
+    // Bounded push stream (capacity=2, count=5 -> exercises real backpressure)
+    let ticks: Vec<ledger_plasma::Candle> = ledger_plasma::stream_ticks("BTC", 5, 0, 2).collect();
+    assert_eq!(ticks.len(), 5);
+    assert_eq!(ticks[0].ts, 1);
+    assert_eq!(ticks[4].ts, 5);
+
+    // Drop-while-in-flight stream teardown (1000 ticks x 50ms -> dropped in < 2s)
+    let t_drop = Instant::now();
+    {
+        let mut long_stream = ledger_plasma::stream_ticks("LONG", 1000, 50, 2);
+        assert_eq!(long_stream.next().unwrap().ts, 1);
+    }
+    assert!(t_drop.elapsed() < Duration::from_secs(2));
+
+    // Calling block_on() AFTER Future::poll() has already started the worker must wait cleanly via Condvar
+    let mut polled_then_block = ledger_plasma::fetch_quote_async("ETH", 15);
+    let waker_b = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx_b = Context::from_waker(&waker_b);
+    let _ = Pin::new(&mut polled_then_block).poll(&mut cx_b);
+    assert_eq!(polled_then_block.block_on().expect("block_on after poll"), "QUOTE:ETH@15ms");
+
+    // Observable push watcher wakes blocked thread immediately on Ledger.deposit,
+    // and Sync close(&self) unblocks another waiter immediately with 0
+    let watcher = Arc::new(acct.watch());
+    let w_bg = Arc::clone(&watcher);
+    let w_handle = std::thread::spawn(move || w_bg.wait_next());
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(acct.deposit(50, "rs-watch").unwrap(), 1750);
+    let rev = w_handle.join().unwrap();
+    assert!(rev > 0);
+
+    let w_bg2 = Arc::clone(&watcher);
+    let w_handle2 = std::thread::spawn(move || w_bg2.wait_next());
+    std::thread::sleep(Duration::from_millis(10));
+    watcher.close();
+    assert_eq!(w_handle2.join().unwrap(), 0);
+
+    println!("PASS: Rust live test (with services, Future/Waker, cancel, push streams & watch)!");
 }

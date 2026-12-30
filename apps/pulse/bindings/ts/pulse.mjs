@@ -234,6 +234,9 @@ export class PulseModule {
 export class PulseBoard {
   constructor(mod, handle) { this.mod = mod; this.handle = handle; }
   close() { if (this.handle !== 0n) { this.mod.exports.pulse_pulse_board_drop(this.handle); this.handle = 0n; } }
+  watch() { return BigInt.asUintN(64, this.mod.exports.pulse_pulse_board_watch(this.handle)); }
+  watchTryNext(watchHandle) { return BigInt.asUintN(64, this.mod.exports.pulse_watch_try_next(watchHandle)); }
+  unwatch(watchHandle) { this.mod.exports.pulse_pulse_board_unwatch(this.handle, watchHandle); }
   revision() {
     return BigInt.asUintN(64, this.mod.exports.pulse_pulse_board_revision(this.handle));
   }

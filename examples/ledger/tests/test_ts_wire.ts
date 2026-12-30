@@ -166,9 +166,58 @@ crashNext = false;
 assert.equal(acct.depositAudited(100n, "after-crash"), "wasm:Grace:100|bal=1700");
 assert.equal(acct.balance(), 1700n);
 assert.equal(mod.auditedTransfer("Grace", 1000n), "wasm:Grace:950|net=950|fee=50");
+
+// 4. Async, AbortSignal cancellation, push streams, and Observable watch on LIVE WASM32!
+assert.equal(await mod.fetchQuoteAsync("BTC", 0n), "QUOTE:BTC@0ms");
+await assert.rejects(
+  () => mod.fetchQuoteAsync("", 0n),
+  (e: unknown) => e instanceof LedgerError && e.detail.kind === "InvalidAmount",
+);
+
+const ac = new AbortController();
+ac.abort();
+await assert.rejects(
+  () => mod.fetchQuoteAsync("BTC", 0n, { signal: ac.signal }),
+  (e: unknown) => e instanceof Error && e.name === "AbortError",
+);
+
+// Synchronous abort right after calling async fn (before microtask resumes) aborts cleanly without executing/leaking
+const lateAc = new AbortController();
+const pendingQuote = mod.fetchQuoteAsync("BTC", 0n, { signal: lateAc.signal });
+lateAc.abort();
+await assert.rejects(
+  () => pendingQuote,
+  (e: unknown) => e instanceof Error && e.name === "AbortError",
+);
+
+// WASM32 inline overflow test: count=10 > capacity=2 must deliver ALL 10 items in exact FIFO order without truncation!
+const ticks: Array<{ ts: bigint; open: number; close: number }> = [];
+for await (const c of mod.streamTicks("BTC", 10, 0n, { capacity: 2 })) {
+  ticks.push(c);
+}
+assert.equal(ticks.length, 10);
+assert.equal(ticks[0].ts, 1n);
+assert.equal(ticks[9].ts, 10n);
+
+const streamAc = new AbortController();
+const partialTicks: Array<{ ts: bigint }> = [];
+await assert.rejects(async () => {
+  for await (const c of mod.streamTicks("BTC", 5, 0n, { signal: streamAc.signal, capacity: 8 })) {
+    partialTicks.push(c);
+    if (partialTicks.length === 2) streamAc.abort();
+  }
+}, (e: unknown) => e instanceof Error && e.name === "AbortError");
+assert.equal(partialTicks.length, 2);
+
+const wh = acct.watch();
+assert.ok(wh !== 0n);
+assert.equal(acct.watchTryNext(wh), 0n);
+assert.equal(acct.deposit(50n, "wasm-watch"), 1750n);
+assert.ok(acct.watchTryNext(wh) > 0n);
+acct.unwatch(wh);
 acct.close();
 
-// 4. Verify zero-bundler Browser ESM (`ledger.mjs`) executes live WASM32 bidirectional services too!
+// 5. Verify zero-bundler Browser ESM (`ledger.mjs`) executes live WASM32 bidirectional services + async + streams!
 const esmMod = await LedgerModuleEsm.load(wasmBytes, {
   auditSink: {
     feeOverride: (a: bigint) => a / 10n,
@@ -176,7 +225,13 @@ const esmMod = await LedgerModuleEsm.load(wasmBytes, {
   },
 });
 assert.equal(esmMod.auditedTransfer("Browser", 500n), "esm:Browser:450|net=450|fee=50");
+assert.equal(await esmMod.fetchQuoteAsync("ESM", 0n), "QUOTE:ESM@0ms");
+const esmTicks = [];
+for await (const c of esmMod.streamTicks("ESM", 3, 0n, { capacity: 8 })) {
+  esmTicks.push(c);
+}
+assert.equal(esmTicks.length, 3);
 
 console.log(
-  "PASS: TypeScript + Browser ESM live WASM32 test (with bidirectional services, reverse spill, errors & re-entrancy)!",
+  "PASS: TypeScript + Browser ESM live WASM32 test (with services, async/AbortSignal, push streams & watch)!",
 );
