@@ -1,9 +1,9 @@
 namespace plasma.cli
 
-/// Loads either a single `.blood` file or all package `.blood` source files in a directory
+/// Loads either a single `.blood` file or all top-level package `.blood` source files in a directory
 /// (deterministically sorted, automatically skipping `package.blood`, `*_tests.blood`,
 /// `*_test.blood`, `*_spec.blood`, and generated `*_plasma_ffi.blood` glue).
-pub fn load_blood_sources(path: str) -> (Vec<str>, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn load_blood_sources(path: str) -> (Vec<plasma.SourceFile>, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, plasma.ParseError } {
     let st = std.sys.Fs.stat(path)?
     if st.kind == .Dir {
         let entries = std.sys.Fs.list(path)?
@@ -14,15 +14,19 @@ pub fn load_blood_sources(path: str) -> (Vec<str>, str) needs { std.sys.Fs } fai
             }
         }
         sort_strings(mut names)
-        let sources: Vec<str> = []
+        if names.is_empty() {
+            fail plasma.ParseError { file: path.clone(), line: 0, message: "no .blood source files found in directory" }
+        }
+        let sources: Vec<plasma.SourceFile> = []
         for name in names {
             let full = std.path.join(path, name)
-            sources.push(std.sys.Fs.read_text(full)?)
+            let content = std.sys.Fs.read_text(full)?
+            sources.push(plasma.SourceFile { path: full, content })
         }
         return (sources, dir_fallback_module(path))
     }
     let src = std.sys.Fs.read_text(path)?
-    ([src], file_fallback_module(path))
+    ([plasma.SourceFile { path: path.clone(), content: src }], file_fallback_module(path))
 }
 
 priv fn is_contract_source_file(name: str) -> bool {
@@ -70,8 +74,8 @@ priv fn file_fallback_module(path: str) -> str {
 
 /// Parses a single `.blood` file or an entire package directory into a finalized `Contract`.
 pub fn parse_blood_path(path: str) -> plasma.Contract needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, plasma.ParseError } {
-    let (sources, fallback) = load_blood_sources(path)?
-    plasma.parse_blood_sources(sources, fallback)?
+    let (files, fallback) = load_blood_sources(path)?
+    plasma.parse_blood_files(files, fallback)?
 }
 
 /// Writes all generated artifacts for a Plasma Contract into `out_dir`.
@@ -311,8 +315,9 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
         let path = args[1]
         let c = parse_blood_path(path) catch {
-            plasma.ParseError { line, message } => {
-                std.sys.Stdio.eprintln("parse error at line ${line}: ${message}")
+            plasma.ParseError { file, line, message } => {
+                let loc = if file.is_empty() { "line ${line}" } else { "${file}:${line}" }
+                std.sys.Stdio.eprintln("parse error at ${loc}: ${message}")
                 return 1
             }
             _ => {
@@ -356,8 +361,9 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
         }
         let c = parse_blood_path(path) catch {
-            plasma.ParseError { line, message } => {
-                std.sys.Stdio.eprintln("parse error at line ${line}: ${message}")
+            plasma.ParseError { file, line, message } => {
+                let loc = if file.is_empty() { "line ${line}" } else { "${file}:${line}" }
+                std.sys.Stdio.eprintln("parse error at ${loc}: ${message}")
                 return 1
             }
             _ => {

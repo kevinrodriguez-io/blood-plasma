@@ -20,8 +20,8 @@ pub fn gen_rust(c: Contract) -> str {
     // Records
     for r in c.records {
         if r.blittable {
-            if r.repr_align > 0 {
-                out.push_line("#[repr(C, align(${r.repr_align}))]")
+            if r.repr_align > 0 && r.c_align > 0 {
+                out.push_line("#[repr(C, align(${r.c_align}))]")
             } else {
                 out.push_line("#[repr(C)]")
             }

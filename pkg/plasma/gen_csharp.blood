@@ -81,7 +81,11 @@ pub fn gen_csharp(c: Contract) -> str {
     // Records
     for r in c.records {
         if r.blittable {
-            out.push_line("[StructLayout(LayoutKind.Sequential)]")
+            if r.repr_align > 0 && r.c_size > 0 {
+                out.push_line("[StructLayout(LayoutKind.Sequential, Size = ${r.c_size})]")
+            } else {
+                out.push_line("[StructLayout(LayoutKind.Sequential)]")
+            }
             let ps = std.text.Builder.new()
             for i in 0..r.fields.len() {
                 if i > 0 { ps.push_str(", ") }
@@ -216,7 +220,8 @@ priv fn emit_cs_pinvoke(mut out: std.text.Builder, sym: str, mode: PassMode, par
         }
         cnt += 1
     }
-    out.push_line("        [LibraryImport(LibName)] internal static partial ${cs_type(ret)} ${sym}(${ps.finish()});")
+    let ret_attr = if ret.kind == .Bool { "[return: MarshalAs(UnmanagedType.I1)] " } else { "" }
+    out.push_line("        [LibraryImport(LibName)] ${ret_attr}internal static partial ${cs_type(ret)} ${sym}(${ps.finish()});")
 }
 
 priv fn emit_cs_wire_runtime(mut out: std.text.Builder, mod_pascal: str, pfx: str) {
@@ -258,6 +263,25 @@ priv fn emit_cs_wire_runtime(mut out: std.text.Builder, mod_pascal: str, pfx: st
     out.push_line("    public double ReadF64() => BitConverter.Int64BitsToDouble(ReadI64());")
     out.push_line("    public string ReadStr() { int n = (int)ReadU32(); var s = Encoding.UTF8.GetString(_data.Slice(_pos, n)); _pos += n; return s; }")
     out.push_line("    public byte[] ReadBytes() { int n = (int)ReadU32(); var b = _data.Slice(_pos, n).ToArray(); _pos += n; return b; }")
+    out.push_line("}")
+    out.push_line("")
+    out.push_line("internal static class PlasmaHelpers")
+    out.push_line("{")
+    out.push_line("    public delegate T ElemReader<T>(ref PlasmaWireReader r);")
+    out.push_line("    public static List<T> ReadList<T>(ref PlasmaWireReader r, ElemReader<T> readElem)")
+    out.push_line("    {")
+    out.push_line("        int n = (int)r.ReadU32();")
+    out.push_line("        var list = new List<T>(Math.Min(n, 4096));")
+    out.push_line("        for (int i = 0; i < n; i++) list.Add(readElem(ref r));")
+    out.push_line("        return list;")
+    out.push_line("    }")
+    out.push_line("    public static Dictionary<K, V> ReadDict<K, V>(ref PlasmaWireReader r, ElemReader<K> readKey, ElemReader<V> readVal) where K : notnull")
+    out.push_line("    {")
+    out.push_line("        int n = (int)r.ReadU32();")
+    out.push_line("        var dict = new Dictionary<K, V>(Math.Min(n, 4096));")
+    out.push_line("        for (int i = 0; i < n; i++) { var k = readKey(ref r); dict[k] = readVal(ref r); }")
+    out.push_line("        return dict;")
+    out.push_line("    }")
     out.push_line("}")
     out.push_line("")
     out.push_line("internal static unsafe class PlasmaTransport")
@@ -495,11 +519,28 @@ priv fn emit_cs_write(mut out: std.text.Builder, ind: str, expr: str, t: TypeRef
                 out.push_line("${ind}}")
             }
         }
+        .Slice => {
+            if t.args.len() > 0 {
+                out.push_line("${ind}w.WriteU32((uint)${expr}.Length);")
+                out.push_line("${ind}foreach (var it_${d} in ${expr}) {")
+                emit_cs_write(mut out, "${ind}    ", "it_${d}", t.args[0], d + 1)
+                out.push_line("${ind}}")
+            }
+        }
         .Opt => {
             if t.args.len() > 0 {
                 out.push_line("${ind}if (${expr} is not null) { w.WriteU8(1);")
                 emit_cs_write(mut out, "${ind}    ", "${expr}.Value", t.args[0], d + 1)
                 out.push_line("${ind}} else { w.WriteU8(0); }")
+            }
+        }
+        .MapOf => {
+            if t.args.len() >= 2 {
+                out.push_line("${ind}w.WriteU32((uint)${expr}.Count);")
+                out.push_line("${ind}foreach (var kv_${d} in ${expr}) {")
+                emit_cs_write(mut out, "${ind}    ", "kv_${d}.Key", t.args[0], d + 1)
+                emit_cs_write(mut out, "${ind}    ", "kv_${d}.Value", t.args[1], d + 1)
+                out.push_line("${ind}}")
             }
         }
         _ => {}
@@ -525,6 +566,7 @@ priv fn cs_read_expr(t: TypeRef) -> str {
         .Enum => "PlasmaCodecs.Dec_${to_snake(t.name)}(ref r)"
         .VecOf => if t.args.len() > 0 { "PlasmaHelpers.ReadList(ref r, (ref PlasmaWireReader rr) => ${cs_read_expr_rr(t.args[0])})" } else { "new List<byte>()" }
         .Opt => if t.args.len() > 0 { "(r.ReadU8() != 0 ? ${cs_read_expr(t.args[0])} : default)" } else { "null" }
+        .MapOf => if t.args.len() >= 2 { "PlasmaHelpers.ReadDict(ref r, (ref PlasmaWireReader rr) => ${cs_read_expr_rr(t.args[0])}, (ref PlasmaWireReader rr) => ${cs_read_expr_rr(t.args[1])})" } else { "new Dictionary<string, string>()" }
         _ => "default!"
     }
 }

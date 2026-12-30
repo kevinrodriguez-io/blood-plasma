@@ -110,6 +110,11 @@ impl Data for str {
     fn decode_wire(mut cur: WireCursor, data: [u8]) -> str fails { WireError } { cur.read_str(data)? }
 }
 
+priv fn safe_init_cap(n: u64, remaining: u64) -> u64 {
+    let cap = if n < remaining { n } else { remaining }
+    if cap > 4096 { 4096 } else { cap }
+}
+
 impl<T: Data> Data for Vec<T> {
     fn plasma_type_name(_x: Vec<T>) -> str { "Vec" }
     fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<Vec<T>>(), std.mem.align_of<Vec<T>>()) }
@@ -122,9 +127,11 @@ impl<T: Data> Data for Vec<T> {
     }
     fn decode_wire(mut cur: WireCursor, data: [u8]) -> Vec<T> fails { WireError } {
         let n = cur.read_len(data)?
-        let out: Vec<T> = Vec.with_capacity(n)
+        let out: Vec<T> = Vec.with_capacity(safe_init_cap(n, cur.remaining(data)))
         for _i in 0..n {
+            let before = cur.pos
             let item: T = Data.decode_wire(mut cur, data)?
+            if cur.pos == before && n > 65536 { fail .Truncated }
             out.push(move item)
         }
         out
@@ -169,8 +176,10 @@ impl<K: Data + std.Eq + std.Hash, V: Data> Data for Map<K, V> {
         let n = cur.read_len(data)?
         let out: Map<K, V> = Map.new()
         for _i in 0..n {
+            let before = cur.pos
             let k: K = Data.decode_wire(mut cur, data)?
             let v: V = Data.decode_wire(mut cur, data)?
+            if cur.pos == before && n > 65536 { fail .Truncated }
             out.insert(move k, move v)
         }
         out

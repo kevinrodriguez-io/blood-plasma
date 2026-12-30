@@ -213,10 +213,8 @@ pub fn gen_ts(c: Contract) -> str {
             }
             out.push_line("    return (this.exports.${f.c_symbol} as (...a: unknown[]) => ${ts_type(f.ret)})(${args.finish()});")
         } else if f.pass_mode == .Blittable {
-            out.push_line("    // Tier 1 Blittable WASM linear-memory call")
-            out.push_line("    const w = new PlasmaWireWriter();")
-            for p in f.params { emit_ts_write(mut out, "    ", to_camel(p.name), p.ty, 0) }
-            out.push_line("    const raw = w.finish();")
+            out.push_line("    // Tier 1 Blittable WASM linear-memory call (exact C11 padded layout)")
+            emit_ts_blittable_pack(mut out, c, "    ", f.params, true)
             out.push_line("    const ptr = raw.length > 0 ? (this.exports.blood_alloc(raw.length, 16) >>> 0) : 0;")
             out.push_line("    if (ptr !== 0) new Uint8Array(this.exports.memory.buffer, ptr, raw.length).set(raw);")
             out.push_line("    try {")
@@ -487,9 +485,7 @@ pub fn gen_js_esm(c: Contract) -> str {
         if f.pass_mode == .Direct {
             out.push_line("    return this.exports.${f.c_symbol}(${ps});")
         } else if f.pass_mode == .Blittable {
-            out.push_line("    const w = new PlasmaWireWriter();")
-            for p in f.params { emit_ts_write(mut out, "    ", to_camel(p.name), p.ty, 0) }
-            out.push_line("    const raw = w.finish();")
+            emit_ts_blittable_pack(mut out, c, "    ", f.params, false)
             out.push_line("    const ptr = raw.length > 0 ? (this.exports.blood_alloc(raw.length, 16) >>> 0) : 0;")
             out.push_line("    if (ptr !== 0) new Uint8Array(this.exports.memory.buffer, ptr, raw.length).set(raw);")
             out.push_line("    try {")
@@ -716,6 +712,7 @@ priv fn emit_ts_write(mut out: std.text.Builder, ind: str, expr: str, t: TypeRef
         }
         .Slice => {
             if t.args.len() > 0 {
+                out.push_line("${ind}w.writeU32(${expr}.length);")
                 out.push_line("${ind}for (const it_${d} of ${expr}) {")
                 emit_ts_write(mut out, "${ind}  ", "it_${d}", t.args[0], d + 1)
                 out.push_line("${ind}}")
@@ -764,5 +761,66 @@ priv fn ts_read_expr(t: TypeRef) -> str {
         .Opt => if t.args.len() > 0 { "(r.readU8() !== 0 ? ${ts_read_expr(t.args[0])} : null)" } else { "null" }
         .MapOf => if t.args.len() >= 2 { "(() => { const n = r.readU32(); const m = new Map<${ts_type(t.args[0])}, ${ts_type(t.args[1])}>(); for (let i = 0; i < n; i++) m.set(${ts_read_expr(t.args[0])}, ${ts_read_expr(t.args[1])}); return m; })()" } else { "new Map()" }
         _ => "undefined"
+    }
+}
+
+/// Emits C11-padded linear-memory packing (`const raw = new Uint8Array(...)`) for Tier-1
+/// Blittable WASM parameters using exact IR `(c_size, field.offset)` coordinates.
+priv fn emit_ts_blittable_pack(mut out: std.text.Builder, c: Contract, ind: str, params: Vec<ParamDef>, _is_ts: bool) {
+    if params.is_empty() {
+        out.push_line("${ind}const raw = new Uint8Array(0);")
+        return
+    }
+    let p0 = params[0]
+    let pn = to_camel(p0.name)
+    if p0.ty.kind == .Slice && p0.ty.args.len() > 0 {
+        let elem = p0.ty.args[0]
+        let (esz, _) = c.c_type_layout(elem)
+        if esz > 0 {
+            out.push_line("${ind}const raw = new Uint8Array(${pn}.length * ${esz});")
+            out.push_line("${ind}const dv = new DataView(raw.buffer);")
+            out.push_line("${ind}for (let _bi = 0; _bi < ${pn}.length; _bi++) {")
+            emit_ts_c_store(mut out, c, "${ind}  ", "_bi * ${esz}", "${pn}[_bi]", elem)
+            out.push_line("${ind}}")
+            return
+        }
+    }
+    if p0.ty.kind == .Record {
+        let (rsz, _) = c.c_type_layout(p0.ty)
+        if rsz > 0 {
+            out.push_line("${ind}const raw = new Uint8Array(${rsz});")
+            out.push_line("${ind}const dv = new DataView(raw.buffer);")
+            emit_ts_c_store(mut out, c, ind, "0", pn, p0.ty)
+            return
+        }
+    }
+    out.push_line("${ind}const w = new PlasmaWireWriter();")
+    for p in params { emit_ts_write(mut out, ind, to_camel(p.name), p.ty, 0) }
+    out.push_line("${ind}const raw = w.finish();")
+}
+
+priv fn emit_ts_c_store(mut out: std.text.Builder, c: Contract, ind: str, off_expr: str, val_expr: str, t: TypeRef) {
+    match t.kind {
+        .Bool => out.push_line("${ind}dv.setUint8(${off_expr}, ${val_expr} ? 1 : 0);")
+        .I8 => out.push_line("${ind}dv.setInt8(${off_expr}, ${val_expr});")
+        .U8 => out.push_line("${ind}dv.setUint8(${off_expr}, ${val_expr});")
+        .I16 => out.push_line("${ind}dv.setInt16(${off_expr}, ${val_expr}, true);")
+        .U16 => out.push_line("${ind}dv.setUint16(${off_expr}, ${val_expr}, true);")
+        .I32 => out.push_line("${ind}dv.setInt32(${off_expr}, ${val_expr}, true);")
+        .U32 => out.push_line("${ind}dv.setUint32(${off_expr}, ${val_expr}, true);")
+        .Enum => out.push_line("${ind}dv.setUint32(${off_expr}, ${val_expr}, true);")
+        .I64 => out.push_line("${ind}dv.setBigInt64(${off_expr}, ${val_expr}, true);")
+        .U64 => out.push_line("${ind}dv.setBigUint64(${off_expr}, ${val_expr}, true);")
+        .F32 => out.push_line("${ind}dv.setFloat32(${off_expr}, ${val_expr}, true);")
+        .F64 => out.push_line("${ind}dv.setFloat64(${off_expr}, ${val_expr}, true);")
+        .Record => {
+            if c.find_record(t.name) is .Some(r) {
+                for f in r.fields {
+                    let f_off = if off_expr == "0" { "${f.offset}" } else { "(${off_expr}) + ${f.offset}" }
+                    emit_ts_c_store(mut out, c, ind, f_off, "${val_expr}.${to_camel(f.name)}", f.ty)
+                }
+            }
+        }
+        _ => {}
     }
 }

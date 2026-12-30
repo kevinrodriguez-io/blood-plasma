@@ -26,6 +26,13 @@ pub fn gen_blood_scaffolding(c: Contract) -> str {
             out.push_line("    if sz_${rsn} != ${r.c_size} || al_${rsn} != ${r.c_align} || !${r.name}.plasma_is_repr_c() { return 0 }")
         }
     }
+    for e in c.enums {
+        if e.is_c_style && e.repr_u32 {
+            let esn = to_snake(e.name)
+            out.push_line("    let (sz_${esn}, al_${esn}) = ${e.name}.plasma_layout_info()")
+            out.push_line("    if sz_${esn} != 4 || al_${esn} != 4 || !${e.name}.plasma_is_repr_c() { return 0 }")
+        }
+    }
     out.push_line("    ${c.abi_hash}")
     out.push_line("}")
     out.push_line("")
@@ -248,9 +255,11 @@ priv fn emit_blood_read_binding(mut out: std.text.Builder, c: Contract, ind: str
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 let nvar = "n_${depth}"
+                let cvar = "cap_${depth}"
                 let evar = "el_${depth}"
                 out.push_line("${ind}let ${nvar} = cur.read_len(data)?")
-                out.push_line("${ind}let ${var}: Vec<${blood_owned_type_str(t.args[0])}> = Vec.with_capacity(${nvar})")
+                out.push_line("${ind}let ${cvar} = if ${nvar} < cur.remaining(data) { if ${nvar} < 4096 { ${nvar} } else { 4096 } } else { if cur.remaining(data) < 4096 { cur.remaining(data) } else { 4096 } }")
+                out.push_line("${ind}let ${var}: Vec<${blood_owned_type_str(t.args[0])}> = Vec.with_capacity(${cvar})")
                 out.push_line("${ind}for _i_${depth} in 0..${nvar} {")
                 emit_blood_read_binding(mut out, c, "${ind}    ", evar, t.args[0], depth + 1)
                 out.push_line("${ind}    ${var}.push(move ${evar})")
@@ -378,6 +387,11 @@ priv fn emit_blood_fn_export(mut out: std.text.Builder, c: Contract, f: FnDef) {
     out.push_line("@export(\"${f.c_symbol}\")")
     out.push_line("pub fn ${f.c_symbol}(in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {")
     if f.params.is_empty() {
+        out.push_line("    if !in_buf.is_empty() {")
+        out.push_line("        out_written = 0")
+        out.push_line("        out_handle = 0")
+        out.push_line("        return plasma_rt.STATUS_BAD_INPUT")
+        out.push_line("    }")
         out.push_line("    let bytes = _body_${f.c_symbol}(in_buf)")
         out.push_line("    plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)")
     } else {
@@ -442,6 +456,11 @@ priv fn emit_blood_method_export(mut out: std.text.Builder, c: Contract, o: Obje
         out.push_line("@export(\"${m.c_symbol}\")")
         out.push_line("pub fn ${m.c_symbol}(in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {")
         if m.params.is_empty() {
+            out.push_line("    if !in_buf.is_empty() {")
+            out.push_line("        out_written = 0")
+            out.push_line("        out_handle = 0")
+            out.push_line("        return plasma_rt.STATUS_BAD_INPUT")
+            out.push_line("    }")
             out.push_line("    let bytes = _body_${m.c_symbol}(in_buf)")
             out.push_line("    plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)")
         } else {
@@ -531,6 +550,11 @@ priv fn emit_blood_method_export(mut out: std.text.Builder, c: Contract, o: Obje
     out.push_line("@export(\"${m.c_symbol}\")")
     out.push_line("pub fn ${m.c_symbol}(handle: u64, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {")
     if m.params.is_empty() {
+        out.push_line("    if !in_buf.is_empty() {")
+        out.push_line("        out_written = 0")
+        out.push_line("        out_handle = 0")
+        out.push_line("        return plasma_rt.STATUS_BAD_INPUT")
+        out.push_line("    }")
         out.push_line("    match _body_${m.c_symbol}(handle, in_buf) {")
         out.push_line("        .Some(bytes) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)")
         out.push_line("        .None => {")

@@ -252,10 +252,19 @@ priv fn emit_swift_record(mut out: std.text.Builder, pfx: str, r: RecordDef) {
                 to_c.push_str(", ")
                 from_c.push_str(", ")
             }
-            let c_fn = r.fields[i].name
+            let fld = r.fields[i]
+            let c_fn = fld.name
             let s_fn = to_camel(c_fn)
-            to_c.push_str("${c_fn}: ${s_fn}")
-            from_c.push_str("${s_fn}: raw.${c_fn}")
+            if fld.ty.kind == .Record {
+                to_c.push_str("${c_fn}: ${s_fn}.toC()")
+                from_c.push_str("${s_fn}: ${fld.ty.name}(fromC: raw.${c_fn})")
+            } else if fld.ty.kind == .Enum {
+                to_c.push_str("${c_fn}: ${s_fn}.rawValue")
+                from_c.push_str("${s_fn}: ${fld.ty.name}(rawValue: raw.${c_fn})!")
+            } else {
+                to_c.push_str("${c_fn}: ${s_fn}")
+                from_c.push_str("${s_fn}: raw.${c_fn}")
+            }
         }
         out.push_line("    internal func toC() -> ${pfx}_${r.name} { ${pfx}_${r.name}(${to_c.finish()}) }")
         out.push_line("    internal init(fromC raw: ${pfx}_${r.name}) { self.init(${from_c.finish()}) }")

@@ -79,14 +79,25 @@ pub fn gen_python(c: Contract) -> str {
         }
         out.push_line("@dataclass(frozen=True, slots=True)")
         out.push_line("class ${r.name}:")
-        for f in r.fields {
-            out.push_line("    ${f.name}: ${py_type(f.ty)}")
+        if r.fields.is_empty() {
+            out.push_line("    pass")
+        } else {
+            for f in r.fields {
+                out.push_line("    ${f.name}: ${py_type(f.ty)}")
+            }
         }
         if r.blittable {
             let args = std.text.Builder.new()
             for i in 0..r.fields.len() {
                 if i > 0 { args.push_str(", ") }
-                args.push_str("self.${r.fields[i].name}")
+                let fld = r.fields[i]
+                if fld.ty.kind == .Record {
+                    args.push_str("self.${fld.name}._to_c()")
+                } else if fld.ty.kind == .Enum {
+                    args.push_str("int(self.${fld.name})")
+                } else {
+                    args.push_str("self.${fld.name}")
+                }
             }
             out.push_line("    def _to_c(self) -> _C_${r.name}: return _C_${r.name}(${args.finish()})")
         }

@@ -13,6 +13,17 @@ priv struct TestPadded {
     c: u8
 }
 
+@repr(C) @align(16) @derive(Copy, Eq, plasma_rt.Data)
+priv struct TestAligned16 {
+    val: u64
+}
+
+@repr(u32) @derive(Copy, Eq, plasma_rt.Data)
+priv enum TestReprU32 {
+    Alpha
+    Beta
+}
+
 @derive(Copy, Eq, plasma_rt.Data)
 priv enum TestState {
     Idle
@@ -138,4 +149,55 @@ test "native Blood @derive(plasma_rt.*) emits layout proofs and PWF v1 wire code
     assert quick.plasma_observable_name() == "TestQuickStore"
     assert TestSink_PLASMA_SERVICE == "TestSink"
     assert test_add(2, 3) == 5
+
+    // @align(16) and @repr(u32) LLVM layout proofs
+    let (asz, aal) = TestAligned16.plasma_layout_info()
+    assert asz == 16 && aal == 16 && TestAligned16.plasma_is_repr_c() == true
+    let (usz, ual) = TestReprU32.plasma_layout_info()
+    assert usz == 4 && ual == 4 && TestReprU32.plasma_is_repr_c() == true
+    assert TestState.plasma_is_repr_c() == false
+}
+
+test "derived wire codecs reject hostile 0xFFFFFFFF lengths, invalid tags, invalid bools, and truncation" {
+    // 1. Hostile 0xFFFFFFFF length in 4-byte buffer must fail Truncated (no OOM!)
+    let hostile: Vec<u8> = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let c1 = WireCursor.new()
+    let r1: Result<Vec<u64>, WireError> = try Data.decode_wire(mut c1, hostile)
+    assert r1 == .Err(.Truncated)
+
+    // 2. Hostile 0xFFFFFFFF length for zero-byte unit element must fail Truncated immediately (no 2^32 spin!)
+    let c2 = WireCursor.new()
+    let r2: Result<Vec<()>, WireError> = try Data.decode_wire(mut c2, hostile)
+    assert r2 == .Err(.Truncated)
+
+    // 3. Invalid enum discriminant -> WireError.InvalidTag
+    let bad_tag: Vec<u8> = [99u8, 0u8, 0u8, 0u8]
+    let c3 = WireCursor.new()
+    let r3 = try TestEvent.decode_wire(mut c3, bad_tag)
+    assert r3 == .Err(.InvalidTag)
+
+    let c4 = WireCursor.new()
+    let r4 = try TestErr.decode_error_wire(mut c4, bad_tag)
+    assert r4 == .Err(.InvalidTag)
+
+    // 4. Invalid bool discriminant (2) -> WireError.InvalidBool
+    let bad_bool: Vec<u8> = [2u8]
+    let c5 = WireCursor.new()
+    let r5: Result<bool, WireError> = try Data.decode_wire(mut c5, bad_bool)
+    assert r5 == .Err(.InvalidBool)
+
+    // 5. Truncated payload on multi-field struct -> WireError.Truncated
+    let short_pt: Vec<u8> = [0u8, 1u8, 2u8, 3u8]
+    let c6 = WireCursor.new()
+    let r6 = try TestPoint.decode_wire(mut c6, short_pt)
+    assert r6 == .Err(.Truncated)
+
+    // 6. Trailing bytes caught by expect_eof
+    let w = WireWriter.new()
+    TestPoint { x: 1.0, y: 2.0 }.encode_wire(mut w)
+    w.write_u8(0xAAu8)
+    let raw = w.into_vec()
+    let c7 = WireCursor.new()
+    let _ = TestPoint.decode_wire(mut c7, raw)?
+    assert (try c7.expect_eof(raw)) == .Err(.TrailingBytes)
 }

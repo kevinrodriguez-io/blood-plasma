@@ -3,8 +3,8 @@
   "module_name": "ledger",
   "blood_namespace": "ledger",
   "version": "0.1.0",
-  "abi_hash": 3863347298897619056,
-  "abi_hash_hex": "359d5de642c1e870",
+  "abi_hash": 10418720579257065025,
+  "abi_hash_hex": "9096bb2a84ab5e41",
   "aliases": [],
   "records": [
     {
@@ -42,6 +42,7 @@
         }
       ],
       "repr_c": true,
+      "repr_packed": false,
       "repr_align": 0,
       "blittable": true,
       "c_size": 24,
@@ -105,6 +106,7 @@
         }
       ],
       "repr_c": false,
+      "repr_packed": false,
       "repr_align": 0,
       "blittable": false,
       "c_size": 0,
@@ -152,6 +154,7 @@
         }
       ],
       "is_c_style": false,
+      "repr_u32": false,
       "is_error": true,
       "doc": "Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,\nKotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc."
     }
