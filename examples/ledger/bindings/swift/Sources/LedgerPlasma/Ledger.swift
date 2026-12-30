@@ -146,7 +146,7 @@ public struct AccountSnapshot: Sendable, Equatable, Hashable, Codable {
     }
 }
 
-public enum LedgerError: Error, Sendable, Equatable, Hashable, LocalizedError {
+public enum LedgerError: Error, Sendable, Equatable, Hashable, Codable, LocalizedError {
     case insufficientFunds(available: Int64, requested: Int64)
     case invalidAmount
     public var errorDescription: String? { String(describing: self) }

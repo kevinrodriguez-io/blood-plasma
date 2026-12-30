@@ -120,22 +120,34 @@ pub fn gen_cpp(c: Contract) -> str {
     w.emit_template(CPP_PREAMBLE_AND_RUNTIME, vars)
     w.blank()
 
-    // Records (Tier 1 blittable aliases + Tier 2 structs)
+    // C-style enums & Tier-1 blittable C aliases first so errors and Wire records can reference them
+    for e in m.c.enums {
+        if e.is_c_style { emit_cpp_enum(mut w, e) }
+    }
     for lr in m.records {
         let r = lr.def
         if r.blittable {
             w.line("using ${r.name} = ::${lr.c_name};")
-        } else {
+            w.blank()
+        }
+    }
+
+    // Error enums before Wire records so records can embed Option<Error>/Vec<Error>
+    for e in m.c.errors { emit_cpp_error_type(mut w, e) }
+
+    // Tier-2 Wire records & tagged payload enums
+    for lr in m.records {
+        let r = lr.def
+        if !r.blittable {
             w.open("struct ${r.name} {")
             for f in r.fields { w.line("${cpp_type(f.ty)} ${f.name};") }
             w.close("};")
+            w.blank()
         }
-        w.blank()
     }
-
-    // Enums & Error enums
-    for e in m.c.enums { emit_cpp_enum(mut w, e) }
-    for e in m.c.errors { emit_cpp_error_type(mut w, e) }
+    for e in m.c.enums {
+        if !e.is_c_style { emit_cpp_enum(mut w, e) }
+    }
 
     // Forward declarations for RAII Object classes
     for lo in m.objects { w.line("class ${lo.name};") }
@@ -156,6 +168,25 @@ pub fn gen_cpp(c: Contract) -> str {
 
     // Record & Enum wire codecs + Service C-ABI vtable trampolines
     w.line("namespace detail {")
+    for lr in m.records {
+        let sn = to_snake(lr.def.name)
+        w.line("inline void encode_${sn}(WireWriter &w, const ${lr.def.name} &v);")
+        w.line("inline ${lr.def.name} decode_${sn}(WireReader &r);")
+    }
+    for e in m.c.enums {
+        let sn = to_snake(e.name)
+        if e.is_c_style {
+            w.line("inline void encode_${sn}(WireWriter &w, ${e.name} v);")
+        } else {
+            w.line("inline void encode_${sn}(WireWriter &w, const ${e.name} &v);")
+        }
+        w.line("inline ${e.name} decode_${sn}(WireReader &r);")
+    }
+    for e in m.c.errors {
+        let sn = to_snake(e.name)
+        w.line("inline void encode_${sn}(WireWriter &w, const ${e.name} &err);")
+        w.line("inline ${e.name} decode_${sn}(WireReader &r);")
+    }
     for lr in m.records { emit_cpp_record_codec(mut w, lr.def) }
     for e in m.c.enums { emit_cpp_enum_codec(mut w, e) }
     for e in m.c.errors { emit_cpp_error_codec(mut w, e) }
@@ -237,6 +268,7 @@ priv fn emit_cpp_error_type(mut w: CodeWriter, e: EnumDef) {
             w.line("${cpp_type(f.ty)} ${to_snake(v.name)}_${f.name}{};")
         }
     }
+    w.line("${e.name}() : std::runtime_error(\"\"), tag(static_cast<Tag>(0)) {}")
     w.line("explicit ${e.name}(Tag t, const std::string &msg) : std::runtime_error(msg), tag(t) {}")
     w.close("};")
     w.blank()
@@ -245,11 +277,23 @@ priv fn emit_cpp_error_type(mut w: CodeWriter, e: EnumDef) {
 priv fn emit_cpp_record_codec(mut w: CodeWriter, r: RecordDef) {
     let sn = to_snake(r.name)
     w.open("inline void encode_${sn}(WireWriter &w, const ${r.name} &v) {")
-    for f in r.fields { emit_cpp_write(mut w, "v.${f.name}", f.ty, 0) }
+    for f in r.fields {
+        if r.blittable && f.ty.kind == .Enum {
+            w.line("w.write_le<uint32_t>(v.${f.name});")
+        } else {
+            emit_cpp_write(mut w, "v.${f.name}", f.ty, 0)
+        }
+    }
     w.close("}")
     w.open("inline ${r.name} decode_${sn}(WireReader &r) {")
     w.line("${r.name} out{};")
-    for f in r.fields { emit_cpp_read_assign(mut w, "out.${f.name}", f.ty, 0) }
+    for f in r.fields {
+        if r.blittable && f.ty.kind == .Enum {
+            w.line("out.${f.name} = r.read_le<uint32_t>();")
+        } else {
+            emit_cpp_read_assign(mut w, "out.${f.name}", f.ty, 0)
+        }
+    }
     w.line("return out;")
     w.close("}")
 }
@@ -439,7 +483,7 @@ priv fn emit_cpp_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .F64 => w.line("w.write_le<double>(${expr});")
         .Str => w.line("w.write_str(${expr});")
         .Bytes => w.line("w.write_bytes(${expr});")
-        .Record | .Enum => w.line("encode_${to_snake(t.name)}(w, ${expr});")
+        .Record | .Enum | .Error => w.line("detail::encode_${to_snake(t.name)}(w, ${expr});")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.line("w.write_le<uint32_t>(static_cast<uint32_t>(${expr}.size()));")
@@ -484,7 +528,7 @@ priv fn emit_cpp_read_assign(mut w: CodeWriter, target: str, t: TypeRef, d: u64)
         .F64 => w.line("${target} = r.read_le<double>();")
         .Str => w.line("${target} = r.read_str();")
         .Bytes => w.line("${target} = r.read_bytes();")
-        .Record | .Enum => w.line("${target} = decode_${to_snake(t.name)}(r);")
+        .Record | .Enum | .Error => w.line("${target} = detail::decode_${to_snake(t.name)}(r);")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.open("{")
@@ -560,7 +604,11 @@ priv fn cpp_direct_call_args(params: Vec<ParamDef>, svcs: Vec<str>, prefix_handl
     for p in params {
         if count > 0 { b.push_str(", ") }
         if p.ty.kind == .Slice {
-            b.push_str("${p.name}.data(), ${p.name}.size()")
+            if p.ty.args.len() > 0 && p.ty.args[0].kind == .Enum {
+                b.push_str("reinterpret_cast<const uint32_t*>(${p.name}.data()), ${p.name}.size()")
+            } else {
+                b.push_str("${p.name}.data(), ${p.name}.size()")
+            }
         } else if p.ty.kind == .Enum {
             b.push_str("static_cast<uint32_t>(${p.name})")
         } else {

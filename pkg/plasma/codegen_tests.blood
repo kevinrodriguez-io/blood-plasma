@@ -238,10 +238,11 @@ test "codegen handles nested @repr(C) structs, @align(4)/@align(16), Map<K,V>, b
         assert go.contains("func toC_over_aligned(")
         assert go.contains("make(map[string]int64")
 
-        // C#: [return: MarshalAs(UnmanagedType.I1)] for bool return, Size = 16 for OverAligned, PlasmaHelpers.ReadDict
+        // C#: [return: MarshalAs(UnmanagedType.I1)] for bool return, Explicit Size = 16 for OverAligned, PlasmaHelpers.ReadDict
         let cs = std.sys.Fs.read_text("/cx/csharp/Complex.cs")?
         assert cs.contains("[return: MarshalAs(UnmanagedType.I1)] internal static partial bool complex_is_ok()")
-        assert cs.contains("[StructLayout(LayoutKind.Sequential, Size = 16)]")
+        assert cs.contains("[StructLayout(LayoutKind.Explicit, Size = 16)]")
+        assert cs.contains("[FieldOffset(0)]")
         assert cs.contains("PlasmaHelpers.ReadDict")
 
         // TS/WASM: exact C11 padded DataView packing for OuterPair (24 bytes, inner.price at offset 8+8)

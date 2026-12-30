@@ -353,7 +353,7 @@ pub fn gen_kotlin(c: Contract) -> str {
 pub fn gen_kotlin_jni_c(c: Contract) -> str {
     let m = lower_contract(c)
     let vars = m.base_vars()
-    let jni_cls = "Java_blood_${m.pfx}_${m.mod_pascal}Native"
+    let jni_cls = "Java_blood_${jni_mangle(m.pfx)}_${m.mod_pascal}Native"
     let w = CodeWriter.new("    ")
 
     w.emit_template(JNI_PREAMBLE_TMPL, vars)
@@ -869,7 +869,7 @@ priv fn emit_kt_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .F64 => w.line("w.writeF64(${expr})")
         .Str => w.line("w.writeStr(${expr})")
         .Bytes => w.line("w.writeBytes(${expr})")
-        .Record | .Enum => w.line("enc_${to_snake(t.name)}(w, ${expr})")
+        .Record | .Enum | .Error => w.line("enc_${to_snake(t.name)}(w, ${expr})")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.line("w.writeI32(${expr}.size)")

@@ -90,13 +90,6 @@ inline std::vector<uint8_t> call_wire(Call &&fn) {
 
 using Candle = ::ledger_Candle;
 
-struct AccountSnapshot {
-    std::string owner;
-    int64_t balance_cents;
-    std::vector<std::string> notes;
-    std::optional<std::string> last_memo;
-};
-
 struct LedgerError : public std::runtime_error {
     enum class Tag : uint32_t {
         InsufficientFunds = 0u,
@@ -105,7 +98,15 @@ struct LedgerError : public std::runtime_error {
     Tag tag;
     int64_t insufficient_funds_available{};
     int64_t insufficient_funds_requested{};
+    LedgerError() : std::runtime_error(""), tag(static_cast<Tag>(0)) {}
     explicit LedgerError(Tag t, const std::string &msg) : std::runtime_error(msg), tag(t) {}
+};
+
+struct AccountSnapshot {
+    std::string owner;
+    int64_t balance_cents;
+    std::vector<std::string> notes;
+    std::optional<std::string> last_memo;
 };
 
 class Ledger;
@@ -118,6 +119,12 @@ public:
 };
 
 namespace detail {
+inline void encode_candle(WireWriter &w, const Candle &v);
+inline Candle decode_candle(WireReader &r);
+inline void encode_account_snapshot(WireWriter &w, const AccountSnapshot &v);
+inline AccountSnapshot decode_account_snapshot(WireReader &r);
+inline void encode_ledger_error(WireWriter &w, const LedgerError &err);
+inline LedgerError decode_ledger_error(WireReader &r);
 inline void encode_candle(WireWriter &w, const Candle &v) {
     w.write_le<int64_t>(v.ts);
     w.write_le<double>(v.open);
@@ -351,7 +358,7 @@ public:
         });
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         AccountSnapshot res{};
-        res = decode_account_snapshot(r);
+        res = detail::decode_account_snapshot(r);
         return res;
     }
     std::string large_report(uint32_t repeats) const {

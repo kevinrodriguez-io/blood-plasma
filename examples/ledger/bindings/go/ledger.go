@@ -234,13 +234,13 @@ func plasma_go_cb_ledger_audit_sink_on_tx(ctx C.uint64_t, inPtr *C.uint8_t, inLe
 	p_owner = r.readStr()
 	var p_deltaCents int64
 	p_deltaCents = r.readI64()
-	var w wireWriter
+	w := &wireWriter{}
 	val, err := svc.OnTx(p_owner, p_deltaCents)
 	if err != nil {
 		var typedErr *LedgerError
 		if errors.As(err, &typedErr) {
 			w.writeU8(1)
-			enc_ledger_error(&w, typedErr)
+			enc_ledger_error(w, typedErr)
 		} else {
 			return C.PLASMA_STATUS_CALLBACK_FAILED
 		}

@@ -275,7 +275,7 @@ priv fn emit_swift_record(mut w: CodeWriter, pfx: str, r: RecordDef) {
 
 priv fn emit_swift_enum(mut w: CodeWriter, e: EnumDef, is_err: bool) {
     let proto = if is_err {
-        "Error, Sendable, Equatable, Hashable, LocalizedError"
+        "Error, Sendable, Equatable, Hashable, Codable, LocalizedError"
     } else if e.is_c_style {
         "UInt32, Sendable, Equatable, Hashable, Codable, CaseIterable"
     } else {
@@ -383,7 +383,7 @@ priv fn emit_swift_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .F64 => w.line("w.writeF64(${expr})")
         .Str => w.line("w.writeStr(${expr})")
         .Bytes => w.line("w.writeBytes(${expr})")
-        .Record | .Enum => w.line("enc_${to_snake(t.name)}(&w, ${expr})")
+        .Record | .Enum | .Error => w.line("enc_${to_snake(t.name)}(&w, ${expr})")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.line("w.writeU32(UInt32(${expr}.count))")
@@ -631,19 +631,29 @@ priv fn emit_swift_direct_call(mut w: CodeWriter, sym: str, params: Vec<ParamDef
         }
         return
     }
+    // Hoist any `.map` element conversions before opening buffer-pointer closures so every
+    // nested closure stays a single expression (Swift 6 implicit return) and avoids allocating
+    // while holding an outer UnsafeBufferPointer.
+    for k in 0..slice_indices.len() {
+        let sp = params[slice_indices[k]]
+        let sp_name = to_camel(sp.name)
+        let items_name = if multi_slice { "cItems_${sp_name}" } else { "cItems" }
+        let elem_is_rec = sp.ty.args.len() > 0 && sp.ty.args[0].kind == .Record
+        let elem_is_enum = sp.ty.args.len() > 0 && sp.ty.args[0].kind == .Enum
+        if elem_is_rec {
+            w.line("let ${items_name} = ${sp_name}.map { $0.toC() }")
+        } else if elem_is_enum {
+            w.line("let ${items_name} = ${sp_name}.map { $0.rawValue }")
+        }
+    }
     for k in 0..slice_indices.len() {
         let sp = params[slice_indices[k]]
         let sp_name = to_camel(sp.name)
         let bname = if multi_slice { "buf_${sp_name}" } else { "buf" }
         let items_name = if multi_slice { "cItems_${sp_name}" } else { "cItems" }
         let ret_kw = if k == 0 && ret.kind != .Unit { "return " } else { "" }
-        let elem_is_rec = sp.ty.args.len() > 0 && sp.ty.args[0].kind == .Record
-        let elem_is_enum = sp.ty.args.len() > 0 && sp.ty.args[0].kind == .Enum
-        if elem_is_rec {
-            w.line("let ${items_name} = ${sp_name}.map { $0.toC() }")
-            w.open("${ret_kw}${items_name}.withUnsafeBufferPointer { ${bname} in")
-        } else if elem_is_enum {
-            w.line("let ${items_name} = ${sp_name}.map { $0.rawValue }")
+        let needs_map = sp.ty.args.len() > 0 && (sp.ty.args[0].kind == .Record || sp.ty.args[0].kind == .Enum)
+        if needs_map {
             w.open("${ret_kw}${items_name}.withUnsafeBufferPointer { ${bname} in")
         } else {
             w.open("${ret_kw}${sp_name}.withUnsafeBufferPointer { ${bname} in")

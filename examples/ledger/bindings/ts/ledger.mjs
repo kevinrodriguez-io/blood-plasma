@@ -322,7 +322,6 @@ export class LedgerModule {
 export class Ledger {
   constructor(mod, handle) { this.mod = mod; this.handle = handle; }
   close() { if (this.handle !== 0n) { this.mod.exports.ledger_ledger_drop(this.handle); this.handle = 0n; } }
-  [Symbol.dispose]() { this.close(); }
   balance() {
     return this.mod.exports.ledger_ledger_balance(this.handle);
   }
@@ -369,4 +368,5 @@ export class Ledger {
     });
   }
 }
+if (typeof Symbol !== "undefined" && Symbol.dispose) { Ledger.prototype[Symbol.dispose] = Ledger.prototype.close; }
 

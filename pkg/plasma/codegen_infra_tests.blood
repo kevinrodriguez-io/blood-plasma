@@ -107,13 +107,19 @@ test "lower_contract pre-computes service vtables, resolved needs, snapshots, an
             pub b: u64
         }
 
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct Holder {
+            pub tag: u8
+            pub inner: AlignedRow
+        }
+
         @derive(Copy, Eq, Show, plasma_rt.Error)
         pub enum CoreErr { Bad }
 
         @derive(plasma_rt.Service)
         pub service Hooks {
             fn ping() -> u64
-            fn audit(msg: str) fails { CoreErr }
+            fn audit(msg: str) -> AlignedRow fails { CoreErr }
         }
 
         @derive(plasma_rt.Observable)
@@ -126,6 +132,15 @@ test "lower_contract pre-computes service vtables, resolved needs, snapshots, an
 
         @derive(plasma_rt.Export)
         pub fn dot(a: [f64], b: [f64]) -> f64 { 0.0 }
+
+        @derive(plasma_rt.Export)
+        pub fn weighted_rows(weights: [f64], rows: [AlignedRow]) -> f64 { 0.0 }
+
+        @derive(plasma_rt.Export)
+        pub fn nested_opt(x: Option<Option<Option<i32>>>) -> Option<Option<i32>> { .None }
+
+        @derive(plasma_rt.Export)
+        pub fn flip_row(r: AlignedRow) -> AlignedRow { r }
 
         @derive(plasma_rt.Export)
         pub fn Store.new() -> Store { Store { n: 0 } }
@@ -142,9 +157,10 @@ test "lower_contract pre-computes service vtables, resolved needs, snapshots, an
     assert m.c_mod == "CCorePlasma"
     assert m.has_services == true
     assert m.has_service_errors == true
-    assert m.records.len() == 1
+    assert m.records.len() == 2
     assert m.records[0].needs_alignas == true
     assert m.records[0].is_overaligned == true
+    assert m.records[1].is_overaligned == true
     assert m.find_record("AlignedRow").is_some()
     assert m.services.len() == 1
     assert m.services[0].vt_size == 32
@@ -165,11 +181,30 @@ test "lower_contract pre-computes service vtables, resolved needs, snapshots, an
     assert filtered.len() == 1
     assert filtered[0] == "Hooks"
 
-    // Multi-slice direct calls generate nested pinning/buffers in C# and Swift
+    // Multi-slice direct calls generate nested pinning/buffers in C# and Swift (with hoisted .map conversions)
     let cs = gen_csharp(m.c)
     assert cs.contains("fixed (double* p_a = a)")
     assert cs.contains("fixed (double* p_b = b)")
+    assert cs.contains("[StructLayout(LayoutKind.Explicit, Size = 32)]")
+    assert cs.contains("[FieldOffset(16)] public readonly AlignedRow Inner;")
+    assert cs.contains("Marshal.OffsetOf<Holder>(nameof(Holder.Inner))")
+    assert !cs.contains("int??")
+
     let sw = gen_swift(m.c)
     assert sw.contains("a.withUnsafeBufferPointer { buf_a in")
     assert sw.contains("b.withUnsafeBufferPointer { buf_b in")
+    assert sw.contains("let cItems_rows = rows.map { $0.toC() }\n    return weights.withUnsafeBufferPointer { buf_weights in\n        cItems_rows.withUnsafeBufferPointer { buf_rows in")
+
+    // Go service callback returning a Record uses pointer wireWriter
+    let go = gen_go(m.c)
+    assert go.contains("w := &wireWriter{}")
+    assert go.contains("enc_aligned_row(w, val)")
+    assert !go.contains("var w wireWriter")
+
+    // TS Blittable record return preserves record type; ESM guards Symbol.dispose
+    let ts = gen_ts(m.c)
+    assert ts.contains("as (...a: unknown[]) => AlignedRow)")
+    let mjs = gen_js_esm(m.c)
+    assert !mjs.contains("[Symbol.dispose]() {")
+    assert mjs.contains("if (typeof Symbol !== \"undefined\" && Symbol.dispose)")
 }

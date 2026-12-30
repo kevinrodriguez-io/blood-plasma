@@ -169,7 +169,7 @@ public enum TaskStatus: UInt32, Sendable, Equatable, Hashable, Codable, CaseIter
     case done = 2
 }
 
-public enum PulseError: Error, Sendable, Equatable, Hashable, LocalizedError {
+public enum PulseError: Error, Sendable, Equatable, Hashable, Codable, LocalizedError {
     case emptyTitle
     case taskNotFound(id: UInt64)
     case invalidPriority(urgency: UInt32, impact: UInt32)

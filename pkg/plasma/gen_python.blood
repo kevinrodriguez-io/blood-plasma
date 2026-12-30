@@ -692,7 +692,7 @@ priv fn emit_py_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .F64 => w.line("w.write_f64(${expr})")
         .Str => w.line("w.write_str(${expr})")
         .Bytes => w.line("w.write_bytes(${expr})")
-        .Record | .Enum => w.line("_enc_${to_snake(t.name)}(w, ${expr})")
+        .Record | .Enum | .Error => w.line("_enc_${to_snake(t.name)}(w, ${expr})")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.line("w.write_u32(len(${expr}))")

@@ -474,7 +474,7 @@ priv fn emit_go_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
                 if i > 0 { args.push_str(", ") }
                 args.push_str("p_${to_camel(op.params[i].name)}")
             }
-            w.line("var w wireWriter")
+            w.line("w := &wireWriter{}")
             if !op.error_type.is_empty() {
                 let lhs = if op.ret.kind == .Unit { "err" } else { "val, err" }
                 w.line("${lhs} := svc.${mname}(${args.finish()})")
@@ -482,7 +482,7 @@ priv fn emit_go_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
                 w.line("var typedErr *${op.error_type}")
                 w.open("if errors.As(err, &typedErr) {")
                 w.line("w.writeU8(1)")
-                w.line("enc_${to_snake(op.error_type)}(&w, typedErr)")
+                w.line("enc_${to_snake(op.error_type)}(w, typedErr)")
                 w.dedent()
                 w.open("} else {")
                 w.line("return C.PLASMA_STATUS_CALLBACK_FAILED")

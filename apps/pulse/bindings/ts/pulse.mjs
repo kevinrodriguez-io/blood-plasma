@@ -234,7 +234,6 @@ export class PulseModule {
 export class PulseBoard {
   constructor(mod, handle) { this.mod = mod; this.handle = handle; }
   close() { if (this.handle !== 0n) { this.mod.exports.pulse_pulse_board_drop(this.handle); this.handle = 0n; } }
-  [Symbol.dispose]() { this.close(); }
   revision() {
     return BigInt.asUintN(64, this.mod.exports.pulse_pulse_board_revision(this.handle));
   }
@@ -280,4 +279,5 @@ export class PulseBoard {
     return r.readStr();
   }
 }
+if (typeof Symbol !== "undefined" && Symbol.dispose) { PulseBoard.prototype[Symbol.dispose] = PulseBoard.prototype.close; }
 

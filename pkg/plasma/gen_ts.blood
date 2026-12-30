@@ -484,7 +484,6 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         } else {
             w.line("constructor(mod, handle) { this.mod = mod; this.handle = handle; }")
             w.line("close() { if (this.handle !== 0n) { this.mod.exports.${lo.drop_sym}(this.handle); this.handle = 0n; } }")
-            w.line("[Symbol.dispose]() { this.close(); }")
         }
         for lm in lo.methods {
             let md = lm.def
@@ -498,6 +497,9 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             w.close("}")
         }
         w.close("}")
+        if !is_ts {
+            w.line("if (typeof Symbol !== \"undefined\" && Symbol.dispose) { ${lo.name}.prototype[Symbol.dispose] = ${lo.name}.prototype.close; }")
+        }
         w.blank()
     }
 
@@ -529,9 +531,15 @@ priv fn emit_ts_call_body(
         if !ctor_cls.is_empty() {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${args_s})" } else { "${mod_expr}.exports.${sym}(${args_s})" }
             w.line("return new ${ctor_cls}(this, BigInt.asUintN(64, ${call}));")
+        } else if ret.kind == .Object {
+            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${args_s})" } else { "${mod_expr}.exports.${sym}(${args_s})" }
+            w.line("return new ${ret.name}(${mod_expr}, BigInt.asUintN(64, ${call}));")
         } else if ret.kind == .Unit {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${args_s})" } else { "${mod_expr}.exports.${sym}(${args_s})" }
             w.line("${call};")
+        } else if ret.kind == .Record {
+            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_type(ret)})(${args_s})" } else { "${mod_expr}.exports.${sym}(${args_s})" }
+            w.line("return ${call};")
         } else {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${args_s})" } else { "${mod_expr}.exports.${sym}(${args_s})" }
             w.line("return ${ts_wasm_ret_convert(call, ret, is_ts)};")
@@ -550,9 +558,15 @@ priv fn emit_ts_call_body(
         if !ctor_cls.is_empty() {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
             w.line("return new ${ctor_cls}(this, BigInt.asUintN(64, ${call}));")
+        } else if ret.kind == .Object {
+            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            w.line("return new ${ret.name}(${mod_expr}, BigInt.asUintN(64, ${call}));")
         } else if ret.kind == .Unit {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
             w.line("${call};")
+        } else if ret.kind == .Record {
+            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_type(ret)})(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            w.line("return ${call};")
         } else {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
             w.line("return ${ts_wasm_ret_convert(call, ret, is_ts)};")

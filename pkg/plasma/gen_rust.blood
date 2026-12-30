@@ -495,7 +495,7 @@ priv fn emit_rust_write(mut w: CodeWriter, expr: str, t: TypeRef, by_ref: bool, 
         .F64 => w.line("w.write_f64(${val});")
         .Str => w.line("w.write_str(${if by_ref { expr } else { "&${expr}" }});")
         .Bytes => w.line("w.write_bytes(${if by_ref { expr } else { "&${expr}" }});")
-        .Record | .Enum => w.line("enc_${to_snake(t.name)}(w, &${expr});")
+        .Record | .Enum | .Error => w.line("enc_${to_snake(t.name)}(w, &${expr});")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.line("w.write_u32(${expr}.len() as u32);")
@@ -596,7 +596,11 @@ priv fn rust_direct_args(params: Vec<ParamDef>, svcs: Vec<str>, prefix_handle: s
     for p in params {
         if count > 0 { b.push_str(", ") }
         if p.ty.kind == .Slice {
-            b.push_str("${p.name}.as_ptr(), ${p.name}.len()")
+            if p.ty.args.len() > 0 && p.ty.args[0].kind == .Enum {
+                b.push_str("${p.name}.as_ptr() as *const u32, ${p.name}.len()")
+            } else {
+                b.push_str("${p.name}.as_ptr(), ${p.name}.len()")
+            }
         } else if p.ty.kind == .Enum {
             b.push_str("${p.name} as u32")
         } else {
