@@ -258,6 +258,22 @@ pub fn gen_go(c: Contract) -> str {
                 }
                 w.close("}")
                 w.close("}")
+                w.open("func fromC_${lr.snake}(raw C.${lr.c_name}) ${r.name} {")
+                w.open("return ${r.name}{")
+                for f in r.fields {
+                    let gf = to_pascal(f.name)
+                    if f.ty.kind == .Record {
+                        if go_is_overaligned(m, f.ty.name) {
+                            w.line("${gf}: fromC_${to_snake(f.ty.name)}(raw.${f.name}),")
+                        } else {
+                            w.line("${gf}: *(*${f.ty.name})(unsafe.Pointer(&raw.${f.name})),")
+                        }
+                    } else {
+                        w.line("${gf}: ${go_type(f.ty)}(raw.${f.name}),")
+                    }
+                }
+                w.close("}")
+                w.close("}")
             } else {
                 w.open("var (")
                 w.line("_ [0]struct{} = [unsafe.Sizeof(${r.name}{}) - ${r.c_size}]struct{}{}")
@@ -604,7 +620,7 @@ priv fn emit_go_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .Opt => {
             if t.args.len() > 0 {
                 w.open("if ${expr} != nil { w.writeU8(1)")
-                emit_go_write(mut w, "*${expr}", t.args[0], d + 1)
+                emit_go_write(mut w, "(*${expr})", t.args[0], d + 1)
                 w.close("} else { w.writeU8(0) }")
             }
         }
@@ -904,6 +920,13 @@ priv fn emit_go_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
         let call_args = go_marshal_args(mut w, m, f.params, lf.svcs, "")
         if rt.is_empty() {
             w.line("C.${f.c_symbol}(${call_args})")
+        } else if f.ret.kind == .Record {
+            w.line("raw := C.${f.c_symbol}(${call_args})")
+            if go_is_overaligned(m, f.ret.name) {
+                w.line("return fromC_${to_snake(f.ret.name)}(raw)")
+            } else {
+                w.line("return *(*${rt})(unsafe.Pointer(&raw))")
+            }
         } else {
             w.line("return ${rt}(C.${f.c_symbol}(${call_args}))")
         }
@@ -983,6 +1006,13 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 let call_args = go_marshal_args(mut w, m, md.params, lm.svcs, "C.uint64_t(o.handle.Load())")
                 if rt.is_empty() {
                     w.line("C.${md.c_symbol}(${call_args})")
+                } else if md.ret.kind == .Record {
+                    w.line("raw := C.${md.c_symbol}(${call_args})")
+                    if go_is_overaligned(m, md.ret.name) {
+                        w.line("return fromC_${to_snake(md.ret.name)}(raw)")
+                    } else {
+                        w.line("return *(*${rt})(unsafe.Pointer(&raw))")
+                    }
                 } else {
                     w.line("return ${rt}(C.${md.c_symbol}(${call_args}))")
                 }

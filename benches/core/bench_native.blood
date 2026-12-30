@@ -1,0 +1,100 @@
+namespace plasma_bench
+
+// Native Blood `blood bench` microbenchmarks measuring Blood core + PWF v1 wire + std.SoA directly.
+
+pub fn bench_tier0_add_cents(mut b: std.perf.Bencher) -> u64 {
+    let acc: i64 = 0
+    while b.step() {
+        acc = add_cents(acc, 7i64).black_box()
+    }
+    acc.to_u64()
+}
+
+pub fn bench_tier1_aos_1k(mut b: std.perf.Bencher) -> u64 {
+    let rows: Vec<BenchCandle> = Vec.with_capacity(1000)
+    for i in 0..1000u64 {
+        let f = i.to_f64()
+        rows.push(BenchCandle { ts: i.to_i64(), open: 100.0 + f * 0.25, close: 100.5 + f * 0.25 })
+    }
+    let acc: f64 = 0.0
+    while b.step() {
+        acc = acc + sum_candles(rows).black_box()
+    }
+    std.f64.to_bits(acc)
+}
+
+pub fn bench_tier1_soa_1k(mut b: std.perf.Bencher) -> u64 {
+    let book = SoaCandleBook.new(1000u32)
+    let acc: f64 = 0.0
+    while b.step() {
+        acc = acc + book.sum_spread().black_box()
+    }
+    std.f64.to_bits(acc)
+}
+
+pub fn bench_tier1_aos_10k(mut b: std.perf.Bencher) -> u64 {
+    let rows: Vec<BenchCandle> = Vec.with_capacity(10000)
+    for i in 0..10000u64 {
+        let f = i.to_f64()
+        rows.push(BenchCandle { ts: i.to_i64(), open: 100.0 + f * 0.25, close: 100.5 + f * 0.25 })
+    }
+    let acc: f64 = 0.0
+    while b.step() {
+        acc = acc + sum_candles(rows).black_box()
+    }
+    std.f64.to_bits(acc)
+}
+
+pub fn bench_tier1_soa_10k(mut b: std.perf.Bencher) -> u64 {
+    let book = SoaCandleBook.new(10000u32)
+    let acc: f64 = 0.0
+    while b.step() {
+        acc = acc + book.sum_spread().black_box()
+    }
+    std.f64.to_bits(acc)
+}
+
+pub fn bench_tier2_pwf_small_str(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let w = plasma_rt.WireWriter.with_capacity(32)
+        w.write_str("blood-plasma-ffi")
+        let bytes = w.into_vec()
+        let cur = plasma_rt.WireCursor.new()
+        let s = cur.read_str(bytes) catch {
+            plasma_rt.WireError.Truncated
+                | plasma_rt.WireError.InvalidBool
+                | plasma_rt.WireError.InvalidUtf8
+                | plasma_rt.WireError.InvalidTag
+                | plasma_rt.WireError.TrailingBytes => {
+                assert false
+                ""
+            }
+        }
+        acc = acc + s.len().black_box()
+    }
+    acc
+}
+
+pub fn bench_tier2_pwf_snapshot(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let snap = build_snapshot(acc)
+        let w = plasma_rt.WireWriter.with_capacity(256)
+        plasma_rt.Data.encode_wire(snap, mut w)
+        let bytes = w.into_vec()
+        let cur = plasma_rt.WireCursor.new()
+        let dec = plasma_rt.Data.decode_wire<BenchSnapshot>(mut cur, bytes) catch {
+            plasma_rt.WireError.Truncated
+                | plasma_rt.WireError.InvalidBool
+                | plasma_rt.WireError.InvalidUtf8
+                | plasma_rt.WireError.InvalidTag
+                | plasma_rt.WireError.TrailingBytes => {
+                assert false
+                BenchSnapshot { id: 0, owner: "", balance_cents: 0, tags: [], last_note: .None }
+            }
+        }
+        acc = acc + dec.tags.len().black_box()
+    }
+    acc
+}

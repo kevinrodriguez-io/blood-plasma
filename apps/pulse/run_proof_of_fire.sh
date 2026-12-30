@@ -8,12 +8,31 @@ PORT="${PULSE_PORT:-18787}"
 URL="http://127.0.0.1:$PORT"
 ADDR="127.0.0.1:$PORT"
 
+OS_NAME="$(uname -s)"
+if [ "$OS_NAME" = "Darwin" ]; then
+    LIB_EXT="dylib"
+    JNI_OS_INC="darwin"
+    SWIFT_SANDBOX_FLAG="-disable-sandbox"
+else
+    LIB_EXT="so"
+    JNI_OS_INC="linux"
+    SWIFT_SANDBOX_FLAG=""
+fi
+
+if [ -n "${JAVA_HOME:-}" ] && [ -d "$JAVA_HOME/include" ]; then
+    JAVA_HOME_DIR="$JAVA_HOME"
+elif [ -d "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home" ]; then
+    JAVA_HOME_DIR="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
+else
+    JAVA_HOME_DIR="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+fi
+
 echo "================================================================"
-echo " BLOOD PLASMA PROOF OF FIRE — 5 Runtimes, 1 Shared Blood Core"
+echo " BLOOD PLASMA PROOF OF FIRE — 5 Runtimes, 1 Shared Blood Core ($OS_NAME)"
 echo "================================================================"
 
 if [ "${1:-}" != "--skip-build" ]; then
-echo "==> [Build 1/3] Compiling Rust worker linked to libpulse_plasma.dylib..."
+echo "==> [Build 1/3] Compiling Rust worker linked to libpulse_plasma.$LIB_EXT..."
 rustc --edition 2021 --crate-type lib --crate-name pulse_plasma "$BINDINGS/rust/lib.rs" \
   -L native="$TARGET" -l dylib=pulse_plasma -o "$TARGET/libpulse_plasma.rlib"
 rustc --edition 2021 "$ROOT/apps/pulse/rust-worker/main.rs" \
@@ -21,9 +40,10 @@ rustc --edition 2021 "$ROOT/apps/pulse/rust-worker/main.rs" \
   -L native="$TARGET" -C link-arg=-Wl,-rpath,"$TARGET" \
   -o "$TARGET/pulse_rust_worker"
 
-echo "==> [Build 2/3] Compiling Swift 6 + SwiftUI client linked to libpulse_plasma.dylib..."
+echo "==> [Build 2/3] Compiling Swift 6 + SwiftUI client linked to libpulse_plasma.$LIB_EXT..."
 mkdir -p /tmp/swift-module-cache
-swiftc -swift-version 6 -disable-sandbox -module-cache-path /tmp/swift-module-cache \
+# shellcheck disable=SC2086
+swiftc -swift-version 6 $SWIFT_SANDBOX_FLAG -module-cache-path /tmp/swift-module-cache \
   -I "$BINDINGS/swift/Sources/CPulsePlasma" \
   "$BINDINGS/swift/Sources/PulsePlasma/Pulse.swift" \
   "$ROOT/apps/pulse/swift/PulseSwiftUIView.swift" \
@@ -31,16 +51,13 @@ swiftc -swift-version 6 -disable-sandbox -module-cache-path /tmp/swift-module-ca
   -L "$TARGET" -lpulse_plasma -Xlinker -rpath -Xlinker "$TARGET" \
   -o "$TARGET/pulse_swift_client"
 
-echo "==> [Build 3/3] Compiling Kotlin/JVM native JNI bridge -> libpulse_jni.dylib..."
-JAVA_HOME_DIR="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}"
-clang -shared -fPIC -I"$JAVA_HOME_DIR/include" -I"$JAVA_HOME_DIR/include/darwin" \
+echo "==> [Build 3/3] Compiling Kotlin/JVM native JNI bridge -> libpulse_jni.$LIB_EXT..."
+clang -shared -fPIC -I"$JAVA_HOME_DIR/include" -I"$JAVA_HOME_DIR/include/$JNI_OS_INC" \
   -I"$BINDINGS/kotlin/jni" "$BINDINGS/kotlin/jni/pulse_jni.c" \
   -L"$TARGET" -lpulse_plasma -Wl,-rpath,"$TARGET" \
-  -o "$TARGET/libpulse_jni.dylib"
+  -o "$TARGET/libpulse_jni.$LIB_EXT"
 mkdir -p "$TARGET/pulse_jni_classes"
 "$JAVA_HOME_DIR/bin/javac" -d "$TARGET/pulse_jni_classes" "$ROOT/apps/pulse/kotlin/PulseNative.java"
-else
-JAVA_HOME_DIR="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}"
 fi
 
 echo ""
@@ -65,15 +82,15 @@ echo "==> [Live 2/5] Running Web Client (fetching /pulse_plasma.wasm + /pulse.mj
 PULSE_URL="$URL" node "$ROOT/apps/pulse/web/test_web_client.mjs"
 
 echo ""
-echo "==> [Live 3/5] Running Swift 6 + SwiftUI Client (native Blood arm64 + @Observable)..."
+echo "==> [Live 3/5] Running Swift 6 + SwiftUI Client (native Blood + @Observable)..."
 PULSE_URL="$URL" "$TARGET/pulse_swift_client"
 
 echo ""
-echo "==> [Live 4/5] Running Kotlin / JVM JNI Client (native Blood arm64 via JNI)..."
-"$JAVA_HOME_DIR/bin/java" -cp "$TARGET/pulse_jni_classes" blood.pulse.PulseNative "$TARGET/libpulse_jni.dylib" "$URL"
+echo "==> [Live 4/5] Running Kotlin / JVM JNI Client (native Blood via JNI)..."
+"$JAVA_HOME_DIR/bin/java" -cp "$TARGET/pulse_jni_classes" blood.pulse.PulseNative "$TARGET/libpulse_jni.$LIB_EXT" "$URL"
 
 echo ""
-echo "==> [Live 5/5] Running Rust Worker (--drain, claiming & executing via native Blood arm64)..."
+echo "==> [Live 5/5] Running Rust Worker (--drain, claiming & executing via native Blood)..."
 PULSE_ADDR="$ADDR" "$TARGET/pulse_rust_worker" --drain
 
 echo ""

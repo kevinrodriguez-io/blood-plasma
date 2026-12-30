@@ -1,0 +1,444 @@
+namespace plasma_rt
+
+// Adversarial wire fuzzing and `pkg/verify` property-based tests for PWF v1 codecs,
+// `WireCursor`, derived `plasma_rt.Data` / `plasma_rt.Error` decoders, and dual-path
+// `finish_out` / `drain_spill` / `create_spill` / `finish_cb_in` spill buffers.
+
+@derive(Eq, Show, plasma_rt.Data)
+priv struct FuzzLeaf {
+    pub flag: bool
+    pub i8v: i8
+    pub u8v: u8
+    pub i16v: i16
+    pub u16v: u16
+    pub i32v: i32
+    pub u32v: u32
+    pub i64v: i64
+    pub u64v: u64
+    pub label: str
+}
+
+@derive(Eq, Show, plasma_rt.Data)
+priv enum FuzzPayload {
+    Empty
+    Count { n: i64 }
+    Text { s: str, raw: Vec<u8> }
+    Leaf { item: FuzzLeaf }
+}
+
+@derive(Eq, Show, plasma_rt.Data)
+priv struct FuzzEnvelope {
+    pub nested: Option<Vec<Map<str, FuzzPayload>>>
+    pub tags: Vec<u32>
+}
+
+@derive(Eq, Show, plasma_rt.Error)
+priv enum FuzzErr {
+    UnitErr
+    Detail { code: i32, msg: str }
+}
+
+priv fn draw_fuzz_leaf(mut t: std.Tape) -> FuzzLeaf {
+    FuzzLeaf {
+        flag: t.bool()
+        i8v: t.int_span(-128, 127).to_i8()
+        u8v: t.uint_span(0, 255).to_u8()
+        i16v: t.int_span(-32768, 32767).to_i16()
+        u16v: t.uint_span(0, 65535).to_u16()
+        i32v: t.pick_any().to_i32()
+        u32v: t.pick_any().to_u32()
+        i64v: t.pick_any().to_i64()
+        u64v: t.pick_any()
+        label: t.utf8(32)
+    }
+}
+
+priv fn draw_fuzz_payload(mut t: std.Tape) -> FuzzPayload {
+    let tag = t.pick(4)
+    if tag == 0 {
+        .Empty
+    } else if tag == 1 {
+        .Count { n: t.pick_any().to_i64() }
+    } else if tag == 2 {
+        .Text { s: t.utf8(24), raw: t.bytes(24) }
+    } else {
+        .Leaf { item: draw_fuzz_leaf(mut t) }
+    }
+}
+
+priv fn draw_fuzz_envelope(mut t: std.Tape) -> FuzzEnvelope {
+    let nested: Option<Vec<Map<str, FuzzPayload>>> = if t.bool() {
+        let vlen = t.uint_span(0, 3)
+        let vec: Vec<Map<str, FuzzPayload>> = []
+        for _i in 0..vlen {
+            let mlen = t.uint_span(0, 3)
+            let m: Map<str, FuzzPayload> = Map.new()
+            for _j in 0..mlen {
+                let k = t.utf8(12)
+                let v = draw_fuzz_payload(mut t)
+                m.insert(move k, move v)
+            }
+            vec.push(move m)
+        }
+        .Some(move vec)
+    } else {
+        .None
+    }
+    let tlen = t.uint_span(0, 6)
+    let tags: Vec<u32> = []
+    for _i in 0..tlen {
+        tags.push(t.pick_any().to_u32())
+    }
+    FuzzEnvelope { nested, tags }
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+/// Exercises every `WireCursor` and derived `Data`/`Error` decoder on arbitrary adversarial
+/// byte buffers. Must NEVER trap, panic, or OOM on any byte sequence.
+priv fn fuzz_decode_all_decoders(raw: [u8]) -> bool {
+    let c1 = WireCursor.new()
+    let _ = try c1.read_bool(raw)
+    let c2 = WireCursor.new()
+    let _ = try c2.read_i8(raw)
+    let _ = try c2.read_u8(raw)
+    let _ = try c2.read_i16(raw)
+    let _ = try c2.read_u16(raw)
+    let _ = try c2.read_i32(raw)
+    let _ = try c2.read_u32(raw)
+    let _ = try c2.read_i64(raw)
+    let _ = try c2.read_u64(raw)
+    let _ = try c2.read_f32(raw)
+    let _ = try c2.read_f64(raw)
+    let c3 = WireCursor.new()
+    let _ = try c3.read_str(raw)
+    let c4 = WireCursor.new()
+    let _ = try c4.read_bytes(raw)
+    let c5 = WireCursor.new()
+    let _ = try Data.decode_wire<FuzzLeaf>(mut c5, raw)
+    let c6 = WireCursor.new()
+    let _ = try Data.decode_wire<FuzzPayload>(mut c6, raw)
+    let c7 = WireCursor.new()
+    let _ = try Data.decode_wire<FuzzEnvelope>(mut c7, raw)
+    let c8 = WireCursor.new()
+    let _ = try Error.decode_error_wire<FuzzErr>(mut c8, raw)
+    let c9 = WireCursor.new()
+    let _ = try Data.decode_wire<Vec<()>>(mut c9, raw)
+    let c10 = WireCursor.new()
+    let _ = try Data.decode_wire<Map<str, Vec<u8>>>(mut c10, raw)
+    true
+}
+
+test "verify property: PWF v1 scalar, float bit-pattern, string, and bytes roundtrip" {
+    verify.property(
+        verify.TrialOptions { name: "pwf_scalars_roundtrip", seed: 101, trials: 250 },
+        { mut t =>
+            let b = t.bool()
+            let i8v = t.int_span(-128, 127).to_i8()
+            let u8v = t.uint_span(0, 255).to_u8()
+            let i16v = t.int_span(-32768, 32767).to_i16()
+            let u16v = t.uint_span(0, 65535).to_u16()
+            let i32v = t.pick_any().to_i32()
+            let u32v = t.pick_any().to_u32()
+            let i64v = t.pick_any().to_i64()
+            let u64v = t.pick_any()
+            let f32_bits = t.pick_any().to_u32()
+            let f64_bits = t.pick_any()
+            let f32v = std.f32.from_bits(f32_bits)
+            let f64v = std.f64.from_bits(f64_bits)
+            let s = t.utf8(64)
+            let raw = t.bytes(64)
+
+            let w = WireWriter.new()
+            w.write_bool(b)
+            w.write_i8(i8v)
+            w.write_u8(u8v)
+            w.write_i16(i16v)
+            w.write_u16(u16v)
+            w.write_i32(i32v)
+            w.write_u32(u32v)
+            w.write_i64(i64v)
+            w.write_u64(u64v)
+            w.write_f32(f32v)
+            w.write_f64(f64v)
+            w.write_str(s)
+            w.write_bytes(raw)
+
+            let encoded = w.into_vec()
+            let cur = WireCursor.new()
+            let ok = try {
+                let rb = cur.read_bool(encoded)?
+                let ri8 = cur.read_i8(encoded)?
+                let ru8 = cur.read_u8(encoded)?
+                let ri16 = cur.read_i16(encoded)?
+                let ru16 = cur.read_u16(encoded)?
+                let ri32 = cur.read_i32(encoded)?
+                let ru32 = cur.read_u32(encoded)?
+                let ri64 = cur.read_i64(encoded)?
+                let ru64 = cur.read_u64(encoded)?
+                let rf32 = cur.read_f32(encoded)?
+                let rf64 = cur.read_f64(encoded)?
+                let rs = cur.read_str(encoded)?
+                let rraw = cur.read_bytes(encoded)?
+                cur.expect_eof(encoded)?
+                rb == b
+                    && ri8 == i8v
+                    && ru8 == u8v
+                    && ri16 == i16v
+                    && ru16 == u16v
+                    && ri32 == i32v
+                    && ru32 == u32v
+                    && ri64 == i64v
+                    && ru64 == u64v
+                    && std.f32.to_bits(rf32) == f32_bits
+                    && std.f64.to_bits(rf64) == f64_bits
+                    && rs == s
+                    && rraw == raw
+            } catch {
+                WireError.Truncated | WireError.InvalidBool | WireError.InvalidUtf8 | WireError.InvalidTag | WireError.TrailingBytes => false
+            }
+            ok
+        },
+    )
+}
+
+test "verify property: PWF v1 nested Option<Vec<Map<str, PayloadEnum>>> and Error roundtrip" {
+    verify.property(
+        verify.TrialOptions { name: "pwf_nested_envelope_roundtrip", seed: 202, trials: 200 },
+        { mut t =>
+            let env = draw_fuzz_envelope(mut t)
+            let err: FuzzErr = if t.bool() {
+                .UnitErr
+            } else {
+                .Detail { code: t.pick_any().to_i32(), msg: t.utf8(32) }
+            }
+
+            let w = WireWriter.new()
+            Data.encode_wire(env, mut w)
+            Error.encode_error_wire(err, mut w)
+            let bytes = w.into_vec()
+
+            let cur = WireCursor.new()
+            let ok = try {
+                let env2: FuzzEnvelope = Data.decode_wire(mut cur, bytes)?
+                let err2: FuzzErr = Error.decode_error_wire(mut cur, bytes)?
+                cur.expect_eof(bytes)?
+                env2 == env && err2 == err
+            } catch {
+                WireError.Truncated | WireError.InvalidBool | WireError.InvalidUtf8 | WireError.InvalidTag | WireError.TrailingBytes => false
+            }
+            ok
+        },
+    )
+}
+
+test "verify property: finish_out scratch/spill boundary, drain_spill, free_spill, and finish_cb_in" {
+    verify.property(
+        verify.TrialOptions { name: "pwf_spill_dual_path", seed: 303, trials: 200 },
+        { mut t =>
+            // Test lengths around tiny, exact scratch boundary (64B), and multi-kilobyte spill
+            let mode = t.pick(4)
+            let n: u64 = if mode == 0 {
+                0
+            } else if mode == 1 {
+                t.uint_span(1, 64)
+            } else if mode == 2 {
+                t.uint_span(65, 256)
+            } else {
+                t.uint_span(4090, 4120)
+            }
+            let payload: Vec<u8> = Vec.with_capacity(n)
+            let seed_byte = t.uint_span(0, 255).to_u8()
+            for i in 0..n {
+                payload.push(((seed_byte.to_u64() + i * 31) & 255).to_u8())
+            }
+            let expected = payload.clone()
+
+            let scratch: [u8; 64] = [0u8; 64]
+            let written: u64 = 0
+            let handle: u64 = 0
+            let st = finish_out(move payload, mut scratch, mut written, mut handle)
+            if st != STATUS_OK || written != n { return false }
+
+            if n <= 64 {
+                if handle != 0 { return false }
+                for i in 0..n {
+                    if scratch[i] != expected[i] { return false }
+                }
+            } else {
+                if handle == 0 { return false }
+                if t.bool() {
+                    // Drain path
+                    let dst: Vec<u8> = Vec.filled(written, 0u8)
+                    let got = drain_spill(handle, mut dst.items.slice_mut(0, written))
+                    if got != written || dst != expected { return false }
+                    // Double-drain and free-after-drain must safely return 0 / false
+                    let again = drain_spill(handle, mut dst.items.slice_mut(0, written))
+                    if again != 0 || free_spill(handle) != false { return false }
+                } else {
+                    // Cancel / free path without draining
+                    if free_spill(handle) != true { return false }
+                    if free_spill(handle) != false { return false }
+                }
+            }
+
+            // Exercise create_spill + finish_cb_in roundtrip
+            let cb_h = create_spill(expected)
+            if cb_h == 0 { return false }
+            let empty_scratch: [u8; 16] = [0u8; 16]
+            let cb_ok = match finish_cb_in(empty_scratch, expected.len(), cb_h) {
+                .Ok(v) => v == expected
+                .Err(_) => false
+            }
+            // Truncated scratch overflow without spill handle must fail .Truncated
+            let trunc_ok = match finish_cb_in(empty_scratch, 32, 0) {
+                .Err(.Truncated) => true
+                _ => false
+            }
+            cb_ok && trunc_ok
+        },
+    )
+}
+
+test "verify property: adversarial malformed, truncated, oversized, and invalid-UTF-8 wire buffers never trap" {
+    verify.property(
+        verify.TrialOptions { name: "pwf_adversarial_decode", seed: 404, trials: 300 },
+        { mut t =>
+            let strategy = t.pick(5)
+            let buf: Vec<u8> = if strategy == 0 {
+                // Pure random bytes
+                t.bytes(128)
+            } else if strategy == 1 {
+                // Oversized u32 length prefix (0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 1000000) + tiny tail
+                let out: Vec<u8> = []
+                let bomb = t.pick(4)
+                if bomb == 0 { push_u32_le(mut out, 4294967295u32) }
+                else if bomb == 1 { push_u32_le(mut out, 2147483648u32) }
+                else if bomb == 2 { push_u32_le(mut out, 2147483647u32) }
+                else { push_u32_le(mut out, 1000000u32) }
+                let tail = t.bytes(16)
+                for b in tail { out.push(b) }
+                out
+            } else if strategy == 2 {
+                // Invalid UTF-8 sequences with valid length header
+                let out: Vec<u8> = []
+                let bad_kind = t.pick(4)
+                if bad_kind == 0 {
+                    // Lone continuation / 0xFF / 0xFE
+                    push_u32_le(mut out, 3u32)
+                    out.push(255u8); out.push(254u8); out.push(128u8)
+                } else if bad_kind == 1 {
+                    // UTF-16 surrogate half U+D800 (ED A0 80)
+                    push_u32_le(mut out, 3u32)
+                    out.push(237u8); out.push(160u8); out.push(128u8)
+                } else if bad_kind == 2 {
+                    // Overlong 2-byte NUL (C0 80)
+                    push_u32_le(mut out, 2u32)
+                    out.push(192u8); out.push(128u8)
+                } else {
+                    // Truncated 4-byte emoji sequence (F0 9F 98)
+                    push_u32_le(mut out, 3u32)
+                    out.push(240u8); out.push(159u8); out.push(152u8)
+                }
+                out
+            } else if strategy == 3 {
+                // Valid FuzzEnvelope truncated at random prefix or mutated at random byte
+                let env = draw_fuzz_envelope(mut t)
+                let w = WireWriter.new()
+                Data.encode_wire(env, mut w)
+                let valid = w.into_vec()
+                if !valid.is_empty() && t.bool() {
+                    let cut = t.uint_span(0, valid.len() - 1)
+                    let cut_vec: Vec<u8> = []
+                    for i in 0..cut { cut_vec.push(valid[i]) }
+                    cut_vec
+                } else if !valid.is_empty() {
+                    let idx = t.uint_span(0, valid.len() - 1)
+                    valid[idx] = valid[idx] ^ t.uint_span(1, 255).to_u8()
+                    valid
+                } else {
+                    valid
+                }
+            } else {
+                // Invalid Option/Enum tags & invalid bool bytes
+                let out: Vec<u8> = []
+                out.push(t.uint_span(2, 255).to_u8())
+                push_u32_le(mut out, t.uint_span(4, 1000).to_u32())
+                let tail = t.bytes(12)
+                for b in tail { out.push(b) }
+                out
+            }
+            fuzz_decode_all_decoders(buf)
+        },
+    )
+}
+
+test "wire rejects Vec<()> zero-byte DoS count and too-small drain_spill cleanly" {
+    let dos: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let c = WireCursor.new()
+    let r = try Data.decode_wire<Vec<()>>(mut c, dos)
+    assert r is .Err(.Truncated)
+
+    // Oversized string/bytes length bombs fail .Truncated with zero allocation
+    let str_bomb: [u8; 6] = [255u8, 255u8, 255u8, 127u8, 65u8, 66u8]
+    let c2 = WireCursor.new()
+    assert (try c2.read_str(str_bomb)) is .Err(.Truncated)
+    let c3 = WireCursor.new()
+    assert (try c3.read_bytes(str_bomb)) is .Err(.Truncated)
+
+    // Spill drain with undersized destination buffer frees handle cleanly and returns 0
+    let big: Vec<u8> = Vec.filled(128, 42u8)
+    let small_scratch: [u8; 8] = [0u8; 8]
+    let written: u64 = 0
+    let h: u64 = 0
+    assert finish_out(move big, mut small_scratch, mut written, mut h) == STATUS_OK
+    assert written == 128 && h != 0
+    let tiny_dst: [u8; 16] = [0u8; 16]
+    assert drain_spill(h, mut tiny_dst) == 0
+    assert free_spill(h) == false
+}
+
+// Taped fuzz targets directly runnable under `blood test --fuzz N|Ns`!
+test "fuzz: WireCursor and derived PWF v1 decoders survive arbitrary tape bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(160)
+    assert fuzz_decode_all_decoders(raw)
+}
+
+test "fuzz: mutated and truncated valid PWF v1 envelopes never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let env = draw_fuzz_envelope(mut t)
+    let w = WireWriter.new()
+    Data.encode_wire(env, mut w)
+    let bytes = w.into_vec()
+
+    // Exact roundtrip must always succeed
+    let c0 = WireCursor.new()
+    let rt: FuzzEnvelope = Data.decode_wire(mut c0, bytes)?
+    c0.expect_eof(bytes)?
+    assert rt == env
+
+    // Any prefix truncation must fail cleanly with WireError (never trap)
+    if !bytes.is_empty() {
+        let cut = t.uint_span(0, bytes.len() - 1)
+        let prefix: Vec<u8> = []
+        for i in 0..cut { prefix.push(bytes[i]) }
+        let c1 = WireCursor.new()
+        let res = try Data.decode_wire<FuzzEnvelope>(mut c1, prefix)
+        assert res.is_err()
+        assert fuzz_decode_all_decoders(prefix)
+    }
+
+    // Any single-byte corruption must decode or fail cleanly (never trap)
+    if !bytes.is_empty() {
+        let pos = t.uint_span(0, bytes.len() - 1)
+        let xor_mask = t.uint_span(1, 255).to_u8()
+        bytes[pos] = bytes[pos] ^ xor_mask
+        assert fuzz_decode_all_decoders(bytes)
+    }
+}

@@ -4,5 +4,7 @@ Workspace {
         "pkg/plasma"
         "examples/ledger"
         "apps/pulse/core"
+        "fixtures/conformance"
+        "benches/core"
     ]
 }

@@ -189,7 +189,8 @@ pub fn gen_blood_scaffolding(c: Contract) -> str {
         } else {
             w.line("@export(\"${lo.drop_sym}\")")
             w.open("pub fn ${lo.drop_sym}(handle: u64) -> u32 {")
-            w.line("if plasma_rt.handle_drop<${lo.name}>(handle) { 1 } else { 0 }")
+            let drop_fn = if lo.has_services { "plasma_rt.handle_drop" } else { "plasma_rt.handle_drop_shared" }
+            w.line("if ${drop_fn}<${lo.name}>(handle) { 1 } else { 0 }")
             w.close("}")
             w.blank()
         }
@@ -641,7 +642,9 @@ priv fn emit_blood_read_binding(mut w: CodeWriter, c: Contract, var: str, t: Typ
                 w.line("let cap_${depth} = if n_${depth} < cur.remaining(data) { if n_${depth} < 4096 { n_${depth} } else { 4096 } } else { if cur.remaining(data) < 4096 { cur.remaining(data) } else { 4096 } }")
                 w.line("let ${var}: Vec<${blood_owned_type_str(t.args[0])}> = Vec.with_capacity(cap_${depth})")
                 w.open("for _i_${depth} in 0..n_${depth} {")
+                w.line("let _bpos_${depth} = cur.pos")
                 emit_blood_read_binding(mut w, c, "el_${depth}", t.args[0], depth + 1)
+                w.line("if cur.pos == _bpos_${depth} && n_${depth} > 65536 { fail .Truncated }")
                 w.line("${var}.push(move el_${depth})")
                 w.close("}")
             }
@@ -659,8 +662,10 @@ priv fn emit_blood_read_binding(mut w: CodeWriter, c: Contract, var: str, t: Typ
                 w.line("let mn_${depth} = cur.read_len(data)?")
                 w.line("let ${var}: Map<${blood_owned_type_str(t.args[0])}, ${blood_owned_type_str(t.args[1])}> = Map.new()")
                 w.open("for _mi_${depth} in 0..mn_${depth} {")
+                w.line("let _mpos_${depth} = cur.pos")
                 emit_blood_read_binding(mut w, c, "mk_${depth}", t.args[0], depth + 1)
                 emit_blood_read_binding(mut w, c, "mv_${depth}", t.args[1], depth + 1)
+                w.line("if cur.pos == _mpos_${depth} && mn_${depth} > 65536 { fail .Truncated }")
                 w.line("${var}.insert(move mk_${depth}, move mv_${depth})")
                 w.close("}")
             }
@@ -1079,7 +1084,11 @@ priv fn emit_blood_method_export(mut w: CodeWriter, c: Contract, lo: LoweredObje
         return
     }
 
-    let box_fn = if m.kind == .MutMethod { "std.hot.try_with_box_mut" } else { "std.hot.try_with_box" }
+    let box_fn = if lo.has_services {
+        if m.kind == .MutMethod { "std.hot.try_with_box_mut" } else { "std.hot.try_with_box" }
+    } else {
+        if m.kind == .MutMethod { "plasma_rt.hot_with_shared_mut" } else { "plasma_rt.hot_with_shared" }
+    }
 
     if m.pass_mode != .Wire {
         let p_str = emit_blood_direct_params(c, m.params, svcs, true)

@@ -314,13 +314,34 @@ pub fn gen_python(c: Contract) -> str {
     w.emit_template(PY_PREAMBLE_AND_WIRE_TMPL, vars)
     w.blank()
 
-    // Records (+ ctypes.Structure for blittable PODs)
+    // Records (+ ctypes.Structure for blittable PODs with exact C11 padding/overalignment)
     for lr in m.records {
         let r = lr.def
         if r.blittable {
             w.open("class _C_${r.name}(ctypes.Structure):")
             w.open("_fields_ = [")
-            for f in r.fields { w.line("(\"${f.name}\", ${py_ctype(f.ty)}),") }
+            let cur_off: u64 = 0
+            for idx in 0..r.fields.len() {
+                let f = r.fields[idx]
+                let (fsz, fal) = m.c.c_type_layout(f.ty)
+                // If field offset exceeds natural ctypes alignment offset, insert explicit padding bytes
+                let nat_al = if fal > 8 { 8u64 } else if fal == 0 { 1u64 } else { fal }
+                let rem = cur_off % nat_al
+                let nat_off = if rem == 0 { cur_off } else { cur_off + (nat_al - rem) }
+                if f.offset > nat_off {
+                    let gap = f.offset - cur_off
+                    w.line("(\"_pad_${idx}\", ctypes.c_uint8 * ${gap}),")
+                    cur_off = f.offset
+                } else {
+                    cur_off = f.offset
+                }
+                w.line("(\"${f.name}\", ${py_ctype(f.ty)}),")
+                cur_off += fsz
+            }
+            if r.c_size > cur_off {
+                let tail = r.c_size - cur_off
+                w.line("(\"_pad_end\", ctypes.c_uint8 * ${tail}),")
+            }
             w.close("]")
             w.dedent()
             w.blank()
@@ -334,18 +355,24 @@ pub fn gen_python(c: Contract) -> str {
         }
         if r.blittable {
             let args = std.text.Builder.new()
+            let from_args = std.text.Builder.new()
             for i in 0..r.fields.len() {
-                if i > 0 { args.push_str(", ") }
+                if i > 0 { args.push_str(", "); from_args.push_str(", ") }
                 let fld = r.fields[i]
                 if fld.ty.kind == .Record {
-                    args.push_str("self.${fld.name}._to_c()")
+                    args.push_str("${fld.name}=self.${fld.name}._to_c()")
+                    from_args.push_str("${fld.name}=${fld.ty.name}._from_c(raw.${fld.name})")
                 } else if fld.ty.kind == .Enum {
-                    args.push_str("int(self.${fld.name})")
+                    args.push_str("${fld.name}=int(self.${fld.name})")
+                    from_args.push_str("${fld.name}=${fld.ty.name}(raw.${fld.name})")
                 } else {
-                    args.push_str("self.${fld.name}")
+                    args.push_str("${fld.name}=self.${fld.name}")
+                    from_args.push_str("${fld.name}=raw.${fld.name}")
                 }
             }
             w.line("def _to_c(self) -> _C_${r.name}: return _C_${r.name}(${args.finish()})")
+            w.line("@classmethod")
+            w.line("def _from_c(cls, raw: _C_${r.name}) -> ${r.name}: return cls(${from_args.finish()})")
         }
         w.dedent()
         w.blank()
@@ -924,7 +951,16 @@ priv fn emit_py_fn(mut w: CodeWriter, lf: LoweredFn) {
     emit_py_svc_setup(mut w, "self._lib", lf.svcs)
     if f.pass_mode != .Wire {
         let args = py_direct_args_with_svcs(f.params, lf.svcs)
-        w.line("${if lf.is_void { "" } else { "return " }}self._lib.${f.c_symbol}(${args})")
+        let raw_call = "self._lib.${f.c_symbol}(${args})"
+        if lf.is_void {
+            w.line(raw_call)
+        } else if f.ret.kind == .Record {
+            w.line("return ${f.ret.name}._from_c(${raw_call})")
+        } else if f.ret.kind == .Enum {
+            w.line("return ${f.ret.name}(${raw_call})")
+        } else {
+            w.line("return ${raw_call}")
+        }
     } else {
         w.line("w = PlasmaWireWriter()")
         for p in f.params { emit_py_write(mut w, p.name, p.ty, 0) }

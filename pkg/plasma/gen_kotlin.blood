@@ -88,8 +88,8 @@ internal class PlasmaWireReader(data: ByteArray) {
     fun readI64(): Long = bb.long
     fun readF32(): Float = java.lang.Float.intBitsToFloat(bb.int)
     fun readF64(): Double = java.lang.Double.longBitsToDouble(bb.long)
-    fun readStr(): String { val n = bb.int; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
-    fun readBytes(): ByteArray { val n = bb.int; val b = ByteArray(n); bb.get(b); return b }
+    fun readStr(): String { val n = bb.int; require(n >= 0 && n <= bb.remaining()) { "plasma wire truncated" }; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
+    fun readBytes(): ByteArray { val n = bb.int; require(n >= 0 && n <= bb.remaining()) { "plasma wire truncated" }; val b = ByteArray(n); bb.get(b); return b }
 }
 "#
 
@@ -405,7 +405,12 @@ pub fn gen_kotlin(c: Contract) -> str {
 
     for e in m.c.enums { emit_kt_enum(mut w, e, false) }
     for e in m.c.errors { emit_kt_enum(mut w, e, true) }
-    for lr in m.records { emit_kt_record_codec(mut w, lr.def) }
+    for lr in m.records {
+        emit_kt_record_codec(mut w, lr.def)
+        if lr.def.blittable && lr.def.c_size > 0 {
+            emit_kt_c_record_codec(mut w, m.c, lr.def)
+        }
+    }
     for e in m.c.enums { emit_kt_enum_codec(mut w, e) }
     for e in m.c.errors { emit_kt_enum_codec(mut w, e) }
 
@@ -420,8 +425,8 @@ pub fn gen_kotlin(c: Contract) -> str {
         w.blank()
     }
 
-    for lf in m.functions { emit_kt_fn(mut w, m.mod_pascal, lf) }
-    for lo in m.objects { emit_kt_object(mut w, m.mod_pascal, lo) }
+    for lf in m.functions { emit_kt_fn(mut w, m.c, m.mod_pascal, lf) }
+    for lo in m.objects { emit_kt_object(mut w, m.c, m.mod_pascal, lo) }
 
     w.finish()
 }
@@ -842,6 +847,11 @@ priv fn emit_jni_fn_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, mo
         }
         if ret.kind == .Unit {
             w.line("${sym}(${args.finish()});")
+        } else if ret.kind == .Record {
+            let rec_c = "${pfx}_${ret.name}"
+            w.line("${rec_c} res_val = ${sym}(${args.finish()});")
+            w.line("jbyteArray res = (*env)->NewByteArray(env, (jsize)sizeof(${rec_c}));")
+            w.line("if (res) (*env)->SetByteArrayRegion(env, res, 0, (jsize)sizeof(${rec_c}), (const jbyte *)&res_val);")
         } else {
             w.line("${rt} res = (${rt})${sym}(${args.finish()});")
         }
@@ -865,11 +875,19 @@ priv fn emit_jni_fn_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, mo
     for s in svcs { if cnt > 0 { args.push_str(", ") }; args.push_str("&vt_${to_snake(s)}"); cnt += 1 }
     for p in params { if cnt > 0 { args.push_str(", ") }; args.push_str("(${c_scalar_type(pfx, p.ty)})${p.name}"); cnt += 1 }
     w.open("JNIEXPORT ${rt} JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls${ps.finish()}) {")
-    if svcs.is_empty() { w.line("(void)env; (void)cls;") }
+    if svcs.is_empty() && ret.kind != .Record { w.line("(void)env; (void)cls;") }
+    else if svcs.is_empty() { w.line("(void)cls;") }
     emit_jni_svc_setup(mut w, pfx, svcs, err_ret)
     if ret.kind == .Unit {
         w.line("${sym}(${args.finish()});")
         emit_jni_svc_teardown(mut w, svcs)
+    } else if ret.kind == .Record {
+        let rec_c = "${pfx}_${ret.name}"
+        w.line("${rec_c} res_val = ${sym}(${args.finish()});")
+        emit_jni_svc_teardown(mut w, svcs)
+        w.line("jbyteArray res = (*env)->NewByteArray(env, (jsize)sizeof(${rec_c}));")
+        w.line("if (res) (*env)->SetByteArrayRegion(env, res, 0, (jsize)sizeof(${rec_c}), (const jbyte *)&res_val);")
+        w.line("return res;")
     } else {
         w.line("${rt} res = (${rt})${sym}(${args.finish()});")
         emit_jni_svc_teardown(mut w, svcs)
@@ -1079,9 +1097,11 @@ priv fn emit_kt_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         }
         .Opt => {
             if t.args.len() > 0 {
-                w.open("if (${expr} != null) { w.writeU8(1)")
-                emit_kt_write(mut w, expr, t.args[0], d + 1)
+                w.open("(${expr}).let { ov_${d} ->")
+                w.open("if (ov_${d} != null) { w.writeU8(1)")
+                emit_kt_write(mut w, "ov_${d}", t.args[0], d + 1)
                 w.close("} else { w.writeU8(0) }")
+                w.close("}")
             }
         }
         .MapOf => {
@@ -1130,7 +1150,62 @@ priv fn kt_param_sig(params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
-priv fn kt_direct_arg_expr(p: ParamDef) -> str {
+priv fn emit_kt_c_store_field(mut w: CodeWriter, off_expr: str, val_expr: str, t: TypeRef) {
+    match t.kind {
+        .Bool => w.line("bb.put(${off_expr}, if (${val_expr}) 1.toByte() else 0.toByte())")
+        .I8 => w.line("bb.put(${off_expr}, ${val_expr})")
+        .U8 => w.line("bb.put(${off_expr}, ${val_expr}.toByte())")
+        .I16 => w.line("bb.putShort(${off_expr}, ${val_expr})")
+        .U16 => w.line("bb.putShort(${off_expr}, ${val_expr}.toShort())")
+        .I32 => w.line("bb.putInt(${off_expr}, ${val_expr})")
+        .U32 => w.line("bb.putInt(${off_expr}, ${val_expr}.toInt())")
+        .Enum => w.line("bb.putInt(${off_expr}, ${val_expr}.tag)")
+        .I64 => w.line("bb.putLong(${off_expr}, ${val_expr})")
+        .U64 => w.line("bb.putLong(${off_expr}, ${val_expr}.toLong())")
+        .F32 => w.line("bb.putInt(${off_expr}, java.lang.Float.floatToRawIntBits(${val_expr}))")
+        .F64 => w.line("bb.putLong(${off_expr}, java.lang.Double.doubleToRawLongBits(${val_expr}))")
+        .Record => w.line("pack_c_${to_snake(t.name)}(bb, ${off_expr}, ${val_expr})")
+        _ => {}
+    }
+}
+
+priv fn kt_c_load_expr(off_expr: str, t: TypeRef) -> str {
+    match t.kind {
+        .Bool => "(bb.get(${off_expr}).toInt() != 0)"
+        .I8 => "bb.get(${off_expr})"
+        .U8 => "bb.get(${off_expr}).toUByte()"
+        .I16 => "bb.getShort(${off_expr})"
+        .U16 => "bb.getShort(${off_expr}).toUShort()"
+        .I32 => "bb.getInt(${off_expr})"
+        .U32 => "bb.getInt(${off_expr}).toUInt()"
+        .Enum => "${t.name}.fromTag(bb.getInt(${off_expr}))"
+        .I64 => "bb.getLong(${off_expr})"
+        .U64 => "bb.getLong(${off_expr}).toULong()"
+        .F32 => "java.lang.Float.intBitsToFloat(bb.getInt(${off_expr}))"
+        .F64 => "java.lang.Double.longBitsToDouble(bb.getLong(${off_expr}))"
+        .Record => "unpack_c_${to_snake(t.name)}(bb, ${off_expr})"
+        _ => "0"
+    }
+}
+
+priv fn emit_kt_c_record_codec(mut w: CodeWriter, _c: Contract, r: RecordDef) {
+    let sn = to_snake(r.name)
+    w.open("internal fun pack_c_${sn}(bb: ByteBuffer, base: Int, v: ${r.name}) {")
+    for f in r.fields {
+        emit_kt_c_store_field(mut w, "base + ${f.offset}", "v.${to_camel(f.name)}", f.ty)
+    }
+    w.close("}")
+    w.open("internal fun unpack_c_${sn}(bb: ByteBuffer, base: Int): ${r.name} = ${r.name}(")
+    for i in 0..r.fields.len() {
+        let f = r.fields[i]
+        let comma = if i + 1 < r.fields.len() { "," } else { "" }
+        w.line("${to_camel(f.name)} = ${kt_c_load_expr("base + ${f.offset}", f.ty)}${comma}")
+    }
+    w.close(")")
+    w.blank()
+}
+
+priv fn kt_direct_arg_expr(c: Contract, p: ParamDef) -> str {
     let pn = to_camel(p.name)
     match p.ty.kind {
         .U8 => "${pn}.toByte()"
@@ -1138,10 +1213,38 @@ priv fn kt_direct_arg_expr(p: ParamDef) -> str {
         .U32 => "${pn}.toInt()"
         .U64 => "${pn}.toLong()"
         .Enum => "${pn}.tag"
-        .Record => "PlasmaWireWriter().apply { enc_${to_snake(p.ty.name)}(this, ${pn}) }.toByteArray()"
+        .Record => {
+            let (rsz, _) = c.c_type_layout(p.ty)
+            if rsz > 0 {
+                "ByteArray(${rsz}).also { _pb -> pack_c_${to_snake(p.ty.name)}(ByteBuffer.wrap(_pb).order(ByteOrder.LITTLE_ENDIAN), 0, ${pn}) }"
+            } else {
+                "PlasmaWireWriter().apply { enc_${to_snake(p.ty.name)}(this, ${pn}) }.toByteArray()"
+            }
+        }
         .Slice => {
-            if p.ty.args.len() > 0 && p.ty.args[0].kind == .Record {
-                "PlasmaWireWriter().apply { for (it in ${pn}) enc_${to_snake(p.ty.args[0].name)}(this, it) }.toByteArray()"
+            if p.ty.args.len() > 0 {
+                let elem = p.ty.args[0]
+                let (esz, _) = c.c_type_layout(elem)
+                if elem.kind == .Record && esz > 0 {
+                    "ByteArray(${pn}.size * ${esz}).also { _pb -> val _pbb = ByteBuffer.wrap(_pb).order(ByteOrder.LITTLE_ENDIAN); for (_pi in ${pn}.indices) pack_c_${to_snake(elem.name)}(_pbb, _pi * ${esz}, ${pn}[_pi]) }"
+                } else if esz > 0 {
+                    let put_stmt = match elem.kind {
+                        .Bool => "_pbb.put(_pi, if (_pv) 1.toByte() else 0.toByte())"
+                        .I8 => "_pbb.put(_pi, _pv)"
+                        .U8 => "_pbb.put(_pi, _pv.toByte())"
+                        .I16 => "_pbb.putShort(_pi * 2, _pv)"
+                        .U16 => "_pbb.putShort(_pi * 2, _pv.toShort())"
+                        .I32 => "_pbb.putInt(_pi * 4, _pv)"
+                        .U32 => "_pbb.putInt(_pi * 4, _pv.toInt())"
+                        .Enum => "_pbb.putInt(_pi * 4, _pv.tag)"
+                        .I64 => "_pbb.putLong(_pi * 8, _pv)"
+                        .U64 => "_pbb.putLong(_pi * 8, _pv.toLong())"
+                        .F32 => "_pbb.putInt(_pi * 4, java.lang.Float.floatToRawIntBits(_pv))"
+                        .F64 => "_pbb.putLong(_pi * 8, java.lang.Double.doubleToRawLongBits(_pv))"
+                        _ => ""
+                    }
+                    "ByteArray(${pn}.size * ${esz}).also { _pb -> val _pbb = ByteBuffer.wrap(_pb).order(ByteOrder.LITTLE_ENDIAN); for (_pi in ${pn}.indices) { val _pv = ${pn}[_pi]; ${put_stmt} } }"
+                } else { pn }
             } else { pn }
         }
         _ => pn
@@ -1155,6 +1258,7 @@ priv fn kt_wrap_direct_ret(expr: str, t: TypeRef) -> str {
         .U32 => "(${expr}).toUInt()"
         .U64 => "(${expr}).toULong()"
         .Enum => "${t.name}.fromTag(${expr})"
+        .Record => "unpack_c_${to_snake(t.name)}(ByteBuffer.wrap(${expr}).order(ByteOrder.LITTLE_ENDIAN), 0)"
         _ => expr.clone()
     }
 }
@@ -1321,7 +1425,7 @@ priv fn emit_kt_sink_stream_body(mut w: CodeWriter, mod_pascal: str, sym: str, p
     w.close("}")
 }
 
-priv fn emit_kt_fn(mut w: CodeWriter, mod_pascal: str, lf: LoweredFn) {
+priv fn emit_kt_fn(mut w: CodeWriter, c: Contract, mod_pascal: str, lf: LoweredFn) {
     let f = lf.def
     if lf.uses_stream_sink {
         let base_ps = kt_param_sig_with_svcs(f.params, lf.svcs)
@@ -1342,7 +1446,7 @@ priv fn emit_kt_fn(mut w: CodeWriter, mod_pascal: str, lf: LoweredFn) {
         let args = std.text.Builder.new()
         let cnt: u64 = 0
         for s in lf.svcs { if cnt > 0 { args.push_str(", ") }; args.push_str(to_camel(s)); cnt += 1 }
-        for p in f.params { if cnt > 0 { args.push_str(", ") }; args.push_str(kt_direct_arg_expr(p)); cnt += 1 }
+        for p in f.params { if cnt > 0 { args.push_str(", ") }; args.push_str(kt_direct_arg_expr(c, p)); cnt += 1 }
         let call = "${mod_pascal}Native.${f.c_symbol}(${args.finish()})"
         w.line(if lf.is_void { call } else { "return ${kt_wrap_direct_ret(call, f.ret)}" })
     } else {
@@ -1352,7 +1456,7 @@ priv fn emit_kt_fn(mut w: CodeWriter, mod_pascal: str, lf: LoweredFn) {
     w.blank()
 }
 
-priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
+priv fn emit_kt_object(mut w: CodeWriter, c: Contract, mod_pascal: str, lo: LoweredObject) {
     let o = lo.def
     w.open("class ${lo.name} internal constructor(internal val rawHandle: Long) : AutoCloseable {")
     w.line("private val closed = AtomicBoolean(false)")
@@ -1376,7 +1480,7 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
             let args = std.text.Builder.new()
             let cnt: u64 = 0
             for s in lm.svcs { if cnt > 0 { args.push_str(", ") }; args.push_str(to_camel(s)); cnt += 1 }
-            for p in md.params { if cnt > 0 { args.push_str(", ") }; args.push_str(kt_direct_arg_expr(p)); cnt += 1 }
+            for p in md.params { if cnt > 0 { args.push_str(", ") }; args.push_str(kt_direct_arg_expr(c, p)); cnt += 1 }
             w.line("return ${lo.name}(${mod_pascal}Native.${md.c_symbol}(${args.finish()}))")
         } else {
             emit_kt_wire_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, false, md.error_type, md.ret, lo.name)
@@ -1457,7 +1561,7 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
         } else if md.pass_mode != .Wire {
             let args = std.text.Builder.new()
             args.push_str(kt_svc_arg_prefix(lm.svcs, true))
-            for p in md.params { args.push_str(", ${kt_direct_arg_expr(p)}") }
+            for p in md.params { args.push_str(", ${kt_direct_arg_expr(c, p)}") }
             let call = "${mod_pascal}Native.${md.c_symbol}(${args.finish()})"
             w.line(if lm.is_void { call } else { "return ${kt_wrap_direct_ret(call, md.ret)}" })
         } else {

@@ -1,0 +1,107 @@
+namespace conformance
+
+test "conformance core logic: numeric extremes, unicode, nested envelope, errors, and counter" {
+    assert echo_bool(true) == true
+    assert echo_bool(false) == false
+    assert echo_i8(-128i8) == -128i8
+    assert echo_i8(127i8) == 127i8
+    assert echo_u8(255u8) == 255u8
+    assert echo_i16(-32768i16) == -32768i16
+    assert echo_u16(65535u16) == 65535u16
+    assert echo_i32(-2147483648i32) == -2147483648i32
+    assert echo_u32(4294967295u32) == 4294967295u32
+    assert echo_i64(-9223372036854775808i64) == -9223372036854775808i64
+    assert echo_u64(18446744073709551615u64) == 18446744073709551615u64
+    assert echo_priority(.Critical) == .Critical
+
+    // IEEE-754 special bit patterns: -0.0, +Inf, -Inf, subnormal, NaN
+    let neg_zero_f64 = std.f64.from_bits(9223372036854775808u64)
+    assert f64_bits(echo_f64(neg_zero_f64)) == 9223372036854775808u64
+    let subnormal_f64 = std.f64.from_bits(1u64)
+    assert f64_bits(echo_f64(subnormal_f64)) == 1u64
+    let neg_zero_f32 = std.f32.from_bits(2147483648u32)
+    assert f32_bits(echo_f32(neg_zero_f32)) == 2147483648u32
+
+    let ex = NumericExtremes {
+        v_i8: -128i8
+        v_u8: 255u8
+        v_i16: -32768i16
+        v_u16: 65535u16
+        v_i32: -2147483648i32
+        v_u32: 4294967295u32
+        v_i64: -9223372036854775808i64
+        v_u64: 18446744073709551615u64
+        v_f32: 1.5f32
+        v_f64: -2.25
+        priority: .High
+    }
+    assert echo_extremes(ex) == ex
+
+    let padded: [OuterPadded; 2] = [
+        OuterPadded { tag: 3u8, inner: Aligned16 { id: 1u64, weight: 10.5 } },
+        OuterPadded { tag: 7u8, inner: Aligned16 { id: 2u64, weight: 20.25 } },
+    ]
+    assert sum_outer_padded(padded) == 40.75
+    assert dot_f64_slices([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]) == 32.0
+
+    // Unicode + 64 KiB+ spill string
+    let uni = "مرحبا שלום 👨‍👩‍👧‍👦 👩🏽‍🔬 🏳️‍🌈 日本語"
+    assert echo_str("") == ""
+    assert echo_str(uni) == uni
+    let spill = make_spill_str(70000u32, 65u8)
+    assert spill.len() == 70000
+    assert echo_bytes([0u8, 65u8, 0u8, 255u8, 0u8]) == [0u8, 65u8, 0u8, 255u8, 0u8]
+
+    // Deeply nested Option<Vec<Map<str, PayloadEnum>>>
+    let m: Map<str, PayloadEnum> = Map.new()
+    m.insert("empty", .Empty)
+    m.insert("pair", .IntPair { lo: -9223372036854775808i64, hi: 18446744073709551615u64 })
+    m.insert("blob", .TextBlob { text: uni.clone(), bytes: [0u8, 1u8, 0u8] })
+    m.insert("nested", .Nested {
+        leaf: InnerLeaf { label: "leaf", weight: 3.14, raw: [255u8, 0u8] }
+        priority: .Critical
+    })
+    let env = NestedEnvelope { data: .Some([m]), memo: .Some("ok"), flag: true }
+    assert echo_envelope(env) == env
+
+    // Errors & StressCounter
+    assert validate_key("alpha", 10)? == "alpha=10"
+    assert (try validate_key("", 1)) is .Err(.EmptyKey)
+    assert (try validate_key("k", -5)) is .Err(.NegativeInput { value: -5 })
+    assert (try validate_key("k", 2000000)) is .Err(.Overflow { .. })
+
+    let ctr = StressCounter.new("c1", 10)?
+    assert ctr.value() == 10
+    assert ctr.add(5) == 15
+    assert ctr.checked_add(7)? == 22
+    assert (try ctr.checked_add(-1)) is .Err(.NegativeInput { value: -1 })
+    assert ctr.label() == "c1:22"
+    assert ctr.append_note("n1") == 1
+    assert ctr.notes() == ["n1"]
+}
+
+test "fuzz: generated @export wire entrypoints reject arbitrary buffers with zero traps or leaks" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(160)
+    let scratch: [u8; 256] = [0u8; 256]
+    let written: u64 = 0
+    let spill: u64 = 0
+
+    let st1 = conformance_echo_envelope(raw, mut scratch, mut written, mut spill)
+    assert st1 == plasma_rt.STATUS_OK || st1 == plasma_rt.STATUS_BAD_INPUT
+    if spill != 0 { assert plasma_rt.free_spill(spill) == true }
+
+    let st2 = conformance_echo_str(raw, mut scratch, mut written, mut spill)
+    assert st2 == plasma_rt.STATUS_OK || st2 == plasma_rt.STATUS_BAD_INPUT
+    if spill != 0 { assert plasma_rt.free_spill(spill) == true }
+
+    let st3 = conformance_validate_key(raw, mut scratch, mut written, mut spill)
+    assert st3 == plasma_rt.STATUS_OK || st3 == plasma_rt.STATUS_BAD_INPUT
+    if spill != 0 { assert plasma_rt.free_spill(spill) == true }
+
+    // Bad object handles must always return STATUS_BAD_HANDLE or STATUS_BAD_INPUT
+    let bad_h = t.pick_any()
+    let st4 = conformance_stress_counter_checked_add(bad_h, raw, mut scratch, mut written, mut spill)
+    assert st4 == plasma_rt.STATUS_BAD_HANDLE || st4 == plasma_rt.STATUS_BAD_INPUT
+    if spill != 0 { assert plasma_rt.free_spill(spill) == true }
+}

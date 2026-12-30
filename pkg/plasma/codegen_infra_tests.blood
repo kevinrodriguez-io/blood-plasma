@@ -201,9 +201,11 @@ test "lower_contract pre-computes service vtables, resolved needs, snapshots, an
     assert go.contains("enc_aligned_row(w, val)")
     assert !go.contains("var w wireWriter")
 
-    // TS Blittable record return preserves record type; ESM guards Symbol.dispose
+    // TS Blittable record return uses WASM32 sret pointer + DataView unpack; multi-slice allocates both buffers; ESM guards Symbol.dispose
     let ts = gen_ts(m.c)
-    assert ts.contains("as (...a: unknown[]) => AlignedRow)")
+    assert ts.contains("const _retPtr = this.exports.blood_alloc(16, 16) >>> 0;")
+    assert ts.contains("(_retPtr, ptr_0)")
+    assert ts.contains("(ptr_0, a.length, ptr_1, b.length)")
     let mjs = gen_js_esm(m.c)
     assert !mjs.contains("[Symbol.dispose]() {")
     assert mjs.contains("if (typeof Symbol !== \"undefined\" && Symbol.dispose)")

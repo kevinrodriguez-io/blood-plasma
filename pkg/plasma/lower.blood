@@ -60,6 +60,7 @@ pub struct LoweredObject {
     pub unwatch_sym: str
     pub has_watch: bool
     pub has_async_or_sink: bool
+    pub has_services: bool
     pub methods: Vec<LoweredMethod>
     pub has_snapshot: bool
     pub snapshot_name: str
@@ -249,8 +250,10 @@ pub fn lower_contract(c: Contract) -> LoweredModule {
         let snap_ret = TypeRef.prim(.Unit)
         let obj_has_watch = o.observable
         let obj_has_async_or_sink = false
+        let obj_has_services = false
         for m in o.methods {
             let svcs = resolve_contract_services(c, m.needs_services)
+            if !svcs.is_empty() { obj_has_services = true }
             let (has_blit, slice_indices) = params_blittable_info(m.pass_mode, m.params)
             let is_str = m.kind == .Stream
             if m.is_async {
@@ -294,6 +297,7 @@ pub fn lower_contract(c: Contract) -> LoweredModule {
             unwatch_sym: "${pfx}_${obj_sn}_unwatch"
             has_watch: obj_has_watch
             has_async_or_sink: obj_has_async_or_sink
+            has_services: obj_has_services
             methods
             has_snapshot: has_snap
             snapshot_name: snap_name

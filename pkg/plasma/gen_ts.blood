@@ -889,14 +889,60 @@ priv fn emit_ts_call_body(
         return
     }
     if mode == .Blittable {
-        emit_ts_blittable_pack(mut w, c, params)
-        w.line("const ptr = raw.length > 0 ? (${mod_expr}.exports.blood_alloc(raw.length, 16) >>> 0) : 0;")
-        w.line("if (ptr !== 0) new Uint8Array(${mod_expr}.exports.memory.buffer, ptr, raw.length).set(raw);")
+        let has_sret = ret.kind == .Record
+        let (ret_sz, ret_al) = if has_sret { c.c_type_layout(ret) } else { (0u64, 0u64) }
+        let alloc_ptrs: Vec<str> = []
+        let alloc_lens: Vec<str> = []
+        if has_sret && ret_sz > 0 {
+            let ra = if ret_al > 16 { ret_al } else { 16 }
+            w.line("const _retPtr = ${mod_expr}.exports.blood_alloc(${ret_sz}, ${ra}) >>> 0;")
+            w.line("if (_retPtr === 0) throw new Error(\"Plasma WASM allocation failed (sret)\");")
+            alloc_ptrs.push("_retPtr")
+            alloc_lens.push("${ret_sz}")
+        }
+        let call_parts = std.text.Builder.new()
+        let pcnt: u64 = 0
+        if has_sret && ret_sz > 0 { call_parts.push_str("_retPtr"); pcnt += 1 }
+        if is_method { if pcnt > 0 { call_parts.push_str(", ") }; call_parts.push_str("this.handle"); pcnt += 1 }
+        for s in svcs { if pcnt > 0 { call_parts.push_str(", ") }; call_parts.push_str("vt_${to_snake(s)}"); pcnt += 1 }
+        for idx in 0..params.len() {
+            let p = params[idx]
+            let pn = to_camel(p.name)
+            if pcnt > 0 { call_parts.push_str(", ") }
+            if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+                let elem = p.ty.args[0]
+                let (esz, eal) = c.c_type_layout(elem)
+                let al = if eal > 16 { eal } else { 16 }
+                w.line("const raw_${idx} = new Uint8Array(${pn}.length * ${esz});")
+                w.line("const dv_${idx} = new DataView(raw_${idx}.buffer);")
+                w.open("for (let _bi = 0; _bi < ${pn}.length; _bi++) {")
+                emit_ts_c_store_dv(mut w, c, "dv_${idx}", "_bi * ${esz}", "${pn}[_bi]", elem)
+                w.close("}")
+                w.line("const ptr_${idx} = raw_${idx}.length > 0 ? (${mod_expr}.exports.blood_alloc(raw_${idx}.length, ${al}) >>> 0) : 0;")
+                w.line("if (ptr_${idx} !== 0) new Uint8Array(${mod_expr}.exports.memory.buffer, ptr_${idx}, raw_${idx}.length).set(raw_${idx});")
+                alloc_ptrs.push("ptr_${idx}")
+                alloc_lens.push("raw_${idx}.length")
+                call_parts.push_str("ptr_${idx}, ${pn}.length")
+            } else if p.ty.kind == .Record {
+                let (rsz, ral) = c.c_type_layout(p.ty)
+                let al = if ral > 16 { ral } else { 16 }
+                w.line("const raw_${idx} = new Uint8Array(${rsz});")
+                w.line("const dv_${idx} = new DataView(raw_${idx}.buffer);")
+                emit_ts_c_store_dv(mut w, c, "dv_${idx}", "0", pn, p.ty)
+                w.line("const ptr_${idx} = raw_${idx}.length > 0 ? (${mod_expr}.exports.blood_alloc(raw_${idx}.length, ${al}) >>> 0) : 0;")
+                w.line("if (ptr_${idx} !== 0) new Uint8Array(${mod_expr}.exports.memory.buffer, ptr_${idx}, raw_${idx}.length).set(raw_${idx});")
+                alloc_ptrs.push("ptr_${idx}")
+                alloc_lens.push("raw_${idx}.length")
+                call_parts.push_str("ptr_${idx}")
+            } else if p.ty.kind == .Bool {
+                call_parts.push_str("(${pn} ? 1 : 0)")
+            } else {
+                call_parts.push_str(pn)
+            }
+            pcnt += 1
+        }
+        let call_args = call_parts.finish()
         w.open("try {")
-        let count_expr = if !params.is_empty() && params[0].ty.kind == .Slice { "${to_camel(params[0].name)}.length" } else { "raw.length" }
-        let h_pfx = if is_method { "this.handle, " } else { "" }
-        let vt_pfx = if vt_list.is_empty() { "" } else { "${vt_list}, " }
-        let call_args = "${h_pfx}${vt_pfx}ptr, ${count_expr}"
         if !ctor_cls.is_empty() {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
             w.line("return new ${ctor_cls}(this, BigInt.asUintN(64, ${call}));")
@@ -906,14 +952,21 @@ priv fn emit_ts_call_body(
         } else if ret.kind == .Unit {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
             w.line("${call};")
-        } else if ret.kind == .Record {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_type(ret)})(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
-            w.line("return ${call};")
+        } else if has_sret && ret_sz > 0 {
+            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            w.line("${call};")
+            w.line("const _rdv = new DataView(${mod_expr}.exports.memory.buffer);")
+            w.line("return ${ts_c_load_expr(c, "_rdv", "_retPtr", ret, is_ts)};")
         } else {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
             w.line("return ${ts_wasm_ret_convert(call, ret, is_ts)};")
         }
-        w.close("} finally { if (ptr !== 0) ${mod_expr}.exports.blood_free(ptr, raw.length); }")
+        w.dedent()
+        w.open("} finally {")
+        for ai in 0..alloc_ptrs.len() {
+            w.line("if (${alloc_ptrs[ai]} !== 0) ${mod_expr}.exports.blood_free(${alloc_ptrs[ai]}, ${alloc_lens[ai]});")
+        }
+        w.close("}")
         return
     }
     w.line("const w = new PlasmaWireWriter();")
@@ -1280,62 +1333,61 @@ priv fn ts_or_js_read_expr(t: TypeRef, is_ts: bool) -> str {
     }
 }
 
-/// Emits C11-padded linear-memory packing (`const raw = new Uint8Array(...)`) for Tier-1
-/// Blittable WASM parameters using exact IR `(c_size, field.offset)` coordinates.
-priv fn emit_ts_blittable_pack(mut w: CodeWriter, c: Contract, params: Vec<ParamDef>) {
-    if params.is_empty() {
-        w.line("const raw = new Uint8Array(0);")
-        return
-    }
-    let p0 = params[0]
-    let pn = to_camel(p0.name)
-    if p0.ty.kind == .Slice && p0.ty.args.len() > 0 {
-        let elem = p0.ty.args[0]
-        let (esz, _) = c.c_type_layout(elem)
-        if esz > 0 {
-            w.line("const raw = new Uint8Array(${pn}.length * ${esz});")
-            w.line("const dv = new DataView(raw.buffer);")
-            w.open("for (let _bi = 0; _bi < ${pn}.length; _bi++) {")
-            emit_ts_c_store(mut w, c, "_bi * ${esz}", "${pn}[_bi]", elem)
-            w.close("}")
-            return
-        }
-    }
-    if p0.ty.kind == .Record {
-        let (rsz, _) = c.c_type_layout(p0.ty)
-        if rsz > 0 {
-            w.line("const raw = new Uint8Array(${rsz});")
-            w.line("const dv = new DataView(raw.buffer);")
-            emit_ts_c_store(mut w, c, "0", pn, p0.ty)
-            return
-        }
-    }
-    w.line("const w = new PlasmaWireWriter();")
-    for p in params { emit_ts_write(mut w, to_camel(p.name), p.ty, 0) }
-    w.line("const raw = w.finish();")
-}
-
-priv fn emit_ts_c_store(mut w: CodeWriter, c: Contract, off_expr: str, val_expr: str, t: TypeRef) {
+priv fn emit_ts_c_store_dv(mut w: CodeWriter, c: Contract, dv_name: str, off_expr: str, val_expr: str, t: TypeRef) {
     match t.kind {
-        .Bool => w.line("dv.setUint8(${off_expr}, ${val_expr} ? 1 : 0);")
-        .I8 => w.line("dv.setInt8(${off_expr}, ${val_expr});")
-        .U8 => w.line("dv.setUint8(${off_expr}, ${val_expr});")
-        .I16 => w.line("dv.setInt16(${off_expr}, ${val_expr}, true);")
-        .U16 => w.line("dv.setUint16(${off_expr}, ${val_expr}, true);")
-        .I32 => w.line("dv.setInt32(${off_expr}, ${val_expr}, true);")
-        .U32 | .Enum => w.line("dv.setUint32(${off_expr}, ${val_expr}, true);")
-        .I64 => w.line("dv.setBigInt64(${off_expr}, ${val_expr}, true);")
-        .U64 => w.line("dv.setBigUint64(${off_expr}, ${val_expr}, true);")
-        .F32 => w.line("dv.setFloat32(${off_expr}, ${val_expr}, true);")
-        .F64 => w.line("dv.setFloat64(${off_expr}, ${val_expr}, true);")
+        .Bool => w.line("${dv_name}.setUint8(${off_expr}, ${val_expr} ? 1 : 0);")
+        .I8 => w.line("${dv_name}.setInt8(${off_expr}, ${val_expr});")
+        .U8 => w.line("${dv_name}.setUint8(${off_expr}, ${val_expr});")
+        .I16 => w.line("${dv_name}.setInt16(${off_expr}, ${val_expr}, true);")
+        .U16 => w.line("${dv_name}.setUint16(${off_expr}, ${val_expr}, true);")
+        .I32 => w.line("${dv_name}.setInt32(${off_expr}, ${val_expr}, true);")
+        .U32 | .Enum => w.line("${dv_name}.setUint32(${off_expr}, ${val_expr}, true);")
+        .I64 => w.line("${dv_name}.setBigInt64(${off_expr}, ${val_expr}, true);")
+        .U64 => w.line("${dv_name}.setBigUint64(${off_expr}, ${val_expr}, true);")
+        .F32 => w.line("${dv_name}.setFloat32(${off_expr}, ${val_expr}, true);")
+        .F64 => w.line("${dv_name}.setFloat64(${off_expr}, ${val_expr}, true);")
         .Record => {
             if c.find_record(t.name) is .Some(r) {
                 for f in r.fields {
                     let f_off = if off_expr == "0" { "${f.offset}" } else { "(${off_expr}) + ${f.offset}" }
-                    emit_ts_c_store(mut w, c, f_off, "${val_expr}.${to_camel(f.name)}", f.ty)
+                    emit_ts_c_store_dv(mut w, c, dv_name, f_off, "${val_expr}.${to_camel(f.name)}", f.ty)
                 }
             }
         }
         _ => {}
+    }
+}
+
+priv fn ts_c_load_expr(c: Contract, dv_name: str, off_expr: str, t: TypeRef, is_ts: bool) -> str {
+    match t.kind {
+        .Bool => "(${dv_name}.getUint8(${off_expr}) !== 0)"
+        .I8 => "${dv_name}.getInt8(${off_expr})"
+        .U8 => "${dv_name}.getUint8(${off_expr})"
+        .I16 => "${dv_name}.getInt16(${off_expr}, true)"
+        .U16 => "${dv_name}.getUint16(${off_expr}, true)"
+        .I32 => "${dv_name}.getInt32(${off_expr}, true)"
+        .U32 => "${dv_name}.getUint32(${off_expr}, true)"
+        .Enum => if is_ts { "(${dv_name}.getUint32(${off_expr}, true) as ${t.name})" } else { "${dv_name}.getUint32(${off_expr}, true)" }
+        .I64 => "${dv_name}.getBigInt64(${off_expr}, true)"
+        .U64 => "${dv_name}.getBigUint64(${off_expr}, true)"
+        .F32 => "${dv_name}.getFloat32(${off_expr}, true)"
+        .F64 => "${dv_name}.getFloat64(${off_expr}, true)"
+        .Record => {
+            if c.find_record(t.name) is .Some(r) {
+                let b = std.text.Builder.new()
+                b.push_str("{ ")
+                for i in 0..r.fields.len() {
+                    if i > 0 { b.push_str(", ") }
+                    let f = r.fields[i]
+                    let f_off = "(${off_expr}) + ${f.offset}"
+                    b.push_str("${to_camel(f.name)}: ${ts_c_load_expr(c, dv_name, f_off, f.ty, is_ts)}")
+                }
+                b.push_str(" }")
+                b.finish()
+            } else {
+                "{}"
+            }
+        }
+        _ => "undefined"
     }
 }

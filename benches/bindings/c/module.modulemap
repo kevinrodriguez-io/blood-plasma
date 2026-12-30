@@ -1,0 +1,4 @@
+module CPlasmaBenchPlasma {
+    header "plasma_bench.h"
+    export *
+}

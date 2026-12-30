@@ -1,0 +1,7 @@
+{
+  "name": "@blood/plasma-bench-plasma",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./plasma_bench.mjs",
+  "types": "./plasma_bench.ts"
+}

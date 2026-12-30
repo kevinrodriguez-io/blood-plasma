@@ -297,19 +297,9 @@ pub fn gen_cpp(c: Contract) -> str {
     // Error enums before Wire records so records can embed Option<Error>/Vec<Error>
     for e in m.c.errors { emit_cpp_error_type(mut w, e) }
 
-    // Tier-2 Wire records & tagged payload enums
-    for lr in m.records {
-        let r = lr.def
-        if !r.blittable {
-            w.open("struct ${r.name} {")
-            for f in r.fields { w.line("${cpp_type(f.ty)} ${f.name};") }
-            w.close("};")
-            w.blank()
-        }
-    }
-    for e in m.c.enums {
-        if !e.is_c_style { emit_cpp_enum(mut w, e) }
-    }
+    // Tier-2 Wire records & tagged payload enums in dependency order
+    // (handles Record -> PayloadEnum -> Record chains like InnerLeaf -> PayloadEnum -> NestedEnvelope)
+    emit_cpp_wire_types_ordered(mut w, m)
 
     // Forward declarations for RAII Object classes
     for lo in m.objects { w.line("class ${lo.name};") }
@@ -398,6 +388,99 @@ priv fn cpp_param_type(t: TypeRef) -> str {
     }
 }
 
+priv fn cpp_type_deps_ready(
+    t: TypeRef,
+    rec_names: Vec<str>,
+    rec_done: Vec<bool>,
+    enum_names: Vec<str>,
+    enum_done: Vec<bool>,
+) -> bool {
+    if t.kind == .Record {
+        for i in 0..rec_names.len() {
+            if rec_names[i] == t.name && !rec_done[i] { return false }
+        }
+    }
+    if t.kind == .Enum {
+        for i in 0..enum_names.len() {
+            if enum_names[i] == t.name && !enum_done[i] { return false }
+        }
+    }
+    for a in t.args {
+        if !cpp_type_deps_ready(a, rec_names, rec_done, enum_names, enum_done) { return false }
+    }
+    true
+}
+
+priv fn emit_cpp_wire_types_ordered(mut w: CodeWriter, m: LoweredModule) {
+    let wire_recs: Vec<RecordDef> = []
+    let rec_names: Vec<str> = []
+    let rec_done: Vec<bool> = []
+    for lr in m.records {
+        if !lr.def.blittable {
+            wire_recs.push(lr.def.clone())
+            rec_names.push(lr.def.name.clone())
+            rec_done.push(false)
+        }
+    }
+    let tagged_enums: Vec<EnumDef> = []
+    let enum_names: Vec<str> = []
+    let enum_done: Vec<bool> = []
+    for e in m.c.enums {
+        if !e.is_c_style {
+            tagged_enums.push(e.clone())
+            enum_names.push(e.name.clone())
+            enum_done.push(false)
+        }
+    }
+    let total = wire_recs.len() + tagged_enums.len()
+    let emitted: u64 = 0
+    let progress = true
+    while emitted < total && progress {
+        progress = false
+        for i in 0..wire_recs.len() {
+            if rec_done[i] { continue }
+            let ok = for f in wire_recs[i].fields {
+                if !cpp_type_deps_ready(f.ty, rec_names, rec_done, enum_names, enum_done) { break false }
+            } else { true }
+            if ok {
+                w.open("struct ${wire_recs[i].name} {")
+                for f in wire_recs[i].fields { w.line("${cpp_type(f.ty)} ${f.name};") }
+                w.close("};")
+                w.blank()
+                rec_done[i] = true
+                emitted += 1
+                progress = true
+            }
+        }
+        for i in 0..tagged_enums.len() {
+            if enum_done[i] { continue }
+            let ok = for v in tagged_enums[i].variants {
+                let vok = for f in v.fields {
+                    if !cpp_type_deps_ready(f.ty, rec_names, rec_done, enum_names, enum_done) { break false }
+                } else { true }
+                if !vok { break false }
+            } else { true }
+            if ok {
+                emit_cpp_enum(mut w, tagged_enums[i])
+                enum_done[i] = true
+                emitted += 1
+                progress = true
+            }
+        }
+    }
+    for i in 0..wire_recs.len() {
+        if !rec_done[i] {
+            w.open("struct ${wire_recs[i].name} {")
+            for f in wire_recs[i].fields { w.line("${cpp_type(f.ty)} ${f.name};") }
+            w.close("};")
+            w.blank()
+        }
+    }
+    for i in 0..tagged_enums.len() {
+        if !enum_done[i] { emit_cpp_enum(mut w, tagged_enums[i]) }
+    }
+}
+
 priv fn emit_cpp_enum(mut w: CodeWriter, e: EnumDef) {
     if e.is_c_style {
         w.open("enum class ${e.name} : uint32_t {")
@@ -470,10 +553,14 @@ priv fn emit_cpp_enum_codec(mut w: CodeWriter, e: EnumDef) {
     w.open("inline void encode_${sn}(WireWriter &w, const ${e.name} &v) {")
     w.line("w.write_le<uint32_t>(static_cast<uint32_t>(v.index()));")
     for v in e.variants {
-        w.open("if (const auto *p = std::get_if<${e.name}_${v.name}>(&v)) {")
-        for f in v.fields { emit_cpp_write(mut w, "p->${f.name}", f.ty, 0) }
-        w.line("return;")
-        w.close("}")
+        if v.fields.is_empty() {
+            w.line("if (std::holds_alternative<${e.name}_${v.name}>(v)) { return; }")
+        } else {
+            w.open("if (const auto *p = std::get_if<${e.name}_${v.name}>(&v)) {")
+            for f in v.fields { emit_cpp_write(mut w, "p->${f.name}", f.ty, 0) }
+            w.line("return;")
+            w.close("}")
+        }
     }
     w.close("}")
     w.open("inline ${e.name} decode_${sn}(WireReader &r) {")
@@ -657,7 +744,7 @@ priv fn emit_cpp_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .Opt => {
             if t.args.len() > 0 {
                 w.open("if (${expr}.has_value()) { w.write_u8(1);")
-                emit_cpp_write(mut w, "*${expr}", t.args[0], d + 1)
+                emit_cpp_write(mut w, "(*${expr})", t.args[0], d + 1)
                 w.close("} else { w.write_u8(0); }")
             }
         }

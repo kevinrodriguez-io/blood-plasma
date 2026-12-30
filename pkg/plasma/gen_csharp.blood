@@ -11,13 +11,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
-{{#if has_async}}
 using System.Threading.Tasks;
-{{else}}
-{{#if has_streams}}
-using System.Threading.Tasks;
-{{/if}}
-{{/if}}
 
 namespace Blood.{{mod_pascal}};
 "#
@@ -1112,9 +1106,9 @@ priv fn emit_cs_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         }
         .Opt => {
             if t.args.len() > 0 {
-                w.open("if (${expr} is { } opt_${d}) { w.WriteU8(1);")
+                w.open("{ if (${expr} is { } opt_${d}) { w.WriteU8(1);")
                 emit_cs_write(mut w, "opt_${d}", t.args[0], d + 1)
-                w.close("} else { w.WriteU8(0); }")
+                w.close("} else { w.WriteU8(0); } }")
             }
         }
         .MapOf => {

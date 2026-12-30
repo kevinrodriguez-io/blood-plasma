@@ -1,4 +1,25 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+private func httpRequest(_ req: URLRequest) async throws -> (Data, URLResponse) {
+    #if canImport(FoundationNetworking)
+    return try await withCheckedThrowingContinuation { cont in
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            if let err {
+                cont.resume(throwing: err)
+            } else if let data, let resp {
+                cont.resume(returning: (data, resp))
+            } else {
+                cont.resume(throwing: URLError(.badServerResponse))
+            }
+        }.resume()
+    }
+    #else
+    return try await URLSession.shared.data(for: req)
+    #endif
+}
 
 @main
 struct PulseSwiftClient {
@@ -34,6 +55,7 @@ struct PulseSwiftClient {
         precondition(summarizeSamples(samples: samples) == 90.0)
 
         // 3. Exercise SwiftUI `@Observable @MainActor PulseBoardStore` locally
+        #if canImport(Observation)
         if #available(macOS 14.0, *) {
             await MainActor.run {
                 let localBoard = PulseBoard(name: "SwiftUI Preview")
@@ -45,6 +67,7 @@ struct PulseSwiftClient {
                 localBoard.close()
             }
         }
+        #endif
 
         // 4. Dispatch live to the Node.js Blood WASM server and verify cross-runtime parity!
         var req = URLRequest(url: URL(string: "\(baseURL)/api/tasks")!)
@@ -55,7 +78,7 @@ struct PulseSwiftClient {
             "urgency": Int(urgency),
             "impact": Int(impact),
         ])
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await httpRequest(req)
         let httpResp = resp as! HTTPURLResponse
         precondition(httpResp.statusCode == 201, "Expected 201 from Node WASM server, got \(httpResp.statusCode)")
 
