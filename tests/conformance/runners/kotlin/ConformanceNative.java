@@ -70,18 +70,42 @@ public final class ConformanceNative {
         String spill = unpackStr(conformance_make_spill_str(spIn.array()));
         if (spill.length() != 70000 || spill.charAt(0) != 'J') throw new AssertionError("spill");
 
-        // Concurrent counter + double-close + use-after-close
+        // Cross-thread handle handoff + 4-thread parallel independent handles + double-close + use-after-close
         byte[] nb = "jvm".getBytes(StandardCharsets.UTF_8);
         ByteBuffer cb = ByteBuffer.allocate(4 + nb.length + 8).order(ByteOrder.LITTLE_ENDIAN).putInt(nb.length).put(nb).putLong(10L);
         byte[] cout = conformance_stress_counter_new(cb.array());
         long h = ByteBuffer.wrap(cout).order(ByteOrder.LITTLE_ENDIAN).getLong(1);
+        for (int round = 0; round < 2; round++) {
+            Thread th = new Thread(() -> { for (int j = 0; j < 500; j++) conformance_stress_counter_add(h, 1L); });
+            th.start();
+            th.join();
+        }
+        if (conformance_stress_counter_value(h) != 1010L) throw new AssertionError("handoff value");
+
+        final Throwable[] threadErr = new Throwable[1];
         Thread[] ths = new Thread[4];
         for (int i = 0; i < 4; i++) {
-            ths[i] = new Thread(() -> { for (int j = 0; j < 250; j++) conformance_stress_counter_add(h, 1L); });
+            final int tid = i;
+            ths[i] = new Thread(() -> {
+                try {
+                    byte[] tn = ("jvm-" + tid).getBytes(StandardCharsets.UTF_8);
+                    ByteBuffer tcb = ByteBuffer.allocate(4 + tn.length + 8).order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(tn.length).put(tn).putLong(tid * 100L);
+                    byte[] tcout = conformance_stress_counter_new(tcb.array());
+                    long lh = ByteBuffer.wrap(tcout).order(ByteOrder.LITTLE_ENDIAN).getLong(1);
+                    for (int j = 0; j < 250; j++) conformance_stress_counter_add(lh, 1L);
+                    if (conformance_stress_counter_value(lh) != tid * 100L + 250L) throw new AssertionError("parallel value");
+                    if (!uni.equals(unpackStr(conformance_echo_str(packStr(uni))))) throw new AssertionError("parallel echo");
+                    if (conformance_stress_counter_drop(lh) != 1) throw new AssertionError("parallel drop");
+                } catch (Throwable t) {
+                    threadErr[0] = t;
+                }
+            });
             ths[i].start();
         }
         for (Thread th : ths) th.join();
-        if (conformance_stress_counter_value(h) != 1010L) throw new AssertionError("concurrent value");
+        if (threadErr[0] != null) throw new AssertionError("parallel worker failed", threadErr[0]);
+
         if (conformance_stress_counter_drop(h) != 1 || conformance_stress_counter_drop(h) != 0) throw new AssertionError("double-close");
         boolean sawUac = false;
         try { conformance_stress_counter_label(h, new byte[0]); } catch (IllegalStateException e) { sawUac = true; }

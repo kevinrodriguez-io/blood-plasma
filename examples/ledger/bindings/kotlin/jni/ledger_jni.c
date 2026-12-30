@@ -13,7 +13,7 @@ static jbyteArray plasma_jni_finish(JNIEnv *env, uint32_t status, const uint8_t 
         jclass ex = (*env)->FindClass(env, "java/lang/IllegalStateException");
         char msg[64];
         snprintf(msg, sizeof(msg), "Blood Plasma FFI call failed (status %u)", status);
-        (*env)->ThrowNew(env, ex, msg);
+        if (ex) (*env)->ThrowNew(env, ex, msg);
         return NULL;
     }
     if (blood_last_trap_code() != 0) {
@@ -22,13 +22,13 @@ static jbyteArray plasma_jni_finish(JNIEnv *env, uint32_t status, const uint8_t 
         const char *tmsg = blood_last_trap_msg();
         char msg[160];
         snprintf(msg, sizeof(msg), "Blood Plasma trap: %s", tmsg ? tmsg : "unknown");
-        (*env)->ThrowNew(env, ex, msg);
+        if (ex) (*env)->ThrowNew(env, ex, msg);
         return NULL;
     }
     if (written > (uint64_t)INT32_MAX) {
         if (spill != 0) ledger_buf_free(spill);
         jclass ex = (*env)->FindClass(env, "java/lang/IllegalStateException");
-        (*env)->ThrowNew(env, ex, "Blood Plasma response exceeds JVM byte[] limit");
+        if (ex) (*env)->ThrowNew(env, ex, "Blood Plasma response exceeds JVM byte[] limit");
         return NULL;
     }
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)written);
@@ -39,7 +39,13 @@ static jbyteArray plasma_jni_finish(JNIEnv *env, uint32_t status, const uint8_t 
     }
     uint8_t *tmp = (uint8_t *)malloc((size_t)written);
     if (!tmp) { ledger_buf_free(spill); return NULL; }
-    ledger_buf_drain(spill, tmp, (size_t)written);
+    if (ledger_buf_drain(spill, tmp, (size_t)written) != written) {
+        free(tmp);
+        ledger_buf_free(spill);
+        jclass ex = (*env)->FindClass(env, "java/lang/IllegalStateException");
+        if (ex) (*env)->ThrowNew(env, ex, "Blood Plasma spill buffer drain failed");
+        return NULL;
+    }
     (*env)->SetByteArrayRegion(env, arr, 0, (jsize)written, (const jbyte *)tmp);
     free(tmp);
     return arr;

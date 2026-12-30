@@ -112,24 +112,18 @@ pub fn plasma_bench_build_spill_payload(in_buf: [u8], mut out_buf: [u8], mut out
 
 @export("plasma_bench_soa_candle_book_drop")
 pub fn plasma_bench_soa_candle_book_drop(handle: u64) -> u32 {
-    if plasma_rt.handle_drop_sync_obj<SoaCandleBook>(handle) { 1 } else { 0 }
+    if plasma_rt.handle_drop<SoaCandleBook>(handle) { 1 } else { 0 }
 }
 
 @export("plasma_bench_soa_candle_book_new")
 pub fn plasma_bench_soa_candle_book_new(count: u32) -> u64 {
     let obj = SoaCandleBook.new(count)
-    plasma_rt.handle_new_sync_obj(move obj)
+    plasma_rt.handle_new(move obj)
 }
 
 @export("plasma_bench_soa_candle_book_sum_spread")
 pub fn plasma_bench_soa_candle_book_sum_spread(handle: u64) -> f64 {
-    match plasma_rt.sync_obj_take<SoaCandleBook>(handle) {
-        .Some(_lease) => {
-            let _res = SoaCandleBook.sum_spread(_lease.value)
-            plasma_rt.sync_obj_put<SoaCandleBook>(move _lease)
-            _res
-        }
-        .None => 0.0
-    }
+    let _res_opt = std.hot.try_with_box<SoaCandleBook, f64>(handle, { obj: SoaCandleBook => SoaCandleBook.sum_spread(obj) })
+    _res_opt ?? 0.0
 }
 

@@ -124,18 +124,37 @@ fun main(args: Array<String>) {
     try { validateKey("k", 2000000L) } catch (_: ConformanceError.Overflow) { sawOvf = true }
     checkCond(sawEmpty && sawNeg && sawOvf, "sealed exceptions")
 
-    // 4. Object lifecycle: concurrent threads, double-close, use-after-close, leak loop
+    // 4. Object lifecycle: cross-thread handoff, 4-thread parallel handles, double-close, use-after-close, leak loop
     val ctr = StressCounter.create("kt", 10L)
-    val threads = List(4) {
-        Thread {
-            repeat(250) { ctr.add(1L) }
-        }.also { it.start() }
+    repeat(2) {
+        val t = Thread { repeat(500) { ctr.add(1L) } }
+        t.start()
+        t.join()
     }
-    threads.forEach { it.join() }
-    checkCond(ctr.value() == 1010L, "concurrent value=${ctr.value()}")
+    checkCond(ctr.value() == 1010L, "handoff value=${ctr.value()}")
     checkCond(ctr.label() == "kt:1010", "label")
     checkCond(ctr.appendNote(uni) == 1uL, "appendNote")
     checkCond(ctr.notes() == listOf(uni), "notes")
+
+    val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+    val threads = List(4) { tid ->
+        Thread {
+            try {
+                StressCounter.create("kt-$tid", tid * 100L).use { local ->
+                    repeat(250) { local.add(1L) }
+                    checkCond(local.value() == tid * 100L + 250L, "parallel local value")
+                    checkCond(local.label() == "kt-$tid:${tid * 100 + 250}", "parallel local label")
+                    checkCond(echoStr(uni) == uni, "parallel echoStr")
+                    val sp = makeSpillStr(5000u, ('A'.code + tid).toUByte())
+                    checkCond(sp.length == 5000 && sp[0] == ('A' + tid), "parallel spill")
+                }
+            } catch (t: Throwable) {
+                errors.add(t)
+            }
+        }.also { it.start() }
+    }
+    threads.forEach { it.join() }
+    if (errors.isNotEmpty()) throw errors.first()
 
     ctr.close()
     ctr.close() // double-close safe

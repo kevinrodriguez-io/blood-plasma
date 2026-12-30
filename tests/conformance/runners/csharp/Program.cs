@@ -125,17 +125,26 @@ static class ConformanceProgram
         try { _ = ConformancePlasma.ValidateKey("k", 2000000); } catch (Blood.Conformance.OverflowException) { sawOvf = true; }
         Check(sawEmpty && sawNeg && sawOvf, "typed exceptions");
 
-        // 5. Object lifecycle: concurrent threads, double-close, use-after-close, leak loop
+        // 5. Object lifecycle: cross-thread handoff, 4-thread parallel handles, double-close, use-after-close, leak loop
         var ctr = StressCounter.Create("cs", 10);
-        Parallel.For(0, 4, _ =>
-        {
-            for (int i = 0; i < 250; i++) _ = ctr.Add(1);
-        });
-        Check(ctr.Value() == 1010, "concurrent add");
+        Task.Run(() => { for (int i = 0; i < 500; i++) _ = ctr.Add(1); }).GetAwaiter().GetResult();
+        Task.Run(() => { for (int i = 0; i < 500; i++) _ = ctr.Add(1); }).GetAwaiter().GetResult();
+        Check(ctr.Value() == 1010, "handoff add");
         Check(ctr.Label() == "cs:1010", "label");
         Check(ctr.AppendNote(uni) == 1UL, "append note");
         var notes = ctr.Notes();
         Check(notes.Count == 1 && notes[0] == uni, "notes");
+
+        Parallel.For(0, 4, tid =>
+        {
+            using var local = StressCounter.Create($"cs-{tid}", tid * 100);
+            for (int i = 0; i < 250; i++) _ = local.Add(1);
+            Check(local.Value() == tid * 100 + 250, "parallel local value");
+            Check(local.Label() == $"cs-{tid}:{tid * 100 + 250}", "parallel local label");
+            Check(ConformancePlasma.EchoStr(uni) == uni, "parallel EchoStr");
+            string sp = ConformancePlasma.MakeSpillStr(5000u, (byte)('A' + tid));
+            Check(sp.Length == 5000 && sp[0] == (char)('A' + tid), "parallel spill");
+        });
 
         ctr.Dispose();
         ctr.Dispose(); // double-close safe

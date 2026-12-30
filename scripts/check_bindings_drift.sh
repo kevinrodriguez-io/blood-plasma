@@ -37,4 +37,20 @@ git -C "$ROOT" diff --exit-code -- \
     apps/pulse/bindings \
     apps/pulse/core/pulse_plasma_ffi.blood
 
+DIRTY_OR_UNTRACKED="$(git -C "$ROOT" status --porcelain -- \
+    tests/conformance/bindings \
+    fixtures/conformance/conformance_plasma_ffi.blood \
+    benches/bindings \
+    benches/core/plasma_bench_plasma_ffi.blood \
+    examples/ledger/bindings \
+    examples/ledger/ledger_plasma_ffi.blood \
+    apps/pulse/bindings \
+    apps/pulse/core/pulse_plasma_ffi.blood)"
+
+if [ -n "$DIRTY_OR_UNTRACKED" ]; then
+    echo "FAIL: unexpected untracked or modified generated files detected:" >&2
+    printf '%s\n' "$DIRTY_OR_UNTRACKED" >&2
+    exit 1
+fi
+
 echo "PASS: all checked-in bindings and Blood FFI scaffolding match plasma generate (0 drift)"

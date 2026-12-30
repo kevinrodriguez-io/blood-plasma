@@ -157,21 +157,37 @@ for fn, exc_cls in [
     except exc_cls:
         pass
 
-# 4. Object lifecycle: concurrent threads, double-close, use-after-close, leak loop
+# 4. Object lifecycle: cross-thread handoff, 4-thread parallel handles, double-close, use-after-close, leak loop
 with lib.create_stress_counter("py", 10) as ctr:
-    def worker() -> None:
-        for _ in range(250):
+    def handoff_worker() -> None:
+        for _ in range(500):
             ctr.add(1)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex_pool:
-        futs = [ex_pool.submit(worker) for _ in range(4)]
-        for f in futs:
-            f.result()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool1:
+        pool1.submit(handoff_worker).result()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool2:
+        pool2.submit(handoff_worker).result()
 
     assert ctr.value() == 1010
     assert ctr.label() == "py:1010"
     assert ctr.append_note(uni) == 1
     assert ctr.notes() == [uni]
+
+    def parallel_worker(tid: int) -> None:
+        with lib.create_stress_counter(f"py-{tid}", tid * 100) as local:
+            for _ in range(250):
+                local.add(1)
+            assert local.value() == tid * 100 + 250
+            assert local.label() == f"py-{tid}:{tid * 100 + 250}"
+            assert lib.echo_str(uni) == uni
+            sp = lib.make_spill_str(5000, ord("A") + tid)
+            assert len(sp) == 5000 and sp[0] == chr(ord("A") + tid)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex_pool:
+        futs = [ex_pool.submit(parallel_worker, tid) for tid in range(4)]
+        for f in futs:
+            f.result()
+
     ctr.close()
     ctr.close()  # double-close safe
 

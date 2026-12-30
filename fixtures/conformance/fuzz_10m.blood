@@ -236,7 +236,11 @@ pub fn main() -> u8 {
             assert st_b == plasma_rt.STATUS_OK && wr == total
             if total <= 4096u64 {
                 assert sp == 0
-                assert scratch4k[4] == 65u8 && scratch4k[total - 1] == in_big[total - 1]
+                let bi: u64 = 0
+                while bi < total {
+                    assert scratch4k[bi] == in_big[bi]
+                    bi += 1
+                }
             } else {
                 assert sp != 0
                 let small_dst: [u8; 16] = [0u8; 16]
@@ -244,7 +248,11 @@ pub fn main() -> u8 {
                 assert plasma_rt.drain_spill(sp, mut small_dst) == 0
                 let full: Vec<u8> = Vec.filled(total, 0u8)
                 assert plasma_rt.drain_spill(sp, mut full) == total
-                assert full[4] == 65u8 && full[total - 1] == in_big[total - 1]
+                let bi: u64 = 0
+                while bi < total {
+                    assert full[bi] == in_big[bi]
+                    bi += 1
+                }
                 if plasma_rt.free_spill(sp) { spills_leaked += 1 }
             }
             exp_c += 1
@@ -257,7 +265,7 @@ pub fn main() -> u8 {
         if sp0 != 0 { spills_leaked += 1 }
         assert sp0 == 0 && wr0 == 0
 
-        // Spill-buffer cycle verification: 10,000 park + undersized-retry + full-drain + byte-equality + double-free
+        // Spill-buffer cycle verification: 10,000 park + undersized-retry + full-drain + full byte-equality + double-free
         let tiny: [u8; 8] = [0u8; 8]
         let dst: [u8; 64] = [0u8; 64]
         let s_i: u64 = 0
@@ -270,7 +278,11 @@ pub fn main() -> u8 {
             assert wr == 64 && h != 0
             assert plasma_rt.drain_spill(h, mut tiny) == 0
             assert plasma_rt.drain_spill(h, mut dst) == 64
-            assert dst[0] == fill && dst[31] == fill && dst[63] == fill
+            let dj: u64 = 0
+            while dj < 64u64 {
+                assert dst[dj] == fill
+                dj += 1
+            }
             if plasma_rt.free_spill(h) { spills_leaked += 1 }
             s_i += 1
         }

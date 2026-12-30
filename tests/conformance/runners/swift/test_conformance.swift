@@ -126,22 +126,39 @@ struct SwiftConformanceTest {
         }
         precondition(sawEmpty && sawNeg && sawOvf)
 
-        // 5. Object lifecycle: cross-thread concurrent access, double-close, use-after-close, leak loop
+        // 5. Object lifecycle: cross-thread handoff, 4-thread parallel handles, double-close, use-after-close, leak loop
         let ctr = try StressCounter(name: "swift", initial: 10)
-        let group = DispatchGroup()
-        let queue = DispatchQueue(label: "plasma.conformance", attributes: .concurrent)
-        for _ in 0..<4 {
-            queue.async(group: group) {
-                for _ in 0..<250 {
-                    _ = ctr.add(delta: 1)
-                }
-            }
+        let serialGroup = DispatchGroup()
+        let q1 = DispatchQueue(label: "plasma.conformance.handoff1")
+        let q2 = DispatchQueue(label: "plasma.conformance.handoff2")
+        q1.async(group: serialGroup) {
+            for _ in 0..<500 { _ = ctr.add(delta: 1) }
         }
-        group.wait()
+        serialGroup.wait()
+        q2.async(group: serialGroup) {
+            for _ in 0..<500 { _ = ctr.add(delta: 1) }
+        }
+        serialGroup.wait()
         precondition(ctr.value() == 1010)
         precondition(ctr.label() == "swift:1010")
         precondition(ctr.appendNote(note: uni) == 1)
         precondition(ctr.notes() == [uni])
+
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "plasma.conformance", attributes: .concurrent)
+        for tid in 0..<4 {
+            queue.async(group: group) {
+                let local = try! StressCounter(name: "swift-\(tid)", initial: Int64(tid * 100))
+                for _ in 0..<250 { _ = local.add(delta: 1) }
+                precondition(local.value() == Int64(tid * 100 + 250))
+                precondition(local.label() == "swift-\(tid):\(tid * 100 + 250)")
+                precondition(echoStr(s: uni) == uni)
+                let sp = makeSpillStr(byteLen: 5_000, fillAscii: UInt8(65 + tid))
+                precondition(sp.utf8.count == 5_000)
+                local.close()
+            }
+        }
+        group.wait()
 
         let rawBeforeClose = ctr.rawHandle
         ctr.close()

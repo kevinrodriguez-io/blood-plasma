@@ -10,6 +10,7 @@ CHECK_REGRESSION=0
 CHECK_INVARIANTS=0
 STRICT=0
 MAX_RATIO="2.5"
+BASELINE="$ROOT/benches/results.json"
 BLOOD_BENCH_LOG=""
 
 while [ "$#" -gt 0 ]; do
@@ -18,6 +19,10 @@ while [ "$#" -gt 0 ]; do
         --check-regression) CHECK_REGRESSION=1 ;;
         --check-invariants) CHECK_INVARIANTS=1 ;;
         --strict) STRICT=1 ;;
+        --baseline)
+            shift
+            BASELINE="${1:?--baseline requires a path}"
+            ;;
         --max-ratio)
             shift
             MAX_RATIO="${1:?--max-ratio requires a value}"
@@ -118,6 +123,9 @@ if command -v kotlinc >/dev/null 2>&1; then
 elif [ "$STRICT" -eq 1 ]; then
     echo "FAIL: kotlinc not found in --strict mode" >&2
     exit 1
+elif [ "$CHECK_REGRESSION" -eq 1 ] && [ -f "$BASELINE" ] && grep -q '"kotlin_jni"' "$BASELINE"; then
+    echo "FAIL: kotlinc not found, but regression baseline $BASELINE requires kotlin_jni" >&2
+    exit 1
 else
     echo "NOTE: kotlinc not installed locally — benchmarking Java/Raw JNI (labeled java_raw_jni; real BenchKotlin.kt enforced in CI --strict mode)"
     mkdir -p "$TARGET/bench_jni_classes"
@@ -154,6 +162,12 @@ fi
 if [ "$STRICT" -eq 1 ]; then
     EXTRA_ARGS+=(--strict-kotlin)
 fi
+if [ "$CHECK_REGRESSION" -eq 1 ]; then
+    EXTRA_ARGS+=(--check-regression "$BASELINE" --max-ratio "$MAX_RATIO")
+fi
+if [ "$CHECK_INVARIANTS" -eq 1 ]; then
+    EXTRA_ARGS+=(--check-invariants "$BASELINE")
+fi
 
 if [ "$UPDATE_README" -eq 1 ]; then
     python3 "$ROOT/benches/report.py" \
@@ -163,22 +177,12 @@ if [ "$UPDATE_README" -eq 1 ]; then
         --blood-version "$BLOOD_VER" \
         --update-readme "$ROOT/README.md" \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
-elif [ "$CHECK_REGRESSION" -eq 1 ]; then
+elif [ "$CHECK_REGRESSION" -eq 1 ] || [ "$CHECK_INVARIANTS" -eq 1 ]; then
     python3 "$ROOT/benches/report.py" \
         --jsonl "$JSONL_OUT" \
         --json-out "$TARGET/bench_results_ci.json" \
         --md-out "$TARGET/bench_results_ci.md" \
         --blood-version "$BLOOD_VER" \
-        --check-regression "$ROOT/benches/results.json" \
-        --max-ratio "$MAX_RATIO" \
-        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
-elif [ "$CHECK_INVARIANTS" -eq 1 ]; then
-    python3 "$ROOT/benches/report.py" \
-        --jsonl "$JSONL_OUT" \
-        --json-out "$TARGET/bench_results_ci.json" \
-        --md-out "$TARGET/bench_results_ci.md" \
-        --blood-version "$BLOOD_VER" \
-        --check-invariants "$ROOT/benches/results.json" \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 else
     python3 "$ROOT/benches/report.py" \

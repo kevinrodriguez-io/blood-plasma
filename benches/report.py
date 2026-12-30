@@ -50,15 +50,15 @@ REQUIRED_CI_LANGS = [
     "node_wasm32",
 ]
 
-REQUIRED_NATIVE_BENCHES = [
-    "plasma_bench.bench_tier0_add_cents",
-    "plasma_bench.bench_tier1_aos_1k",
-    "plasma_bench.bench_tier1_aos_10k",
-    "plasma_bench.bench_tier1_soa_1k",
-    "plasma_bench.bench_tier1_soa_10k",
-    "plasma_bench.bench_tier2_pwf_small_str",
-    "plasma_bench.bench_tier2_pwf_snapshot",
-]
+REQUIRED_NATIVE_BENCH_CAPS: dict[str, float] = {
+    "plasma_bench.bench_tier0_add_cents": 50.0,
+    "plasma_bench.bench_tier1_aos_1k": 5_000.0,
+    "plasma_bench.bench_tier1_aos_10k": 50_000.0,
+    "plasma_bench.bench_tier1_soa_1k": 5_000.0,
+    "plasma_bench.bench_tier1_soa_10k": 50_000.0,
+    "plasma_bench.bench_tier2_pwf_small_str": 500.0,
+    "plasma_bench.bench_tier2_pwf_snapshot": 5_000.0,
+}
 
 
 def fmt_ns(ns: float | None) -> str:
@@ -171,7 +171,8 @@ def check_blood_bench_log(log_path: Path, errors: list[str]) -> None:
         errors.append(f"blood bench log missing: {log_path}")
         return
     found: dict[str, float] = {}
-    pat = re.compile(r"^(plasma_bench\.\S+)\s+([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)")
+    num_re = r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    pat = re.compile(rf"^(plasma_bench\.\S+)\s+({num_re})\s+({num_re})")
     for line in log_path.read_text(encoding="utf-8").splitlines():
         m = pat.match(line.strip())
         if m:
@@ -182,13 +183,11 @@ def check_blood_bench_log(log_path: Path, errors: list[str]) -> None:
                 errors.append(f"invalid blood bench numbers for {name}: med={med}, p95={p95}")
             else:
                 found[name] = med
-    for req in REQUIRED_NATIVE_BENCHES:
+    for req, cap_ns in REQUIRED_NATIVE_BENCH_CAPS.items():
         if req not in found:
             errors.append(f"missing native blood bench result: {req}")
-    if "plasma_bench.bench_tier0_add_cents" in found and found["plasma_bench.bench_tier0_add_cents"] > 50.0:
-        errors.append(f"native blood bench tier0_add_cents too slow: {found['plasma_bench.bench_tier0_add_cents']} ns > 50 ns")
-    if "plasma_bench.bench_tier2_pwf_small_str" in found and found["plasma_bench.bench_tier2_pwf_small_str"] > 500.0:
-        errors.append(f"native blood bench tier2_pwf_small_str too slow: {found['plasma_bench.bench_tier2_pwf_small_str']} ns > 500 ns")
+        elif found[req] > cap_ns:
+            errors.append(f"native blood bench {req} too slow: {found[req]} ns > {cap_ns} ns")
 
 
 def check_regression(data: dict[str, Any], baseline_path: Path, max_ratio: float, blood_bench_log: Path | None) -> int:
@@ -238,10 +237,13 @@ def check_regression(data: dict[str, Any], baseline_path: Path, max_ratio: float
     return 0
 
 
-def check_invariants(data: dict[str, Any], baseline_path: Path | None, strict_kotlin: bool, blood_bench_log: Path | None) -> int:
+def check_invariants(data: dict[str, Any], baseline_path: Path, strict_kotlin: bool, blood_bench_log: Path | None) -> int:
     """Hardware-independent CI gate enforced on BOTH macOS and Linux runners."""
+    if not baseline_path.exists():
+        print(f"FAIL: baseline file missing at {baseline_path}", file=sys.stderr)
+        return 1
     failures: list[str] = []
-    base = json.loads(baseline_path.read_text(encoding="utf-8")) if (baseline_path and baseline_path.exists()) else None
+    base = json.loads(baseline_path.read_text(encoding="utf-8"))
     check_wasm_size(data, base, failures)
 
     expected_langs = list(REQUIRED_CI_LANGS)
@@ -337,13 +339,19 @@ def main() -> int:
             }
             continue
         if "lang" in rec and "bench" in rec:
+            lang = str(rec["lang"])
+            bkey = str(rec["bench"])
             entry = {
                 "median_ns": rec.get("median_ns"),
                 "p95_ns": rec.get("p95_ns"),
                 "ops_per_sec": rec.get("ops_per_sec"),
             }
-            validate_metric(str(rec["lang"]), str(rec["bench"]), entry, parse_errors)
-            results.setdefault(str(rec["bench"]), {})[str(rec["lang"])] = entry
+            validate_metric(lang, bkey, entry, parse_errors)
+            bucket = results.setdefault(bkey, {})
+            if lang in bucket:
+                parse_errors.append(f"line {lineno}: duplicate result row for {lang}/{bkey}")
+            else:
+                bucket[lang] = entry
         else:
             parse_errors.append(f"line {lineno}: unrecognized record keys {list(rec.keys())}")
 

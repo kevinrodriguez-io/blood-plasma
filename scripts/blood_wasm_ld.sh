@@ -31,9 +31,16 @@ else
     fi
 fi
 
-# Verify LLD major version >= BLOOD_CC major version when BLOOD_CC is set (LLVM bitcode requires reader >= producer).
+# Verify LLD major version >= C compiler major version (LLVM bitcode requires reader >= producer).
+CC_BIN=""
 if [ -n "${BLOOD_CC:-}" ] && [ -x "${BLOOD_CC}" ]; then
-    cc_ver="$("$BLOOD_CC" --version 2>/dev/null | head -n 1 || true)"
+    CC_BIN="${BLOOD_CC}"
+else
+    CC_BIN="$(command -v clang 2>/dev/null || command -v cc 2>/dev/null || true)"
+fi
+
+if [ -n "${CC_BIN}" ]; then
+    cc_ver="$("$CC_BIN" --version 2>/dev/null | head -n 1 || true)"
     if [ "$IS_RUST_LLD" -eq 1 ]; then
         ld_ver="$("$WASM_LD" -flavor wasm --version 2>/dev/null | head -n 1 || true)"
     else
@@ -42,7 +49,7 @@ if [ -n "${BLOOD_CC:-}" ] && [ -x "${BLOOD_CC}" ]; then
     cc_maj="$(printf '%s\n' "$cc_ver" | sed -nE 's/.*clang version ([0-9]+)\..*/\1/p')"
     ld_maj="$(printf '%s\n' "$ld_ver" | sed -nE 's/.*LLD ([0-9]+)\..*/\1/p')"
     if [ -n "$cc_maj" ] && [ -n "$ld_maj" ] && [ "$ld_maj" -lt "$cc_maj" ]; then
-        echo "blood_wasm_ld.sh: LLVM version skew: BLOOD_CC ($BLOOD_CC) is LLVM $cc_maj, but linker ($WASM_LD) is LLD $ld_maj" >&2
+        echo "blood_wasm_ld.sh: LLVM version skew: C compiler ($CC_BIN) is LLVM $cc_maj, but linker ($WASM_LD) is LLD $ld_maj" >&2
         exit 1
     fi
 fi

@@ -23,8 +23,6 @@ env:
   WASMTIME_SHA256_DARWIN_ARM64: "3b4db97627b6f58737f9fda994a861a49a38044382eaf357625233361fa57ef3"
   WASMTIME_SHA256_LINUX_X86_64: "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b"
   RUST_VERSION: "1.97.1"
-  PLAYWRIGHT_VERSION: "1.66.1"
-  TYPESCRIPT_VERSION: "5.8.3"
 
 jobs:
   blood-core-and-fuzz:
@@ -110,20 +108,7 @@ jobs:
 
       - name: Install Kotlin compiler ${{ env.KOTLIN_VERSION }} (SHA-256 verified)
         shell: bash
-        run: |
-          set -euo pipefail
-          TMP_KT="$(mktemp -d "${TMPDIR:-/tmp}/kotlin-install-XXXXXX")"
-          trap 'rm -rf "$TMP_KT"' EXIT
-          curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" -o "${TMP_KT}/kotlinc.zip"
-          if command -v shasum >/dev/null 2>&1; then
-            ACTUAL="$(shasum -a 256 "${TMP_KT}/kotlinc.zip" | awk '{print $1}')"
-          else
-            ACTUAL="$(sha256sum "${TMP_KT}/kotlinc.zip" | awk '{print $1}')"
-          fi
-          test "${ACTUAL}" = "${KOTLIN_SHA256}"
-          unzip -q "${TMP_KT}/kotlinc.zip" -d "$HOME/.kotlin"
-          echo "$HOME/.kotlin/kotlinc/bin" >> "$GITHUB_PATH"
-          "$HOME/.kotlin/kotlinc/bin/kotlinc" -version
+        run: bash scripts/ci_install_kotlin.sh
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
@@ -146,15 +131,15 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install pinned Playwright Chromium & TypeScript compiler
+      - name: Install lockfile-pinned Playwright Chromium & TypeScript compiler
         shell: bash
         run: |
           set -euo pipefail
-          npm install --no-save "playwright@${PLAYWRIGHT_VERSION}" "typescript@${TYPESCRIPT_VERSION}"
+          npm --prefix tests/conformance/runners/browser ci --ignore-scripts
           if [ "${RUNNER_OS}" = "Linux" ]; then
-            npx playwright install --with-deps chromium
+            npx --prefix tests/conformance/runners/browser playwright install --with-deps chromium
           else
-            npx playwright install chromium
+            npx --prefix tests/conformance/runners/browser playwright install chromium
           fi
 
       - name: Install Wasmtime v${{ env.WASMTIME_VERSION }} (SHA-256 verified)
@@ -256,19 +241,7 @@ jobs:
 
       - name: Install Kotlin compiler ${{ env.KOTLIN_VERSION }} (SHA-256 verified)
         shell: bash
-        run: |
-          set -euo pipefail
-          TMP_KT="$(mktemp -d "${TMPDIR:-/tmp}/kotlin-install-XXXXXX")"
-          trap 'rm -rf "$TMP_KT"' EXIT
-          curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" -o "${TMP_KT}/kotlinc.zip"
-          if command -v shasum >/dev/null 2>&1; then
-            ACTUAL="$(shasum -a 256 "${TMP_KT}/kotlinc.zip" | awk '{print $1}')"
-          else
-            ACTUAL="$(sha256sum "${TMP_KT}/kotlinc.zip" | awk '{print $1}')"
-          fi
-          test "${ACTUAL}" = "${KOTLIN_SHA256}"
-          unzip -q "${TMP_KT}/kotlinc.zip" -d "$HOME/.kotlin"
-          echo "$HOME/.kotlin/kotlinc/bin" >> "$GITHUB_PATH"
+        run: bash scripts/ci_install_kotlin.sh
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
@@ -291,14 +264,20 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Run native blood bench & 8-language benchmark suite with strict invariant + WASM size gate
+      - name: Run native blood bench & 8-language benchmark suite with regression, invariant & WASM size gates
         shell: bash
         run: |
           set -euo pipefail
           blood pkg fetch
           mkdir -p target
           blood bench benches/core/bench_native.blood --samples 5 --warmup-ms 20 --min-ms 20 | tee target/blood_bench.log
-          bash benches/run_benchmarks.sh --check-invariants --strict --blood-bench-log target/blood_bench.log
+          bash benches/run_benchmarks.sh \
+            --check-regression \
+            --check-invariants \
+            --baseline "benches/baselines/ci-${{ matrix.os }}.json" \
+            --max-ratio 2.5 \
+            --strict \
+            --blood-bench-log target/blood_bench.log
           cat target/bench_results_ci.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload benchmark artifacts

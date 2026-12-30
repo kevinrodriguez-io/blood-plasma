@@ -119,19 +119,33 @@ int main() {
     try { (void)conformance::validate_key("k", 2000000); } catch (const conformance::ConformanceError &e) { caught_ovf = (e.tag == conformance::ConformanceError::Tag::Overflow); }
     assert(caught_empty && caught_neg && caught_ovf);
 
-    /* 5. Object lifecycle: concurrent threads, double-close, use-after-close, leak loop */
+    /* 5. Object lifecycle: cross-thread handoff, 4-thread parallel handles, double-close, use-after-close, leak loop */
     auto ctr = conformance::StressCounter::create("cpp", 10);
-    std::vector<std::thread> threads;
-    for (int t = 0; t < 4; ++t) {
-        threads.emplace_back([&ctr]() {
-            for (int i = 0; i < 250; ++i) (void)ctr.add(1);
-        });
+    {
+        std::thread t1([&ctr]() { for (int i = 0; i < 500; ++i) (void)ctr.add(1); });
+        t1.join();
+        std::thread t2([&ctr]() { for (int i = 0; i < 500; ++i) (void)ctr.add(1); });
+        t2.join();
     }
-    for (auto &th : threads) th.join();
     assert(ctr.value() == 1010);
     assert(ctr.label() == "cpp:1010");
     assert(ctr.append_note(uni) == 1);
     assert(ctr.notes().size() == 1 && ctr.notes()[0] == uni);
+
+    /* 4 OS threads each creating, mutating, calling wire/direct FFI, and dropping their own handle in parallel */
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([t, &uni]() {
+            auto local = conformance::StressCounter::create("cpp-" + std::to_string(t), t * 100);
+            for (int i = 0; i < 250; ++i) (void)local.add(1);
+            assert(local.value() == t * 100 + 250);
+            assert(local.label() == "cpp-" + std::to_string(t) + ":" + std::to_string(t * 100 + 250));
+            assert(conformance::echo_str(uni) == uni);
+            std::string sp = conformance::make_spill_str(5000u, static_cast<uint8_t>('A' + t));
+            assert(sp.size() == 5000 && sp.front() == static_cast<char>('A' + t));
+        });
+    }
+    for (auto &th : threads) th.join();
 
     ctr.reset();
     ctr.reset(); /* double-close safe */

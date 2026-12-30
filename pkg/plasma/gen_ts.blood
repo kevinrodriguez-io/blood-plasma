@@ -1370,15 +1370,21 @@ priv fn ts_or_js_read_expr(t: TypeRef, is_ts: bool) -> str {
 
 priv fn wasm_single_scalar_leaf(c: Contract, t: TypeRef) -> Option<TypeRef> {
     if t.kind != .Record { return .None }
+    let (orig_sz, _) = c.c_type_layout(t)
     let cur = t.clone()
     let depth: u64 = 0
     while cur.kind == .Record && depth < 16 {
         let .Some(r) = c.find_record(cur.name) else { return .None }
-        if r.fields.len() != 1 { return .None }
+        if r.fields.len() != 1 || r.repr_packed || r.repr_align != 0 { return .None }
         cur = r.fields[0].ty.clone()
         depth += 1
     }
-    if cur.is_scalar_value() || cur.kind == .Enum { return .Some(move cur) }
+    if cur.is_scalar_value() || cur.kind == .Enum {
+        let (leaf_sz, _) = c.c_type_layout(cur)
+        if orig_sz == leaf_sz {
+            return .Some(move cur)
+        }
+    }
     .None
 }
 

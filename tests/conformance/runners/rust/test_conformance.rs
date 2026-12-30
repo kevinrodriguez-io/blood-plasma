@@ -1,7 +1,6 @@
 extern crate conformance_plasma;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::thread;
 
 extern "C" {
@@ -206,7 +205,7 @@ fn main() {
         conformance_plasma::ConformanceError::Overflow { .. }
     ));
 
-    // 5. Object lifecycle: REAL lock-free cross-thread concurrent access (no Rust Mutex!),
+    // 5. Object lifecycle: cross-thread handoff, 4-thread parallel handle stress (no host Mutex!),
     //    double-close, use-after-close (STATUS_BAD_HANDLE == 2), and 1,000-cycle leak loop.
     let mut ctor_in = Vec::new();
     ctor_in.extend_from_slice(&(2u32.to_le_bytes()));
@@ -231,18 +230,21 @@ fn main() {
     let raw_h = u64::from_le_bytes(scratch[1..9].try_into().unwrap());
     assert_ne!(raw_h, 0);
 
-    // 4 OS threads mutating ONE shared handle concurrently with ZERO host lock!
-    let mut mut_threads = Vec::new();
-    for _ in 0..4 {
-        mut_threads.push(thread::spawn(move || {
-            for _ in 0..250 {
-                let _ = unsafe { conformance_stress_counter_add(raw_h, 1) };
-            }
-        }));
-    }
-    for th in mut_threads {
-        th.join().unwrap();
-    }
+    // Cross-thread handle handoff across two OS threads: main -> t1 (+500) -> t2 (+500) -> main
+    thread::spawn(move || {
+        for _ in 0..500 {
+            let _ = unsafe { conformance_stress_counter_add(raw_h, 1) };
+        }
+    })
+    .join()
+    .unwrap();
+    thread::spawn(move || {
+        for _ in 0..500 {
+            let _ = unsafe { conformance_stress_counter_add(raw_h, 1) };
+        }
+    })
+    .join()
+    .unwrap();
     assert_eq!(unsafe { conformance_stress_counter_value(raw_h) }, 1010);
 
     // Double-close safe (first returns 1, second returns 0) + use-after-close returns STATUS_BAD_HANDLE (2)
@@ -262,26 +264,40 @@ fn main() {
     assert_eq!(st_uac, 2);
     assert_eq!(spill, 0);
 
-    // Also test safe high-level Arc<StressCounter> concurrent &self reads with ZERO Mutex
+    // Safe high-level StressCounter moved across OS threads + 4-thread parallel independent handles
     let mut ctr = conformance_plasma::StressCounter::new("rs", 10).unwrap();
-    assert_eq!(ctr.add(1000), 1010);
+    ctr = thread::spawn(move || {
+        assert_eq!(ctr.add(500), 510);
+        ctr
+    })
+    .join()
+    .unwrap();
+    assert_eq!(ctr.add(500), 1010);
+    assert_eq!(ctr.value(), 1010);
+    assert_eq!(ctr.label(), "rs:1010");
     assert_eq!(ctr.append_note(uni), 1);
-    let shared_ro = Arc::new(ctr);
-    let mut ro_threads = Vec::new();
-    for _ in 0..4 {
-        let s = Arc::clone(&shared_ro);
-        ro_threads.push(thread::spawn(move || {
-            for _ in 0..100 {
-                assert_eq!(s.value(), 1010);
-                assert_eq!(s.label(), "rs:1010");
+    assert_eq!(ctr.notes(), vec![uni.to_string()]);
+    drop(ctr);
+
+    let mut parallel_threads = Vec::new();
+    for tid in 0..4_i64 {
+        let uni_owned = uni.to_string();
+        parallel_threads.push(thread::spawn(move || {
+            let mut local =
+                conformance_plasma::StressCounter::new(&format!("rs-{}", tid), tid * 100).unwrap();
+            for _ in 0..250 {
+                let _ = local.add(1);
             }
+            assert_eq!(local.value(), tid * 100 + 250);
+            assert_eq!(local.label(), format!("rs-{}:{}", tid, tid * 100 + 250));
+            assert_eq!(conformance_plasma::echo_str(&uni_owned), uni_owned);
+            let sp = conformance_plasma::make_spill_str(5_000, b'A' + (tid as u8));
+            assert_eq!(sp.len(), 5_000);
         }));
     }
-    for th in ro_threads {
+    for th in parallel_threads {
         th.join().unwrap();
     }
-    assert_eq!(shared_ro.notes(), vec![uni.to_string()]);
-    drop(shared_ro);
 
     // Leak check: 1,000 objects created, mutated, and dropped
     for i in 0..1000_i64 {

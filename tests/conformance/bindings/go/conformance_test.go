@@ -3,6 +3,7 @@ package conformance
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"sync"
@@ -169,24 +170,24 @@ func TestConformanceUniversal(t *testing.T) {
 		t.Fatalf("expected Overflow, got %v", err)
 	}
 
-	// 5. Object lifecycle: concurrent goroutines (-race), double-close, use-after-close, leak loop
+	// 5. Object lifecycle: cross-thread handoff, 4-goroutine parallel handles (-race), double-close, use-after-close, leak loop
 	ctr, err := NewStressCounter("go", 10)
 	if err != nil {
 		t.Fatalf("NewStressCounter: %v", err)
 	}
-	var wg sync.WaitGroup
-	for g := 0; g < 4; g++ {
-		wg.Add(1)
+	for round := 0; round < 2; round++ {
+		var hwg sync.WaitGroup
+		hwg.Add(1)
 		go func() {
-			defer wg.Done()
-			for i := 0; i < 250; i++ {
+			defer hwg.Done()
+			for i := 0; i < 500; i++ {
 				_ = ctr.Add(1)
 			}
 		}()
+		hwg.Wait()
 	}
-	wg.Wait()
 	if ctr.Value() != 1010 {
-		t.Fatalf("concurrent Value = %d, want 1010", ctr.Value())
+		t.Fatalf("handoff Value = %d, want 1010", ctr.Value())
 	}
 	if lbl, err := ctr.Label(); err != nil || lbl != "go:1010" {
 		t.Fatalf("Label = %q %v", lbl, err)
@@ -196,6 +197,44 @@ func TestConformanceUniversal(t *testing.T) {
 	}
 	if notes, err := ctr.Notes(); err != nil || len(notes) != 1 || notes[0] != uni {
 		t.Fatalf("Notes = %v %v", notes, err)
+	}
+
+	// 4 parallel goroutines each owning and dropping their own handle + concurrent wire/spill calls under -race
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		tid := g
+		go func() {
+			defer wg.Done()
+			name := fmt.Sprintf("go-%d", tid)
+			local, err := NewStressCounter(name, int64(tid*100))
+			if err != nil {
+				errCh <- fmt.Errorf("tid %d create: %w", tid, err)
+				return
+			}
+			defer func() { _ = local.Close() }()
+			for i := 0; i < 250; i++ {
+				_ = local.Add(1)
+			}
+			if v := local.Value(); v != int64(tid*100+250) {
+				errCh <- fmt.Errorf("tid %d value=%d", tid, v)
+				return
+			}
+			if s, err := EchoStr(uni); err != nil || s != uni {
+				errCh <- fmt.Errorf("tid %d EchoStr: %v", tid, err)
+				return
+			}
+			if sp, err := MakeSpillStr(5000, byte('A'+tid)); err != nil || len(sp) != 5000 {
+				errCh <- fmt.Errorf("tid %d MakeSpillStr: len=%d err=%v", tid, len(sp), err)
+				return
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("parallel goroutine failure: %v", e)
 	}
 
 	// Double-close safe

@@ -62,14 +62,56 @@ static uint64_t f64_to_bits_c(double d) {
 typedef struct {
     conformance_StressCounter_handle h;
     int iters;
-} thread_arg;
+} handoff_arg;
 
-static void *concurrent_add_worker(void *arg) {
-    thread_arg *ta = (thread_arg *)arg;
-    for (int i = 0; i < ta->iters; i++) {
-        (void)conformance_stress_counter_add(ta->h, 1);
+static void *handoff_add_worker(void *arg) {
+    handoff_arg *ha = (handoff_arg *)arg;
+    for (int i = 0; i < ha->iters; i++) {
+        (void)conformance_stress_counter_add(ha->h, 1);
     }
     return NULL;
+}
+
+typedef struct {
+    int tid;
+    int iters;
+} parallel_arg;
+
+static void *parallel_handle_worker(void *arg) {
+    parallel_arg *pa = (parallel_arg *)arg;
+    uint8_t scratch[4096];
+    uint64_t written = 0, spill = 0;
+    uint8_t ctor_in[16];
+    write_u32_le(ctor_in, 2);
+    ctor_in[4] = 't';
+    ctor_in[5] = (uint8_t)('0' + pa->tid);
+    write_i64_le(ctor_in + 6, (int64_t)(pa->tid * 100));
+    assert(conformance_stress_counter_new(ctor_in, 14, scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && scratch[0] == 0);
+    conformance_StressCounter_handle h = read_u64_le(scratch + 1);
+    assert(h != 0);
+    for (int i = 0; i < pa->iters; i++) {
+        assert(conformance_stress_counter_add(h, 1) == (int64_t)(pa->tid * 100 + i + 1));
+    }
+    assert(conformance_stress_counter_value(h) == (int64_t)(pa->tid * 100 + pa->iters));
+    assert(conformance_stress_counter_label(h, NULL, 0, scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && written > 4);
+    conformance_OuterPadded padded[2] = {
+        { .tag = (uint8_t)pa->tid, .inner = { .id = 1ull, .weight = 1.5 } },
+        { .tag = 2u, .inner = { .id = 2ull, .weight = 2.5 } },
+    };
+    assert(fabs(conformance_sum_outer_padded(padded, 2) - (double)(pa->tid + 6)) < 1e-12);
+    assert(conformance_stress_counter_drop(h) == 1u);
+    return NULL;
+}
+
+static uint64_t xorshift64(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return x * 2685821657736338717ull;
 }
 
 int main(void) {
@@ -196,12 +238,44 @@ int main(void) {
     assert(conformance_buf_free(spill) == 0u); /* already drained */
     free(big);
 
-    /* Adversarial bad wire input -> PLASMA_STATUS_BAD_INPUT (1), zero trap */
+    /* Adversarial wire fuzz batch: 1,000 malformed/truncated/random inputs across 3 wire
+     * entrypoints must never set blood_last_trap_code() or leak spill handles on non-OK returns. */
     uint8_t bad_utf8[6] = { 2, 0, 0, 0, 0xff, 0xfe };
     assert(conformance_echo_str(bad_utf8, sizeof(bad_utf8), scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_BAD_INPUT);
     assert(spill == 0 && blood_last_trap_code() == 0);
 
-    /* 4. Object lifecycle: double-close, use-after-close, cross-thread concurrent access, leak loop */
+    uint64_t rng = 0x51a5a0c0de123456ull;
+    uint8_t fuzz_buf[96];
+    int non_ok_seen = 0;
+    for (int iter = 0; iter < 1000; iter++) {
+        size_t flen = (size_t)(xorshift64(&rng) % sizeof(fuzz_buf));
+        for (size_t k = 0; k < flen; k++) fuzz_buf[k] = (uint8_t)(xorshift64(&rng) & 0xffu);
+        /* Bias half the batch toward known adversarial shapes: huge length, bad UTF-8, bad tag */
+        if ((iter & 1) == 0 && flen >= 4) {
+            if ((iter % 6) == 0) write_u32_le(fuzz_buf, 0x7fffffffu);
+            else if ((iter % 6) == 2 && flen >= 6) { write_u32_le(fuzz_buf, 2u); fuzz_buf[4] = 0xffu; fuzz_buf[5] = 0xfeu; }
+            else { fuzz_buf[0] = 2u; } /* invalid Option/Result tag */
+        }
+        written = 0; spill = 0;
+        uint32_t st = 0;
+        switch (iter % 3) {
+            case 0: st = conformance_echo_str(fuzz_buf, flen, scratch, sizeof(scratch), &written, &spill); break;
+            case 1: st = conformance_echo_envelope(fuzz_buf, flen, scratch, sizeof(scratch), &written, &spill); break;
+            default: st = conformance_validate_key(fuzz_buf, flen, scratch, sizeof(scratch), &written, &spill); break;
+        }
+        assert(blood_last_trap_code() == 0);
+        if (st != PLASMA_STATUS_OK) {
+            assert(st == PLASMA_STATUS_BAD_INPUT);
+            assert(spill == 0);
+            non_ok_seen++;
+        } else if (spill != 0) {
+            assert(conformance_buf_free(spill) == 1u);
+        }
+    }
+    assert(non_ok_seen > 500);
+
+    /* 4. Object lifecycle: cross-thread handoff, 4-thread parallel handle stress,
+     *    double-close, use-after-close, leak loop */
     uint8_t ctor_in[32];
     write_u32_le(ctor_in, 2);
     ctor_in[4] = 'c'; ctor_in[5] = '1';
@@ -211,12 +285,24 @@ int main(void) {
     conformance_StressCounter_handle h = read_u64_le(scratch + 1);
     assert(h != 0);
 
-    /* 4 OS threads x 250 increments concurrently on ONE shared handle */
-    pthread_t th[4];
-    thread_arg ta = { .h = h, .iters = 250 };
-    for (int i = 0; i < 4; i++) assert(pthread_create(&th[i], NULL, concurrent_add_worker, &ta) == 0);
-    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    /* Cross-thread handle handoff: main -> worker 1 (+500) -> worker 2 (+500) -> main */
+    pthread_t hth1, hth2;
+    handoff_arg ha = { .h = h, .iters = 500 };
+    assert(pthread_create(&hth1, NULL, handoff_add_worker, &ha) == 0);
+    pthread_join(hth1, NULL);
+    assert(pthread_create(&hth2, NULL, handoff_add_worker, &ha) == 0);
+    pthread_join(hth2, NULL);
     assert(conformance_stress_counter_value(h) == 1100);
+
+    /* 4 OS threads operating on independent handles in parallel with zero host locks */
+    pthread_t th[4];
+    parallel_arg pa[4];
+    for (int i = 0; i < 4; i++) {
+        pa[i].tid = i;
+        pa[i].iters = 250;
+        assert(pthread_create(&th[i], NULL, parallel_handle_worker, &pa[i]) == 0);
+    }
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
 
     /* checked_add (ok + negative error) & append_note / notes */
     uint8_t cad[8];

@@ -144,12 +144,26 @@ fi
 
 echo ""
 echo "==> [9/10] TypeScript + Browser ESM (Node.js WASM32 + tsc --strict + wasmtime)"
-if command -v tsc >/dev/null 2>&1 || [ -x "$ROOT/node_modules/.bin/tsc" ]; then
-    TSC_BIN="$(command -v tsc 2>/dev/null || echo "$ROOT/node_modules/.bin/tsc")"
-    "$TSC_BIN" --noEmit --strict --target ES2023 --module NodeNext --moduleResolution NodeNext \
-        --allowImportingTsExtensions --lib ES2023,DOM,ESNext.Disposable \
-        "$BINDINGS/ts/conformance.ts"
-    echo "  PASS: tsc --noEmit --strict validated conformance.ts"
+TSC_BIN=""
+if [ -x "$RUNNERS/browser/node_modules/.bin/tsc" ]; then
+    TSC_BIN="$RUNNERS/browser/node_modules/.bin/tsc"
+elif command -v tsc >/dev/null 2>&1; then
+    TSC_BIN="$(command -v tsc)"
+elif [ -x "$ROOT/node_modules/.bin/tsc" ]; then
+    TSC_BIN="$ROOT/node_modules/.bin/tsc"
+fi
+
+if [ -n "$TSC_BIN" ]; then
+    for ts_file in \
+        "$BINDINGS/ts/conformance.ts" \
+        "$ROOT/benches/bindings/ts/plasma_bench.ts" \
+        "$ROOT/examples/ledger/bindings/ts/ledger.ts" \
+        "$ROOT/apps/pulse/bindings/ts/pulse.ts"; do
+        "$TSC_BIN" --noEmit --strict --target ES2023 --module NodeNext --moduleResolution NodeNext \
+            --allowImportingTsExtensions --lib ES2023,DOM,ESNext.Disposable \
+            "$ts_file"
+    done
+    echo "  PASS: tsc --noEmit --strict validated conformance.ts, plasma_bench.ts, ledger.ts, and pulse.ts"
 elif [ "$STRICT" -eq 1 ]; then
     echo "FAIL: tsc (TypeScript compiler) not found in --strict mode" >&2
     exit 1
@@ -162,8 +176,21 @@ assert_wasmtime_u64() {
     local fn_name="$2"
     local expected_hex="$3"
     shift 3
+    local tmp_out tmp_err
+    tmp_out="$(mktemp "${TMPDIR:-/tmp}/wasmtime-out-XXXXXX")"
+    tmp_err="$(mktemp "${TMPDIR:-/tmp}/wasmtime-err-XXXXXX")"
+    if ! wasmtime --invoke "$fn_name" -- "$wasm_file" "$@" >"$tmp_out" 2>"$tmp_err"; then
+        echo "FAIL: wasmtime --invoke $fn_name on $wasm_file failed:" >&2
+        cat "$tmp_err" >&2
+        rm -f "$tmp_out" "$tmp_err"
+        return 1
+    fi
     local raw_out
-    raw_out="$(wasmtime --invoke "$fn_name" -- "$wasm_file" "$@" 2>/dev/null | tr -d '[:space:]')"
+    raw_out="$(tr -d '[:space:]' < "$tmp_out")"
+    if [ -z "$raw_out" ] && [ -s "$tmp_err" ]; then
+        cat "$tmp_err" >&2
+    fi
+    rm -f "$tmp_out" "$tmp_err"
     python3 - "$raw_out" "$expected_hex" "$fn_name" "$wasm_file" <<'PY'
 import sys
 raw_out, expected_hex, fn_name, wasm_file = sys.argv[1:5]
@@ -204,7 +231,7 @@ fi
 
 echo ""
 echo "==> [10/10] Headless Chromium Browser WASM32 (Playwright)"
-if node -e 'import("playwright").then(() => process.exit(0)).catch(() => process.exit(1))' 2>/dev/null; then
+if (cd "$RUNNERS/browser" && node -e 'import("playwright").then(() => process.exit(0)).catch(() => process.exit(1))' 2>/dev/null); then
     node "$RUNNERS/browser/test_browser_wasm.mjs"
 elif [ "$STRICT" -eq 1 ]; then
     echo "FAIL: Playwright not installed in --strict mode" >&2

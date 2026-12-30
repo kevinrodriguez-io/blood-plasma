@@ -512,8 +512,7 @@ pub fn gen_python(c: Contract) -> str {
             w.open("def ${ctor_fn}(self${ps}) -> ${lo.name}:")
             emit_py_svc_setup(mut w, "self._lib", lm.svcs)
             if md.pass_mode != .Wire {
-                w.line("h = int(self._lib.${md.c_symbol}(${py_direct_args_with_svcs(md.params, lm.svcs)}))")
-                w.line("return ${lo.name}(self, h)")
+                emit_py_direct_ctor_call(mut w, m.c, "self._lib.${md.c_symbol}", md.params, lm.svcs, lo.name)
             } else {
                 w.line("w = PlasmaWireWriter()")
                 for p in md.params { emit_py_write(mut w, p.name, p.ty, 0) }
@@ -920,16 +919,13 @@ priv fn py_direct_args(params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
-priv fn emit_py_direct_call(
+priv fn emit_py_direct_args_setup(
     mut w: CodeWriter,
     c: Contract,
-    fn_expr: str,
     params: Vec<ParamDef>,
     svcs: Vec<str>,
-    ret: TypeRef,
     handle_arg: str,
-    is_void: bool,
-) {
+) -> str {
     let args = std.text.Builder.new()
     let cnt: u64 = 0
     if !handle_arg.is_empty() {
@@ -945,6 +941,8 @@ priv fn emit_py_direct_call(
         if cnt > 0 { args.push_str(", ") }
         let p = params[idx]
         if p.ty.kind == .Record {
+            // Note: by-value ctypes.Structure copies are ABI-marshaled by libffi;
+            // pointer/slice arguments with c_align > 8 use _aligned_array below.
             args.push_str("${p.name}._to_c()")
         } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
             let elem = p.ty.args[0]
@@ -964,7 +962,34 @@ priv fn emit_py_direct_call(
         }
         cnt += 1
     }
-    let raw_call = "${fn_expr}(${args.finish()})"
+    args.finish()
+}
+
+priv fn emit_py_direct_ctor_call(
+    mut w: CodeWriter,
+    c: Contract,
+    fn_expr: str,
+    params: Vec<ParamDef>,
+    svcs: Vec<str>,
+    obj_name: str,
+) {
+    let args = emit_py_direct_args_setup(mut w, c, params, svcs, "")
+    w.line("h = int(${fn_expr}(${args}))")
+    w.line("return ${obj_name}(self, h)")
+}
+
+priv fn emit_py_direct_call(
+    mut w: CodeWriter,
+    c: Contract,
+    fn_expr: str,
+    params: Vec<ParamDef>,
+    svcs: Vec<str>,
+    ret: TypeRef,
+    handle_arg: str,
+    is_void: bool,
+) {
+    let args = emit_py_direct_args_setup(mut w, c, params, svcs, handle_arg)
+    let raw_call = "${fn_expr}(${args})"
     if is_void {
         w.line(raw_call)
     } else if ret.kind == .Record {

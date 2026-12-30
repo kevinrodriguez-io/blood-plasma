@@ -311,7 +311,7 @@ pub fn conformance_trigger_trap_wire(in_buf: [u8], mut out_buf: [u8], mut out_wr
 
 @export("conformance_stress_counter_drop")
 pub fn conformance_stress_counter_drop(handle: u64) -> u32 {
-    if plasma_rt.handle_drop_sync_obj<StressCounter>(handle) { 1 } else { 0 }
+    if plasma_rt.handle_drop<StressCounter>(handle) { 1 } else { 0 }
 }
 
 priv fn _body_conformance_stress_counter_new(data: [u8]) -> Vec<u8> fails { plasma_rt.WireError } {
@@ -323,7 +323,7 @@ priv fn _body_conformance_stress_counter_new(data: [u8]) -> Vec<u8> fails { plas
     match try StressCounter.new(p_name, p_initial) {
         .Ok(obj) => {
             w.write_ok()
-            w.write_u64(plasma_rt.handle_new_sync_obj(move obj))
+            w.write_u64(plasma_rt.handle_new(move obj))
         }
         .Err(err) => {
             w.write_err()
@@ -347,35 +347,22 @@ pub fn conformance_stress_counter_new(in_buf: [u8], mut out_buf: [u8], mut out_w
 
 @export("conformance_stress_counter_value")
 pub fn conformance_stress_counter_value(handle: u64) -> i64 {
-    match plasma_rt.sync_obj_take<StressCounter>(handle) {
-        .Some(_lease) => {
-            let _res = StressCounter.value(_lease.value)
-            plasma_rt.sync_obj_put<StressCounter>(move _lease)
-            _res
-        }
-        .None => 0
-    }
+    let _res_opt = std.hot.try_with_box<StressCounter, i64>(handle, { obj: StressCounter => StressCounter.value(obj) })
+    _res_opt ?? 0
 }
 
 @export("conformance_stress_counter_add")
 pub fn conformance_stress_counter_add(handle: u64, delta: i64) -> i64 {
-    match plasma_rt.sync_obj_take<StressCounter>(handle) {
-        .Some(_lease) => {
-            let _res = StressCounter.add(mut _lease.value, delta)
-            plasma_rt.sync_obj_put<StressCounter>(move _lease)
-            _res
-        }
-        .None => 0
-    }
+    let _res_opt = std.hot.try_with_box_mut<StressCounter, i64>(handle, { mut obj: StressCounter => StressCounter.add(mut obj, delta) })
+    _res_opt ?? 0
 }
 
 priv fn _body_conformance_stress_counter_checked_add(handle: u64, data: [u8]) -> Option<Vec<u8>> fails { plasma_rt.WireError } {
     let cur = plasma_rt.WireCursor.new()
     let p_delta: i64 = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let .Some(_lease) = plasma_rt.sync_obj_take<StressCounter>(handle) else { return .None }
-    let res = try StressCounter.checked_add(mut _lease.value, p_delta)
-    plasma_rt.sync_obj_put<StressCounter>(move _lease)
+    let call_res: Option<Result<i64, ConformanceError>> = std.hot.try_with_box_mut(handle, { mut obj: StressCounter => try StressCounter.checked_add(mut obj, p_delta) })
+    let .Some(res) = call_res else { return .None }
     let w = plasma_rt.WireWriter.new()
     match res {
         .Ok(val) => {
@@ -410,9 +397,8 @@ pub fn conformance_stress_counter_checked_add(handle: u64, in_buf: [u8], mut out
 }
 
 priv fn _body_conformance_stress_counter_label(handle: u64, data: [u8]) -> Option<Vec<u8>> {
-    let .Some(_lease) = plasma_rt.sync_obj_take<StressCounter>(handle) else { return .None }
-    let val = StressCounter.label(_lease.value)
-    plasma_rt.sync_obj_put<StressCounter>(move _lease)
+    let call_res: Option<str> = std.hot.try_with_box(handle, { obj: StressCounter => StressCounter.label(obj) })
+    let .Some(val) = call_res else { return .None }
     let w = plasma_rt.WireWriter.new()
     plasma_rt.Data.encode_wire(val, mut w)
     .Some(w.into_vec())
@@ -441,9 +427,8 @@ priv fn _body_conformance_stress_counter_append_note(handle: u64, data: [u8]) ->
     let cur = plasma_rt.WireCursor.new()
     let p_note: str = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let .Some(_lease) = plasma_rt.sync_obj_take<StressCounter>(handle) else { return .None }
-    let val = StressCounter.append_note(mut _lease.value, p_note)
-    plasma_rt.sync_obj_put<StressCounter>(move _lease)
+    let call_res: Option<u64> = std.hot.try_with_box_mut(handle, { mut obj: StressCounter => StressCounter.append_note(mut obj, p_note) })
+    let .Some(val) = call_res else { return .None }
     let w = plasma_rt.WireWriter.new()
     plasma_rt.Data.encode_wire(val, mut w)
     .Some(w.into_vec())
@@ -469,9 +454,8 @@ pub fn conformance_stress_counter_append_note(handle: u64, in_buf: [u8], mut out
 }
 
 priv fn _body_conformance_stress_counter_notes(handle: u64, data: [u8]) -> Option<Vec<u8>> {
-    let .Some(_lease) = plasma_rt.sync_obj_take<StressCounter>(handle) else { return .None }
-    let val = StressCounter.notes(_lease.value)
-    plasma_rt.sync_obj_put<StressCounter>(move _lease)
+    let call_res: Option<Vec<str>> = std.hot.try_with_box(handle, { obj: StressCounter => StressCounter.notes(obj) })
+    let .Some(val) = call_res else { return .None }
     let w = plasma_rt.WireWriter.new()
     plasma_rt.Data.encode_wire(val, mut w)
     .Some(w.into_vec())
