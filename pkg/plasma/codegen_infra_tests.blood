@@ -193,7 +193,7 @@ test "lower_contract pre-computes service vtables, resolved needs, snapshots, an
     let sw = gen_swift(m.c)
     assert sw.contains("a.withUnsafeBufferPointer { buf_a in")
     assert sw.contains("b.withUnsafeBufferPointer { buf_b in")
-    assert sw.contains("let cItems_rows = rows.map { $0.toC() }\n    return weights.withUnsafeBufferPointer { buf_weights in\n        cItems_rows.withUnsafeBufferPointer { buf_rows in")
+    assert sw.contains("let cItems_rows = rows.map { $0.toC() }\n    let _raw: Double = weights.withUnsafeBufferPointer { buf_weights in\n        cItems_rows.withUnsafeBufferPointer { buf_rows in")
 
     // Go service callback returning a Record uses pointer wireWriter
     let go = gen_go(m.c)

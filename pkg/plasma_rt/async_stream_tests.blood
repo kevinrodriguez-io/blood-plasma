@@ -4,7 +4,7 @@ priv linear struct TestAsyncJob {
     sleep_ms: u64
     answer: u64
     comp: AsyncCompleter
-    cancel: std.tasks.CancelSource
+    cancel: PlasmaCancel
 }
 
 priv fn run_test_async_job(move job: TestAsyncJob, threaded: bool) needs { std.tasks.Tasks } {
@@ -23,7 +23,7 @@ priv fn run_test_async_job(move job: TestAsyncJob, threaded: bool) needs { std.t
         w.write_u64(res)
         AsyncCompleter.complete(move comp, STATUS_OK, w.into_vec())
     }
-    std.tasks.CancelSource.close(move cancel)
+    PlasmaCancel.close(move cancel)
 }
 
 test "async_await delivers off-thread wire payload with zero polling" {
@@ -79,10 +79,10 @@ test "concurrent async_cancel interrupts blocked async_await and 10s Blood sleep
             let std.sys.Thread.SpawnError { arg: j, error: _ } = move se
             let AsyncOwner { ch, cancel: ref_c } = move owner
             // Fallback: won't occur on native macOS/Linux; test cancel path explicitly
-            std.tasks.CancelSource.cancel(ref_c)
+            PlasmaCancel.cancel(ref_c)
             provide { std.tasks.PoolTasks } { run_test_async_job(move j, false) }
             release_async_ch(move ch)
-            std.tasks.CancelSource.close(move ref_c)
+            PlasmaCancel.close(move ref_c)
             0u64
         }
     }
@@ -112,7 +112,7 @@ test "concurrent async_cancel interrupts blocked async_await and 10s Blood sleep
 priv linear struct TestStreamJob {
     count: u64
     raw_sink: RawStreamSink
-    cancel: std.tasks.CancelSource
+    cancel: PlasmaCancel
 }
 
 priv fn run_test_stream_producer(move job: TestStreamJob, threaded: bool) needs { std.tasks.Tasks } {
@@ -125,7 +125,7 @@ priv fn run_test_stream_producer(move job: TestStreamJob, threaded: bool) needs 
         }
         StreamSink.close(move s)
     })
-    std.tasks.CancelSource.close(move cancel)
+    PlasmaCancel.close(move cancel)
 }
 
 test "push stream_next delivers bounded backpressured items with zero polling and clean close" {
@@ -234,6 +234,7 @@ test "SharedObjectBox deferred drop succeeds while taken and tears down cleanly 
             let is_busy = match move second {
                 .Busy => true
                 .Invalid => false
+                .Poisoned => false
                 .Taken { cell: c2, value: v2 } => {
                     shared_obj_put<u64>(move c2, v2)
                     false
@@ -250,6 +251,7 @@ test "SharedObjectBox deferred drop succeeds while taken and tears down cleanly 
             let is_invalid = match move third {
                 .Invalid => true
                 .Busy => false
+                .Poisoned => false
                 .Taken { cell: c3, value: v3 } => {
                     shared_obj_put<u64>(move c3, v3)
                     false
@@ -263,6 +265,7 @@ test "SharedObjectBox deferred drop succeeds while taken and tears down cleanly 
         }
         .Busy => assert false
         .Invalid => assert false
+        .Poisoned => assert false
     }
 }
 
@@ -275,7 +278,7 @@ test "non-blocking WASM32 inline StreamSink overflows cleanly in exact FIFO orde
         assert sink.send(i * 10) == true
     }
     StreamSink.close(move sink)
-    std.tasks.CancelSource.close(move worker_cancel)
+    PlasmaCancel.close(move worker_cancel)
 
     let sub = stream_register(move owner, .None)
     assert sub != 0
@@ -300,10 +303,164 @@ test "non-blocking WASM32 inline StreamSink overflows cleanly in exact FIFO orde
     assert stream_free(sub) == true
 }
 
+test "16-thread contention serializes SyncObjectBox and SharedObjectBox with zero lost updates" {
+    let sync_h = handle_new<u64>(0u64)
+    let shared_h = handle_new_shared_obj<u64>(0u64)
+    assert sync_h != 0
+    assert shared_h != 0
+
+    let threads: Vec<std.sys.Thread<()>> = []
+    let spawn_ok = true
+    for _t in 0..16u64 {
+        let pair = (sync_h, shared_h)
+        let spawned = provide { std.sys.Threads.Live } {
+            std.sys.Thread.spawn(pair, { move p =>
+                let (sh, obh) = p
+                for _i in 0..200u64 {
+                    match handle_acquire_cell<u64>(sh) {
+                        .Some(cell_quad) => {
+                            let (cell, flags, svc, rcan) = move cell_quad
+                            let _ = std.sync.Shared.with_mutex<SharedObjCellState<u64>, bool>(cell, { mut st =>
+                                if (obj_flags_load(flags) & (OBJ_FLAG_DROPPED | OBJ_FLAG_POISONED)) != 0 {
+                                    return false
+                                }
+                                match std.mem.replace(mut st.value, .None) {
+                                    .Some(arc) => {
+                                        match shared_try_unwrap_exclusive<u64>(move arc, rcan) {
+                                            .Ok(v) => {
+                                                let next = v + 1
+                                                let prev = std.mem.replace(mut st.value, .Some(std.sync.Shared.new(next)))
+                                                if move prev is .Some(a) { std.sync.Shared.release(move a) }
+                                                true
+                                            }
+                                            .Err(still) => {
+                                                let prev = std.mem.replace(mut st.value, .Some(move still))
+                                                if move prev is .Some(a) { std.sync.Shared.release(move a) }
+                                                false
+                                            }
+                                        }
+                                    }
+                                    .None => false
+                                }
+                            })
+                            obj_flags_release(move flags)
+                            obj_unit_guard_release(move svc)
+                            reader_tracker_release(move rcan)
+                            handle_release_cell<u64>(move cell)
+                        }
+                        .None => {}
+                    }
+                    match shared_obj_acquire_cell<u64>(obh) {
+                        .Some(cell_quad) => {
+                            let (cell, flags, svc, rcan) = move cell_quad
+                            let _ = std.sync.Shared.with_mutex<SharedObjCellState<u64>, bool>(cell, { mut st =>
+                                if (obj_flags_load(flags) & (OBJ_FLAG_DROPPED | OBJ_FLAG_POISONED)) != 0 {
+                                    return false
+                                }
+                                match std.mem.replace(mut st.value, .None) {
+                                    .Some(arc) => {
+                                        match shared_try_unwrap_exclusive<u64>(move arc, rcan) {
+                                            .Ok(v) => {
+                                                let next = v + 1
+                                                let prev = std.mem.replace(mut st.value, .Some(std.sync.Shared.new(next)))
+                                                if move prev is .Some(a) { std.sync.Shared.release(move a) }
+                                                true
+                                            }
+                                            .Err(still) => {
+                                                let prev = std.mem.replace(mut st.value, .Some(move still))
+                                                if move prev is .Some(a) { std.sync.Shared.release(move a) }
+                                                false
+                                            }
+                                        }
+                                    }
+                                    .None => false
+                                }
+                            })
+                            obj_flags_release(move flags)
+                            obj_unit_guard_release(move svc)
+                            reader_tracker_release(move rcan)
+                            shared_obj_release_cell<u64>(move cell)
+                        }
+                        .None => {}
+                    }
+                }
+            })
+        }
+        match spawned {
+            .Ok(th) => threads.push(move th)
+            .Err(_) => { spawn_ok = false }
+        }
+    }
+    for th in move threads {
+        std.sys.Thread.join(move th)
+    }
+    assert spawn_ok
+
+    let (st_sync, opt_sync) = shared_obj_read_unpack(handle_acquire_read<u64>(sync_h))
+    assert st_sync == STATUS_OK
+    let final_sync = match move opt_sync {
+        .Some(pair) => {
+            let (arc, rt) = move pair
+            let v = std.sync.Shared.with(arc, { x => x })
+            std.sync.Shared.release(move arc)
+            reader_finish_read(move rt)
+            v
+        }
+        .None => 0u64
+    }
+    let (st_shared, opt_shared) = shared_obj_read_unpack(shared_obj_acquire_read<u64>(shared_h))
+    assert st_shared == STATUS_OK
+    let final_shared = match move opt_shared {
+        .Some(pair) => {
+            let (arc, rt) = move pair
+            let v = std.sync.Shared.with(arc, { x => x })
+            std.sync.Shared.release(move arc)
+            reader_finish_read(move rt)
+            v
+        }
+        .None => 0u64
+    }
+    assert final_sync == 3200
+    assert final_shared == 3200
+    assert handle_drop<u64>(sync_h) == true
+    assert handle_drop_shared_obj<u64>(shared_h) == true
+}
+
+test "poisoned object handle reports STATUS_POISONED and drops cleanly" {
+    let h = handle_new_shared_obj<u64>(55u64)
+    assert h != 0
+    shared_obj_mark_poisoned<u64>(h)
+
+    let (rst, ropt) = shared_obj_read_unpack(shared_obj_acquire_read<u64>(h))
+    assert rst == STATUS_POISONED
+    match move ropt {
+        .None => {}
+        .Some(pair) => {
+            let (a, rt) = move pair
+            std.sync.Shared.release(move a)
+            reader_finish_read(move rt)
+            assert false
+        }
+    }
+
+    let (tst, topt) = shared_obj_take_unpack(shared_obj_take<u64>(h))
+    assert tst == STATUS_POISONED
+    match move topt {
+        .None => {}
+        .Some(pair) => {
+            let (cell, v) = move pair
+            shared_obj_put<u64>(move cell, v)
+            assert false
+        }
+    }
+
+    assert handle_drop_shared_obj<u64>(h) == true
+}
+
 test "RawStreamSink.fail surfaces STREAM_POLL_ERROR instead of silent EOF" {
     let (owner, raw_sink, worker_cancel) = stream_channel_open(2u32)
     RawStreamSink.fail(move raw_sink)
-    std.tasks.CancelSource.close(move worker_cancel)
+    PlasmaCancel.close(move worker_cancel)
 
     let sub = stream_register(move owner, .None)
     assert sub != 0
@@ -313,4 +470,166 @@ test "RawStreamSink.fail surfaces STREAM_POLL_ERROR instead of silent EOF" {
     assert stream_next(sub, mut scratch, mut written, mut spill) == STREAM_POLL_ERROR
     assert stream_next(sub, mut scratch, mut written, mut spill) == STREAM_POLL_CLOSED
     assert stream_free(sub) == true
+}
+
+priv struct NonCloneState {
+    label: str
+    count: u64
+}
+
+test "non-Clone objects work in SyncObjectBox and SharedObjectBox via O(1) Shared<T> read borrow" {
+    let h1 = handle_new<NonCloneState>(NonCloneState { label: "sync-nc", count: 41 })
+    let h2 = handle_new_shared_obj<NonCloneState>(NonCloneState { label: "shared-nc", count: 42 })
+    assert h1 != 0 && h2 != 0
+
+    let (st1, opt1) = shared_obj_read_unpack(handle_acquire_read<NonCloneState>(h1))
+    assert st1 == STATUS_OK
+    let ok1 = match move opt1 {
+        .Some(pair) => {
+            let (arc, rt) = move pair
+            let res = std.sync.Shared.with(arc, { s => s.label == "sync-nc" && s.count == 41 })
+            std.sync.Shared.release(move arc)
+            reader_finish_read(move rt)
+            res
+        }
+        .None => false
+    }
+    assert ok1
+
+    let (st2, opt2) = shared_obj_read_unpack(shared_obj_acquire_read<NonCloneState>(h2))
+    assert st2 == STATUS_OK
+    let ok2 = match move opt2 {
+        .Some(pair) => {
+            let (arc, rt) = move pair
+            let res = std.sync.Shared.with(arc, { s => s.label == "shared-nc" && s.count == 42 })
+            std.sync.Shared.release(move arc)
+            reader_finish_read(move rt)
+            res
+        }
+        .None => false
+    }
+    assert ok2
+
+    assert handle_drop<NonCloneState>(h1) == true
+    assert handle_drop_shared_obj<NonCloneState>(h2) == true
+}
+
+priv linear struct ParallelReadArg {
+    handle: u64
+    barrier: std.sync.Shared<std.sync.Barrier>
+    ok_count: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+test "8 parallel readers execute simultaneously under ReaderTracker and wake waiting writer cleanly" {
+    let h = handle_new_shared_obj<u64>(777u64)
+    assert h != 0
+    let bar = std.sync.Shared.new(std.sync.Barrier.new(8u64))
+    let ok_cnt = std.sync.Shared.new_atomic<u64>(0u64)
+
+    let threads: Vec<std.sys.Thread<()>> = []
+    let spawn_ok = true
+    for _t in 0..8u64 {
+        let arg = ParallelReadArg {
+            handle: h
+            barrier: std.sync.Shared.share(bar)
+            ok_count: std.sync.Shared.share(ok_cnt)
+        }
+        let sp = provide { std.sys.Threads.Live } {
+            std.sys.Thread.spawn(move arg, { move a =>
+                let ParallelReadArg { handle, barrier, ok_count } = move a
+                let (st, opt) = shared_obj_read_unpack(shared_obj_acquire_read<u64>(handle))
+                if st == STATUS_OK {
+                    match move opt {
+                        .Some(pair) => {
+                            let (arc, rt) = move pair
+                            let (slot, guard) = reader_enter(rt)
+                            let got = match move guard {
+                                .Some(rg) => {
+                                    let v = std.sync.Shared.with_mutex(rg, { mut _ =>
+                                        // All 8 readers MUST arrive at the barrier concurrently inside their stripes!
+                                        let _ = std.sync.Shared.with(barrier, { b => b.wait() })
+                                        std.sync.Shared.with(arc, { x => x })
+                                    })
+                                    obj_unit_guard_release(move rg)
+                                    reader_leave_stripe(rt, slot)
+                                    v
+                                }
+                                .None => {
+                                    let _ = std.sync.Shared.with(barrier, { b => b.wait() })
+                                    std.sync.Shared.with(arc, { x => x })
+                                }
+                            }
+                            if got == 777u64 {
+                                std.sync.Shared.with(ok_count, { c => let _ = c.fetch_add(1u64, .AcqRel) })
+                            }
+                            std.sync.Shared.release(move arc)
+                            reader_finish_read(move rt)
+                        }
+                        .None => {}
+                    }
+                } else {
+                    match move opt {
+                        .Some(pair) => {
+                            let (arc, rt) = move pair
+                            std.sync.Shared.release(move arc)
+                            reader_finish_read(move rt)
+                        }
+                        .None => {}
+                    }
+                }
+                std.sync.Shared.release(move barrier)
+                std.sync.Shared.release_atomic(move ok_count)
+            })
+        }
+        match sp {
+            .Ok(th) => threads.push(move th)
+            .Err(se) => {
+                let std.sys.Thread.SpawnError { arg: a, error: _ } = move se
+                let ParallelReadArg { handle: _, barrier, ok_count } = move a
+                std.sync.Shared.release(move barrier)
+                std.sync.Shared.release_atomic(move ok_count)
+                spawn_ok = false
+            }
+        }
+    }
+    for th in move threads {
+        std.sys.Thread.join(move th)
+    }
+    let passed = std.sync.Shared.with(ok_cnt, { c => c.load(.Acquire) })
+    std.sync.Shared.release(move bar)
+    std.sync.Shared.release_atomic(move ok_cnt)
+    assert spawn_ok
+    assert passed == 8u64
+
+    // Writer takes exclusively with 0% spin after all 8 readers complete
+    let (tst, topt) = shared_obj_take_unpack(shared_obj_take<u64>(h))
+    assert tst == STATUS_OK
+    match move topt {
+        .Some(pair) => {
+            let (cell, v) = move pair
+            assert v == 777u64
+            shared_obj_put<u64>(move cell, v + 1)
+        }
+        .None => assert false
+    }
+    assert handle_drop_shared_obj<u64>(h) == true
+}
+
+test "62-bit callback nesting counter tracks nested cb_enter/cb_leave without premature clear" {
+    let flags = std.sync.Shared.new_atomic<u64>(0u64)
+    let cb = cb_status_new_with_flags(std.sync.Shared.share(flags))
+    assert cb != 0
+    assert (obj_flags_load(flags) >> 2u64) == 0u64
+    cb_enter(cb)
+    cb_enter(cb)
+    assert (obj_flags_load(flags) >> 2u64) == 2u64
+    cb_leave(cb)
+    assert (obj_flags_load(flags) >> 2u64) == 1u64
+    cb_leave(cb)
+    assert (obj_flags_load(flags) >> 2u64) == 0u64
+    // Extra leave never underflows
+    cb_leave(cb)
+    assert (obj_flags_load(flags) >> 2u64) == 0u64
+    assert cb_status_take(cb) == 0u32
+    obj_flags_release(move flags)
 }

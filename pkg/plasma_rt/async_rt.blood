@@ -30,31 +30,76 @@ pub linear struct AsyncCompleter {
     priv sink: std.sync.Sink<AsyncOutcome>
 }
 
-/// Pre-spawn owner half paired with an `AsyncCompleter` and worker `CancelSource`.
+/// Cross-thread cancellation flag backed by `Shared<WaitFlag>` so `run_cancellable`'s
+/// watcher wakes instantaneously on EITHER foreign cancellation (`PlasmaCancel.cancel`)
+/// OR enclosing Blood `scope` unwind (including worker traps!), with zero polling and zero FDs.
+pub struct PlasmaCancel {
+    priv flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+pub fn PlasmaCancel.new() -> PlasmaCancel {
+    PlasmaCancel { flag: std.sync.Shared.new(std.sync.WaitFlag.new()) }
+}
+
+pub fn PlasmaCancel.share(c: PlasmaCancel) -> PlasmaCancel {
+    PlasmaCancel { flag: std.sync.Shared.share(c.flag) }
+}
+
+pub fn PlasmaCancel.cancel(c: PlasmaCancel) {
+    std.sync.Shared.with(c.flag, { f => f.notify_all() })
+}
+
+pub fn PlasmaCancel.is_cancelled(c: PlasmaCancel) -> bool {
+    std.sync.Shared.with(c.flag, { f => f.is_set() })
+}
+
+pub fn PlasmaCancel.wait_cancel(c: PlasmaCancel) -> bool {
+    std.sync.Shared.with(c.flag, { f => f.wait_cancel(.None) })
+}
+
+pub fn PlasmaCancel.close(move c: PlasmaCancel) {
+    let PlasmaCancel { flag } = move c
+    std.sync.Shared.release_with(move flag, { move f => std.sync.WaitFlag.close(move f) })
+}
+
+/// Pre-spawn owner half paired with an `AsyncCompleter` and worker `PlasmaCancel`.
 pub linear struct AsyncOwner {
     priv ch: std.sync.Shared<std.sync.Channel<AsyncOutcome>>
-    priv cancel: std.tasks.CancelSource
+    priv cancel: PlasmaCancel
 }
 
 /// Opaque linear handle stored in `std.hot` for an in-flight or inline-completed async job.
 pub linear struct AsyncHandle {
     priv ch: std.sync.Shared<std.sync.Channel<AsyncOutcome>>
-    priv cancel: std.tasks.CancelSource
-    priv thread: Option<std.sys.Thread<()>>
+    priv cancel: PlasmaCancel
+    priv thread: std.sync.Shared<std.sync.Mutex<Option<std.sys.Thread<()>>>>
+    priv poison_flags: Option<std.sync.Shared<std.sync.Atomic<u64>>>
 }
 
 priv fn release_async_ch(move ch: std.sync.Shared<std.sync.Channel<AsyncOutcome>>) {
     std.sync.Shared.release_with(move ch, { move c => std.sync.Channel.release(move c) })
 }
 
-/// Allocates a 1-shot completion channel + `CancelSource` pair for an async FFI call.
+priv fn release_async_thread(move th: std.sync.Shared<std.sync.Mutex<Option<std.sys.Thread<()>>>>) {
+    std.sync.Shared.release_mutex_with(move th, { move slot =>
+        std.Option.map_or(move slot, (), { move t => std.sys.Thread.join(move t) })
+    })
+}
+
+priv fn release_opt_flags(move pf: Option<std.sync.Shared<std.sync.Atomic<u64>>>) {
+    if move pf is .Some(f) {
+        obj_flags_release(move f)
+    }
+}
+
+/// Allocates a 1-shot completion channel + `PlasmaCancel` pair for an async FFI call.
 /// Returns `(owner, worker_completer, worker_cancel)`.
-pub fn async_open() -> (AsyncOwner, AsyncCompleter, std.tasks.CancelSource) {
+pub fn async_open() -> (AsyncOwner, AsyncCompleter, PlasmaCancel) {
     let raw_ch = std.sync.Channel.new<AsyncOutcome>(1)
     let sink = raw_ch.sink()
     let ch = std.sync.Shared.new(move raw_ch)
-    let owner_cancel = std.tasks.CancelSource.new()
-    let worker_cancel = std.tasks.CancelSource.share(owner_cancel)
+    let owner_cancel = PlasmaCancel.new()
+    let worker_cancel = PlasmaCancel.share(owner_cancel)
     let owner = AsyncOwner { ch: move ch, cancel: move owner_cancel }
     let comp = AsyncCompleter { sink: move sink }
     (move owner, move comp, move worker_cancel)
@@ -75,11 +120,23 @@ pub fn async_register(
     move owner: AsyncOwner,
     move thread: Option<std.sys.Thread<()>>,
 ) -> u64 {
+    async_register_with_flags(move owner, move thread, .None)
+}
+
+/// Registers an async object-method job carrying the target object's atomic flags so that
+/// if the worker traps without calling `AsyncCompleter.complete`, `async_await` / `async_poll`
+/// marks `OBJ_FLAG_POISONED` on the object handle before propagating the trap via `Thread.join`.
+pub fn async_register_with_flags(
+    move owner: AsyncOwner,
+    move thread: Option<std.sys.Thread<()>>,
+    move poison_flags: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) -> u64 {
     let AsyncOwner { ch, cancel } = move owner
     let h = AsyncHandle {
         ch: move ch
         cancel: move cancel
-        thread: move thread
+        thread: std.sync.Shared.new_mutex(move thread)
+        poison_flags: move poison_flags
     }
     match std.hot.try_box_new_shared<AsyncHandle>(move h) {
         .Ok(id) => id
@@ -91,12 +148,59 @@ pub fn async_register(
 }
 
 priv fn async_handle_teardown(move h: AsyncHandle) {
-    let AsyncHandle { ch, cancel, thread } = move h
-    std.tasks.CancelSource.cancel(cancel)
+    let AsyncHandle { ch, cancel, thread, poison_flags } = move h
+    PlasmaCancel.cancel(cancel)
+    let has_thread = std.sync.Shared.with_mutex(thread, { mut slot =>
+        match slot {
+            .Some(_) => true
+            .None => false
+        }
+    })
+    let got_outcome = false
+    if has_thread {
+        let wait_ns: u64 = 2_000_000
+        while true {
+            let r = std.sync.Shared.with(ch, { c => c.recv_timeout(wait_ns) })
+            if r is .Err(.Closed) {
+                break
+            }
+            if r is .Err(.Timeout) {
+                let done = std.sync.Shared.with_mutex(thread, { mut slot =>
+                    match slot {
+                        .Some(ref_th) => ref_th.is_finished()
+                        .None => true
+                    }
+                })
+                if done {
+                    let final_r = std.sync.Shared.with(ch, { c => c.try_recv() })
+                    if !(final_r is .Err(_)) { got_outcome = true }
+                    break
+                }
+                if wait_ns < 100_000_000 {
+                    wait_ns = wait_ns * 2
+                    if wait_ns > 100_000_000 { wait_ns = 100_000_000 }
+                }
+                continue
+            }
+            got_outcome = true
+            break
+        }
+        if !got_outcome {
+            if poison_flags is .Some(pf) {
+                obj_flags_set(pf, OBJ_FLAG_POISONED)
+            }
+        }
+    }
     std.sync.Shared.with(ch, { c => std.sync.Channel.close(c) })
-    std.Option.map_or(move thread, (), { move t => std.sys.Thread.join(move t) })
+    let th_opt = std.sync.Shared.with_mutex(thread, { mut slot =>
+        std.mem.replace(mut slot, .None)
+    })
+    // Release all owned handles BEFORE joining so even a trapped worker never leaks resources.
+    release_opt_flags(move poison_flags)
+    release_async_thread(move thread)
     release_async_ch(move ch)
-    std.tasks.CancelSource.close(move cancel)
+    PlasmaCancel.close(move cancel)
+    std.Option.map_or(move th_opt, (), { move t => std.sys.Thread.join(move t) })
 }
 
 /// Requests structured cancellation on an in-flight `AsyncHandle` (non-blocking, idempotent,
@@ -104,14 +208,20 @@ priv fn async_handle_teardown(move h: AsyncHandle) {
 pub fn async_cancel(handle: u64) -> bool {
     if handle == 0 { return false }
     hot_with_shared<AsyncHandle, bool>(handle, { h =>
-        std.tasks.CancelSource.cancel(h.cancel)
+        PlasmaCancel.cancel(h.cancel)
         true
     }) ?? false
 }
 
-/// Parks without polling (0% idle CPU) until the async Blood job finishes or is cancelled,
-/// writes the PWF v1 result into `out_buf` (or spills into `out_handle`), joins the worker
-/// thread cleanly, and frees the `AsyncHandle`.
+/// Parks on the 1-shot completion channel with adaptive `recv_timeout` (`2ms` backing off to
+/// `100ms`, waking immediately on completion or cancellation while checking `Thread.is_finished()`
+/// so a trapped worker that exited without sending an outcome never hangs). Retires and frees the
+/// `AsyncHandle` BEFORE calling `std.sys.Thread.join` so any worker trap propagates cleanly into
+/// caller TLS with zero handle leaks, then returns the PWF v1 output.
+///
+/// Note on concurrent teardown: if another thread calls `async_free(h)` concurrently and wins
+/// `hot_take_shared` before `async_await(h)`, `async_free` joins the worker thread (receiving any
+/// worker trap on the `async_free` thread) while `async_await` returns `STATUS_CANCELLED`.
 pub fn async_await(
     handle: u64,
     mut out_buf: [u8],
@@ -121,24 +231,84 @@ pub fn async_await(
     out_written = 0
     out_handle = 0
     if handle == 0 { return STATUS_BAD_HANDLE }
-    // Share the atomic-RC channel handle and release the `std.hot` box immediately so
-    // `async_cancel(handle)` can run concurrently without contention!
-    let ch_opt = hot_with_shared<AsyncHandle, std.sync.Shared<std.sync.Channel<AsyncOutcome>>>(
+    let pair_opt = hot_with_shared<
+        AsyncHandle,
+        (
+            std.sync.Shared<std.sync.Channel<AsyncOutcome>>,
+            std.sync.Shared<std.sync.Mutex<Option<std.sys.Thread<()>>>>,
+        ),
+    >(
         handle,
-        { h => std.sync.Shared.share(h.ch) },
+        { h => (std.sync.Shared.share(h.ch), std.sync.Shared.share(h.thread)) },
     )
-    let .Some(ch_ref) = move ch_opt else { return STATUS_BAD_HANDLE }
+    let .Some(pair) = move pair_opt else { return STATUS_BAD_HANDLE }
+    let (ch_ref, th_ref) = move pair
 
-    let outcome = std.sync.Shared.with(ch_ref, { c =>
-        c.recv() catch {
-            std.sync.ChannelClosed { .. } => AsyncOutcome { status: STATUS_CANCELLED, bytes: [] }
+    let got_outcome: Option<AsyncOutcome> = .None
+    let wait_ns: u64 = 2_000_000
+    while true {
+        let r = std.sync.Shared.with(ch_ref, { c => c.recv_timeout(wait_ns) })
+        if r is .Err(.Closed) {
+            break
         }
-    })
+        if r is .Err(.Timeout) {
+            let done = std.sync.Shared.with_mutex(th_ref, { mut slot =>
+                match slot {
+                    .Some(ref_th) => ref_th.is_finished()
+                    .None => true
+                }
+            })
+            if done {
+                let final_r = std.sync.Shared.with(ch_ref, { c => c.try_recv() })
+                if !(final_r is .Err(_)) {
+                    got_outcome = .Some(std.Result.unwrap_or(move final_r, AsyncOutcome { status: STATUS_CANCELLED, bytes: [] }))
+                }
+                break
+            }
+            if wait_ns < 50_000_000 {
+                wait_ns = wait_ns * 2
+                if wait_ns > 50_000_000 { wait_ns = 50_000_000 }
+            }
+            continue
+        }
+        got_outcome = .Some(std.Result.unwrap_or(move r, AsyncOutcome { status: STATUS_CANCELLED, bytes: [] }))
+        break
+    }
     release_async_ch(move ch_ref)
+    release_async_thread(move th_ref)
 
-    // Join worker thread and free handle cleanly now that the outcome has been delivered
-    let _ = async_free(handle)
+    // Worker has delivered an outcome OR exited (possibly via trap). Retire and release the
+    // AsyncHandle BEFORE calling `Thread.join` so a re-raised child trap leaks zero resources!
+    let th_to_join: Option<std.sys.Thread<()>> = match hot_take_shared<AsyncHandle>(handle) {
+        .Some(h) => {
+            let AsyncHandle { ch, cancel, thread, poison_flags } = move h
+            if got_outcome.is_none() {
+                if poison_flags is .Some(pf) {
+                    obj_flags_set(pf, OBJ_FLAG_POISONED)
+                }
+            }
+            std.sync.Shared.with(ch, { c => std.sync.Channel.close(c) })
+            let taken_th = std.sync.Shared.with_mutex(thread, { mut slot =>
+                std.mem.replace(mut slot, .None)
+            })
+            release_opt_flags(move poison_flags)
+            release_async_thread(move thread)
+            release_async_ch(move ch)
+            PlasmaCancel.close(move cancel)
+            move taken_th
+        }
+        .None => .None
+    }
 
+    // Reap worker thread: re-raises any child Blood trap directly onto caller TLS!
+    if move th_to_join is .Some(th) {
+        std.sys.Thread.join(move th)
+    }
+
+    let outcome = match move got_outcome {
+        .Some(v) => move v
+        .None => AsyncOutcome { status: STATUS_CANCELLED, bytes: [] }
+    }
     if outcome.status != STATUS_OK {
         return outcome.status
     }
@@ -146,8 +316,8 @@ pub fn async_await(
 }
 
 /// Non-blocking poll of an `AsyncHandle` (useful for single-threaded WASM32 or custom event loops).
-/// Returns `STATUS_PENDING (7)` if still running; otherwise consumes/frees the handle and returns
-/// `STATUS_OK` / `STATUS_CANCELLED` / error status.
+/// Returns `STATUS_PENDING (7)` if still running; once the worker finishes, retires the handle
+/// cleanly and calls `Thread.join` to propagate any worker trap to caller TLS before returning.
 pub fn async_poll(
     handle: u64,
     mut out_buf: [u8],
@@ -157,22 +327,65 @@ pub fn async_poll(
     out_written = 0
     out_handle = 0
     if handle == 0 { return STATUS_BAD_HANDLE }
-    let ch_opt = hot_with_shared<AsyncHandle, std.sync.Shared<std.sync.Channel<AsyncOutcome>>>(
+    let pair_opt = hot_with_shared<
+        AsyncHandle,
+        (
+            std.sync.Shared<std.sync.Channel<AsyncOutcome>>,
+            std.sync.Shared<std.sync.Mutex<Option<std.sys.Thread<()>>>>,
+        ),
+    >(
         handle,
-        { h => std.sync.Shared.share(h.ch) },
+        { h => (std.sync.Shared.share(h.ch), std.sync.Shared.share(h.thread)) },
     )
-    let .Some(ch_ref) = move ch_opt else { return STATUS_BAD_HANDLE }
+    let .Some(pair) = move pair_opt else { return STATUS_BAD_HANDLE }
+    let (ch_ref, th_ref) = move pair
 
-    let popped: Option<AsyncOutcome> = std.sync.Shared.with(ch_ref, { c =>
-        let r = c.try_recv()
-        if r is .Err(.Empty) { return .None }
-        if r is .Err(.Closed) { return .Some(AsyncOutcome { status: STATUS_CANCELLED, bytes: [] }) }
-        .Some(std.Result.unwrap_or(move r, AsyncOutcome { status: STATUS_CANCELLED, bytes: [] }))
+    let done = std.sync.Shared.with_mutex(th_ref, { mut slot =>
+        match slot {
+            .Some(ref_th) => ref_th.is_finished()
+            .None => true
+        }
     })
+    let popped: Option<AsyncOutcome> = if done {
+        let r = std.sync.Shared.with(ch_ref, { c => c.try_recv() })
+        if r is .Err(_) { .None } else { .Some(std.Result.unwrap_or(move r, AsyncOutcome { status: STATUS_CANCELLED, bytes: [] })) }
+    } else {
+        .None
+    }
     release_async_ch(move ch_ref)
+    release_async_thread(move th_ref)
 
-    let .Some(outcome) = move popped else { return STATUS_PENDING }
-    let _ = async_free(handle)
+    if !done { return STATUS_PENDING }
+
+    let th_to_join: Option<std.sys.Thread<()>> = match hot_take_shared<AsyncHandle>(handle) {
+        .Some(h) => {
+            let AsyncHandle { ch, cancel, thread, poison_flags } = move h
+            if popped.is_none() {
+                if poison_flags is .Some(pf) {
+                    obj_flags_set(pf, OBJ_FLAG_POISONED)
+                }
+            }
+            std.sync.Shared.with(ch, { c => std.sync.Channel.close(c) })
+            let taken_th = std.sync.Shared.with_mutex(thread, { mut slot =>
+                std.mem.replace(mut slot, .None)
+            })
+            release_opt_flags(move poison_flags)
+            release_async_thread(move thread)
+            release_async_ch(move ch)
+            PlasmaCancel.close(move cancel)
+            move taken_th
+        }
+        .None => .None
+    }
+
+    if move th_to_join is .Some(th) {
+        std.sys.Thread.join(move th)
+    }
+
+    let outcome = match move popped {
+        .Some(v) => move v
+        .None => AsyncOutcome { status: STATUS_CANCELLED, bytes: [] }
+    }
     if outcome.status != STATUS_OK {
         return outcome.status
     }
@@ -190,28 +403,30 @@ pub fn async_free(handle: u64) -> bool {
 
 /// Runs `body` inside `std.tasks.PoolTasks` with `cancel` bridged directly to the active
 /// Blood `scope { ... }` token so `std.tasks.sleep`, `CancelToken.wait`, `Channel`, and
-/// `std.sys.Net` wake immediately when the host calls `async_cancel(h)`.
+/// `std.sys.Net` wake immediately when the host calls `async_cancel(h)`, while also waking
+/// the watcher immediately on scope unwind if `body` traps (zero deadlock, zero polling).
 pub fn run_cancellable<R: ?Discard>(
-    cancel: std.tasks.CancelSource,
+    cancel: PlasmaCancel,
     threaded: bool,
     body: () -> R from { body },
 ) -> (R, bool) needs { std.tasks.Tasks } {
     if !threaded {
         let res = scope { body() }
-        return (move res, std.tasks.CancelSource.is_cancelled(cancel))
+        return (move res, PlasmaCancel.is_cancelled(cancel))
     }
     scope {
         let scope_tok = std.tasks.scope_token()
-        if std.tasks.CancelSource.is_cancelled(cancel) {
+        if PlasmaCancel.is_cancelled(cancel) {
             std.tasks.CancelToken.cancel(scope_tok)
         }
         let watcher = fork {
-            std.tasks.CancelToken.wait(std.tasks.CancelSource.token(cancel))
-            std.tasks.CancelToken.cancel(scope_tok)
+            if PlasmaCancel.wait_cancel(cancel) {
+                std.tasks.CancelToken.cancel(scope_tok)
+            }
         }
         let res = body()
-        let was_cancelled = std.tasks.CancelSource.is_cancelled(cancel)
-        std.tasks.CancelSource.cancel(cancel)
+        let was_cancelled = PlasmaCancel.is_cancelled(cancel)
+        std.tasks.CancelToken.cancel(scope_tok)
         std.tasks.Task.join_ok(move watcher)
         (move res, was_cancelled)
     }
@@ -221,26 +436,27 @@ pub fn run_cancellable<R: ?Discard>(
 /// without capturing it across the closure boundary.
 pub fn run_cancellable_with<A: ?Discard, R: ?Discard>(
     move arg: A,
-    cancel: std.tasks.CancelSource,
+    cancel: PlasmaCancel,
     threaded: bool,
     body: (move A) -> R,
 ) -> (R, bool) needs { std.tasks.Tasks } {
     if !threaded {
         let res = scope { body(move arg) }
-        return (move res, std.tasks.CancelSource.is_cancelled(cancel))
+        return (move res, PlasmaCancel.is_cancelled(cancel))
     }
     scope {
         let scope_tok = std.tasks.scope_token()
-        if std.tasks.CancelSource.is_cancelled(cancel) {
+        if PlasmaCancel.is_cancelled(cancel) {
             std.tasks.CancelToken.cancel(scope_tok)
         }
         let watcher = fork {
-            std.tasks.CancelToken.wait(std.tasks.CancelSource.token(cancel))
-            std.tasks.CancelToken.cancel(scope_tok)
+            if PlasmaCancel.wait_cancel(cancel) {
+                std.tasks.CancelToken.cancel(scope_tok)
+            }
         }
         let res = body(move arg)
-        let was_cancelled = std.tasks.CancelSource.is_cancelled(cancel)
-        std.tasks.CancelSource.cancel(cancel)
+        let was_cancelled = PlasmaCancel.is_cancelled(cancel)
+        std.tasks.CancelToken.cancel(scope_tok)
         std.tasks.Task.join_ok(move watcher)
         (move res, was_cancelled)
     }

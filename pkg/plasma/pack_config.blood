@@ -189,19 +189,6 @@ pub fn is_safe_path_segment(s: str) -> bool {
     true
 }
 
-/// Returns `true` if `s` is a valid C/Blood identifier (`[A-Za-z_][A-Za-z0-9_]*`).
-pub fn is_valid_c_ident(s: str) -> bool {
-    if s.is_empty() { return false }
-    let b0 = s.byte(0)
-    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_') { return false }
-    for i in 1..s.len() {
-        let b = s.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-        if !ok { return false }
-    }
-    true
-}
-
 /// Validates all security-sensitive path segments, C identifiers, and enum fields in `cfg`.
 pub fn validate_pack_config(cfg: PackConfig, origin: str) fails { PackConfigError } {
     if !is_safe_path_segment(cfg.version) {

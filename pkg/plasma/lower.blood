@@ -69,11 +69,18 @@ pub struct LoweredObject {
 pub struct LoweredModule {
     pub c: Contract
     pub pfx: str
+    pub rt_prefix: str
+    pub rt_guard_pfx: str
     pub mod_pascal: str
     pub mod_screaming: str
     pub mod_kebab: str
     pub c_mod: str
     pub abi_hash_hex: str
+    pub sym_rt_thread_enter: str
+    pub sym_rt_thread_leave: str
+    pub sym_rt_last_trap_code: str
+    pub sym_rt_last_trap_msg: str
+    pub sym_rt_cdylib_last_trap: str
     pub sym_abi_hash: str
     pub sym_wire_version: str
     pub sym_buf_drain: str
@@ -171,6 +178,8 @@ priv fn params_blittable_info(pass_mode: PassMode, params: Vec<ParamDef>) -> (bo
 /// Lowers a finalized `Contract` into a backend-ready `LoweredModule`.
 pub fn lower_contract(c: Contract) -> LoweredModule {
     let pfx = to_snake(c.module_name)
+    let rt_prefix = c.effective_rt_prefix()
+    let rt_guard_pfx = if rt_prefix == "blood" { "" } else { "${to_screaming(rt_prefix)}_" }
     let mod_pascal = to_pascal(c.module_name)
     let mod_screaming = to_screaming(c.module_name)
     let mod_kebab = to_kebab(c.module_name)
@@ -305,6 +314,11 @@ pub fn lower_contract(c: Contract) -> LoweredModule {
     LoweredModule {
         abi_hash_hex: c.abi_hash_hex.clone()
         c: c.clone()
+        sym_rt_thread_enter: "${rt_prefix}_thread_enter"
+        sym_rt_thread_leave: "${rt_prefix}_thread_leave"
+        sym_rt_last_trap_code: "${rt_prefix}_last_trap_code"
+        sym_rt_last_trap_msg: "${rt_prefix}_last_trap_msg"
+        sym_rt_cdylib_last_trap: "${rt_prefix}_cdylib_last_trap"
         sym_abi_hash: "${pfx}_abi_hash"
         sym_wire_version: "${pfx}_wire_version"
         sym_buf_drain: "${pfx}_buf_drain"
@@ -321,6 +335,8 @@ pub fn lower_contract(c: Contract) -> LoweredModule {
         sym_watch_next: "${pfx}_watch_next"
         sym_watch_try_next: "${pfx}_watch_try_next"
         pfx
+        rt_prefix
+        rt_guard_pfx
         mod_pascal
         mod_screaming
         mod_kebab
@@ -338,6 +354,20 @@ pub fn lower_contract(c: Contract) -> LoweredModule {
     }
 }
 
+/// Lowers a `Contract` using an explicit `--rt-prefix` override (without mutating `c.abi_hash`).
+pub fn lower_contract_with_rt_prefix(c: Contract, rt_prefix: str) -> LoweredModule {
+    let m = lower_contract(c)
+    let eff = if rt_prefix.is_empty() { "blood" } else { rt_prefix }
+    m.rt_prefix = eff.clone()
+    m.rt_guard_pfx = if eff == "blood" { "" } else { "${to_screaming(eff)}_" }
+    m.sym_rt_thread_enter = "${eff}_thread_enter"
+    m.sym_rt_thread_leave = "${eff}_thread_leave"
+    m.sym_rt_last_trap_code = "${eff}_last_trap_code"
+    m.sym_rt_last_trap_msg = "${eff}_last_trap_msg"
+    m.sym_rt_cdylib_last_trap = "${eff}_cdylib_last_trap"
+    m
+}
+
 /// Standard module-level template variables available to every backend template.
 pub fn LoweredModule.base_vars(m: LoweredModule) -> Map<str, str> {
     let vars: Map<str, str> = Map.new()
@@ -345,6 +375,13 @@ pub fn LoweredModule.base_vars(m: LoweredModule) -> Map<str, str> {
     vars.insert("namespace", m.c.blood_namespace.clone())
     vars.insert("version", m.c.version.clone())
     vars.insert("pfx", m.pfx.clone())
+    vars.insert("rt_prefix", m.rt_prefix.clone())
+    vars.insert("rt_guard_pfx", m.rt_guard_pfx.clone())
+    vars.insert("sym_rt_thread_enter", m.sym_rt_thread_enter.clone())
+    vars.insert("sym_rt_thread_leave", m.sym_rt_thread_leave.clone())
+    vars.insert("sym_rt_last_trap_code", m.sym_rt_last_trap_code.clone())
+    vars.insert("sym_rt_last_trap_msg", m.sym_rt_last_trap_msg.clone())
+    vars.insert("sym_rt_cdylib_last_trap", m.sym_rt_cdylib_last_trap.clone())
     vars.insert("mod_pascal", m.mod_pascal.clone())
     vars.insert("mod_screaming", m.mod_screaming.clone())
     vars.insert("mod_kebab", m.mod_kebab.clone())

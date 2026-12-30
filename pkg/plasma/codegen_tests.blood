@@ -372,10 +372,9 @@ test "bidirectional foreign services emit bridges across all 10 targets and trac
         assert bf.contains("pub layer Policy.Foreign(_plasma_vt: Policy_VTable, _plasma_cb_st: u64): Policy")
         assert bf.contains("if std.os.target() is .Wasm")
         assert bf.contains("provide { Clock.Foreign(vt_clock, _plasma_cb_st), Policy.Foreign(vt_policy, _plasma_cb_st) }")
-        assert bf.contains("std.hot.try_box_lease<Safe>(handle, std.hot.box_key<Safe>())")
-        assert bf.contains("std.hot.box_restore(move _plasma_lease, move obj)")
+        assert bf.contains("plasma_rt.shared_obj_take_unpack(plasma_rt.handle_take<Safe>(handle))")
+        assert bf.contains("plasma_rt.handle_put(move _plasma_cell, move obj)")
         assert bf.contains("plasma_rt.cb_status_take(_plasma_cb_st)")
-        assert bf.contains("plasma_rt.STATUS_REENTRANT")
 
         // 2. C11 header (service-bearing standalone fns promoted to Wire so callback errors & traps surface cleanly)
         let ch = std.sys.Fs.read_text("/svcout/c/vault.h")?
@@ -1013,5 +1012,370 @@ test "Issue #3 adversarial review hardening: SharedObjectBox, async ctors, watch
         assert !wit.contains("borrow<vault>")
         assert wit.contains("-> stream;")
         assert !wit.contains("stream<_>")
+    }
+}
+
+test "Issue #4: --rt-prefix isolation, trap firewall propagation, thread lifecycle hooks, and requires parsing" {
+    assert plasma.is_valid_c_ident("blood")
+    assert plasma.is_valid_c_ident("ledger_rt")
+    assert plasma.is_valid_c_ident("_rt2")
+    assert !plasma.is_valid_c_ident("")
+    assert !plasma.is_valid_c_ident("123bad")
+    assert !plasma.is_valid_c_ident("ledger-rt")
+    assert !plasma.is_valid_c_ident("ledger rt")
+
+    let src = """
+        namespace iso
+
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum IsoErr { Bad }
+
+        @derive(plasma_rt.Observable)
+        pub struct Counter {
+            priv count: i64
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Counter.new(seed: i64) -> Counter { Counter { count: seed } }
+
+        @derive(plasma_rt.Export)
+        pub fn Counter.bump(mut c: Counter, delta: i64) -> i64 fails { IsoErr } {
+            if delta == 0 { fail .Bad }
+            c.count += delta
+            c.count
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Counter.value(c: Counter) -> i64 { c.count }
+
+        @derive(plasma_rt.Export)
+        pub fn checked_positive(n: i64) -> i64 requires n > 0 {
+            n
+        }
+        """
+
+    let c_default = plasma.parse_blood_source(src, "iso")?
+    assert c_default.functions.len() == 1
+    assert c_default.functions[0].name == "checked_positive"
+    assert c_default.functions[0].pass_mode == .Direct
+    assert c_default.effective_rt_prefix() == "blood"
+
+    let c_iso = plasma.parse_blood_source(src, "iso")?
+    c_iso.rt_prefix = "custom_rt"
+    assert c_iso.effective_rt_prefix() == "custom_rt"
+
+    // Changing --rt-prefix is detected as a breaking ABI diff
+    let diffs = plasma.diff_contracts(c_default, c_iso)
+    let saw_rt_break = false
+    for d in diffs {
+        if d.kind == .Breaking && d.symbol == "rt_prefix" { saw_rt_break = true }
+    }
+    assert saw_rt_break
+
+    provide { std.sys.MemFs } {
+        let _ = write_bundle(c_iso, "/isoout", ["all"], true)?
+
+        // 1. Blood glue serializes non-service methods with inline with_mutex
+        let bf = std.sys.Fs.read_text("/isoout/blood/iso_plasma_ffi.blood")?
+        assert !bf.contains("std.Unsafe")
+        assert bf.contains("plasma_rt.shared_obj_acquire_cell<Counter>(handle)")
+        assert bf.contains("std.sync.Shared.with_mutex")
+
+        // 2. C11 header uses prefixed guard + all 5 prefixed runtime hooks + #ifndef status guards
+        let ch = std.sys.Fs.read_text("/isoout/c/iso.h")?
+        assert ch.contains("#ifndef CUSTOM_RT_ISO_PLASMA_H")
+        assert ch.contains("#ifndef PLASMA_STATUS_OK")
+        assert ch.contains("int32_t custom_rt_thread_enter(void);")
+        assert ch.contains("void custom_rt_thread_leave(void);")
+        assert ch.contains("int32_t custom_rt_last_trap_code(void);")
+        assert ch.contains("const char *custom_rt_last_trap_msg(void);")
+        assert ch.contains("int32_t custom_rt_cdylib_last_trap(void);")
+        assert !ch.contains("blood_last_trap_code")
+
+        // 3. C++23 uses prefixed hooks, PlasmaTrapError, and thread_local auto-registration
+        let cpp = std.sys.Fs.read_text("/isoout/cpp/iso.hpp")?
+        assert cpp.contains("#ifndef CUSTOM_RT_ISO_PLASMA_HPP")
+        assert cpp.contains("struct PlasmaTrapError : public std::runtime_error")
+        assert cpp.contains("class ThreadGuard")
+        assert cpp.contains("thread_local AutoThreadState")
+        assert cpp.contains("custom_rt_thread_enter()")
+        assert cpp.contains("custom_rt_thread_leave()")
+        assert cpp.contains("custom_rt_last_trap_code()")
+        assert cpp.contains("custom_rt_last_trap_msg()")
+        assert !cpp.contains("blood_last_trap_code")
+
+        // 4. Rust uses prefixed hooks, PlasmaTrapError, PlasmaCallError, thread_local!, and try_ wrappers
+        let rs = std.sys.Fs.read_text("/isoout/rust/lib.rs")?
+        assert rs.contains("pub struct PlasmaTrapError")
+        assert rs.contains("pub enum PlasmaCallError<E>")
+        assert rs.contains("pub struct PlasmaThreadGuard")
+        assert rs.contains("thread_local!")
+        assert rs.contains("pub fn custom_rt_thread_enter() -> i32;")
+        assert rs.contains("pub fn custom_rt_thread_leave();")
+        assert rs.contains("pub fn custom_rt_last_trap_code() -> i32;")
+        assert rs.contains("pub fn custom_rt_last_trap_msg() -> *const c_char;")
+        assert rs.contains("pub fn try_checked_positive(")
+        assert !rs.contains("blood_last_trap_code")
+
+        // 5. Swift 6 uses prefixed hooks, PlasmaTrapError, pthread_key_create, and try* checked wrappers
+        let sw = std.sys.Fs.read_text("/isoout/swift/Sources/IsoPlasma/Iso.swift")?
+        assert sw.contains("public struct PlasmaTrapError")
+        assert sw.contains("pthread_key_create")
+        assert sw.contains("public final class PlasmaThreadGuard")
+        assert sw.contains("custom_rt_thread_enter()")
+        assert sw.contains("custom_rt_thread_leave()")
+        assert sw.contains("custom_rt_last_trap_code()")
+        assert sw.contains("custom_rt_last_trap_msg()")
+        assert sw.contains("public func tryCheckedPositive(n: Int64) throws(PlasmaTrapError) -> Int64")
+        assert sw.contains("public func tryBump(delta: Int64) throws -> Int64")
+        assert !sw.contains("blood_last_trap_code")
+
+        // 6. Kotlin & JNI use prefixed hooks, PlasmaTrapError, pthread_key_create/FlsAlloc, and trap checks
+        let kt = std.sys.Fs.read_text("/isoout/kotlin/src/main/kotlin/blood/iso/Iso.kt")?
+        assert kt.contains("class PlasmaTrapError(val code: Int, val trapMessage: String)")
+        assert kt.contains("class PlasmaThreadGuard : AutoCloseable")
+        let jni = std.sys.Fs.read_text("/isoout/kotlin/jni/iso_jni.c")?
+        assert jni.contains("pthread_key_create")
+        assert jni.contains("FlsAlloc")
+        assert jni.contains("plasma_jni_ensure_thread()")
+        assert jni.contains("plasma_jni_check_trap(env)")
+        assert jni.contains("blood/iso/PlasmaTrapError")
+        assert jni.contains("custom_rt_thread_enter()")
+        assert jni.contains("custom_rt_thread_leave()")
+        assert jni.contains("custom_rt_last_trap_code()")
+        assert jni.contains("custom_rt_last_trap_msg()")
+        assert !jni.contains("blood_last_trap_code")
+
+        // 7. Python uses prefixed hooks, PlasmaTrapError, PlasmaThreadGuard, and threading.local()
+        let py = std.sys.Fs.read_text("/isoout/python/iso.py")?
+        assert py.contains("class PlasmaTrapError(RuntimeError):")
+        assert py.contains("class PlasmaThreadGuard:")
+        assert py.contains("threading.local()")
+        assert py.contains("self._lib.custom_rt_thread_enter")
+        assert py.contains("self._lib.custom_rt_thread_leave")
+        assert py.contains("self._lib.custom_rt_last_trap_code")
+        assert py.contains("self._lib.custom_rt_last_trap_msg")
+        assert !py.contains("blood_last_trap_code")
+
+        // 8. C# uses prefixed hooks, PlasmaTrapError, PlasmaThreadGuard, [ThreadStatic], PtrToStringUTF8
+        let cs = std.sys.Fs.read_text("/isoout/csharp/Iso.cs")?
+        assert cs.contains("public sealed class PlasmaTrapError : Exception")
+        assert cs.contains("public sealed class PlasmaThreadGuard : IDisposable")
+        assert cs.contains("[ThreadStatic]")
+        assert cs.contains("internal static partial int custom_rt_thread_enter();")
+        assert cs.contains("internal static partial void custom_rt_thread_leave();")
+        assert cs.contains("internal static partial int custom_rt_last_trap_code();")
+        assert cs.contains("internal static partial nint custom_rt_last_trap_msg();")
+        assert cs.contains("Marshal.PtrToStringUTF8")
+        assert !cs.contains("blood_last_trap_code")
+
+        // 9. Go uses prefixed hooks, PlasmaTrapError, pthread_key_create, LockOSThread, and Try* wrappers
+        let go = std.sys.Fs.read_text("/isoout/go/iso.go")?
+        assert go.contains("type PlasmaTrapError struct")
+        assert go.contains("pthread_key_create")
+        assert go.contains("runtime.LockOSThread()")
+        assert go.contains("custom_rt_thread_enter()")
+        assert go.contains("custom_rt_thread_leave()")
+        assert go.contains("plasma_go_custom_rt_iso_last_trap")
+        assert go.contains("custom_rt_last_trap_code()")
+        assert go.contains("custom_rt_last_trap_msg()")
+        assert go.contains("func TryCheckedPositive(")
+        assert !go.contains("blood_last_trap_code")
+
+        // 10. TypeScript & Browser ESM use PlasmaTrapError and __blood_last_trap_ptr (zero TS syntax in .mjs)
+        let ts = std.sys.Fs.read_text("/isoout/ts/iso.ts")?
+        assert ts.contains("export class PlasmaTrapError extends Error")
+        assert ts.contains("__blood_last_trap_ptr?: () => number;")
+        assert ts.contains("_readWasmTrap(): PlasmaTrapError | null")
+        assert ts.contains("_callWasm<T>(fn: () => T): T")
+        assert ts.contains("\"requires_violation\"")
+        let mjs = std.sys.Fs.read_text("/isoout/ts/iso.mjs")?
+        assert mjs.contains("export class PlasmaTrapError extends Error")
+        assert mjs.contains("__blood_last_trap_ptr")
+        assert mjs.contains("_callWasm(fn)")
+        assert !mjs.contains(": PlasmaTrapError")
+        assert !mjs.contains(": Record<number, string>")
+    }
+}
+
+test "PR #15 review hardening: contract parsing, rt-prefix ABI hash, poison status, and TLS unification" {
+    let src = """
+        namespace review15
+
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum R15Err { Bad }
+
+        @derive(plasma_rt.Service)
+        pub service Gate {
+            fn allow(x: i64) -> bool
+        }
+
+        @derive(plasma_rt.Object)
+        pub struct Widget {
+            priv id: i64
+        }
+
+        // Non-exported helper with canonical braced requires/ensures must be skipped cleanly
+        priv fn internal_guard(x: i64) -> i64 requires { x > 0 } ensures { r => r >= x } {
+            x
+        }
+
+        // Canonical braced requires + ensures
+        @derive(plasma_rt.Export)
+        pub fn braced_contract(a: i64, b: i64) -> i64 requires { a > 0 && b > 0 } ensures { r => r > 0 } {
+            a + b
+        }
+
+        // Unbraced requires/ensures containing parameter named `from` and member access `.from`
+        @derive(plasma_rt.Export)
+        pub fn range_span(from: i64, to: i64) -> i64 requires from <= to ensures r >= 0 {
+            to - from
+        }
+
+        // Unbraced requires followed by `needs { Gate } fails { R15Err }`
+        @derive(plasma_rt.Export)
+        pub fn gated_check(v: i64) -> i64 requires v > 0 needs { Gate } fails { R15Err } {
+            if !Gate.allow(v) { fail .Bad }
+            v
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Widget.new(id: i64) -> Widget { Widget { id } }
+
+        // Method named `create` tests Swift collision avoidance (`tryNew` vs `tryCreate`)
+        @derive(plasma_rt.Export)
+        pub fn Widget.create(w: Widget) -> i64 { w.id }
+
+        @derive(plasma_rt.Export)
+        pub fn Widget.label(w: Widget) -> str { "w" }
+
+        @derive(plasma_rt.Export)
+        pub fn Widget.bump(mut w: Widget, d: i64) -> i64 {
+            w.id += d
+            w.id
+        }
+
+        @derive(plasma_rt.Async)
+        pub fn fetch_it(x: i64) -> i64 needs { std.tasks.Tasks } { x }
+
+        @derive(plasma_rt.Stream)
+        pub fn feed_it(n: u32, sink: plasma_rt.StreamSink<i64>) needs { std.tasks.Tasks } {
+            let _ = sink.send(n.to_i64())
+        }
+        """
+
+    let c_def = plasma.parse_blood_source(src, "review15")?
+    assert c_def.functions.len() == 5
+    assert c_def.functions[0].name == "braced_contract"
+    assert c_def.functions[1].name == "range_span"
+    assert c_def.functions[2].name == "gated_check"
+    assert c_def.functions[2].needs_services.len() == 1
+    assert c_def.functions[2].error_type == "R15Err"
+    assert c_def.objects.len() == 1
+
+    // Med #13: ABI hash unchanged for default "blood" and distinct for non-default rt_prefix
+    let hash_default = plasma.compute_abi_hash(c_def)
+    assert hash_default == c_def.abi_hash
+
+    let c_pref = plasma.parse_blood_source(src, "review15")?
+    c_pref.rt_prefix = "r15_rt"
+    c_pref.abi_hash = plasma.compute_abi_hash(c_pref)
+    c_pref.abi_hash_hex = std.text.fmt_hex_u64(c_pref.abi_hash, 16)
+    assert c_pref.abi_hash != c_def.abi_hash
+
+    let c_other = plasma.parse_blood_source(src, "review15")?
+    c_other.rt_prefix = "other_rt"
+    c_other.abi_hash = plasma.compute_abi_hash(c_other)
+    assert c_other.abi_hash != c_pref.abi_hash
+
+    provide { std.sys.MemFs } {
+        // Default rt_prefix == "blood" C header MUST NOT emit self-referential macro aliases!
+        let def_ch = plasma.gen_c_header(c_def)
+        assert def_ch.contains("#define REVIEW15_PLASMA_ABI_HASH UINT64_C(")
+        assert !def_ch.contains("#define REVIEW15_PLASMA_ABI_HASH REVIEW15_PLASMA_ABI_HASH")
+        assert !def_ch.contains("#define REVIEW15_PLASMA_WIRE_VERSION REVIEW15_PLASMA_WIRE_VERSION")
+
+        let _ = write_bundle(c_pref, "/r15out", ["all"], true)?
+
+        // Blood glue: zero-copy O(1) parallel ReaderTracker + STATUS_POISONED + shared_obj_cell_restore
+        let bf = std.sys.Fs.read_text("/r15out/blood/review15_plasma_ffi.blood")?
+        assert !bf.contains("std.Unsafe") || bf.contains("provide { std.Unsafe }")
+        assert bf.contains("plasma_rt.STATUS_POISONED")
+        assert bf.contains("plasma_rt.handle_acquire_read<Widget>")
+        assert bf.contains("plasma_rt.reader_enter(")
+        assert bf.contains("plasma_rt.reader_finish_read(")
+        assert bf.contains("plasma_rt.reader_tracker_release(")
+        assert bf.contains("plasma_rt.shared_obj_cell_restore<Widget>")
+        assert !bf.contains("obj.clone()")
+
+        // C11: PLASMA_STATUS_POISONED + prefixed ABI hash alias + #ifndef guard
+        let ch = std.sys.Fs.read_text("/r15out/c/review15.h")?
+        assert ch.contains("#define PLASMA_STATUS_POISONED 8u")
+        assert ch.contains("#ifndef REVIEW15_PLASMA_ABI_HASH")
+        assert ch.contains("#define R15_RT_REVIEW15_PLASMA_ABI_HASH")
+
+        // C++23: unified AutoThreadState with guard_depth + status 8 + _start/_subscribe leak-free trap check
+        let cpp = std.sys.Fs.read_text("/r15out/cpp/review15.hpp")?
+        assert cpp.contains("struct AutoThreadState")
+        assert cpp.contains("guard_depth")
+        assert cpp.contains("status 8")
+
+        // Rust: unified PlasmaThreadSlot + unregister_current_thread + infallible Wire try_ returns PlasmaCallError<NoError>
+        let rs = std.sys.Fs.read_text("/r15out/rust/lib.rs")?
+        assert rs.contains("struct PlasmaThreadSlot")
+        assert rs.contains("pub fn unregister_current_thread()")
+        assert rs.contains("Result<String, PlasmaCallError<NoError>>")
+        assert rs.contains("PlasmaFuture::new_trapped")
+        assert rs.contains("PlasmaStream::new_trapped")
+
+        // Go: prefixed TLS helpers, Windows FLS + FlsFree cleanup, pthread_key_delete, EnterThread, PlasmaStreamEvent & TryFeedIt
+        let go = std.sys.Fs.read_text("/r15out/go/review15.go")?
+        assert go.contains("plasma_go_r15_rt_review15_last_trap")
+        assert go.contains("FlsAlloc")
+        assert go.contains("FlsFree")
+        assert go.contains("pthread_key_delete")
+        assert go.contains("func EnterThread() *ThreadGuard")
+        assert go.contains("type PlasmaStreamEvent[T any] struct")
+        assert go.contains("func TryFeedIt(")
+
+        // Swift 6: PlasmaThreadBox, pthread_key_delete, threadDictionary, AsyncThrowingStream, tryNew (no tryCreate clash!)
+        let sw = std.sys.Fs.read_text("/r15out/swift/Sources/Review15Plasma/Review15.swift")?
+        assert sw.contains("PlasmaThreadBox")
+        assert sw.contains("pthread_key_delete")
+        assert sw.contains("threadDictionary")
+        assert sw.contains("AsyncThrowingStream<Int64, Error>")
+        assert sw.contains("public func tryFeedIt(")
+        assert sw.contains("public static func tryNew(")
+
+        // Kotlin & JNI: valid UTF-8 converter, JNI_OnUnload, guardEnter/guardLeave, atomic lastTrap(), unified TLS
+        let kt = std.sys.Fs.read_text("/r15out/kotlin/src/main/kotlin/blood/review15/Review15.kt")?
+        assert kt.contains("external fun guardEnter()")
+        assert kt.contains("external fun lastTrap(): PlasmaTrapError?")
+        let jni = std.sys.Fs.read_text("/r15out/kotlin/jni/review15_jni.c")?
+        assert jni.contains("plasma_jni_utf8_to_jstring")
+        assert jni.contains("JNI_OnUnload")
+        assert jni.contains("plasma_jni_tls_state")
+        assert jni.contains("Java_blood_review15_Review15Native_guardEnter")
+        assert jni.contains("Java_blood_review15_Review15Native_lastTrap")
+
+        // Python: safe _leave_fn = None init + unified _PlasmaThreadToken + unregister_current_thread
+        let py = std.sys.Fs.read_text("/r15out/python/review15.py")?
+        assert py.contains("self._leave_fn = None")
+        assert py.contains("_guard_depth")
+        assert py.contains("def unregister_current_thread(")
+
+        // C#: unified [ThreadStatic] PlasmaThreadHook + valid $"..." interpolation
+        let cs = std.sys.Fs.read_text("/r15out/csharp/Review15.cs")?
+        assert cs.contains("_guardDepth")
+        assert cs.contains("$\"Blood Plasma trap")
+
+        // TypeScript & ESM: zero-init metaPtr + spillHandled + _callWasm on close/drop
+        let ts = std.sys.Fs.read_text("/r15out/ts/review15.ts")?
+        assert ts.contains("initDv.setBigUint64(metaPtr, 0n, true)")
+        assert ts.contains("let spillHandled = false")
+        assert ts.contains("this.mod._callWasm(() => (this.mod.exports.review15_widget_drop")
+        let mjs = std.sys.Fs.read_text("/r15out/ts/review15.mjs")?
+        assert mjs.contains("initDv.setBigUint64(metaPtr, 0n, true)")
+        assert mjs.contains("let spillHandled = false")
     }
 }

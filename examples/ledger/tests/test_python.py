@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "examples/ledger/bindings/python"))
 
-from ledger import Candle, LedgerError_InsufficientFunds, LedgerError_InvalidAmount, LedgerLibrary
+from ledger import Candle, LedgerError_InsufficientFunds, LedgerError_InvalidAmount, LedgerLibrary, PlasmaTrapError
 
 
 class TestAuditSink:
@@ -199,6 +199,65 @@ with lib.create_ledger("Dave", 1000) as acct:
         await asyncio.wait_for(rtask, timeout=2.0)
         assert received == [1800, 1850], f"unexpected watch balances: {received}"
 
+        # Cross-thread async worker trap propagates cleanly as PlasmaTrapError
+        try:
+            await lib.fetch_quote_async("__TRAP__", 0)
+            raise AssertionError("expected PlasmaTrapError from trapped async worker")
+        except PlasmaTrapError as e:
+            assert e.code == 1 and "integer_overflow" in e.trap_message, f"unexpected async trap: {e}"
+
+        # Cross-thread StreamSink worker trap yields buffered items first, then raises PlasmaTrapError
+        seen_ts: list[int] = []
+        try:
+            async for c in lib.stream_ticks("__TRAP__", 2, 0, capacity=4):
+                seen_ts.append(c.ts)
+            raise AssertionError("expected PlasmaTrapError from trapped stream producer")
+        except PlasmaTrapError as e:
+            assert e.code == 1 and "integer_overflow" in e.trap_message, f"unexpected stream trap: {e}"
+        assert seen_ts == [1, 2], f"expected buffered items before trap, got {seen_ts}"
+
     asyncio.run(test_async_and_streams())
 
-print("PASS: Python 3 ctypes live test (with services, asyncio/cancel, push streams & watch)!")
+    # Intentional Blood traps surface as catchable PlasmaTrapError (never silent 0 or crash)
+    with lib.thread_scope():
+        try:
+            lib.add_cents((1 << 63) - 1, 1)
+            raise AssertionError("expected PlasmaTrapError on integer_overflow")
+        except PlasmaTrapError as e:
+            assert e.code != 0 and "integer_overflow" in e.trap_message, f"unexpected trap: {e}"
+
+        try:
+            lib.checked_positive(0)
+            raise AssertionError("expected PlasmaTrapError on requires_violation")
+        except PlasmaTrapError as e:
+            assert e.code != 0 and "requires_violation" in e.trap_message, f"unexpected trap: {e}"
+        assert lib.checked_positive(13) == 13
+
+        try:
+            acct.note_at(999)
+            raise AssertionError("expected PlasmaTrapError on bounds_check")
+        except PlasmaTrapError as e:
+            assert e.code != 0 and "bounds_check" in e.trap_message, f"unexpected trap: {e}"
+        assert acct.note_at(0) == "payroll"
+        assert lib.last_trap() is None
+
+        # Service-method mutating trap poisons handle -> status 8 (NOT status 4) + clean close
+        with lib.create_ledger("DoomedSvc", 100) as doomed:
+            try:
+                doomed.deposit_audited((1 << 63) - 1, "ov", sink)
+                raise AssertionError("expected PlasmaTrapError on deposit_audited overflow")
+            except PlasmaTrapError as e:
+                assert e.code == 1 and "integer_overflow" in e.trap_message, f"unexpected trap: {e}"
+            try:
+                doomed.deposit(1, "after")
+                raise AssertionError("expected poisoned status 8 RuntimeError")
+            except RuntimeError as e:
+                assert "status 8" in str(e), f"expected status 8, got: {e}"
+
+        # Nested thread_scope + explicit unregister_current_thread + re-entry
+        with lib.thread_scope():
+            assert lib.checked_positive(5) == 5
+    lib.unregister_current_thread()
+    assert lib.checked_positive(6) == 6
+
+print("PASS: Python 3 ctypes live test (with services, asyncio/cancel, push streams, watch & trap firewall)!")
