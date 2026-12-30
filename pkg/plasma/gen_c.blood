@@ -108,7 +108,13 @@ module {{c_mod}} {
 /// exact `@export` + `@repr(C)` lowering, including bidirectional service vtables.
 /// Used directly by C, C++, Swift, Go (cgo), and JNI.
 pub fn gen_c_header(c: Contract) -> str {
-    let m = lower_contract(c)
+    gen_c_header_with_rt_prefix(c, c.effective_rt_prefix())
+}
+
+/// Generates a C11/C23 ABI header using a custom Blood `--rt-prefix` (e.g. `<mod>`
+/// for staticlib Apple XCFrameworks so multiple Blood libraries link side-by-side).
+pub fn gen_c_header_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
+    let m = lower_contract_with_rt_prefix(c, rt_prefix)
     let vars = m.base_vars()
     let w = CodeWriter.new("    ")
 

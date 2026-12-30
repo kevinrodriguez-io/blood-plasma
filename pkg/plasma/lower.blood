@@ -354,6 +354,20 @@ pub fn lower_contract(c: Contract) -> LoweredModule {
     }
 }
 
+/// Lowers a `Contract` using an explicit `--rt-prefix` override (without mutating `c.abi_hash`).
+pub fn lower_contract_with_rt_prefix(c: Contract, rt_prefix: str) -> LoweredModule {
+    let m = lower_contract(c)
+    let eff = if rt_prefix.is_empty() { "blood" } else { rt_prefix }
+    m.rt_prefix = eff.clone()
+    m.rt_guard_pfx = if eff == "blood" { "" } else { "${to_screaming(eff)}_" }
+    m.sym_rt_thread_enter = "${eff}_thread_enter"
+    m.sym_rt_thread_leave = "${eff}_thread_leave"
+    m.sym_rt_last_trap_code = "${eff}_last_trap_code"
+    m.sym_rt_last_trap_msg = "${eff}_last_trap_msg"
+    m.sym_rt_cdylib_last_trap = "${eff}_cdylib_last_trap"
+    m
+}
+
 /// Standard module-level template variables available to every backend template.
 pub fn LoweredModule.base_vars(m: LoweredModule) -> Map<str, str> {
     let vars: Map<str, str> = Map.new()

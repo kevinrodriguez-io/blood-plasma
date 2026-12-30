@@ -641,7 +641,12 @@ impl Drop for {{obj}} {
 /// Generates safe, idiomatic Rust bindings (`lib.rs`) with `#[repr(C)]` zero-copy POD structs,
 /// `&[T]` slice fast paths, RAII `Drop` handles, and `Result<T, E>` from Blood `fails { E }`.
 pub fn gen_rust(c: Contract) -> str {
-    let m = lower_contract(c)
+    gen_rust_with_rt_prefix(c, c.effective_rt_prefix())
+}
+
+/// Generates safe Rust bindings targeting a custom Blood `--rt-prefix` (for staticlib crates).
+pub fn gen_rust_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
+    let m = lower_contract_with_rt_prefix(c, rt_prefix)
     let vars = m.base_vars()
     let w = CodeWriter.new("    ")
 

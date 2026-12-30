@@ -59,9 +59,20 @@ object {{mod_pascal}}Plasma {
     @Volatile private var loaded = false
     fun loadLibrary(name: String = "{{pfx}}_jni") {
         if (!loaded) {
-            System.loadLibrary(name)
-            verifyAbi()
-            loaded = true
+            synchronized(this) {
+                if (!loaded) {
+                    if (name == "{{pfx}}_jni") {
+                        try {
+                            System.loadLibrary("{{pfx}}_plasma")
+                        } catch (_: UnsatisfiedLinkError) {
+                            // Desktop JVM setups may link lib{{pfx}}_plasma via rpath/LD_LIBRARY_PATH
+                        }
+                    }
+                    System.loadLibrary(name)
+                    verifyAbi()
+                    loaded = true
+                }
+            }
         }
     }
 

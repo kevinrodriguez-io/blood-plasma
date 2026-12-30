@@ -396,7 +396,12 @@ public:
 /// over `<module>.h` with RAII move-only handles, `std::span`, `std::string_view`,
 /// `std::variant`, `std::expected` (when C++23 is enabled), and zero-copy Tier 1 structs.
 pub fn gen_cpp(c: Contract) -> str {
-    let m = lower_contract(c)
+    gen_cpp_with_rt_prefix(c, c.effective_rt_prefix())
+}
+
+/// Generates a C++20/23 header-only wrapper targeting a custom Blood `--rt-prefix`.
+pub fn gen_cpp_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
+    let m = lower_contract_with_rt_prefix(c, rt_prefix)
     let vars = m.base_vars()
     let w = CodeWriter.new("    ")
 
