@@ -176,9 +176,9 @@ priv fn async_handle_teardown(move h: AsyncHandle) {
                     if !(final_r is .Err(_)) { got_outcome = true }
                     break
                 }
-                if wait_ns < 50_000_000 {
+                if wait_ns < 100_000_000 {
                     wait_ns = wait_ns * 2
-                    if wait_ns > 50_000_000 { wait_ns = 50_000_000 }
+                    if wait_ns > 100_000_000 { wait_ns = 100_000_000 }
                 }
                 continue
             }
@@ -213,10 +213,15 @@ pub fn async_cancel(handle: u64) -> bool {
     }) ?? false
 }
 
-/// Parks on the 1-shot completion channel (waking immediately on completion or cancellation,
-/// and checking worker exit via adaptive `recv_timeout` so a trapped worker never hangs),
-/// retires and frees the `AsyncHandle` BEFORE calling `std.sys.Thread.join` so any worker
-/// trap propagates cleanly to caller TLS with zero handle leaks, then returns the PWF v1 output.
+/// Parks on the 1-shot completion channel with adaptive `recv_timeout` (`2ms` backing off to
+/// `100ms`, waking immediately on completion or cancellation while checking `Thread.is_finished()`
+/// so a trapped worker that exited without sending an outcome never hangs). Retires and frees the
+/// `AsyncHandle` BEFORE calling `std.sys.Thread.join` so any worker trap propagates cleanly into
+/// caller TLS with zero handle leaks, then returns the PWF v1 output.
+///
+/// Note on concurrent teardown: if another thread calls `async_free(h)` concurrently and wins
+/// `hot_take_shared` before `async_await(h)`, `async_free` joins the worker thread (receiving any
+/// worker trap on the `async_free` thread) while `async_await` returns `STATUS_CANCELLED`.
 pub fn async_await(
     handle: u64,
     mut out_buf: [u8],

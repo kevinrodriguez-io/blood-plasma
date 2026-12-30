@@ -36,9 +36,10 @@ pub const OBJ_FLAG_DROPPED: u64 = 1
 /// Object handle flag bit: handle was poisoned by an earlier trap inside a mutating or service call.
 pub const OBJ_FLAG_POISONED: u64 = 2
 
-/// Object handle flag bit: a foreign service callback is currently executing on this handle's call stack
-/// (distinguishes active re-entrancy `STATUS_REENTRANT` from post-trap WASM lock `STATUS_POISONED`).
-pub const OBJ_FLAG_IN_CALLBACK: u64 = 4
+/// Unit increment in bits 2..63 of `flags` counting active foreign service callbacks on this handle
+/// (distinguishes active re-entrancy `STATUS_REENTRANT` from post-trap WASM lock `STATUS_POISONED`
+/// even across nested callbacks).
+pub const OBJ_FLAG_CB_UNIT: u64 = 4
 
 /// Push-stream poll status: queue is currently empty and stream is still open.
 pub const STREAM_POLL_EMPTY: u32 = 0

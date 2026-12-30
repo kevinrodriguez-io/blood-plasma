@@ -54,9 +54,18 @@ static VOID WINAPI plasma_go_blood_pulse_fls_dtor(PVOID val) {
         free(st);
     }
 }
+static void plasma_go_blood_pulse_fls_fini(void) {
+    if (plasma_go_blood_pulse_fls_idx != FLS_OUT_OF_INDEXES) { DWORD idx = plasma_go_blood_pulse_fls_idx; plasma_go_blood_pulse_fls_idx = FLS_OUT_OF_INDEXES; FlsFree(idx); }
+}
+#if defined(__GNUC__) || defined(__clang__)
+static void __attribute__((destructor)) plasma_go_blood_pulse_fls_dtor_fini(void) { plasma_go_blood_pulse_fls_fini(); }
+#endif
 static BOOL CALLBACK plasma_go_blood_pulse_fls_init(PINIT_ONCE o, PVOID p, PVOID *ctx) {
     (void)o; (void)p; (void)ctx;
     plasma_go_blood_pulse_fls_idx = FlsAlloc(plasma_go_blood_pulse_fls_dtor);
+#if !defined(__GNUC__) && !defined(__clang__)
+    if (plasma_go_blood_pulse_fls_idx != FLS_OUT_OF_INDEXES) atexit(plasma_go_blood_pulse_fls_fini);
+#endif
     return TRUE;
 }
 static inline plasma_go_blood_pulse_tls_state *plasma_go_blood_pulse_get_state(int create) {

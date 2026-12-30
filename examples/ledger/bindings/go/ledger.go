@@ -54,9 +54,18 @@ static VOID WINAPI plasma_go_blood_ledger_fls_dtor(PVOID val) {
         free(st);
     }
 }
+static void plasma_go_blood_ledger_fls_fini(void) {
+    if (plasma_go_blood_ledger_fls_idx != FLS_OUT_OF_INDEXES) { DWORD idx = plasma_go_blood_ledger_fls_idx; plasma_go_blood_ledger_fls_idx = FLS_OUT_OF_INDEXES; FlsFree(idx); }
+}
+#if defined(__GNUC__) || defined(__clang__)
+static void __attribute__((destructor)) plasma_go_blood_ledger_fls_dtor_fini(void) { plasma_go_blood_ledger_fls_fini(); }
+#endif
 static BOOL CALLBACK plasma_go_blood_ledger_fls_init(PINIT_ONCE o, PVOID p, PVOID *ctx) {
     (void)o; (void)p; (void)ctx;
     plasma_go_blood_ledger_fls_idx = FlsAlloc(plasma_go_blood_ledger_fls_dtor);
+#if !defined(__GNUC__) && !defined(__clang__)
+    if (plasma_go_blood_ledger_fls_idx != FLS_OUT_OF_INDEXES) atexit(plasma_go_blood_ledger_fls_fini);
+#endif
     return TRUE;
 }
 static inline plasma_go_blood_ledger_tls_state *plasma_go_blood_ledger_get_state(int create) {
@@ -713,6 +722,7 @@ func StreamTicks(ctx context.Context, symbol string, count uint32, intervalMs ui
 			select {
 				case out <- item:
 				case <-ctx.Done():
+					C.plasma_go_blood_ledger_ensure_thread()
 					C.ledger_stream_close(sub)
 					return
 			}
@@ -780,6 +790,7 @@ func TryStreamTicks(ctx context.Context, symbol string, count uint32, intervalMs
 			select {
 				case out <- PlasmaStreamEvent[Candle]{Value: item}:
 				case <-ctx.Done():
+					C.plasma_go_blood_ledger_ensure_thread()
 					C.ledger_stream_close(sub)
 					return
 			}

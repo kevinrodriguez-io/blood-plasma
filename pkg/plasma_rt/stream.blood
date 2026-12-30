@@ -261,10 +261,12 @@ priv fn drain_stream_overflow(ov_ref: std.sync.Shared<std.sync.Mutex<StreamOverf
     })
 }
 
-/// Zero-polling blocking pull: parks natively (0% idle CPU) until the Blood producer pushes
-/// the next wire-encoded item OR closes/cancels/traps. On channel close after draining all
-/// buffered frames, joins the producer thread so any mid-stream Blood trap propagates directly
-/// into the caller's thread TLS. Safe to call concurrently with `stream_close(sub_handle)`.
+/// Blocking pull on the bounded stream channel: wakes immediately on every pushed frame or
+/// explicit close/cancel, and uses adaptive `recv_timeout` (`2ms` backing off to `100ms`) to
+/// check `Thread.is_finished()` so a mid-stream worker trap that exits without closing the sink
+/// never hangs. On channel close after draining all buffered frames, joins the producer thread so
+/// any mid-stream Blood trap propagates directly into the caller's thread TLS. Safe to call
+/// concurrently with `stream_close(sub_handle)`.
 pub fn stream_next(
     sub_handle: u64,
     mut out_buf: [u8],
@@ -319,9 +321,9 @@ pub fn stream_next(
                 }
                 break
             }
-            if wait_ns < 50_000_000 {
+            if wait_ns < 100_000_000 {
                 wait_ns = wait_ns * 2
-                if wait_ns > 50_000_000 { wait_ns = 50_000_000 }
+                if wait_ns > 100_000_000 { wait_ns = 100_000_000 }
             }
             continue
         }
@@ -704,20 +706,203 @@ pub fn observable_unwatch<T: std.Storable + std.Portable + std.Shareable>(obj_ha
 }
 
 // ---------------------------------------------------------------------------
-// Deferred-drop, O(1) zero-copy read / trap-poison-aware object box.
+// Deferred-drop, O(1) zero-copy parallel-reader / trap-poison-aware object box.
 //
-// - Read-only methods acquire a `Shared<T>` refcount bump in O(1) (no `Clone`
-//   requirement, zero copy, parallel readers, and read-only traps never poison
-//   the object's mutex because user code runs outside `with_mutex`).
-// - Mutating / service / async methods unwrap `Shared<T>` via `Shared.try_unwrap`
-//   (O(1) zero-copy when uncontended), and detect earlier mutating/service traps
-//   non-trappingly via `OBJ_FLAG_POISONED`, `Mutex.is_poisoned()` (native), and
-//   `Mutex.is_locked()` + `OBJ_FLAG_IN_CALLBACK` (single-threaded WASM32) ->
-//   cleanly surfacing `STATUS_POISONED (8)` without locking a poisoned mutex.
+// - Read-only methods acquire a `Shared<T>` refcount bump + increment `readers.active`
+//   atomically inside `cell`'s mutex (O(1), no `Clone` bound, zero copy), release `cell`,
+//   and run outside `cell` under one of 8 CAS-reserved `ReaderTracker` unwind stripes
+//   (up to 8 concurrent parallel readers; CAS reservation guarantees no second reader can
+//   ever touch a stripe poisoned by a trapped reader). Because Blood 0.0.26 traps unwind
+//   without running local `Shared.release`, a read-only trap leaves the handle readable
+//   (subsequent reads bypass stripes cleanly) while mutators observe `STATUS_POISONED (8)`
+//   without deadlocking or poisoning `cell`.
+// - Mutating and `needs { Service }` methods unwrap `Shared<T>` inside `cell` via
+//   `shared_try_unwrap_exclusive` (O(1) zero-copy when uncontended; when readers are active,
+//   parks on `readers.done` channel with 0% busy-spin and NEVER locks any reader stripe,
+//   so a concurrent reader trap can never cascade-poison `cell` or leave `st.value == .None`).
+// - Mutating / service traps poison `cell` or `service_guard` (`Mutex.is_poisoned()` natively;
+//   `Mutex.is_locked()` + 62-bit `OBJ_FLAG_CB_UNIT` counter on single-threaded WASM32),
+//   so ALL subsequent reads and writes return `STATUS_POISONED (8)`.
 // - Dropping the handle atomically sets `OBJ_FLAG_DROPPED` and drops `cell` via
-//   `release_mutex_with` without locking `cell`; both `acquire_read` and
-//   `acquire_cell` check `OBJ_FLAG_DROPPED` before and inside the mutex.
+//   `release_mutex_with` without locking `cell`.
 // ---------------------------------------------------------------------------
+
+/// 8-stripe CAS-reserved reader tracker allowing true parallel zero-copy `Shared<T>` reads,
+/// non-spinning writer wakeups via `done`, and non-trapping reader-trap detection via
+/// `Mutex.is_poisoned()` (writers never lock stripes, eliminating busy-spins & poison-cascades).
+pub struct ReaderTracker {
+    priv next: std.sync.Atomic<u64>
+    priv active: std.sync.Atomic<u64>
+    priv done: std.sync.Channel<()>
+    priv b0: std.sync.Atomic<u64>
+    priv b1: std.sync.Atomic<u64>
+    priv b2: std.sync.Atomic<u64>
+    priv b3: std.sync.Atomic<u64>
+    priv b4: std.sync.Atomic<u64>
+    priv b5: std.sync.Atomic<u64>
+    priv b6: std.sync.Atomic<u64>
+    priv b7: std.sync.Atomic<u64>
+    priv s0: std.sync.Shared<std.sync.Mutex<()>>
+    priv s1: std.sync.Shared<std.sync.Mutex<()>>
+    priv s2: std.sync.Shared<std.sync.Mutex<()>>
+    priv s3: std.sync.Shared<std.sync.Mutex<()>>
+    priv s4: std.sync.Shared<std.sync.Mutex<()>>
+    priv s5: std.sync.Shared<std.sync.Mutex<()>>
+    priv s6: std.sync.Shared<std.sync.Mutex<()>>
+    priv s7: std.sync.Shared<std.sync.Mutex<()>>
+}
+
+pub fn reader_tracker_new() -> std.sync.Shared<ReaderTracker> {
+    std.sync.Shared.new(ReaderTracker {
+        next: std.sync.Atomic.new<u64>(0u64)
+        active: std.sync.Atomic.new<u64>(0u64)
+        done: std.sync.Channel.new<()>(1u64)
+        b0: std.sync.Atomic.new<u64>(0u64)
+        b1: std.sync.Atomic.new<u64>(0u64)
+        b2: std.sync.Atomic.new<u64>(0u64)
+        b3: std.sync.Atomic.new<u64>(0u64)
+        b4: std.sync.Atomic.new<u64>(0u64)
+        b5: std.sync.Atomic.new<u64>(0u64)
+        b6: std.sync.Atomic.new<u64>(0u64)
+        b7: std.sync.Atomic.new<u64>(0u64)
+        s0: std.sync.Shared.new_mutex(())
+        s1: std.sync.Shared.new_mutex(())
+        s2: std.sync.Shared.new_mutex(())
+        s3: std.sync.Shared.new_mutex(())
+        s4: std.sync.Shared.new_mutex(())
+        s5: std.sync.Shared.new_mutex(())
+        s6: std.sync.Shared.new_mutex(())
+        s7: std.sync.Shared.new_mutex(())
+    })
+}
+
+pub fn reader_tracker_release(move rt: std.sync.Shared<ReaderTracker>) {
+    std.sync.Shared.release_with(move rt, { move t =>
+        let ReaderTracker {
+            next: _, active: _, done,
+            b0: _, b1: _, b2: _, b3: _, b4: _, b5: _, b6: _, b7: _,
+            s0, s1, s2, s3, s4, s5, s6, s7,
+        } = move t
+        std.sync.Channel.release(move done)
+        obj_unit_guard_release(move s0)
+        obj_unit_guard_release(move s1)
+        obj_unit_guard_release(move s2)
+        obj_unit_guard_release(move s3)
+        obj_unit_guard_release(move s4)
+        obj_unit_guard_release(move s5)
+        obj_unit_guard_release(move s6)
+        obj_unit_guard_release(move s7)
+    })
+}
+
+/// Non-trapping check for whether any reader stripe was poisoned by an earlier read-only trap.
+pub fn reader_any_poisoned(rt: std.sync.Shared<ReaderTracker>) -> bool {
+    std.sync.Shared.with(rt, { t =>
+        obj_unit_guard_is_poisoned(t.s0)
+            || obj_unit_guard_is_poisoned(t.s1)
+            || obj_unit_guard_is_poisoned(t.s2)
+            || obj_unit_guard_is_poisoned(t.s3)
+            || obj_unit_guard_is_poisoned(t.s4)
+            || obj_unit_guard_is_poisoned(t.s5)
+            || obj_unit_guard_is_poisoned(t.s6)
+            || obj_unit_guard_is_poisoned(t.s7)
+    })
+}
+
+pub fn reader_inc_active(rt: std.sync.Shared<ReaderTracker>) {
+    std.sync.Shared.with(rt, { t =>
+        let _ = t.active.fetch_add(1u64, .AcqRel)
+    })
+}
+
+priv fn reader_try_reserve_slot(rt: std.sync.Shared<ReaderTracker>, slot: u64) -> Option<std.sync.Shared<std.sync.Mutex<()>>> {
+    std.sync.Shared.with(rt, { t =>
+        match slot {
+            0 => {
+                let (_, ok) = t.b0.compare_exchange(0u64, 1u64, .AcqRel, .Acquire)
+                if ok { .Some(std.sync.Shared.share(t.s0)) } else { .None }
+            }
+            1 => {
+                let (_, ok) = t.b1.compare_exchange(0u64, 1u64, .AcqRel, .Acquire)
+                if ok { .Some(std.sync.Shared.share(t.s1)) } else { .None }
+            }
+            2 => {
+                let (_, ok) = t.b2.compare_exchange(0u64, 1u64, .AcqRel, .Acquire)
+                if ok { .Some(std.sync.Shared.share(t.s2)) } else { .None }
+            }
+            3 => {
+                let (_, ok) = t.b3.compare_exchange(0u64, 1u64, .AcqRel, .Acquire)
+                if ok { .Some(std.sync.Shared.share(t.s3)) } else { .None }
+            }
+            4 => {
+                let (_, ok) = t.b4.compare_exchange(0u64, 1u64, .AcqRel, .Acquire)
+                if ok { .Some(std.sync.Shared.share(t.s4)) } else { .None }
+            }
+            5 => {
+                let (_, ok) = t.b5.compare_exchange(0u64, 1u64, .AcqRel, .Acquire)
+                if ok { .Some(std.sync.Shared.share(t.s5)) } else { .None }
+            }
+            6 => {
+                let (_, ok) = t.b6.compare_exchange(0u64, 1u64, .AcqRel, .Acquire)
+                if ok { .Some(std.sync.Shared.share(t.s6)) } else { .None }
+            }
+            _ => {
+                let (_, ok) = t.b7.compare_exchange(0u64, 1u64, .AcqRel, .Acquire)
+                if ok { .Some(std.sync.Shared.share(t.s7)) } else { .None }
+            }
+        }
+    })
+}
+
+/// Reserves one of the 8 CAS-guarded reader stripes for a native read-only call (parallel up to 8
+/// concurrent readers; never touches any stripe previously poisoned by a trapped reader).
+/// Returns `(-1, .None)` on WASM32 or once any earlier read-only trap has occurred.
+pub fn reader_enter(rt: std.sync.Shared<ReaderTracker>) -> (i64, Option<std.sync.Shared<std.sync.Mutex<()>>>) {
+    if std.os.target() is .Wasm || reader_any_poisoned(rt) {
+        return (-1i64, .None)
+    }
+    let start = std.sync.Shared.with(rt, { t => t.next.fetch_add(1u64, .Relaxed) & 7u64 })
+    while true {
+        if reader_any_poisoned(rt) { return (-1i64, .None) }
+        for off in 0..8u64 {
+            let slot = (start + off) & 7u64
+            let res = reader_try_reserve_slot(rt, slot)
+            if move res is .Some(g) {
+                return (slot.to_i64(), .Some(move g))
+            }
+        }
+        // All 8 stripes are simultaneously busy with live parallel readers: park until one completes.
+        let _ = std.sync.Shared.with(rt, { t => t.done.recv_timeout(1_000_000u64) })
+    }
+    (-1i64, .None)
+}
+
+/// Releases a CAS-reserved reader stripe AFTER its `Shared.with_mutex` returned normally.
+pub fn reader_leave_stripe(rt: std.sync.Shared<ReaderTracker>, slot: i64) {
+    if slot < 0 { return }
+    std.sync.Shared.with(rt, { t =>
+        match slot {
+            0 => t.b0.store(0u64, .Release)
+            1 => t.b1.store(0u64, .Release)
+            2 => t.b2.store(0u64, .Release)
+            3 => t.b3.store(0u64, .Release)
+            4 => t.b4.store(0u64, .Release)
+            5 => t.b5.store(0u64, .Release)
+            6 => t.b6.store(0u64, .Release)
+            _ => t.b7.store(0u64, .Release)
+        }
+    })
+}
+
+/// Completes a read-only call AFTER `Shared.release(move arc)`: decrements `active`, wakes any
+/// parked writer (or 9th+ reader) immediately via `done`, and releases the tracker reference.
+pub fn reader_finish_read(move rt: std.sync.Shared<ReaderTracker>) {
+    std.sync.Shared.with(rt, { t =>
+        let _ = t.active.fetch_sub(1u64, .AcqRel)
+        let _ = t.done.try_send(())
+    })
+    reader_tracker_release(move rt)
+}
 
 /// Shared cell state held inside the OS mutex of every Plasma object handle.
 pub linear struct SharedObjCellState<T> {
@@ -736,18 +921,18 @@ pub linear enum SharedObjRead<T> {
     Invalid
     Busy
     Poisoned
-    Ok { value: std.sync.Shared<T>, read_canary: std.sync.Shared<std.sync.Mutex<()>> }
+    Ok { value: std.sync.Shared<T>, readers: std.sync.Shared<ReaderTracker> }
 }
 
 /// Unpacks a `SharedObjRead<T>` for cross-package callers without exposing sealed linear enum variants.
 pub fn shared_obj_read_unpack<T>(
     move r: SharedObjRead<T>,
-) -> (u32, Option<(std.sync.Shared<T>, std.sync.Shared<std.sync.Mutex<()>>)>) {
+) -> (u32, Option<(std.sync.Shared<T>, std.sync.Shared<ReaderTracker>)>) {
     match move r {
         .Invalid => (STATUS_BAD_HANDLE, .None)
         .Busy => (STATUS_REENTRANT, .None)
         .Poisoned => (STATUS_POISONED, .None)
-        .Ok { value, read_canary } => (STATUS_OK, .Some((move value, move read_canary)))
+        .Ok { value, readers } => (STATUS_OK, .Some((move value, move readers)))
     }
 }
 
@@ -783,12 +968,12 @@ pub fn shared_obj_cell_flags<T>(cell: SharedObjCell<T>) -> std.sync.Shared<std.s
     std.sync.Shared.share(cell.flags)
 }
 
-/// Releases a shared `Mutex<()>` guard handle (`service_guard` or `read_canary`) without locking it.
+/// Releases a shared `Mutex<()>` guard handle without locking it.
 pub fn obj_unit_guard_release(move g: std.sync.Shared<std.sync.Mutex<()>>) {
     std.sync.Shared.release_mutex_with(move g, { move _ => () })
 }
 
-/// Non-trapping check for whether a `read_canary` guard was poisoned by an earlier trap.
+/// Non-trapping check for whether a `Mutex<()>` guard was poisoned by an earlier trap.
 pub fn obj_unit_guard_is_poisoned(g: std.sync.Shared<std.sync.Mutex<()>>) -> bool {
     std.sync.Shared.with(g, { m =>
         m.is_poisoned() || (std.os.target() is .Wasm && m.is_locked())
@@ -797,14 +982,14 @@ pub fn obj_unit_guard_is_poisoned(g: std.sync.Shared<std.sync.Mutex<()>>) -> boo
 
 /// Non-trapping check for whether a `service_guard` mutex was poisoned by an earlier trap.
 /// On single-threaded WASM32 where traps abort via `unreachable` leaving the mutex locked,
-/// `OBJ_FLAG_IN_CALLBACK` distinguishes active re-entrant callbacks (`STATUS_REENTRANT`)
-/// from post-trap poisoned handles (`STATUS_POISONED`).
+/// the 62-bit callback nesting counter in `flags >> 2` distinguishes active re-entrant callbacks
+/// (`STATUS_REENTRANT`) from post-trap poisoned handles (`STATUS_POISONED`).
 pub fn obj_svc_guard_is_poisoned(
     g: std.sync.Shared<std.sync.Mutex<()>>,
     flags: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> bool {
     std.sync.Shared.with(g, { m =>
-        m.is_poisoned() || (std.os.target() is .Wasm && m.is_locked() && (obj_flags_load(flags) & OBJ_FLAG_IN_CALLBACK) == 0)
+        m.is_poisoned() || (std.os.target() is .Wasm && m.is_locked() && (obj_flags_load(flags) >> 2u64) == 0u64)
     })
 }
 
@@ -822,7 +1007,7 @@ pub linear struct SharedObjectBox<T> {
     priv cell: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>
     priv flags: std.sync.Shared<std.sync.Atomic<u64>>
     priv service_guard: std.sync.Shared<std.sync.Mutex<()>>
-    priv read_canary: std.sync.Shared<std.sync.Mutex<()>>
+    priv readers: std.sync.Shared<ReaderTracker>
     pub hub: NotifyHub
 }
 
@@ -834,8 +1019,19 @@ pub fn obj_flags_set(flags: std.sync.Shared<std.sync.Atomic<u64>>, bit: u64) {
     std.sync.Shared.with(flags, { a => let _ = a.fetch_or(bit, .AcqRel) })
 }
 
-pub fn obj_flags_clear(flags: std.sync.Shared<std.sync.Atomic<u64>>, bit: u64) {
-    std.sync.Shared.with(flags, { a => let _ = a.fetch_and(~bit, .AcqRel) })
+pub fn obj_flags_cb_inc(flags: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(flags, { a => let _ = a.fetch_add(OBJ_FLAG_CB_UNIT, .AcqRel) })
+}
+
+pub fn obj_flags_cb_dec(flags: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(flags, { a =>
+        while true {
+            let cur = a.load(.Acquire)
+            if (cur >> 2u64) == 0u64 { break }
+            let (_, ok) = a.compare_exchange(cur, cur - OBJ_FLAG_CB_UNIT, .AcqRel, .Acquire)
+            if ok { break }
+        }
+    })
 }
 
 pub fn obj_flags_release(move flags: std.sync.Shared<std.sync.Atomic<u64>>) {
@@ -843,25 +1039,31 @@ pub fn obj_flags_release(move flags: std.sync.Shared<std.sync.Atomic<u64>>) {
 }
 
 /// Unwraps `Shared<T>` into owned `T` in O(1) when uncontended (zero `Clone`, zero copy).
-/// If a concurrent reader momentarily holds a reference while `read_canary` is healthy,
-/// parks on `read_canary` until the reader finishes, then unwraps in O(1).
-/// If an earlier read-only trap poisoned `read_canary` and left a leaked `Shared<T>` refcount,
-/// returns `.Err(arc)` immediately (never deadlocking!) so the caller restores `arc` and
-/// surfaces `STATUS_POISONED (8)` while keeping subsequent read-only calls working.
+/// When concurrent readers hold references, parks on `readers.done` (0% busy-spin; wakes
+/// immediately on `reader_finish_read`) and NEVER locks any reader stripe — checking only
+/// non-trapping `reader_any_poisoned(readers)` so a concurrent reader trap can never trap
+/// the writer or cascade-poison `cell`.
+/// If any read-only call trapped (poisoning a stripe and leaking a `Shared<T>` refcount),
+/// returns `.Err(arc)` cleanly so the caller restores `arc` inside `cell` and surfaces
+/// `STATUS_POISONED (8)` while keeping subsequent read-only calls working.
 pub fn shared_try_unwrap_exclusive<T: std.Storable + std.Portable + std.Shareable>(
     move arc: std.sync.Shared<T>,
-    read_canary: std.sync.Shared<std.sync.Mutex<()>>,
+    readers: std.sync.Shared<ReaderTracker>,
 ) -> Result<T, std.sync.Shared<T>> {
     let cur = move arc
+    let wait_ns: u64 = 2_000_000
     while true {
         match std.sync.Shared.try_unwrap(move cur) {
             .Ok(v) => return .Ok(move v)
             .Err(still_shared) => {
-                if std.os.target() is .Wasm || obj_unit_guard_is_poisoned(read_canary) {
+                if std.os.target() is .Wasm || reader_any_poisoned(readers) {
                     return .Err(move still_shared)
                 }
-                // Wait on OS futex for the active reader to leave the read-only critical section.
-                std.sync.Shared.with_mutex(read_canary, { mut _ => () })
+                let _ = std.sync.Shared.with(readers, { t => t.done.recv_timeout(wait_ns) })
+                if wait_ns < 20_000_000 {
+                    wait_ns = wait_ns * 2
+                    if wait_ns > 20_000_000 { wait_ns = 20_000_000 }
+                }
                 cur = move still_shared
             }
         }
@@ -887,17 +1089,17 @@ pub fn handle_new_shared_obj<T: std.Storable + std.Portable + std.Shareable>(mov
         })
         flags: std.sync.Shared.new_atomic<u64>(0u64)
         service_guard: std.sync.Shared.new_mutex(())
-        read_canary: std.sync.Shared.new_mutex(())
+        readers: reader_tracker_new()
         hub: NotifyHub.new()
     }
     match std.hot.try_box_new_shared<SharedObjectBox<T>>(move boxed) {
         .Ok(h) => h
         .Err(returned) => {
-            let SharedObjectBox { cell, flags, service_guard, read_canary, hub } = move returned
+            let SharedObjectBox { cell, flags, service_guard, readers, hub } = move returned
             release_shared_cell<T>(move cell)
             obj_flags_release(move flags)
             obj_unit_guard_release(move service_guard)
-            obj_unit_guard_release(move read_canary)
+            reader_tracker_release(move readers)
             NotifyHub.release(move hub)
             0
         }
@@ -907,13 +1109,13 @@ pub fn handle_new_shared_obj<T: std.Storable + std.Portable + std.Shareable>(mov
 pub fn handle_drop_shared_obj<T: std.Storable + std.Portable + std.Shareable>(handle: u64) -> bool {
     if handle == 0 { return false }
     let .Some(boxed) = hot_take_shared<SharedObjectBox<T>>(handle) else { return false }
-    let SharedObjectBox { cell, flags, service_guard, read_canary, hub } = move boxed
+    let SharedObjectBox { cell, flags, service_guard, readers, hub } = move boxed
     NotifyHub.close(hub)
     NotifyHub.release(move hub)
     obj_flags_set(flags, OBJ_FLAG_DROPPED)
     obj_flags_release(move flags)
     obj_unit_guard_release(move service_guard)
-    obj_unit_guard_release(move read_canary)
+    reader_tracker_release(move readers)
     release_shared_cell<T>(move cell)
     true
 }
@@ -937,7 +1139,8 @@ pub fn shared_obj_mark_poisoned<T: std.Storable + std.Portable + std.Shareable>(
     })
 }
 
-/// Acquires an O(1) zero-copy `Shared<T>` read reference from a `SharedObjectBox<T>`.
+/// Acquires an O(1) zero-copy `Shared<T>` read reference from a `SharedObjectBox<T>`,
+/// atomically bumping `readers.active` inside `cell` before releasing `cell`.
 pub fn shared_obj_acquire_read<T: std.Storable + std.Portable + std.Shareable>(handle: u64) -> SharedObjRead<T> {
     if handle == 0 { return .Invalid }
     let quad_opt = hot_with_shared<
@@ -946,7 +1149,7 @@ pub fn shared_obj_acquire_read<T: std.Storable + std.Portable + std.Shareable>(h
             std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>,
             std.sync.Shared<std.sync.Atomic<u64>>,
             std.sync.Shared<std.sync.Mutex<()>>,
-            std.sync.Shared<std.sync.Mutex<()>>,
+            std.sync.Shared<ReaderTracker>,
         ),
     >(
         handle,
@@ -955,24 +1158,24 @@ pub fn shared_obj_acquire_read<T: std.Storable + std.Portable + std.Shareable>(h
                 std.sync.Shared.share(b.cell),
                 std.sync.Shared.share(b.flags),
                 std.sync.Shared.share(b.service_guard),
-                std.sync.Shared.share(b.read_canary),
+                std.sync.Shared.share(b.readers),
             )
         },
     )
     let .Some(quad) = move quad_opt else { return .Invalid }
-    let (cell, flags, service_guard, read_canary) = move quad
+    let (cell, flags, service_guard, readers) = move quad
     let fl = obj_flags_load(flags)
     if (fl & OBJ_FLAG_DROPPED) != 0 {
         obj_flags_release(move flags)
         obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
+        reader_tracker_release(move readers)
         release_shared_cell<T>(move cell)
         return .Invalid
     }
     if (fl & OBJ_FLAG_POISONED) != 0 || obj_cell_is_poisoned<T>(cell) || obj_svc_guard_is_poisoned(service_guard, flags) {
         obj_flags_release(move flags)
         obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
+        reader_tracker_release(move readers)
         release_shared_cell<T>(move cell)
         return .Poisoned
     }
@@ -987,7 +1190,10 @@ pub fn shared_obj_acquire_read<T: std.Storable + std.Portable + std.Shareable>(h
             return (STATUS_POISONED, move empty)
         }
         match st.value {
-            .Some(arc) => (STATUS_OK, .Some(std.sync.Shared.share(arc)))
+            .Some(arc) => {
+                reader_inc_active(readers)
+                (STATUS_OK, .Some(std.sync.Shared.share(arc)))
+            }
             .None => {
                 let empty: Option<std.sync.Shared<T>> = .None
                 (STATUS_REENTRANT, move empty)
@@ -998,9 +1204,9 @@ pub fn shared_obj_acquire_read<T: std.Storable + std.Portable + std.Shareable>(h
     obj_unit_guard_release(move service_guard)
     release_shared_cell<T>(move cell)
     match move arc_opt {
-        .Some(arc) => .Ok { value: move arc, read_canary: move read_canary }
+        .Some(arc) => .Ok { value: move arc, readers: move readers }
         .None => {
-            obj_unit_guard_release(move read_canary)
+            reader_tracker_release(move readers)
             if st_code == STATUS_POISONED { .Poisoned }
             else if st_code == STATUS_REENTRANT { .Busy }
             else { .Invalid }
@@ -1008,6 +1214,9 @@ pub fn shared_obj_acquire_read<T: std.Storable + std.Portable + std.Shareable>(h
     }
 }
 
+/// Claims `T` out of a `SharedObjectBox<T>` for a `needs { Service }` or async method.
+/// Unwraps `Shared<T>` INSIDE `cell` (restoring `st.value` on reader-trap poison so the handle
+/// can never get stuck in `STATUS_REENTRANT (4)`).
 pub fn shared_obj_take<T: std.Storable + std.Portable + std.Shareable>(handle: u64) -> SharedObjTake<T> {
     if handle == 0 { return .Invalid }
     let quad_opt = hot_with_shared<
@@ -1016,7 +1225,7 @@ pub fn shared_obj_take<T: std.Storable + std.Portable + std.Shareable>(handle: u
             std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>,
             std.sync.Shared<std.sync.Atomic<u64>>,
             std.sync.Shared<std.sync.Mutex<()>>,
-            std.sync.Shared<std.sync.Mutex<()>>,
+            std.sync.Shared<ReaderTracker>,
         ),
     >(
         handle,
@@ -1025,91 +1234,73 @@ pub fn shared_obj_take<T: std.Storable + std.Portable + std.Shareable>(handle: u
                 std.sync.Shared.share(b.cell),
                 std.sync.Shared.share(b.flags),
                 std.sync.Shared.share(b.service_guard),
-                std.sync.Shared.share(b.read_canary),
+                std.sync.Shared.share(b.readers),
             )
         },
     )
     let .Some(quad) = move quad_opt else { return .Invalid }
-    let (cell, flags, service_guard, read_canary) = move quad
+    let (cell, flags, service_guard, readers) = move quad
     let fl = obj_flags_load(flags)
     if (fl & OBJ_FLAG_DROPPED) != 0 {
         obj_flags_release(move flags)
         obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
+        reader_tracker_release(move readers)
         release_shared_cell<T>(move cell)
         return .Invalid
     }
     if (fl & OBJ_FLAG_POISONED) != 0 || obj_cell_is_poisoned<T>(cell) || obj_svc_guard_is_poisoned(service_guard, flags) {
         obj_flags_release(move flags)
         obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
+        reader_tracker_release(move readers)
         release_shared_cell<T>(move cell)
         return .Poisoned
     }
-    let (status_code, taken_arc): (u32, Option<std.sync.Shared<T>>) = std.sync.Shared.with_mutex(cell, { mut st =>
+    let (status_code, taken_val): (u32, Option<T>) = std.sync.Shared.with_mutex(cell, { mut st =>
         let fl2 = obj_flags_load(flags)
         if (fl2 & OBJ_FLAG_DROPPED) != 0 {
-            let empty: Option<std.sync.Shared<T>> = .None
+            let empty: Option<T> = .None
             return (STATUS_BAD_HANDLE, move empty)
         }
         if (fl2 & OBJ_FLAG_POISONED) != 0 || obj_svc_guard_is_poisoned(service_guard, flags) {
-            let empty: Option<std.sync.Shared<T>> = .None
+            let empty: Option<T> = .None
             return (STATUS_POISONED, move empty)
         }
-        (STATUS_OK, std.mem.replace(mut st.value, .None))
-    })
-    if status_code == STATUS_BAD_HANDLE {
-        if move taken_arc is .Some(a) { std.sync.Shared.release(move a) }
-        obj_flags_release(move flags)
-        obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
-        release_shared_cell<T>(move cell)
-        return .Invalid
-    }
-    if status_code == STATUS_POISONED {
-        if move taken_arc is .Some(a) { std.sync.Shared.release(move a) }
-        obj_flags_release(move flags)
-        obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
-        release_shared_cell<T>(move cell)
-        return .Poisoned
-    }
-    match move taken_arc {
-        .Some(arc) => {
-            match shared_try_unwrap_exclusive<T>(move arc, read_canary) {
-                .Ok(v) => {
-                    obj_unit_guard_release(move read_canary)
-                    .Taken {
-                        cell: SharedObjCell<T> {
-                            inner: move cell
-                            flags: move flags
-                            service_guard: move service_guard
-                        }
-                        value: move v
+        match std.mem.replace(mut st.value, .None) {
+            .Some(arc) => {
+                match shared_try_unwrap_exclusive<T>(move arc, readers) {
+                    .Ok(v) => (STATUS_OK, .Some(move v))
+                    .Err(still_shared) => {
+                        shared_obj_cell_restore<T>(mut st, move still_shared)
+                        let empty: Option<T> = .None
+                        (STATUS_POISONED, move empty)
                     }
                 }
-                .Err(still_shared) => {
-                    // Restore `still_shared` so read-only calls stay live and surface Poisoned cleanly.
-                    let slot: Option<std.sync.Shared<T>> = .Some(move still_shared)
-                    std.sync.Shared.with_mutex(cell, { mut st =>
-                        let prev = std.mem.replace(mut st.value, std.mem.replace(mut slot, .None))
-                        if move prev is .Some(a) { std.sync.Shared.release(move a) }
-                    })
-                    if move slot is .Some(a) { std.sync.Shared.release(move a) }
-                    obj_flags_release(move flags)
-                    obj_unit_guard_release(move service_guard)
-                    obj_unit_guard_release(move read_canary)
-                    release_shared_cell<T>(move cell)
-                    .Poisoned
+            }
+            .None => {
+                let empty: Option<T> = .None
+                (STATUS_REENTRANT, move empty)
+            }
+        }
+    })
+    reader_tracker_release(move readers)
+    match move taken_val {
+        .Some(v) => {
+            .Taken {
+                cell: SharedObjCell<T> {
+                    inner: move cell
+                    flags: move flags
+                    service_guard: move service_guard
                 }
+                value: move v
             }
         }
         .None => {
             obj_flags_release(move flags)
             obj_unit_guard_release(move service_guard)
-            obj_unit_guard_release(move read_canary)
             release_shared_cell<T>(move cell)
-            .Busy
+            if status_code == STATUS_POISONED { .Poisoned }
+            else if status_code == STATUS_REENTRANT { .Busy }
+            else { .Invalid }
         }
     }
 }
@@ -1135,14 +1326,14 @@ pub fn shared_obj_put<T: std.Storable + std.Portable + std.Shareable>(move cell:
     release_shared_cell<T>(move inner)
 }
 
-/// Acquires shared atomic-RC references to `(cell, flags, service_guard, read_canary)` of a `SharedObjectBox<T>`.
+/// Acquires shared atomic-RC references to `(cell, flags, service_guard, readers)` of a `SharedObjectBox<T>`.
 pub fn shared_obj_acquire_cell<T: std.Storable + std.Portable + std.Shareable>(
     handle: u64,
 ) -> Option<(
     std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>,
     std.sync.Shared<std.sync.Atomic<u64>>,
     std.sync.Shared<std.sync.Mutex<()>>,
-    std.sync.Shared<std.sync.Mutex<()>>,
+    std.sync.Shared<ReaderTracker>,
 )> {
     if handle == 0 { return .None }
     hot_with_shared<
@@ -1151,7 +1342,7 @@ pub fn shared_obj_acquire_cell<T: std.Storable + std.Portable + std.Shareable>(
             std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>,
             std.sync.Shared<std.sync.Atomic<u64>>,
             std.sync.Shared<std.sync.Mutex<()>>,
-            std.sync.Shared<std.sync.Mutex<()>>,
+            std.sync.Shared<ReaderTracker>,
         ),
     >(
         handle,
@@ -1160,7 +1351,7 @@ pub fn shared_obj_acquire_cell<T: std.Storable + std.Portable + std.Shareable>(
                 std.sync.Shared.share(b.cell),
                 std.sync.Shared.share(b.flags),
                 std.sync.Shared.share(b.service_guard),
-                std.sync.Shared.share(b.read_canary),
+                std.sync.Shared.share(b.readers),
             )
         },
     )

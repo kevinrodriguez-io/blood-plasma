@@ -1,14 +1,14 @@
 namespace plasma_rt
 
 /// Lightweight mutex-backed handle box for non-observable `@derive(plasma_rt.Object)` types.
-/// Concurrent foreign threads serialize cleanly on the OS mutex, read-only calls borrow via
-/// O(1) zero-copy `Shared<T>`, and service-bearing methods take/put the inner value so
-/// same-thread re-entrancy surfaces `STATUS_REENTRANT` cleanly.
+/// Concurrent foreign writers serialize cleanly on the OS mutex, read-only calls borrow via
+/// O(1) zero-copy `Shared<T>` across 8 parallel CAS-reserved stripes, and service-bearing
+/// methods take/put the inner value so same-thread re-entrancy surfaces `STATUS_REENTRANT` cleanly.
 pub linear struct SyncObjectBox<T> {
     priv cell: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>
     priv flags: std.sync.Shared<std.sync.Atomic<u64>>
     priv service_guard: std.sync.Shared<std.sync.Mutex<()>>
-    priv read_canary: std.sync.Shared<std.sync.Mutex<()>>
+    priv readers: std.sync.Shared<ReaderTracker>
 }
 
 priv fn release_sync_cell<T: std.Storable + std.Portable + std.Shareable>(
@@ -41,16 +41,16 @@ pub fn handle_new<T: std.Storable + std.Portable + std.Shareable>(move value: T)
         })
         flags: std.sync.Shared.new_atomic<u64>(0u64)
         service_guard: std.sync.Shared.new_mutex(())
-        read_canary: std.sync.Shared.new_mutex(())
+        readers: reader_tracker_new()
     }
     match std.hot.try_box_new_shared<SyncObjectBox<T>>(move boxed) {
         .Ok(h) => h
         .Err(returned) => {
-            let SyncObjectBox { cell, flags, service_guard, read_canary } = move returned
+            let SyncObjectBox { cell, flags, service_guard, readers } = move returned
             release_sync_cell<T>(move cell)
             obj_flags_release(move flags)
             obj_unit_guard_release(move service_guard)
-            obj_unit_guard_release(move read_canary)
+            reader_tracker_release(move readers)
             0
         }
     }
@@ -62,11 +62,11 @@ pub fn handle_new<T: std.Storable + std.Portable + std.Shareable>(move value: T)
 pub fn handle_drop<T: std.Storable + std.Portable + std.Shareable>(handle: u64) -> bool {
     if handle == 0 { return false }
     let .Some(boxed) = hot_take_shared<SyncObjectBox<T>>(handle) else { return false }
-    let SyncObjectBox { cell, flags, service_guard, read_canary } = move boxed
+    let SyncObjectBox { cell, flags, service_guard, readers } = move boxed
     obj_flags_set(flags, OBJ_FLAG_DROPPED)
     obj_flags_release(move flags)
     obj_unit_guard_release(move service_guard)
-    obj_unit_guard_release(move read_canary)
+    reader_tracker_release(move readers)
     release_sync_cell<T>(move cell)
     true
 }
@@ -79,7 +79,8 @@ pub fn sync_obj_mark_poisoned<T: std.Storable + std.Portable + std.Shareable>(ha
     })
 }
 
-/// Acquires an O(1) zero-copy `Shared<T>` read reference from a plain `SyncObjectBox<T>`.
+/// Acquires an O(1) zero-copy `Shared<T>` read reference from a plain `SyncObjectBox<T>`,
+/// atomically bumping `readers.active` inside `cell` before releasing `cell`.
 pub fn handle_acquire_read<T: std.Storable + std.Portable + std.Shareable>(handle: u64) -> SharedObjRead<T> {
     if handle == 0 { return .Invalid }
     let quad_opt = hot_with_shared<
@@ -88,7 +89,7 @@ pub fn handle_acquire_read<T: std.Storable + std.Portable + std.Shareable>(handl
             std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>,
             std.sync.Shared<std.sync.Atomic<u64>>,
             std.sync.Shared<std.sync.Mutex<()>>,
-            std.sync.Shared<std.sync.Mutex<()>>,
+            std.sync.Shared<ReaderTracker>,
         ),
     >(
         handle,
@@ -97,24 +98,24 @@ pub fn handle_acquire_read<T: std.Storable + std.Portable + std.Shareable>(handl
                 std.sync.Shared.share(b.cell),
                 std.sync.Shared.share(b.flags),
                 std.sync.Shared.share(b.service_guard),
-                std.sync.Shared.share(b.read_canary),
+                std.sync.Shared.share(b.readers),
             )
         },
     )
     let .Some(quad) = move quad_opt else { return .Invalid }
-    let (cell, flags, service_guard, read_canary) = move quad
+    let (cell, flags, service_guard, readers) = move quad
     let fl = obj_flags_load(flags)
     if (fl & OBJ_FLAG_DROPPED) != 0 {
         obj_flags_release(move flags)
         obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
+        reader_tracker_release(move readers)
         release_sync_cell<T>(move cell)
         return .Invalid
     }
     if (fl & OBJ_FLAG_POISONED) != 0 || obj_cell_is_poisoned<T>(cell) || obj_svc_guard_is_poisoned(service_guard, flags) {
         obj_flags_release(move flags)
         obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
+        reader_tracker_release(move readers)
         release_sync_cell<T>(move cell)
         return .Poisoned
     }
@@ -129,7 +130,10 @@ pub fn handle_acquire_read<T: std.Storable + std.Portable + std.Shareable>(handl
             return (STATUS_POISONED, move empty)
         }
         match st.value {
-            .Some(arc) => (STATUS_OK, .Some(std.sync.Shared.share(arc)))
+            .Some(arc) => {
+                reader_inc_active(readers)
+                (STATUS_OK, .Some(std.sync.Shared.share(arc)))
+            }
             .None => {
                 let empty: Option<std.sync.Shared<T>> = .None
                 (STATUS_REENTRANT, move empty)
@@ -140,9 +144,9 @@ pub fn handle_acquire_read<T: std.Storable + std.Portable + std.Shareable>(handl
     obj_unit_guard_release(move service_guard)
     release_sync_cell<T>(move cell)
     match move arc_opt {
-        .Some(arc) => .Ok { value: move arc, read_canary: move read_canary }
+        .Some(arc) => .Ok { value: move arc, readers: move readers }
         .None => {
-            obj_unit_guard_release(move read_canary)
+            reader_tracker_release(move readers)
             if st_code == STATUS_POISONED { .Poisoned }
             else if st_code == STATUS_REENTRANT { .Busy }
             else { .Invalid }
@@ -150,14 +154,14 @@ pub fn handle_acquire_read<T: std.Storable + std.Portable + std.Shareable>(handl
     }
 }
 
-/// Acquires shared atomic-RC references to `(cell, flags, service_guard, read_canary)` of a plain object.
+/// Acquires shared atomic-RC references to `(cell, flags, service_guard, readers)` of a plain object.
 pub fn handle_acquire_cell<T: std.Storable + std.Portable + std.Shareable>(
     handle: u64,
 ) -> Option<(
     std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>,
     std.sync.Shared<std.sync.Atomic<u64>>,
     std.sync.Shared<std.sync.Mutex<()>>,
-    std.sync.Shared<std.sync.Mutex<()>>,
+    std.sync.Shared<ReaderTracker>,
 )> {
     if handle == 0 { return .None }
     hot_with_shared<
@@ -166,7 +170,7 @@ pub fn handle_acquire_cell<T: std.Storable + std.Portable + std.Shareable>(
             std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>,
             std.sync.Shared<std.sync.Atomic<u64>>,
             std.sync.Shared<std.sync.Mutex<()>>,
-            std.sync.Shared<std.sync.Mutex<()>>,
+            std.sync.Shared<ReaderTracker>,
         ),
     >(
         handle,
@@ -175,7 +179,7 @@ pub fn handle_acquire_cell<T: std.Storable + std.Portable + std.Shareable>(
                 std.sync.Shared.share(b.cell),
                 std.sync.Shared.share(b.flags),
                 std.sync.Shared.share(b.service_guard),
-                std.sync.Shared.share(b.read_canary),
+                std.sync.Shared.share(b.readers),
             )
         },
     )
@@ -189,6 +193,8 @@ pub fn handle_release_cell<T: std.Storable + std.Portable + std.Shareable>(
 }
 
 /// Claims `T` out of a plain `SyncObjectBox<T>` across a foreign service callback (`STATUS_REENTRANT` safe).
+/// Unwraps `Shared<T>` INSIDE `cell` (restoring `st.value` on reader-trap poison so the handle
+/// can never get stuck in `STATUS_REENTRANT (4)`).
 pub fn handle_take<T: std.Storable + std.Portable + std.Shareable>(handle: u64) -> SharedObjTake<T> {
     if handle == 0 { return .Invalid }
     let quad_opt = hot_with_shared<
@@ -197,7 +203,7 @@ pub fn handle_take<T: std.Storable + std.Portable + std.Shareable>(handle: u64) 
             std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>,
             std.sync.Shared<std.sync.Atomic<u64>>,
             std.sync.Shared<std.sync.Mutex<()>>,
-            std.sync.Shared<std.sync.Mutex<()>>,
+            std.sync.Shared<ReaderTracker>,
         ),
     >(
         handle,
@@ -206,90 +212,73 @@ pub fn handle_take<T: std.Storable + std.Portable + std.Shareable>(handle: u64) 
                 std.sync.Shared.share(b.cell),
                 std.sync.Shared.share(b.flags),
                 std.sync.Shared.share(b.service_guard),
-                std.sync.Shared.share(b.read_canary),
+                std.sync.Shared.share(b.readers),
             )
         },
     )
     let .Some(quad) = move quad_opt else { return .Invalid }
-    let (cell, flags, service_guard, read_canary) = move quad
+    let (cell, flags, service_guard, readers) = move quad
     let fl = obj_flags_load(flags)
     if (fl & OBJ_FLAG_DROPPED) != 0 {
         obj_flags_release(move flags)
         obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
+        reader_tracker_release(move readers)
         release_sync_cell<T>(move cell)
         return .Invalid
     }
     if (fl & OBJ_FLAG_POISONED) != 0 || obj_cell_is_poisoned<T>(cell) || obj_svc_guard_is_poisoned(service_guard, flags) {
         obj_flags_release(move flags)
         obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
+        reader_tracker_release(move readers)
         release_sync_cell<T>(move cell)
         return .Poisoned
     }
-    let (status_code, taken_arc): (u32, Option<std.sync.Shared<T>>) = std.sync.Shared.with_mutex(cell, { mut st =>
+    let (status_code, taken_val): (u32, Option<T>) = std.sync.Shared.with_mutex(cell, { mut st =>
         let fl2 = obj_flags_load(flags)
         if (fl2 & OBJ_FLAG_DROPPED) != 0 {
-            let empty: Option<std.sync.Shared<T>> = .None
+            let empty: Option<T> = .None
             return (STATUS_BAD_HANDLE, move empty)
         }
         if (fl2 & OBJ_FLAG_POISONED) != 0 || obj_svc_guard_is_poisoned(service_guard, flags) {
-            let empty: Option<std.sync.Shared<T>> = .None
+            let empty: Option<T> = .None
             return (STATUS_POISONED, move empty)
         }
-        (STATUS_OK, std.mem.replace(mut st.value, .None))
-    })
-    if status_code == STATUS_BAD_HANDLE {
-        if move taken_arc is .Some(a) { std.sync.Shared.release(move a) }
-        obj_flags_release(move flags)
-        obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
-        release_sync_cell<T>(move cell)
-        return .Invalid
-    }
-    if status_code == STATUS_POISONED {
-        if move taken_arc is .Some(a) { std.sync.Shared.release(move a) }
-        obj_flags_release(move flags)
-        obj_unit_guard_release(move service_guard)
-        obj_unit_guard_release(move read_canary)
-        release_sync_cell<T>(move cell)
-        return .Poisoned
-    }
-    match move taken_arc {
-        .Some(arc) => {
-            match shared_try_unwrap_exclusive<T>(move arc, read_canary) {
-                .Ok(v) => {
-                    obj_unit_guard_release(move read_canary)
-                    .Taken {
-                        cell: SharedObjCell<T> {
-                            inner: move cell
-                            flags: move flags
-                            service_guard: move service_guard
-                        }
-                        value: move v
+        match std.mem.replace(mut st.value, .None) {
+            .Some(arc) => {
+                match shared_try_unwrap_exclusive<T>(move arc, readers) {
+                    .Ok(v) => (STATUS_OK, .Some(move v))
+                    .Err(still_shared) => {
+                        shared_obj_cell_restore<T>(mut st, move still_shared)
+                        let empty: Option<T> = .None
+                        (STATUS_POISONED, move empty)
                     }
                 }
-                .Err(still_shared) => {
-                    let slot: Option<std.sync.Shared<T>> = .Some(move still_shared)
-                    std.sync.Shared.with_mutex(cell, { mut st =>
-                        let prev = std.mem.replace(mut st.value, std.mem.replace(mut slot, .None))
-                        if move prev is .Some(a) { std.sync.Shared.release(move a) }
-                    })
-                    if move slot is .Some(a) { std.sync.Shared.release(move a) }
-                    obj_flags_release(move flags)
-                    obj_unit_guard_release(move service_guard)
-                    obj_unit_guard_release(move read_canary)
-                    release_sync_cell<T>(move cell)
-                    .Poisoned
+            }
+            .None => {
+                let empty: Option<T> = .None
+                (STATUS_REENTRANT, move empty)
+            }
+        }
+    })
+    reader_tracker_release(move readers)
+    match move taken_val {
+        .Some(v) => {
+            .Taken {
+                cell: SharedObjCell<T> {
+                    inner: move cell
+                    flags: move flags
+                    service_guard: move service_guard
                 }
+                value: move v
             }
         }
         .None => {
             obj_flags_release(move flags)
             obj_unit_guard_release(move service_guard)
-            obj_unit_guard_release(move read_canary)
             release_sync_cell<T>(move cell)
-            .Busy
+            if status_code == STATUS_POISONED { .Poisoned }
+            else if status_code == STATUS_REENTRANT { .Busy }
+            else { .Invalid }
         }
     }
 }

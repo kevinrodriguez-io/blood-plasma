@@ -1289,13 +1289,22 @@ test "PR #15 review hardening: contract parsing, rt-prefix ABI hash, poison stat
     assert c_other.abi_hash != c_pref.abi_hash
 
     provide { std.sys.MemFs } {
+        // Default rt_prefix == "blood" C header MUST NOT emit self-referential macro aliases!
+        let def_ch = plasma.gen_c_header(c_def)
+        assert def_ch.contains("#define REVIEW15_PLASMA_ABI_HASH UINT64_C(")
+        assert !def_ch.contains("#define REVIEW15_PLASMA_ABI_HASH REVIEW15_PLASMA_ABI_HASH")
+        assert !def_ch.contains("#define REVIEW15_PLASMA_WIRE_VERSION REVIEW15_PLASMA_WIRE_VERSION")
+
         let _ = write_bundle(c_pref, "/r15out", ["all"], true)?
 
-        // Blood glue: zero-copy O(1) Shared<T> read path + STATUS_POISONED + shared_obj_cell_restore
+        // Blood glue: zero-copy O(1) parallel ReaderTracker + STATUS_POISONED + shared_obj_cell_restore
         let bf = std.sys.Fs.read_text("/r15out/blood/review15_plasma_ffi.blood")?
         assert !bf.contains("std.Unsafe") || bf.contains("provide { std.Unsafe }")
         assert bf.contains("plasma_rt.STATUS_POISONED")
         assert bf.contains("plasma_rt.handle_acquire_read<Widget>")
+        assert bf.contains("plasma_rt.reader_enter(")
+        assert bf.contains("plasma_rt.reader_finish_read(")
+        assert bf.contains("plasma_rt.reader_tracker_release(")
         assert bf.contains("plasma_rt.shared_obj_cell_restore<Widget>")
         assert !bf.contains("obj.clone()")
 
@@ -1319,10 +1328,11 @@ test "PR #15 review hardening: contract parsing, rt-prefix ABI hash, poison stat
         assert rs.contains("PlasmaFuture::new_trapped")
         assert rs.contains("PlasmaStream::new_trapped")
 
-        // Go: prefixed TLS helpers, Windows FLS, pthread_key_delete, EnterThread, PlasmaStreamEvent & TryFeedIt
+        // Go: prefixed TLS helpers, Windows FLS + FlsFree cleanup, pthread_key_delete, EnterThread, PlasmaStreamEvent & TryFeedIt
         let go = std.sys.Fs.read_text("/r15out/go/review15.go")?
         assert go.contains("plasma_go_r15_rt_review15_last_trap")
         assert go.contains("FlsAlloc")
+        assert go.contains("FlsFree")
         assert go.contains("pthread_key_delete")
         assert go.contains("func EnterThread() *ThreadGuard")
         assert go.contains("type PlasmaStreamEvent[T any] struct")

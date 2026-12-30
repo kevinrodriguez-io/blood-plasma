@@ -193,6 +193,15 @@ pub fn gen_blood_scaffolding(c: Contract) -> str {
             w.close("}")
             w.blank()
         }
+        let has_svc_method = for lm in lo.methods { if !lm.svcs.is_empty() { break true } } else { false }
+        if has_svc_method {
+            let poison_fn = if lo.has_watch || lo.has_async_or_sink { "plasma_rt.shared_obj_mark_poisoned" } else { "plasma_rt.sync_obj_mark_poisoned" }
+            w.line("@export(\"${lo.drop_sym}_poison\")")
+            w.open("pub fn ${lo.drop_sym}_poison(handle: u64) {")
+            w.line("${poison_fn}<${lo.name}>(handle)")
+            w.close("}")
+            w.blank()
+        }
         for lm in lo.methods { emit_blood_method_export(mut w, m.c, lo, lm) }
     }
 
@@ -1089,19 +1098,19 @@ priv fn emit_blood_method_export(mut w: CodeWriter, c: Contract, lo: LoweredObje
         w.open("pub fn ${m.c_symbol}(${p_str})${r_str} {")
         if m.kind == .MutMethod {
             w.line("let .Some(_pquad) = ${acq_fn}<${o.name}>(handle) else { return${if lm.is_void { "" } else { " ${blood_zero_literal(m.ret)}" }} }")
-            w.line("let (_pcell, _pflags, _psvc, _prcan) = move _pquad")
+            w.line("let (_pcell, _pflags, _psvc, _prt) = move _pquad")
             w.line("let _fl0 = plasma_rt.obj_flags_load(_pflags)")
             w.open("if (_fl0 & plasma_rt.OBJ_FLAG_DROPPED) != 0 {")
             w.line("plasma_rt.obj_flags_release(move _pflags)")
             w.line("plasma_rt.obj_unit_guard_release(move _psvc)")
-            w.line("plasma_rt.obj_unit_guard_release(move _prcan)")
+            w.line("plasma_rt.reader_tracker_release(move _prt)")
             w.line("${rel_fn}<${o.name}>(move _pcell)")
             w.line("return${if lm.is_void { "" } else { " ${blood_zero_literal(m.ret)}" }}")
             w.close("}")
             w.open("if (_fl0 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_cell_is_poisoned<${o.name}>(_pcell) || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) {")
             w.line("plasma_rt.obj_flags_release(move _pflags)")
             w.line("plasma_rt.obj_unit_guard_release(move _psvc)")
-            w.line("plasma_rt.obj_unit_guard_release(move _prcan)")
+            w.line("plasma_rt.reader_tracker_release(move _prt)")
             w.line("${rel_fn}<${o.name}>(move _pcell)")
             w.line("plasma_rt.poisoned_handle_trap()")
             w.line("return${if lm.is_void { "" } else { " ${blood_zero_literal(m.ret)}" }}")
@@ -1113,7 +1122,7 @@ priv fn emit_blood_method_export(mut w: CodeWriter, c: Contract, lo: LoweredObje
             w.line("let _taken = std.mem.replace(mut _pst.value, .None)")
             w.open("match move _taken {")
             w.open(".Some(_arc) => {")
-            w.open("match plasma_rt.shared_try_unwrap_exclusive<${o.name}>(move _arc, _prcan) {")
+            w.open("match plasma_rt.shared_try_unwrap_exclusive<${o.name}>(move _arc, _prt) {")
             w.open(".Ok(obj) => {")
             if lm.is_void {
                 w.line(call)
@@ -1136,7 +1145,7 @@ priv fn emit_blood_method_export(mut w: CodeWriter, c: Contract, lo: LoweredObje
             w.close("})")
             w.line("plasma_rt.obj_flags_release(move _pflags)")
             w.line("plasma_rt.obj_unit_guard_release(move _psvc)")
-            w.line("plasma_rt.obj_unit_guard_release(move _prcan)")
+            w.line("plasma_rt.reader_tracker_release(move _prt)")
             w.line("${rel_fn}<${o.name}>(move _pcell)")
             if lm.is_void {
                 w.open("match _call_res {")
@@ -1160,33 +1169,39 @@ priv fn emit_blood_method_export(mut w: CodeWriter, c: Contract, lo: LoweredObje
                 w.close("}")
             }
         } else {
-            // Read-only method: O(1) zero-copy `Shared<T>` borrow (no `Clone` bound), runs outside
-            // `cell`'s mutex so a read-only trap never poisons `cell` or subsequent reads.
+            // Read-only method: O(1) zero-copy parallel `Shared<T>` borrow (no `Clone` bound),
+            // running outside `cell`'s mutex under an 8-stripe CAS-reserved `ReaderTracker`.
             w.line("let (_read_st, _read_opt) = plasma_rt.shared_obj_read_unpack(${read_fn}<${o.name}>(handle))")
             w.open("let .Some(_obj_pair) = move _read_opt else {")
             w.line("if _read_st == plasma_rt.STATUS_POISONED { plasma_rt.poisoned_handle_trap() }")
             w.line("return${if lm.is_void { "" } else { " ${blood_zero_literal(m.ret)}" }}")
             w.close("}")
-            w.line("let (_obj_arc, _prcan) = move _obj_pair")
+            w.line("let (_obj_arc, _prt) = move _obj_pair")
+            w.line("let (_rslot, _rguard) = plasma_rt.reader_enter(_prt)")
             if lm.is_void {
-                w.open("if std.os.target() is .Wasm || plasma_rt.obj_unit_guard_is_poisoned(_prcan) {")
-                w.line("std.sync.Shared.with(_obj_arc, { obj => ${call} })")
-                w.dedent()
-                w.open("} else {")
-                w.line("std.sync.Shared.with_mutex(_prcan, { mut _ => std.sync.Shared.with(_obj_arc, { obj => ${call} }) })")
+                w.open("match move _rguard {")
+                w.open(".Some(_rg) => {")
+                w.line("std.sync.Shared.with_mutex(_rg, { mut _ => std.sync.Shared.with(_obj_arc, { obj => ${call} }) })")
+                w.line("plasma_rt.obj_unit_guard_release(move _rg)")
+                w.line("plasma_rt.reader_leave_stripe(_prt, _rslot)")
                 w.close("}")
-                w.line("plasma_rt.obj_unit_guard_release(move _prcan)")
+                w.line(".None => std.sync.Shared.with(_obj_arc, { obj => ${call} })")
+                w.close("}")
                 w.line("std.sync.Shared.release(move _obj_arc)")
+                w.line("plasma_rt.reader_finish_read(move _prt)")
             } else {
                 let direct_expr = wrap_direct_ret(c, m.ret, call)
-                w.open("let _read_res: ${r_ty} = if std.os.target() is .Wasm || plasma_rt.obj_unit_guard_is_poisoned(_prcan) {")
-                w.line("std.sync.Shared.with(_obj_arc, { obj => ${direct_expr} })")
-                w.dedent()
-                w.open("} else {")
-                w.line("std.sync.Shared.with_mutex(_prcan, { mut _ => std.sync.Shared.with(_obj_arc, { obj => ${direct_expr} }) })")
+                w.open("let _read_res: ${r_ty} = match move _rguard {")
+                w.open(".Some(_rg) => {")
+                w.line("let _rv = std.sync.Shared.with_mutex(_rg, { mut _ => std.sync.Shared.with(_obj_arc, { obj => ${direct_expr} }) })")
+                w.line("plasma_rt.obj_unit_guard_release(move _rg)")
+                w.line("plasma_rt.reader_leave_stripe(_prt, _rslot)")
+                w.line("_rv")
                 w.close("}")
-                w.line("plasma_rt.obj_unit_guard_release(move _prcan)")
+                w.line(".None => std.sync.Shared.with(_obj_arc, { obj => ${direct_expr} })")
+                w.close("}")
                 w.line("std.sync.Shared.release(move _obj_arc)")
+                w.line("plasma_rt.reader_finish_read(move _prt)")
                 w.line("_read_res")
             }
         }
@@ -1211,19 +1226,19 @@ priv fn emit_blood_method_export(mut w: CodeWriter, c: Contract, lo: LoweredObje
     let call_expr = if lm.has_error { "try ${raw_call}" } else { raw_call }
     if m.kind == .MutMethod {
         w.line("let .Some(_pquad) = ${acq_fn}<${o.name}>(handle) else { return .Invalid }")
-        w.line("let (_pcell, _pflags, _psvc, _prcan) = move _pquad")
+        w.line("let (_pcell, _pflags, _psvc, _prt) = move _pquad")
         w.line("let _fl0 = plasma_rt.obj_flags_load(_pflags)")
         w.open("if (_fl0 & plasma_rt.OBJ_FLAG_DROPPED) != 0 {")
         w.line("plasma_rt.obj_flags_release(move _pflags)")
         w.line("plasma_rt.obj_unit_guard_release(move _psvc)")
-        w.line("plasma_rt.obj_unit_guard_release(move _prcan)")
+        w.line("plasma_rt.reader_tracker_release(move _prt)")
         w.line("${rel_fn}<${o.name}>(move _pcell)")
         w.line("return .Invalid")
         w.close("}")
         w.open("if (_fl0 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_cell_is_poisoned<${o.name}>(_pcell) || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) {")
         w.line("plasma_rt.obj_flags_release(move _pflags)")
         w.line("plasma_rt.obj_unit_guard_release(move _psvc)")
-        w.line("plasma_rt.obj_unit_guard_release(move _prcan)")
+        w.line("plasma_rt.reader_tracker_release(move _prt)")
         w.line("${rel_fn}<${o.name}>(move _pcell)")
         w.line("return .Poisoned")
         w.close("}")
@@ -1234,7 +1249,7 @@ priv fn emit_blood_method_export(mut w: CodeWriter, c: Contract, lo: LoweredObje
         w.line("let _taken = std.mem.replace(mut _pst.value, .None)")
         w.open("match move _taken {")
         w.open(".Some(_arc) => {")
-        w.open("match plasma_rt.shared_try_unwrap_exclusive<${o.name}>(move _arc, _prcan) {")
+        w.open("match plasma_rt.shared_try_unwrap_exclusive<${o.name}>(move _arc, _prt) {")
         w.open(".Ok(obj) => {")
         if lm.is_void && !lm.has_error {
             w.line(call_expr)
@@ -1257,37 +1272,43 @@ priv fn emit_blood_method_export(mut w: CodeWriter, c: Contract, lo: LoweredObje
         w.close("})")
         w.line("plasma_rt.obj_flags_release(move _pflags)")
         w.line("plasma_rt.obj_unit_guard_release(move _psvc)")
-        w.line("plasma_rt.obj_unit_guard_release(move _prcan)")
+        w.line("plasma_rt.reader_tracker_release(move _prt)")
         w.line("${rel_fn}<${o.name}>(move _pcell)")
     } else {
-        // Read-only method: O(1) zero-copy `Shared<T>` borrow (no `Clone` bound), runs outside
-        // `cell`'s mutex so a read-only trap never poisons `cell` or subsequent reads.
+        // Read-only method: O(1) zero-copy parallel `Shared<T>` borrow (no `Clone` bound),
+        // running outside `cell`'s mutex under an 8-stripe CAS-reserved `ReaderTracker`.
         w.line("let (_read_st, _read_opt) = plasma_rt.shared_obj_read_unpack(${read_fn}<${o.name}>(handle))")
         w.open("let .Some(_obj_pair) = move _read_opt else {")
         w.line("if _read_st == plasma_rt.STATUS_POISONED { return .Poisoned }")
         w.line("if _read_st == plasma_rt.STATUS_REENTRANT { return .Busy }")
         w.line("return .Invalid")
         w.close("}")
-        w.line("let (_obj_arc, _prcan) = move _obj_pair")
+        w.line("let (_obj_arc, _prt) = move _obj_pair")
+        w.line("let (_rslot, _rguard) = plasma_rt.reader_enter(_prt)")
         if lm.is_void && !lm.has_error {
-            w.open("if std.os.target() is .Wasm || plasma_rt.obj_unit_guard_is_poisoned(_prcan) {")
-            w.line("std.sync.Shared.with(_obj_arc, { obj => ${call_expr} })")
-            w.dedent()
-            w.open("} else {")
-            w.line("std.sync.Shared.with_mutex(_prcan, { mut _ => std.sync.Shared.with(_obj_arc, { obj => ${call_expr} }) })")
+            w.open("match move _rguard {")
+            w.open(".Some(_rg) => {")
+            w.line("std.sync.Shared.with_mutex(_rg, { mut _ => std.sync.Shared.with(_obj_arc, { obj => ${call_expr} }) })")
+            w.line("plasma_rt.obj_unit_guard_release(move _rg)")
+            w.line("plasma_rt.reader_leave_stripe(_prt, _rslot)")
             w.close("}")
-            w.line("plasma_rt.obj_unit_guard_release(move _prcan)")
+            w.line(".None => std.sync.Shared.with(_obj_arc, { obj => ${call_expr} })")
+            w.close("}")
             w.line("std.sync.Shared.release(move _obj_arc)")
+            w.line("plasma_rt.reader_finish_read(move _prt)")
             w.line("let call_res: plasma_rt.SharedObjCall<()> = .Ok { value: () }")
         } else {
-            w.open("let _read_val: ${inner_rty} = if std.os.target() is .Wasm || plasma_rt.obj_unit_guard_is_poisoned(_prcan) {")
-            w.line("std.sync.Shared.with(_obj_arc, { obj => ${call_expr} })")
-            w.dedent()
-            w.open("} else {")
-            w.line("std.sync.Shared.with_mutex(_prcan, { mut _ => std.sync.Shared.with(_obj_arc, { obj => ${call_expr} }) })")
+            w.open("let _read_val: ${inner_rty} = match move _rguard {")
+            w.open(".Some(_rg) => {")
+            w.line("let _rv = std.sync.Shared.with_mutex(_rg, { mut _ => std.sync.Shared.with(_obj_arc, { obj => ${call_expr} }) })")
+            w.line("plasma_rt.obj_unit_guard_release(move _rg)")
+            w.line("plasma_rt.reader_leave_stripe(_prt, _rslot)")
+            w.line("move _rv")
             w.close("}")
-            w.line("plasma_rt.obj_unit_guard_release(move _prcan)")
+            w.line(".None => std.sync.Shared.with(_obj_arc, { obj => ${call_expr} })")
+            w.close("}")
             w.line("std.sync.Shared.release(move _obj_arc)")
+            w.line("plasma_rt.reader_finish_read(move _prt)")
             w.line("let call_res: plasma_rt.SharedObjCall<${inner_rty}> = .Ok { value: move _read_val }")
         }
     }
@@ -1407,6 +1428,11 @@ priv fn emit_blood_service_method_export(
         w.line("let (_plasma_cell, obj) = move _plasma_pair")
         w.line("let _plasma_svc_guard = plasma_rt.shared_obj_cell_service_guard(_plasma_cell)")
         w.line("let _plasma_cb_st = plasma_rt.cb_status_new_with_flags(plasma_rt.shared_obj_cell_flags(_plasma_cell))")
+        w.open("if _plasma_cb_st == 0 {")
+        w.line("plasma_rt.obj_unit_guard_release(move _plasma_svc_guard)")
+        w.line("${put_fn}(move _plasma_cell, move obj)")
+        w.line("return${if lm.is_void { "" } else { " ${blood_zero_literal(m.ret)}" }}")
+        w.close("}")
         if lm.is_void {
             w.open("std.sync.Shared.with_mutex(_plasma_svc_guard, { mut _ =>")
             emit_provide_open(mut w, svcs)

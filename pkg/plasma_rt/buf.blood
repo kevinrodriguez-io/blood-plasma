@@ -145,22 +145,22 @@ pub fn cb_status_new_with_flags(move flags: std.sync.Shared<std.sync.Atomic<u64>
     }
 }
 
-/// Marks the associated object handle (if any) as currently inside a foreign service callback.
+/// Increments the associated object handle's in-callback nesting counter (bits 2..63 of `flags`).
 pub fn cb_enter(handle: u64) {
     if handle == 0 { return }
     let _ = std.hot.try_with_box<CbStatusCell, ()>(handle, { cur =>
         if cur.obj_flags is .Some(f) {
-            obj_flags_set(f, OBJ_FLAG_IN_CALLBACK)
+            obj_flags_cb_inc(f)
         }
     })
 }
 
-/// Clears the in-callback marker on the associated object handle after a foreign callback returns.
+/// Decrements the associated object handle's in-callback nesting counter after a foreign callback returns.
 pub fn cb_leave(handle: u64) {
     if handle == 0 { return }
     let _ = std.hot.try_with_box<CbStatusCell, ()>(handle, { cur =>
         if cur.obj_flags is .Some(f) {
-            obj_flags_clear(f, OBJ_FLAG_IN_CALLBACK)
+            obj_flags_cb_dec(f)
         }
     })
 }

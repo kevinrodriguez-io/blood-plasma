@@ -345,7 +345,7 @@ test "16-thread contention serializes SyncObjectBox and SharedObjectBox with zer
                             })
                             obj_flags_release(move flags)
                             obj_unit_guard_release(move svc)
-                            obj_unit_guard_release(move rcan)
+                            reader_tracker_release(move rcan)
                             handle_release_cell<u64>(move cell)
                         }
                         .None => {}
@@ -378,7 +378,7 @@ test "16-thread contention serializes SyncObjectBox and SharedObjectBox with zer
                             })
                             obj_flags_release(move flags)
                             obj_unit_guard_release(move svc)
-                            obj_unit_guard_release(move rcan)
+                            reader_tracker_release(move rcan)
                             shared_obj_release_cell<u64>(move cell)
                         }
                         .None => {}
@@ -400,10 +400,10 @@ test "16-thread contention serializes SyncObjectBox and SharedObjectBox with zer
     assert st_sync == STATUS_OK
     let final_sync = match move opt_sync {
         .Some(pair) => {
-            let (arc, rc) = move pair
+            let (arc, rt) = move pair
             let v = std.sync.Shared.with(arc, { x => x })
-            obj_unit_guard_release(move rc)
             std.sync.Shared.release(move arc)
+            reader_finish_read(move rt)
             v
         }
         .None => 0u64
@@ -412,10 +412,10 @@ test "16-thread contention serializes SyncObjectBox and SharedObjectBox with zer
     assert st_shared == STATUS_OK
     let final_shared = match move opt_shared {
         .Some(pair) => {
-            let (arc, rc) = move pair
+            let (arc, rt) = move pair
             let v = std.sync.Shared.with(arc, { x => x })
-            obj_unit_guard_release(move rc)
             std.sync.Shared.release(move arc)
+            reader_finish_read(move rt)
             v
         }
         .None => 0u64
@@ -436,9 +436,9 @@ test "poisoned object handle reports STATUS_POISONED and drops cleanly" {
     match move ropt {
         .None => {}
         .Some(pair) => {
-            let (a, rc) = move pair
-            obj_unit_guard_release(move rc)
+            let (a, rt) = move pair
             std.sync.Shared.release(move a)
+            reader_finish_read(move rt)
             assert false
         }
     }
@@ -486,10 +486,10 @@ test "non-Clone objects work in SyncObjectBox and SharedObjectBox via O(1) Share
     assert st1 == STATUS_OK
     let ok1 = match move opt1 {
         .Some(pair) => {
-            let (arc, rc) = move pair
+            let (arc, rt) = move pair
             let res = std.sync.Shared.with(arc, { s => s.label == "sync-nc" && s.count == 41 })
-            obj_unit_guard_release(move rc)
             std.sync.Shared.release(move arc)
+            reader_finish_read(move rt)
             res
         }
         .None => false
@@ -500,10 +500,10 @@ test "non-Clone objects work in SyncObjectBox and SharedObjectBox via O(1) Share
     assert st2 == STATUS_OK
     let ok2 = match move opt2 {
         .Some(pair) => {
-            let (arc, rc) = move pair
+            let (arc, rt) = move pair
             let res = std.sync.Shared.with(arc, { s => s.label == "shared-nc" && s.count == 42 })
-            obj_unit_guard_release(move rc)
             std.sync.Shared.release(move arc)
+            reader_finish_read(move rt)
             res
         }
         .None => false
@@ -512,4 +512,124 @@ test "non-Clone objects work in SyncObjectBox and SharedObjectBox via O(1) Share
 
     assert handle_drop<NonCloneState>(h1) == true
     assert handle_drop_shared_obj<NonCloneState>(h2) == true
+}
+
+priv linear struct ParallelReadArg {
+    handle: u64
+    barrier: std.sync.Shared<std.sync.Barrier>
+    ok_count: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+test "8 parallel readers execute simultaneously under ReaderTracker and wake waiting writer cleanly" {
+    let h = handle_new_shared_obj<u64>(777u64)
+    assert h != 0
+    let bar = std.sync.Shared.new(std.sync.Barrier.new(8u64))
+    let ok_cnt = std.sync.Shared.new_atomic<u64>(0u64)
+
+    let threads: Vec<std.sys.Thread<()>> = []
+    let spawn_ok = true
+    for _t in 0..8u64 {
+        let arg = ParallelReadArg {
+            handle: h
+            barrier: std.sync.Shared.share(bar)
+            ok_count: std.sync.Shared.share(ok_cnt)
+        }
+        let sp = provide { std.sys.Threads.Live } {
+            std.sys.Thread.spawn(move arg, { move a =>
+                let ParallelReadArg { handle, barrier, ok_count } = move a
+                let (st, opt) = shared_obj_read_unpack(shared_obj_acquire_read<u64>(handle))
+                if st == STATUS_OK {
+                    match move opt {
+                        .Some(pair) => {
+                            let (arc, rt) = move pair
+                            let (slot, guard) = reader_enter(rt)
+                            let got = match move guard {
+                                .Some(rg) => {
+                                    let v = std.sync.Shared.with_mutex(rg, { mut _ =>
+                                        // All 8 readers MUST arrive at the barrier concurrently inside their stripes!
+                                        let _ = std.sync.Shared.with(barrier, { b => b.wait() })
+                                        std.sync.Shared.with(arc, { x => x })
+                                    })
+                                    obj_unit_guard_release(move rg)
+                                    reader_leave_stripe(rt, slot)
+                                    v
+                                }
+                                .None => {
+                                    let _ = std.sync.Shared.with(barrier, { b => b.wait() })
+                                    std.sync.Shared.with(arc, { x => x })
+                                }
+                            }
+                            if got == 777u64 {
+                                std.sync.Shared.with(ok_count, { c => let _ = c.fetch_add(1u64, .AcqRel) })
+                            }
+                            std.sync.Shared.release(move arc)
+                            reader_finish_read(move rt)
+                        }
+                        .None => {}
+                    }
+                } else {
+                    match move opt {
+                        .Some(pair) => {
+                            let (arc, rt) = move pair
+                            std.sync.Shared.release(move arc)
+                            reader_finish_read(move rt)
+                        }
+                        .None => {}
+                    }
+                }
+                std.sync.Shared.release(move barrier)
+                std.sync.Shared.release_atomic(move ok_count)
+            })
+        }
+        match sp {
+            .Ok(th) => threads.push(move th)
+            .Err(se) => {
+                let std.sys.Thread.SpawnError { arg: a, error: _ } = move se
+                let ParallelReadArg { handle: _, barrier, ok_count } = move a
+                std.sync.Shared.release(move barrier)
+                std.sync.Shared.release_atomic(move ok_count)
+                spawn_ok = false
+            }
+        }
+    }
+    for th in move threads {
+        std.sys.Thread.join(move th)
+    }
+    let passed = std.sync.Shared.with(ok_cnt, { c => c.load(.Acquire) })
+    std.sync.Shared.release(move bar)
+    std.sync.Shared.release_atomic(move ok_cnt)
+    assert spawn_ok
+    assert passed == 8u64
+
+    // Writer takes exclusively with 0% spin after all 8 readers complete
+    let (tst, topt) = shared_obj_take_unpack(shared_obj_take<u64>(h))
+    assert tst == STATUS_OK
+    match move topt {
+        .Some(pair) => {
+            let (cell, v) = move pair
+            assert v == 777u64
+            shared_obj_put<u64>(move cell, v + 1)
+        }
+        .None => assert false
+    }
+    assert handle_drop_shared_obj<u64>(h) == true
+}
+
+test "62-bit callback nesting counter tracks nested cb_enter/cb_leave without premature clear" {
+    let flags = std.sync.Shared.new_atomic<u64>(0u64)
+    let cb = cb_status_new_with_flags(std.sync.Shared.share(flags))
+    assert cb != 0
+    assert (obj_flags_load(flags) >> 2u64) == 0u64
+    cb_enter(cb)
+    cb_enter(cb)
+    assert (obj_flags_load(flags) >> 2u64) == 2u64
+    cb_leave(cb)
+    assert (obj_flags_load(flags) >> 2u64) == 1u64
+    cb_leave(cb)
+    assert (obj_flags_load(flags) >> 2u64) == 0u64
+    // Extra leave never underflows
+    cb_leave(cb)
+    assert (obj_flags_load(flags) >> 2u64) == 0u64
+    assert cb_status_take(cb) == 0u32
+    obj_flags_release(move flags)
 }

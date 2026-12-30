@@ -691,6 +691,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         if m.has_services {
             w.line("private nextSvcId: bigint = 1n;")
             w.line("private readonly defaults: ${m.mod_pascal}Services;")
+            w.line("_directCbThrown: boolean = false;")
             for ls in m.services { w.line("readonly _reg_${ls.snake}: Map<bigint, ${ls.name}> = new Map();") }
             w.open("constructor(instance: WebAssembly.Instance, defaults: ${m.mod_pascal}Services = {}) {")
             w.line("this.exports = instance.exports as unknown as ${m.mod_pascal}WasmExports;")
@@ -705,6 +706,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         w.line("this.defaults = defaults;")
         if m.has_services {
             w.line("this.nextSvcId = 1n;")
+            w.line("this._directCbThrown = false;")
             for ls in m.services { w.line("this._reg_${ls.snake} = new Map();") }
         }
     }
@@ -909,9 +911,27 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             let ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
             let rt = if is_ts { ": ${ts_type(md.ret)}" } else { "" }
             w.open("${to_camel(md.name)}(${ps})${rt} {")
+            if !lm.svcs.is_empty() {
+                w.open("try {")
+            }
             emit_ts_svc_wrap_open(mut w, "this.mod", lm.svcs, !lm.is_void)
             emit_ts_call_body(mut w, m.c, "this.mod", md.c_symbol, md.pass_mode, md.params, lm.svcs, md.error_type, md.ret, "", is_ts)
             emit_ts_svc_wrap_close(mut w, lm.svcs)
+            if !lm.svcs.is_empty() {
+                w.dedent()
+                w.open("} catch (err) {")
+                w.open("if (this.mod._directCbThrown) {")
+                w.line("this.mod._directCbThrown = false;")
+                w.line("const _pf = this.mod.exports[\"${lo.drop_sym}_poison\"];")
+                if is_ts {
+                    w.line("if (typeof _pf === \"function\") (_pf as (h: bigint) => void)(this.handle);")
+                } else {
+                    w.line("if (typeof _pf === \"function\") _pf(this.handle);")
+                }
+                w.close("}")
+                w.line("throw err;")
+                w.close("}")
+            }
             w.close("}")
         }
         w.close("}")
@@ -1281,6 +1301,7 @@ priv fn emit_ts_wasm_cb_imports(mut w: CodeWriter, pfx: str, services: Vec<Lower
                 w.line("if (!mod) throw new Error(\"Module not initialized for ${s.name}\");")
                 w.line("const impl = mod._reg_${sn}.get(BigInt.asUintN(64, ctx));")
                 w.line("if (!impl) throw new Error(\"Invalid service handle for ${s.name}\");")
+                w.open("try {")
                 if op.ret.kind == .Unit {
                     w.line("impl.${fn_name}(${args.finish()});")
                 } else if op.ret.kind == .Bool {
@@ -1288,6 +1309,11 @@ priv fn emit_ts_wasm_cb_imports(mut w: CodeWriter, pfx: str, services: Vec<Lower
                 } else {
                     w.line("return impl.${fn_name}(${args.finish()});")
                 }
+                w.dedent()
+                w.open("} catch (err) {")
+                w.line("mod._directCbThrown = true;")
+                w.line("throw err;")
+                w.close("}")
                 w.close("};")
             } else {
                 let sig = if is_ts {

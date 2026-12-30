@@ -421,6 +421,22 @@ int main(void) {
         assert(ledger_ledger_deposit_audited(h_svc, &vt, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_POISONED);
         assert(ledger_ledger_note_at(h_svc, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp) == PLASMA_STATUS_POISONED);
         assert(ledger_ledger_drop(h_svc) == 1u);
+
+        /* Read-only trap leaves reads working, mutators/services return STATUS_POISONED (8)
+           without busy-spin, without cascade-poisoning cell, and without stuck STATUS_REENTRANT (4) */
+        assert(ledger_ledger_new(doomed_in, 18, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+        ledger_Ledger_handle h_ro = (ledger_Ledger_handle)read_i64_le(out_buf + 1);
+        assert(ledger_ledger_deposit(h_ro, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+        write_u64_le(idx_in, 999);
+        (void)ledger_ledger_note_at(h_ro, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp);
+        assert(blood_last_trap_code() == 4 && strstr(blood_last_trap_msg(), "bounds_check") != NULL);
+        write_u64_le(idx_in, 0);
+        assert(ledger_ledger_note_at(h_ro, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp) == PLASMA_STATUS_OK);
+        assert(ledger_ledger_deposit(h_ro, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_POISONED);
+        assert(ledger_ledger_deposit_audited(h_ro, &vt, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_POISONED);
+        /* Reads STILL succeed after mutator & service calls saw STATUS_POISONED (zero poison-cascade!) */
+        assert(ledger_ledger_note_at(h_ro, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp) == PLASMA_STATUS_OK);
+        assert(ledger_ledger_drop(h_ro) == 1u);
     }
 
     assert(ledger_ledger_drop(h) == 1u);

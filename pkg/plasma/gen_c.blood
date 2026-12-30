@@ -38,12 +38,14 @@ extern "C" {
 
 #define {{rt_guard_pfx}}{{mod_screaming}}_PLASMA_ABI_HASH UINT64_C(0x{{abi_hash_hex}})
 #define {{rt_guard_pfx}}{{mod_screaming}}_PLASMA_WIRE_VERSION 1u
+{{#if rt_guard_pfx}}
 #ifndef {{mod_screaming}}_PLASMA_ABI_HASH
 #define {{mod_screaming}}_PLASMA_ABI_HASH {{rt_guard_pfx}}{{mod_screaming}}_PLASMA_ABI_HASH
 #endif
 #ifndef {{mod_screaming}}_PLASMA_WIRE_VERSION
 #define {{mod_screaming}}_PLASMA_WIRE_VERSION {{rt_guard_pfx}}{{mod_screaming}}_PLASMA_WIRE_VERSION
 #endif
+{{/if}}
 #ifndef PLASMA_STATUS_OK
 #define PLASMA_STATUS_OK 0u
 #define PLASMA_STATUS_BAD_INPUT 1u

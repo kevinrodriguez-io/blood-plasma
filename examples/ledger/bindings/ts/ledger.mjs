@@ -148,6 +148,7 @@ export class LedgerModule {
     this.exports = instance.exports;
     this.defaults = defaults;
     this.nextSvcId = 1n;
+    this._directCbThrown = false;
     this._reg_audit_sink = new Map();
     this.exports.__wasm_call_ctors?.();
     const got = BigInt.asUintN(64, this._callWasm(() => this.exports.ledger_abi_hash()));
@@ -164,7 +165,12 @@ export class LedgerModule {
       if (!mod) throw new Error("Module not initialized for AuditSink");
       const impl = mod._reg_audit_sink.get(BigInt.asUintN(64, ctx));
       if (!impl) throw new Error("Invalid service handle for AuditSink");
-      return impl.feeOverride(p_amountCents);
+      try {
+        return impl.feeOverride(p_amountCents);
+      } catch (err) {
+        mod._directCbThrown = true;
+        throw err;
+      }
     };
     envImports["plasma_cb_ledger_audit_sink_on_tx"] = (ctx, inPtr, inLen, outPtr, outCap, outWrittenPtr, outHandlePtr) => {
       const mod = holder.mod;
@@ -667,15 +673,24 @@ export class Ledger {
     return r.readStr();
   }
   depositAudited(amount, memo, auditSink) {
-    return this.mod._withSvc_audit_sink(auditSink, (vt_audit_sink) => {
-      const w = new PlasmaWireWriter();
-      w.writeI64(amount);
-      w.writeStr(memo);
-      const out = this.mod.callWire("ledger_ledger_deposit_audited", w.finish(), this.handle, [vt_audit_sink]);
-      const r = new PlasmaWireReader(out);
-      if (r.readU8() !== 0) throw dec_ledger_error(r);
-      return r.readStr();
-    });
+    try {
+      return this.mod._withSvc_audit_sink(auditSink, (vt_audit_sink) => {
+        const w = new PlasmaWireWriter();
+        w.writeI64(amount);
+        w.writeStr(memo);
+        const out = this.mod.callWire("ledger_ledger_deposit_audited", w.finish(), this.handle, [vt_audit_sink]);
+        const r = new PlasmaWireReader(out);
+        if (r.readU8() !== 0) throw dec_ledger_error(r);
+        return r.readStr();
+      });
+    } catch (err) {
+      if (this.mod._directCbThrown) {
+        this.mod._directCbThrown = false;
+        const _pf = this.mod.exports["ledger_ledger_drop_poison"];
+        if (typeof _pf === "function") _pf(this.handle);
+      }
+      throw err;
+    }
   }
   events() {
     const w = new PlasmaWireWriter();
