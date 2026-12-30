@@ -1,0 +1,7 @@
+{
+  "name": "@blood/rich-plasma",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./rich.mjs",
+  "types": "./rich.ts"
+}

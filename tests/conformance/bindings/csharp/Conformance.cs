@@ -18,9 +18,16 @@ public static partial class ConformancePlasma
     public const uint WireVersion = 1u;
     private const string LibName = "conformance_plasma";
 
+    public static void RegisterCurrentThread() => PlasmaThreadHook.RegisterCurrentThread();
+    public static void UnregisterCurrentThread() => PlasmaThreadHook.UnregisterCurrentThread();
+    public static PlasmaTrapError? LastTrap() => PlasmaTransport.LastTrap();
+    public static void CheckTrap() => PlasmaTransport.CheckTrap();
+
     public static void VerifyAbi()
     {
+        PlasmaThreadHook.EnsureRegistered();
         ulong actual = Native.conformance_abi_hash();
+        PlasmaTransport.CheckTrap();
         if (actual != ExpectedAbiHash)
             throw new InvalidOperationException($"Blood Plasma ABI mismatch: expected 0x{ExpectedAbiHash:x16}, got 0x{actual:x16}");
         if (Unsafe.SizeOf<NumericExtremes>() != 56)
@@ -41,7 +48,11 @@ public static partial class ConformancePlasma
 
     internal static unsafe partial class Native
     {
+        [LibraryImport(LibName)] internal static partial int blood_thread_enter();
+        [LibraryImport(LibName)] internal static partial void blood_thread_leave();
         [LibraryImport(LibName)] internal static partial int blood_last_trap_code();
+        [LibraryImport(LibName)] internal static partial nint blood_last_trap_msg();
+        [LibraryImport(LibName)] internal static partial int blood_cdylib_last_trap();
         [LibraryImport(LibName)] internal static partial ulong conformance_abi_hash();
         [LibraryImport(LibName)] internal static partial uint conformance_wire_version();
         [LibraryImport(LibName)] internal static partial ulong conformance_buf_drain(ulong handle, byte* dstPtr, nuint dstLen);
@@ -84,94 +95,147 @@ public static partial class ConformancePlasma
 
     public static unsafe bool EchoBool(bool v)
     {
-        return Native.conformance_echo_bool(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_bool(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe sbyte EchoI8(sbyte v)
     {
-        return Native.conformance_echo_i8(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_i8(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe byte EchoU8(byte v)
     {
-        return Native.conformance_echo_u8(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_u8(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe short EchoI16(short v)
     {
-        return Native.conformance_echo_i16(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_i16(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe ushort EchoU16(ushort v)
     {
-        return Native.conformance_echo_u16(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_u16(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe int EchoI32(int v)
     {
-        return Native.conformance_echo_i32(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_i32(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe uint EchoU32(uint v)
     {
-        return Native.conformance_echo_u32(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_u32(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe long EchoI64(long v)
     {
-        return Native.conformance_echo_i64(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_i64(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe ulong EchoU64(ulong v)
     {
-        return Native.conformance_echo_u64(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_u64(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe float EchoF32(float v)
     {
-        return Native.conformance_echo_f32(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_f32(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe double EchoF64(double v)
     {
-        return Native.conformance_echo_f64(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_f64(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe Priority EchoPriority(Priority p)
     {
-        return (Priority)Native.conformance_echo_priority((uint)p);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_priority((uint)p);
+        PlasmaTransport.CheckTrap();
+        return (Priority)_res;
     }
 
+    /// <summary>Exposes exact IEEE-754 bit pattern of an `f32` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals).</summary>
     public static unsafe uint F32Bits(float v)
     {
-        return Native.conformance_f32_bits(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_f32_bits(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
+    /// <summary>Exposes exact IEEE-754 bit pattern of an `f64` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals).</summary>
     public static unsafe ulong F64Bits(double v)
     {
-        return Native.conformance_f64_bits(v);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_f64_bits(v);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe NumericExtremes EchoExtremes(NumericExtremes x)
     {
-        return Native.conformance_echo_extremes(x);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_echo_extremes(x);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
     public static unsafe double SumOuterPadded(ReadOnlySpan<OuterPadded> xs)
     {
+        PlasmaThreadHook.EnsureRegistered();
         fixed (OuterPadded* p_xs = xs)
         {
-            return Native.conformance_sum_outer_padded(p_xs, (nuint)xs.Length);
+            var _res = Native.conformance_sum_outer_padded(p_xs, (nuint)xs.Length);
+            PlasmaTransport.CheckTrap();
+            return _res;
         }
     }
 
     public static unsafe double DotF64Slices(ReadOnlySpan<double> a, ReadOnlySpan<double> b)
     {
+        PlasmaThreadHook.EnsureRegistered();
         fixed (double* p_a = a)
         {
             fixed (double* p_b = b)
             {
-                return Native.conformance_dot_f64_slices(p_a, (nuint)a.Length, p_b, (nuint)b.Length);
+                var _res = Native.conformance_dot_f64_slices(p_a, (nuint)a.Length, p_b, (nuint)b.Length);
+                PlasmaTransport.CheckTrap();
+                return _res;
             }
         }
     }
@@ -203,6 +267,7 @@ public static partial class ConformancePlasma
         return r.ReadBytes();
     }
 
+    /// <summary>Generates a large ASCII payload (`&gt;= 65536` bytes) exercising the `std.hot` spill path.</summary>
     public static unsafe string MakeSpillStr(uint byteLen, byte fillAscii)
     {
         var w = new PlasmaWireWriter();
@@ -233,11 +298,19 @@ public static partial class ConformancePlasma
         return r.ReadStr();
     }
 
+    /// <summary>
+    /// `kind == 0` succeeds returning 42; `kind == 1` triggers `assert false`;
+    /// `kind == 2` triggers checked signed integer overflow.
+    /// </summary>
     public static unsafe long TriggerTrapDirect(uint kind)
     {
-        return Native.conformance_trigger_trap_direct(kind);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = Native.conformance_trigger_trap_direct(kind);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
 
+    /// <summary>Wire-mode trap probe: `kind == 0` succeeds returning `"ok:&lt;tag&gt;"`; `kind != 0` traps.</summary>
     public static unsafe string TriggerTrapWire(uint kind, string tag)
     {
         var w = new PlasmaWireWriter();
@@ -268,6 +341,7 @@ internal sealed class PlasmaWireWriter
     public void WriteF64(double v) => WriteI64(BitConverter.DoubleToInt64Bits(v));
     public void WriteStr(string s) { var b = Encoding.UTF8.GetBytes(s); WriteU32((uint)b.Length); Ensure(b.Length); b.CopyTo(_buf, _pos); _pos += b.Length; }
     public void WriteBytes(byte[] b) { WriteU32((uint)b.Length); Ensure(b.Length); b.CopyTo(_buf, _pos); _pos += b.Length; }
+    public void WriteUuid(Guid g) { Ensure(16); g.TryWriteBytes(_buf.AsSpan(_pos, 16), bigEndian: true, out _); _pos += 16; }
     public ReadOnlySpan<byte> AsSpan() => _buf.AsSpan(0, _pos);
 }
 
@@ -275,6 +349,9 @@ internal ref struct PlasmaWireReader(ReadOnlySpan<byte> data)
 {
     private readonly ReadOnlySpan<byte> _data = data;
     private int _pos = 0;
+    private int _depth = 0;
+    public void EnterDepth() { if (++_depth > 64) throw new InvalidOperationException("Blood Plasma max wire depth exceeded"); }
+    public void LeaveDepth() { if (_depth > 0) _depth--; }
     public byte ReadU8() => _data[_pos++];
     public sbyte ReadI8() => (sbyte)_data[_pos++];
     public bool ReadBool() => ReadU8() != 0;
@@ -288,6 +365,7 @@ internal ref struct PlasmaWireReader(ReadOnlySpan<byte> data)
     public double ReadF64() => BitConverter.Int64BitsToDouble(ReadI64());
     public string ReadStr() { int n = (int)ReadU32(); var s = Encoding.UTF8.GetString(_data.Slice(_pos, n)); _pos += n; return s; }
     public byte[] ReadBytes() { int n = (int)ReadU32(); var b = _data.Slice(_pos, n).ToArray(); _pos += n; return b; }
+    public Guid ReadUuid() { var g = new Guid(_data.Slice(_pos, 16), bigEndian: true); _pos += 16; return g; }
 }
 
 internal static class PlasmaHelpers
@@ -295,32 +373,161 @@ internal static class PlasmaHelpers
     public delegate T ElemReader<T>(ref PlasmaWireReader r);
     public static List<T> ReadList<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
     {
-        int n = (int)r.ReadU32();
-        var list = new List<T>(Math.Min(n, 4096));
-        for (int i = 0; i < n; i++) list.Add(readElem(ref r));
-        return list;
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var list = new List<T>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) list.Add(readElem(ref r));
+            return list;
+        }
+        finally { r.LeaveDepth(); }
+    }
+    public static HashSet<T> ReadSet<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
+    {
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var set = new HashSet<T>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) set.Add(readElem(ref r));
+            return set;
+        }
+        finally { r.LeaveDepth(); }
     }
     public static Dictionary<K, V> ReadDict<K, V>(ref PlasmaWireReader r, ElemReader<K> readKey, ElemReader<V> readVal) where K : notnull
     {
-        int n = (int)r.ReadU32();
-        var dict = new Dictionary<K, V>(Math.Min(n, 4096));
-        for (int i = 0; i < n; i++) { var k = readKey(ref r); dict[k] = readVal(ref r); }
-        return dict;
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var dict = new Dictionary<K, V>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) { var k = readKey(ref r); dict[k] = readVal(ref r); }
+            return dict;
+        }
+        finally { r.LeaveDepth(); }
+    }
+    public static T ReadBox<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
+    {
+        r.EnterDepth();
+        try { return readElem(ref r); }
+        finally { r.LeaveDepth(); }
+    }
+}
+
+public sealed class PlasmaTrapError : Exception
+{
+    public int Code { get; }
+    public string TrapMessage { get; }
+    public PlasmaTrapError(int code, string trapMessage)
+        : base($"Blood Plasma trap (code {code}): {trapMessage}")
+    {
+        Code = code;
+        TrapMessage = trapMessage;
+    }
+}
+
+internal static class PlasmaThreadHook
+{
+    [ThreadStatic]
+    private static bool _registered;
+    [ThreadStatic]
+    private static uint _guardDepth;
+
+    public static void EnsureRegistered()
+    {
+        if (!_registered)
+        {
+            _ = ConformancePlasma.Native.blood_thread_enter();
+            _registered = true;
+        }
+    }
+
+    public static void RegisterCurrentThread() => EnsureRegistered();
+
+    public static void GuardEnter()
+    {
+        EnsureRegistered();
+        _guardDepth += 1u;
+    }
+
+    public static void GuardLeave()
+    {
+        if (_guardDepth > 0u)
+        {
+            _guardDepth -= 1u;
+            if (_guardDepth == 0u && _registered)
+            {
+                _registered = false;
+                ConformancePlasma.Native.blood_thread_leave();
+            }
+        }
+    }
+
+    public static void UnregisterCurrentThread()
+    {
+        _guardDepth = 0u;
+        if (_registered)
+        {
+            _registered = false;
+            ConformancePlasma.Native.blood_thread_leave();
+        }
+    }
+}
+
+/// <summary>
+/// Scoped helper for deterministic Blood runtime thread registration and teardown.
+/// Note: .NET <c>[ThreadStatic]</c> fields do not run destructors on OS thread exit; wrap
+/// short-lived worker threads in <c>using var _ = new PlasmaThreadGuard();</c> or call
+/// <c>UnregisterCurrentThread()</c> before the thread exits.
+/// </summary>
+public sealed class PlasmaThreadGuard : IDisposable
+{
+    private bool _active = true;
+    public PlasmaThreadGuard() => PlasmaThreadHook.GuardEnter();
+    public void Dispose()
+    {
+        if (_active)
+        {
+            _active = false;
+            PlasmaThreadHook.GuardLeave();
+        }
     }
 }
 
 internal static class PlasmaTransport
 {
+    public static PlasmaTrapError? LastTrap()
+    {
+        int code = ConformancePlasma.Native.blood_last_trap_code();
+        if (code == 0) return null;
+        nint msgPtr = ConformancePlasma.Native.blood_last_trap_msg();
+        string msg = msgPtr != 0 ? (Marshal.PtrToStringUTF8(msgPtr) ?? "unknown Blood trap") : "unknown Blood trap";
+        return new PlasmaTrapError(code, msg);
+    }
+
+    public static void CheckTrap()
+    {
+        var trap = LastTrap();
+        if (trap is not null) throw trap;
+    }
+
+    private static string FormatStatusError(uint st) =>
+        st == 8u
+            ? "Plasma FFI failed with status 8 (object handle poisoned by earlier Blood trap)"
+            : $"Plasma FFI failed with status {st}";
+
     public unsafe delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
     public static unsafe byte[] CallWire(ReadOnlySpan<byte> input, WireInvoker invoker)
     {
+        PlasmaThreadHook.EnsureRegistered();
         byte* scratch = stackalloc byte[4096];
         fixed (byte* inPtr = input)
         {
             uint st = invoker(inPtr, (nuint)input.Length, scratch, 4096, out ulong written, out ulong spill);
-            if (st != 0) { if (spill != 0) ConformancePlasma.Native.conformance_buf_free(spill); throw new InvalidOperationException($"Plasma FFI failed with status {st}"); }
-            int trap = ConformancePlasma.Native.blood_last_trap_code();
-            if (trap != 0) { if (spill != 0) ConformancePlasma.Native.conformance_buf_free(spill); throw new InvalidOperationException($"Plasma Blood trap (code {trap})"); }
+            var trap = LastTrap();
+            if (trap is not null) { if (spill != 0) ConformancePlasma.Native.conformance_buf_free(spill); throw trap; }
+            if (st != 0) { if (spill != 0) ConformancePlasma.Native.conformance_buf_free(spill); throw new InvalidOperationException(FormatStatusError(st)); }
             if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
             byte[] outArr;
             try { outArr = new byte[(int)written]; } catch { ConformancePlasma.Native.conformance_buf_free(spill); throw; }
@@ -332,8 +539,13 @@ internal static class PlasmaTransport
         Task.Factory.StartNew(fn, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 }
 
+/// <summary>
+/// All numeric primitives + C-style enum in a Tier-1 `@repr(C)` Blittable struct
+/// (exercises every integer width, signed/unsigned extremes, IEEE-754 floats, and C11 padding).
+/// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public readonly record struct NumericExtremes(sbyte VI8, byte VU8, short VI16, ushort VU16, int VI32, uint VU32, long VI64, ulong VU64, float VF32, double VF64, Priority Priority);
+/// <summary>Overaligned `@repr(C) @align(16)` struct verifying cross-language alignment proofs.</summary>
 [StructLayout(LayoutKind.Explicit, Size = 16)]
 public readonly record struct Aligned16
 {
@@ -344,6 +556,10 @@ public readonly record struct Aligned16
         Weight = weight;
     }
 }
+/// <summary>
+/// Nested `@repr(C)` struct containing an overaligned `@align(16)` inner struct
+/// (32 bytes, align 16, inner at offset 16).
+/// </summary>
 [StructLayout(LayoutKind.Explicit, Size = 32)]
 public readonly record struct OuterPadded
 {
@@ -354,9 +570,12 @@ public readonly record struct OuterPadded
         Inner = inner;
     }
 }
+/// <summary>Rich Tier-2 Wire leaf record containing Unicode strings, f64, and NUL-bearing byte slices.</summary>
 public sealed record InnerLeaf(string Label, double Weight, byte[] Raw);
+/// <summary>Deeply nested Wire structure exercising `Option&lt;Vec&lt;Map&lt;str, PayloadEnum&gt;&gt;&gt;`.</summary>
 public sealed record NestedEnvelope(List<Dictionary<string, PayloadEnum>>? Data, string? Memo, bool Flag);
 
+/// <summary>C-style `@repr(u32)` enum passed directly in registers &amp; Blittable structs.</summary>
 public enum Priority : uint {
     Low = 0u,
     Normal = 1u,
@@ -364,6 +583,7 @@ public enum Priority : uint {
     Critical = 3u,
 }
 
+/// <summary>Tagged payload enum with unit, numeric, IEEE-754 float, Unicode/bytes, and nested record variants.</summary>
 public abstract record PayloadEnum;
 public sealed record PayloadEnum_Empty() : PayloadEnum;
 public sealed record PayloadEnum_IntPair(long Lo, ulong Hi) : PayloadEnum;
@@ -371,6 +591,7 @@ public sealed record PayloadEnum_FloatSpecial(float F32v, double F64v) : Payload
 public sealed record PayloadEnum_TextBlob(string Text, byte[] Bytes) : PayloadEnum;
 public sealed record PayloadEnum_Nested(InnerLeaf Leaf, Priority Priority) : PayloadEnum;
 
+/// <summary>Typed Blood error enum with both unit and payload variants.</summary>
 public class ConformanceErrorException : Exception
 {
     public uint Tag { get; }
@@ -467,8 +688,8 @@ internal static class PlasmaCodecs
         w.WriteBool(v.Flag);
     }
     public static NestedEnvelope Dec_nested_envelope(ref PlasmaWireReader r) => new NestedEnvelope(
-        (r.ReadU8() != 0 ? (List<Dictionary<string, PayloadEnum>>?) PlasmaHelpers.ReadList(ref r, (ref PlasmaWireReader rr) => PlasmaHelpers.ReadDict(ref rr, (ref PlasmaWireReader rr_1) => rr_1.ReadStr(), (ref PlasmaWireReader rr_1) => PlasmaCodecs.Dec_payload_enum(ref rr_1))) : (List<Dictionary<string, PayloadEnum>>?) null),
-        (r.ReadU8() != 0 ? (string?) r.ReadStr() : (string?) null),
+        (r.ReadU8() != 0 ? (List<Dictionary<string, PayloadEnum>>?) PlasmaHelpers.ReadBox(ref r, (ref PlasmaWireReader rr) => PlasmaHelpers.ReadList(ref rr, (ref PlasmaWireReader rr_1) => PlasmaHelpers.ReadDict(ref rr_1, (ref PlasmaWireReader rr_2) => rr_2.ReadStr(), (ref PlasmaWireReader rr_2) => PlasmaCodecs.Dec_payload_enum(ref rr_2)))) : (List<Dictionary<string, PayloadEnum>>?) null),
+        (r.ReadU8() != 0 ? (string?) PlasmaHelpers.ReadBox(ref r, (ref PlasmaWireReader rr) => rr.ReadStr()) : (string?) null),
         r.ReadBool()
     );
     public static void Enc_priority(PlasmaWireWriter w, Priority v) => w.WriteU32((uint)v);
@@ -528,6 +749,10 @@ internal static class PlasmaCodecs
     }
 }
 
+/// <summary>
+/// Stateful cross-thread Blood object for double-close, use-after-close,
+/// concurrent multi-threaded access, and leak-check conformance tests.
+/// </summary>
 public sealed class StressCounter : IDisposable
 {
     private long _handle;
@@ -536,7 +761,7 @@ public sealed class StressCounter : IDisposable
     public void Dispose()
     {
         long h = Interlocked.Exchange(ref _handle, 0);
-        if (h != 0) ConformancePlasma.Native.conformance_stress_counter_drop((ulong)h);
+        if (h != 0) { PlasmaThreadHook.EnsureRegistered(); ConformancePlasma.Native.conformance_stress_counter_drop((ulong)h); }
         GC.SuppressFinalize(this);
     }
     ~StressCounter() => Dispose();
@@ -555,13 +780,19 @@ public sealed class StressCounter : IDisposable
     {
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(StressCounter));
-        return ConformancePlasma.Native.conformance_stress_counter_value(h);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = ConformancePlasma.Native.conformance_stress_counter_value(h);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
     public unsafe long Add(long delta)
     {
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(StressCounter));
-        return ConformancePlasma.Native.conformance_stress_counter_add(h, delta);
+        PlasmaThreadHook.EnsureRegistered();
+        var _res = ConformancePlasma.Native.conformance_stress_counter_add(h, delta);
+        PlasmaTransport.CheckTrap();
+        return _res;
     }
     public unsafe long CheckedAdd(long delta)
     {

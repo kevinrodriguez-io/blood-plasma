@@ -1,5 +1,8 @@
 namespace plasma_rt
 
+/// Maximum nesting depth allowed while decoding recursive wire payloads (e.g. `Box<T>`).
+pub const MAX_WIRE_DEPTH: u32 = 64
+
 /// Errors raised when decoding Plasma Wire Format (PWF v1) buffers.
 @derive(Copy, Eq, Show)
 pub enum WireError {
@@ -8,6 +11,8 @@ pub enum WireError {
     InvalidUtf8
     InvalidTag
     TrailingBytes
+    InvalidValue
+    MaxDepth
 }
 
 /// Compact little-endian binary writer for Tier 2 FFI payloads (PWF v1).
@@ -119,14 +124,49 @@ pub fn WireWriter.write_str(mut w: WireWriter, s: str) {
     w.buf.push_str(s)
 }
 
+pub fn WireWriter.write_u64_be(mut w: WireWriter, v: u64) {
+    w.buf.push_u64_be(v)
+}
+
+pub fn WireWriter.write_duration(mut w: WireWriter, d: std.time.Duration) {
+    w.write_i64(d.ns)
+}
+
+pub fn WireWriter.write_timestamp(mut w: WireWriter, t: std.time.Timestamp) {
+    w.write_i64(t.ns)
+}
+
+pub fn WireWriter.write_instant(mut w: WireWriter, t: std.time.Instant) {
+    w.write_u64(t.ns)
+}
+
+pub fn WireWriter.write_uuid(mut w: WireWriter, u: std.Uuid) {
+    w.buf.push_u64_be(u.hi)
+    w.buf.push_u64_be(u.lo)
+}
+
+pub fn WireWriter.write_url(mut w: WireWriter, u: std.url.Url) {
+    w.write_str(u.href())
+}
+
 /// Zero-copy cursor over a borrowed `[u8]` slice for PWF v1 decoding.
 @derive(Copy, Eq, Show)
 pub struct WireCursor {
     pub pos: u64
+    pub depth: u32 = 0
 }
 
 pub fn WireCursor.new() -> WireCursor {
-    WireCursor { pos: 0 }
+    WireCursor { pos: 0, depth: 0 }
+}
+
+pub fn WireCursor.enter_depth(mut c: WireCursor) fails { WireError } {
+    if c.depth >= MAX_WIRE_DEPTH { fail .MaxDepth }
+    c.depth += 1
+}
+
+pub fn WireCursor.leave_depth(mut c: WireCursor) {
+    if c.depth > 0 { c.depth -= 1 }
 }
 
 pub fn WireCursor.remaining(c: WireCursor, data: [u8]) -> u64 {
@@ -239,4 +279,36 @@ pub fn WireCursor.read_str(mut c: WireCursor, data: [u8]) -> str fails { WireErr
     }
     c.pos = end
     s
+}
+
+pub fn WireCursor.read_u64_be(mut c: WireCursor, data: [u8]) -> u64 fails { WireError } {
+    if c.remaining(data) < 8 { fail .Truncated }
+    let v = std.bytes.load_u64_be(data, c.pos)
+    c.pos += 8
+    v
+}
+
+pub fn WireCursor.read_duration(mut c: WireCursor, data: [u8]) -> std.time.Duration fails { WireError } {
+    std.time.Duration { ns: c.read_i64(data)? }
+}
+
+pub fn WireCursor.read_timestamp(mut c: WireCursor, data: [u8]) -> std.time.Timestamp fails { WireError } {
+    std.time.Timestamp { ns: c.read_i64(data)? }
+}
+
+pub fn WireCursor.read_instant(mut c: WireCursor, data: [u8]) -> std.time.Instant fails { WireError } {
+    std.time.Instant { ns: c.read_u64(data)? }
+}
+
+pub fn WireCursor.read_uuid(mut c: WireCursor, data: [u8]) -> std.Uuid fails { WireError } {
+    let hi = c.read_u64_be(data)?
+    let lo = c.read_u64_be(data)?
+    std.Uuid { hi, lo }
+}
+
+pub fn WireCursor.read_url(mut c: WireCursor, data: [u8]) -> std.url.Url fails { WireError } {
+    let s = c.read_str(data)?
+    std.url.parse(s) catch {
+        std.Malformed { .. } => fail .InvalidValue
+    }
 }

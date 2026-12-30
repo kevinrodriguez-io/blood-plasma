@@ -4,6 +4,40 @@
 export const PLASMA_ABI_HASH = 0x1dc386160bed317fn;
 export const PLASMA_WIRE_VERSION = 1;
 
+const PLASMA_TRAP_NAMES = {
+  1: "integer_overflow",
+  2: "division_by_zero",
+  3: "shift_out_of_bounds",
+  4: "bounds_check",
+  5: "requires_violation",
+  6: "ensures_violation",
+  7: "arena_out_of_memory",
+  8: "step_budget_exceeded",
+  9: "assertion_failed",
+  10: "utf8_boundary",
+  11: "heap_budget_exceeded",
+  12: "callback_off_thread",
+  13: "host_memory_limit",
+  14: "host_depth_limit",
+  15: "buffer_copy_budget_exceeded",
+  16: "host_step_limit",
+  17: "empty_read",
+  18: "use_after_free",
+  19: "double_free",
+  20: "change_under_view",
+  21: "deadlock",
+};
+
+export class PlasmaTrapError extends Error {
+  constructor(code, trapMessage, line = 0) {
+    super(`Blood Plasma trap (code ${code}): ${trapMessage}`);
+    this.name = "PlasmaTrapError";
+    this.code = code;
+    this.trapMessage = trapMessage;
+    this.line = line;
+  }
+}
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -27,11 +61,40 @@ export class PlasmaWireWriter {
   writeF64(v) { this.ensure(8); this.view.setFloat64(this.pos, v, true); this.pos += 8; }
   writeStr(s) { const b = textEncoder.encode(s); this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeBytes(b) { this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
+  writeUuid(s) {
+    if (!/^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$/.test(s)) {
+      throw new RangeError(`Invalid UUID: ${s}`);
+    }
+    const hex = s.replace(/-/g, "");
+    this.ensure(16);
+    for (let i = 0; i < 16; i++) this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  writeDuration(ms) {
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Duration must be finite");
+    const whole = Math.trunc(ms);
+    const frac = Math.round((ms - whole) * 1_000_000);
+    const ns = BigInt(whole) * 1_000_000n + BigInt(frac);
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Duration out of i64 nanosecond range: ${ms}ms`);
+    }
+    this.writeI64(ns);
+  }
+  writeTimestamp(d) {
+    const ms = d.getTime();
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Timestamp must be a valid Date");
+    const ns = BigInt(Math.trunc(ms)) * 1_000_000n;
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Timestamp out of i64 nanosecond range: ${d.toISOString()}`);
+    }
+    this.writeI64(ns);
+  }
   finish() { return this.buf.subarray(0, this.pos); }
 }
 
 export class PlasmaWireReader {
-  constructor(data) { this.data = data; this.view = new DataView(data.buffer, data.byteOffset, data.byteLength); this.pos = 0; }
+  constructor(data) { this.data = data; this.view = new DataView(data.buffer, data.byteOffset, data.byteLength); this.pos = 0; this.depth = 0; }
+  enterDepth() { if (++this.depth > 64) throw new Error("plasma wire max depth exceeded"); }
+  leaveDepth() { if (this.depth > 0) this.depth--; }
   readU8() { return this.data[this.pos++]; }
   readI8() { return this.view.getInt8(this.pos++); }
   readBool() { return this.readU8() !== 0; }
@@ -45,8 +108,14 @@ export class PlasmaWireReader {
   readF64() { const v = this.view.getFloat64(this.pos, true); this.pos += 8; return v; }
   readStr() { const n = this.readU32(); const s = textDecoder.decode(this.data.subarray(this.pos, this.pos + n)); this.pos += n; return s; }
   readBytes() { const n = this.readU32(); const b = this.data.slice(this.pos, this.pos + n); this.pos += n; return b; }
+  readUuid() {
+    let h = "";
+    for (let i = 0; i < 16; i++) h += this.data[this.pos++].toString(16).padStart(2, "0");
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+  }
 }
 
+/** C-style `@repr(u32)` enum passed directly in registers & Blittable structs. */
 export const Priority = Object.freeze({
   Low: 0,
   Normal: 1,
@@ -54,6 +123,7 @@ export const Priority = Object.freeze({
   Critical: 3,
 });
 
+/** Typed Blood error enum with both unit and payload variants. */
 export class ConformanceError extends Error {
   constructor(detail) { super(`ConformanceError: ${detail.kind}`); this.name = "ConformanceError"; this.detail = detail; }
 }
@@ -140,8 +210,8 @@ export function enc_nested_envelope(w, v) {
 }
 export function dec_nested_envelope(r) {
   return {
-    data: (r.readU8() !== 0 ? Array.from({ length: r.readU32() }, () => (() => { const n = r.readU32(); const m = new Map(); for (let i = 0; i < n; i++) m.set(r.readStr(), dec_payload_enum(r)); return m; })()) : null),
-    memo: (r.readU8() !== 0 ? r.readStr() : null),
+    data: (r.readU8() !== 0 ? (() => { r.enterDepth(); try { return (() => { r.enterDepth(); try { return Array.from({ length: r.readU32() }, () => (() => { r.enterDepth(); try { const n = r.readU32(); const m = new Map(); for (let i = 0; i < n; i++) m.set(r.readStr(), dec_payload_enum(r)); return m; } finally { r.leaveDepth(); } })()); } finally { r.leaveDepth(); } })(); } finally { r.leaveDepth(); } })() : null),
+    memo: (r.readU8() !== 0 ? (() => { r.enterDepth(); try { return r.readStr(); } finally { r.leaveDepth(); } })() : null),
     flag: r.readBool(),
   };
 }
@@ -209,7 +279,7 @@ export class ConformanceModule {
     this.exports = instance.exports;
     this.defaults = defaults;
     this.exports.__wasm_call_ctors?.();
-    const got = BigInt.asUintN(64, this.exports.conformance_abi_hash());
+    const got = BigInt.asUintN(64, this._callWasm(() => this.exports.conformance_abi_hash()));
     if (got !== PLASMA_ABI_HASH) {
       throw new Error(`Blood Plasma ABI mismatch: expected 0x${PLASMA_ABI_HASH.toString(16)}, got 0x${got.toString(16)}`);
     }
@@ -223,11 +293,88 @@ export class ConformanceModule {
     const resp = await fetch(url);
     return ConformanceModule.load(await resp.arrayBuffer(), imports);
   }
+  static async loadDefault(imports = {}) {
+    const url = new URL("./conformance_plasma.wasm", import.meta.url);
+    const g = globalThis;
+    const proc = g["process"];
+    const isNodeRuntime =
+      typeof proc === "object" &&
+      proc !== null &&
+      typeof proc.versions === "object" &&
+      proc.versions !== null &&
+      typeof proc.versions.node === "string" &&
+      typeof g["window"] === "undefined";
+    if (url.protocol === "file:" && isNodeRuntime) {
+      const fsSpec = "node:" + "fs/promises";
+      const fs = await import(/* @vite-ignore */ /* webpackIgnore: true */ fsSpec);
+      const bytes = await fs.readFile(url);
+      return ConformanceModule.load(bytes, imports);
+    }
+    return ConformanceModule.loadUrl(url, imports);
+  }
+
+  _clearWasmTrap() {
+    const fn = this.exports.__blood_last_trap_ptr;
+    if (typeof fn !== "function") return;
+    const ptr = fn() >>> 0;
+    if (ptr === 0) return;
+    const buf = this.exports.memory.buffer;
+    if (ptr + 16 <= buf.byteLength) {
+      new DataView(buf).setInt32(ptr, 0, true);
+    }
+  }
+
+  _readWasmTrap() {
+    const fn = this.exports.__blood_last_trap_ptr;
+    if (typeof fn !== "function") return null;
+    const ptr = fn() >>> 0;
+    if (ptr === 0) return null;
+    const buf = this.exports.memory.buffer;
+    if (ptr + 16 > buf.byteLength) return null;
+    const dv = new DataView(buf);
+    const code = dv.getInt32(ptr, true);
+    if (code === 0) return null;
+    const line = dv.getInt32(ptr + 4, true);
+    const msgPtrOrSite = dv.getUint32(ptr + 8, true);
+    const msgLen = dv.getUint32(ptr + 12, true);
+    dv.setInt32(ptr, 0, true);
+    let msg;
+    if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= buf.byteLength) {
+      msg = textDecoder.decode(new Uint8Array(buf, msgPtrOrSite, msgLen));
+    } else {
+      const kind = PLASMA_TRAP_NAMES[code] ?? `trap_${code}`;
+      const loc = line > 0 ? ` at line ${line}` : (msgPtrOrSite !== 0 ? ` (site 0x${msgPtrOrSite.toString(16)})` : "");
+      msg = `trap: ${kind}${loc}`;
+    }
+    return new PlasmaTrapError(code, msg, line);
+  }
+
+  /* Reads and clears the WASM instance's 16-byte trap record (note: WASM clears on read,
+   * whereas native bindings preserve TLS trap state until the next Blood FFI call overwrites it). */
+  lastTrap() {
+    return this._readWasmTrap();
+  }
+
+  _callWasm(fn) {
+    this._clearWasmTrap();
+    try {
+      const res = fn();
+      const trap = this._readWasmTrap();
+      if (trap !== null) throw trap;
+      return res;
+    } catch (err) {
+      if (err instanceof PlasmaTrapError) throw err;
+      const trap = this._readWasmTrap();
+      if (trap !== null) throw trap;
+      throw err;
+    }
+  }
 
   callWire(sym, input, handle, vtPtrs = []) {
     const e = this.exports;
     const outCap = 4096;
     let inPtr = 0, outPtr = 0, metaPtr = 0;
+    let spillHandled = false;
     try {
       if (input.length > 0) {
         inPtr = e.blood_alloc(input.length, 16) >>> 0;
@@ -237,24 +384,44 @@ export class ConformanceModule {
       outPtr = e.blood_alloc(outCap, 16) >>> 0;
       metaPtr = e.blood_alloc(16, 8) >>> 0;
       if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (scratch)");
+      const initDv = new DataView(e.memory.buffer);
+      initDv.setBigUint64(metaPtr, 0n, true);
+      initDv.setBigUint64(metaPtr + 8, 0n, true);
       const fn = e[sym];
-      const st = handle !== undefined
-        ? fn(handle, ...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
-        : fn(...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8);
+      const st = this._callWasm(() =>
+        handle !== undefined
+          ? fn(handle, ...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
+          : fn(...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
+      );
       const dv = new DataView(e.memory.buffer);
       const written = Number(dv.getBigUint64(metaPtr, true));
       const spill = dv.getBigUint64(metaPtr + 8, true);
-      if (st !== 0) { if (spill !== 0n) e.conformance_buf_free(spill); throw new Error(`Plasma FFI error ${st}`); }
-      if (spill === 0n) return new Uint8Array(e.memory.buffer, outPtr, written).slice();
+      if (st !== 0) {
+        spillHandled = true;
+        if (spill !== 0n) e.conformance_buf_free(spill);
+        if (st === 8) throw new Error("Plasma FFI error 8 (object handle poisoned by earlier Blood trap)");
+        throw new Error(`Plasma FFI error ${st}`);
+      }
+      if (spill === 0n) {
+        spillHandled = true;
+        return new Uint8Array(e.memory.buffer, outPtr, written).slice();
+      }
       let bigPtr = 0;
       try {
         bigPtr = e.blood_alloc(written, 16) >>> 0;
         if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (spill)");
+        spillHandled = true;
         e.conformance_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
-      } catch (err) { if (bigPtr === 0) e.conformance_buf_free(spill); throw err; }
-      finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } catch (err) {
+        if (!spillHandled) { spillHandled = true; e.conformance_buf_free(spill); }
+        throw err;
+      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
+      if (metaPtr !== 0 && !spillHandled) {
+        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+        if (leakedSpill !== 0n) e.conformance_buf_free(leakedSpill);
+      }
       if (inPtr !== 0) e.blood_free(inPtr, input.length);
       if (outPtr !== 0) e.blood_free(outPtr, outCap);
       if (metaPtr !== 0) e.blood_free(metaPtr, 16);
@@ -262,59 +429,61 @@ export class ConformanceModule {
   }
 
   echoBool(v) {
-    return (this.exports.conformance_echo_bool(v) !== 0);
+    return (this._callWasm(() => this.exports.conformance_echo_bool(v)) !== 0);
   }
 
   echoI8(v) {
-    return (((this.exports.conformance_echo_i8(v)) << 24) >> 24);
+    return (((this._callWasm(() => this.exports.conformance_echo_i8(v))) << 24) >> 24);
   }
 
   echoU8(v) {
-    return (this.exports.conformance_echo_u8(v) & 0xff);
+    return (this._callWasm(() => this.exports.conformance_echo_u8(v)) & 0xff);
   }
 
   echoI16(v) {
-    return (((this.exports.conformance_echo_i16(v)) << 16) >> 16);
+    return (((this._callWasm(() => this.exports.conformance_echo_i16(v))) << 16) >> 16);
   }
 
   echoU16(v) {
-    return (this.exports.conformance_echo_u16(v) & 0xffff);
+    return (this._callWasm(() => this.exports.conformance_echo_u16(v)) & 0xffff);
   }
 
   echoI32(v) {
-    return this.exports.conformance_echo_i32(v);
+    return this._callWasm(() => this.exports.conformance_echo_i32(v));
   }
 
   echoU32(v) {
-    return (this.exports.conformance_echo_u32(v) >>> 0);
+    return (this._callWasm(() => this.exports.conformance_echo_u32(v)) >>> 0);
   }
 
   echoI64(v) {
-    return this.exports.conformance_echo_i64(v);
+    return this._callWasm(() => this.exports.conformance_echo_i64(v));
   }
 
   echoU64(v) {
-    return BigInt.asUintN(64, this.exports.conformance_echo_u64(v));
+    return BigInt.asUintN(64, this._callWasm(() => this.exports.conformance_echo_u64(v)));
   }
 
   echoF32(v) {
-    return this.exports.conformance_echo_f32(v);
+    return this._callWasm(() => this.exports.conformance_echo_f32(v));
   }
 
   echoF64(v) {
-    return this.exports.conformance_echo_f64(v);
+    return this._callWasm(() => this.exports.conformance_echo_f64(v));
   }
 
   echoPriority(p) {
-    return (this.exports.conformance_echo_priority(p) >>> 0);
+    return (this._callWasm(() => this.exports.conformance_echo_priority(p)) >>> 0);
   }
 
+  /** Exposes exact IEEE-754 bit pattern of an `f32` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals). */
   f32Bits(v) {
-    return (this.exports.conformance_f32_bits(v) >>> 0);
+    return (this._callWasm(() => this.exports.conformance_f32_bits(v)) >>> 0);
   }
 
+  /** Exposes exact IEEE-754 bit pattern of an `f64` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals). */
   f64Bits(v) {
-    return BigInt.asUintN(64, this.exports.conformance_f64_bits(v));
+    return BigInt.asUintN(64, this._callWasm(() => this.exports.conformance_f64_bits(v)));
   }
 
   echoExtremes(x) {
@@ -363,7 +532,7 @@ export class ConformanceModule {
         if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
         new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
       }
-      return this.exports.conformance_sum_outer_padded(ptr_0, xs.length);
+      return this._callWasm(() => this.exports.conformance_sum_outer_padded(ptr_0, xs.length));
     } finally {
       if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
     }
@@ -393,7 +562,7 @@ export class ConformanceModule {
         if (ptr_1 === 0) throw new Error("Plasma WASM allocation failed");
         new Uint8Array(this.exports.memory.buffer, ptr_1, raw_1.length).set(raw_1);
       }
-      return this.exports.conformance_dot_f64_slices(ptr_0, a.length, ptr_1, b.length);
+      return this._callWasm(() => this.exports.conformance_dot_f64_slices(ptr_0, a.length, ptr_1, b.length));
     } finally {
       if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
       if (ptr_1 !== 0) this.exports.blood_free(ptr_1, raw_1.length);
@@ -424,6 +593,7 @@ export class ConformanceModule {
     return r.readBytes();
   }
 
+  /** Generates a large ASCII payload (`>= 65536` bytes) exercising the `std.hot` spill path. */
   makeSpillStr(byteLen, fillAscii) {
     const w = new PlasmaWireWriter();
     w.writeU32(byteLen);
@@ -451,10 +621,15 @@ export class ConformanceModule {
     return r.readStr();
   }
 
+  /**
+   * `kind == 0` succeeds returning 42; `kind == 1` triggers `assert false`;
+   * `kind == 2` triggers checked signed integer overflow.
+   */
   triggerTrapDirect(kind) {
-    return this.exports.conformance_trigger_trap_direct(kind);
+    return this._callWasm(() => this.exports.conformance_trigger_trap_direct(kind));
   }
 
+  /** Wire-mode trap probe: `kind == 0` succeeds returning `"ok:<tag>"`; `kind != 0` traps. */
   triggerTrapWire(kind, tag) {
     const w = new PlasmaWireWriter();
     w.writeU32(kind);
@@ -475,14 +650,18 @@ export class ConformanceModule {
   }
 }
 
+/**
+ * Stateful cross-thread Blood object for double-close, use-after-close,
+ * concurrent multi-threaded access, and leak-check conformance tests.
+ */
 export class StressCounter {
   constructor(mod, handle) { this.mod = mod; this.handle = handle; }
-  close() { if (this.handle !== 0n) { this.mod.exports.conformance_stress_counter_drop(this.handle); this.handle = 0n; } }
+  close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.mod._callWasm(() => this.mod.exports.conformance_stress_counter_drop(h)); } }
   value() {
-    return this.mod.exports.conformance_stress_counter_value(this.handle);
+    return this.mod._callWasm(() => this.mod.exports.conformance_stress_counter_value(this.handle));
   }
   add(delta) {
-    return this.mod.exports.conformance_stress_counter_add(this.handle, delta);
+    return this.mod._callWasm(() => this.mod.exports.conformance_stress_counter_add(this.handle, delta));
   }
   checkedAdd(delta) {
     const w = new PlasmaWireWriter();
@@ -509,7 +688,7 @@ export class StressCounter {
     const w = new PlasmaWireWriter();
     const out = this.mod.callWire("conformance_stress_counter_notes", w.finish(), this.handle);
     const r = new PlasmaWireReader(out);
-    return Array.from({ length: r.readU32() }, () => r.readStr());
+    return (() => { r.enterDepth(); try { return Array.from({ length: r.readU32() }, () => r.readStr()); } finally { r.leaveDepth(); } })();
   }
 }
 if (typeof Symbol !== "undefined" && Symbol.dispose) { StressCounter.prototype[Symbol.dispose] = StressCounter.prototype.close; }

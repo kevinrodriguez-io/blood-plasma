@@ -123,9 +123,10 @@ async function run() {
   if (mod.triggerTrapWire(0, "ok") !== "ok:ok") throw new Error("triggerTrapWire ok mismatch");
   let sawWasmTrap = false;
   try { mod.triggerTrapWire(1, "boom"); } catch (e) {
-    sawWasmTrap = e instanceof WebAssembly.RuntimeError;
+    sawWasmTrap = Boolean(e && e.name === "PlasmaTrapError" && e.code !== 0);
   }
-  if (!sawWasmTrap) throw new Error("expected WebAssembly.RuntimeError on Blood trap");
+  if (!sawWasmTrap) throw new Error("expected PlasmaTrapError on Blood trap");
+  if (mod.triggerTrapWire(0, "recovered") !== "ok:recovered") throw new Error("post-trap recovery mismatch");
 
   window.__PLASMA_RESULT = { ok: true, spillLen: spill.length };
 }

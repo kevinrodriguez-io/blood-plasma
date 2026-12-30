@@ -10,8 +10,21 @@ package blood.{{pfx}}
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+{{#if has_url}}
+import java.net.URI
+{{/if}}
+{{#if has_timestamp}}
+import java.time.Instant
+{{/if}}
+{{#if has_uuid}}
+import java.util.UUID
+{{/if}}
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+{{#if has_duration}}
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.nanoseconds
+{{/if}}
 {{#if has_watch_objects}}
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicLong
@@ -39,6 +52,19 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 {{/if}}
 
+class PlasmaTrapError(val code: Int, val trapMessage: String) :
+    IllegalStateException("Blood Plasma trap (code $code): $trapMessage")
+
+class PlasmaThreadGuard : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+    init { {{mod_pascal}}Native.guardEnter() }
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            {{mod_pascal}}Native.guardLeave()
+        }
+    }
+}
+
 object {{mod_pascal}}Plasma {
     const val EXPECTED_ABI_HASH: ULong = 0x{{abi_hash_hex}}uL
     const val WIRE_VERSION: Int = 1
@@ -46,11 +72,37 @@ object {{mod_pascal}}Plasma {
     @Volatile private var loaded = false
     fun loadLibrary(name: String = "{{pfx}}_jni") {
         if (!loaded) {
-            System.loadLibrary(name)
-            verifyAbi()
-            loaded = true
+            synchronized(this) {
+                if (!loaded) {
+                    if (name == "{{pfx}}_jni") {
+                        try {
+                            System.loadLibrary("{{pfx}}_plasma")
+                        } catch (_: UnsatisfiedLinkError) {
+                            // Desktop JVM setups may link lib{{pfx}}_plasma via rpath/LD_LIBRARY_PATH
+                        }
+                    }
+                    System.loadLibrary(name)
+                    verifyAbi()
+                    loaded = true
+                }
+            }
         }
     }
+
+    fun registerCurrentThread() {
+        {{mod_pascal}}Native.registerCurrentThread()
+    }
+
+    fun unregisterCurrentThread() {
+        {{mod_pascal}}Native.unregisterCurrentThread()
+    }
+
+    /**
+     * Atomically reads the current carrier OS thread's Blood trap code and UTF-8 message
+     * in a single JNI transition (safe on Java 21+ virtual threads). On native targets,
+     * Blood TLS trap state persists until the next Blood FFI call overwrites it.
+     */
+    fun lastTrap(): PlasmaTrapError? = {{mod_pascal}}Native.lastTrap()
 
     fun verifyAbi() {
         val actual = {{mod_pascal}}Native.abiHash().toULong()
@@ -75,17 +127,34 @@ internal class PlasmaWireWriter(initialCap: Int = 256) {
     fun writeF64(v: Double) = writeI64(java.lang.Double.doubleToRawLongBits(v))
     fun writeStr(s: String) { val b = s.toByteArray(StandardCharsets.UTF_8); writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
     fun writeBytes(b: ByteArray) { writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
+    fun writeI64BE(v: Long) { ensure(8); ByteBuffer.wrap(buf, pos, 8).order(ByteOrder.BIG_ENDIAN).putLong(v); pos += 8 }
+{{#if has_duration}}
+    fun writeDurationNanos(d: Duration) {
+        if (d.isInfinite()) throw IllegalArgumentException("Blood Plasma Duration must be finite")
+        val ns = d.inWholeNanoseconds
+        if (ns == Long.MAX_VALUE || ns == Long.MIN_VALUE) {
+            if (d != Long.MAX_VALUE.nanoseconds && d != Long.MIN_VALUE.nanoseconds) {
+                throw IllegalArgumentException("Blood Plasma Duration out of Long nanosecond range: $d")
+            }
+        }
+        writeI64(ns)
+    }
+{{/if}}
     fun toByteArray(): ByteArray = buf.copyOf(pos)
 }
 
 internal class PlasmaWireReader(data: ByteArray) {
     private val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    private var depth = 0
+    fun enterDepth() { if (++depth > 64) throw IllegalStateException("plasma wire max depth exceeded") }
+    fun leaveDepth() { if (depth > 0) depth-- }
     fun readU8(): Int = bb.get().toInt() and 0xFF
     fun readI8(): Byte = bb.get()
     fun readBool(): Boolean = readU8() != 0
     fun readI16(): Short = bb.short
     fun readI32(): Int = bb.int
     fun readI64(): Long = bb.long
+    fun readI64BE(): Long { val v = bb.order(ByteOrder.BIG_ENDIAN).long; bb.order(ByteOrder.LITTLE_ENDIAN); return v }
     fun readF32(): Float = java.lang.Float.intBitsToFloat(bb.int)
     fun readF64(): Double = java.lang.Double.longBitsToDouble(bb.long)
     fun readStr(): String { val n = bb.int; require(n >= 0 && n <= bb.remaining()) { "plasma wire truncated" }; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
@@ -101,23 +170,206 @@ const JNI_PREAMBLE_TMPL: str = r#"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "{{pfx}}.h"
 
+typedef struct {
+    int registered;
+    uint32_t guard_depth;
+} plasma_jni_tls_state;
+
+#ifdef _WIN32
+#include <windows.h>
+static DWORD plasma_jni_fls_key = FLS_OUT_OF_INDEXES;
+static INIT_ONCE plasma_jni_once = INIT_ONCE_STATIC_INIT;
+static void WINAPI plasma_jni_fls_dtor(PVOID p) {
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)p;
+    if (st) {
+        if (st->registered) { st->registered = 0; {{sym_rt_thread_leave}}(); }
+        free(st);
+    }
+}
+static BOOL CALLBACK plasma_jni_init_fls(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    plasma_jni_fls_key = FlsAlloc(plasma_jni_fls_dtor);
+    return TRUE;
+}
+static plasma_jni_tls_state *plasma_jni_get_state(int create) {
+    InitOnceExecuteOnce(&plasma_jni_once, plasma_jni_init_fls, NULL, NULL);
+    if (plasma_jni_fls_key == FLS_OUT_OF_INDEXES) return NULL;
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)FlsGetValue(plasma_jni_fls_key);
+    if (!st && create) {
+        st = (plasma_jni_tls_state *)calloc(1, sizeof(plasma_jni_tls_state));
+        if (st) FlsSetValue(plasma_jni_fls_key, st);
+    }
+    return st;
+}
+static void plasma_jni_clear_state(void) {
+    if (plasma_jni_fls_key == FLS_OUT_OF_INDEXES) return;
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)FlsGetValue(plasma_jni_fls_key);
+    if (st) {
+        FlsSetValue(plasma_jni_fls_key, NULL);
+        if (st->registered) { st->registered = 0; {{sym_rt_thread_leave}}(); }
+        free(st);
+    }
+}
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
+    (void)vm; (void)reserved;
+    if (plasma_jni_fls_key != FLS_OUT_OF_INDEXES) {
+        DWORD k = plasma_jni_fls_key;
+        plasma_jni_fls_key = FLS_OUT_OF_INDEXES;
+        FlsFree(k);
+    }
+}
+#else
+#include <pthread.h>
+static pthread_key_t plasma_jni_tls_key;
+static pthread_once_t plasma_jni_tls_once = PTHREAD_ONCE_INIT;
+static int plasma_jni_tls_ready = 0;
+static void plasma_jni_tls_dtor(void *p) {
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)p;
+    if (st) {
+        if (st->registered) { st->registered = 0; {{sym_rt_thread_leave}}(); }
+        free(st);
+    }
+}
+static void plasma_jni_init_tls(void) {
+    if (pthread_key_create(&plasma_jni_tls_key, plasma_jni_tls_dtor) == 0) {
+        plasma_jni_tls_ready = 1;
+    }
+}
+static plasma_jni_tls_state *plasma_jni_get_state(int create) {
+    pthread_once(&plasma_jni_tls_once, plasma_jni_init_tls);
+    if (!plasma_jni_tls_ready) return NULL;
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)pthread_getspecific(plasma_jni_tls_key);
+    if (!st && create) {
+        st = (plasma_jni_tls_state *)calloc(1, sizeof(plasma_jni_tls_state));
+        if (st) pthread_setspecific(plasma_jni_tls_key, st);
+    }
+    return st;
+}
+static void plasma_jni_clear_state(void) {
+    if (!plasma_jni_tls_ready) return;
+    plasma_jni_tls_state *st = (plasma_jni_tls_state *)pthread_getspecific(plasma_jni_tls_key);
+    if (st) {
+        pthread_setspecific(plasma_jni_tls_key, NULL);
+        if (st->registered) { st->registered = 0; {{sym_rt_thread_leave}}(); }
+        free(st);
+    }
+}
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
+    (void)vm; (void)reserved;
+    if (plasma_jni_tls_ready) {
+        plasma_jni_tls_ready = 0;
+        pthread_key_delete(plasma_jni_tls_key);
+    }
+}
+#endif
+
+static void plasma_jni_ensure_thread(void) {
+    plasma_jni_tls_state *st = plasma_jni_get_state(1);
+    if (!st) { (void){{sym_rt_thread_enter}}(); return; }
+    if (!st->registered) { (void){{sym_rt_thread_enter}}(); st->registered = 1; }
+}
+static void plasma_jni_guard_enter(void) {
+    plasma_jni_tls_state *st = plasma_jni_get_state(1);
+    if (!st) { (void){{sym_rt_thread_enter}}(); return; }
+    if (!st->registered) { (void){{sym_rt_thread_enter}}(); st->registered = 1; }
+    st->guard_depth += 1;
+}
+static void plasma_jni_guard_leave(void) {
+    plasma_jni_tls_state *st = plasma_jni_get_state(0);
+    if (!st) return;
+    if (st->guard_depth > 0) {
+        st->guard_depth -= 1;
+        if (st->guard_depth == 0 && st->registered) {
+            st->registered = 0;
+            {{sym_rt_thread_leave}}();
+        }
+    }
+}
+static void plasma_jni_leave_thread(void) {
+    plasma_jni_clear_state();
+}
+
+/* Converts standard UTF-8 bytes (including 4-byte supplementary scalars) to java.lang.String
+ * via jbyteArray + UTF-8 Charset name so -Xcheck:jni never sees non-Modified-UTF-8 sequences. */
+static jstring plasma_jni_utf8_to_jstring(JNIEnv *env, const char *s) {
+    if (!s) return NULL;
+    size_t len = strlen(s);
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (!arr) return NULL;
+    if (len > 0) {
+        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)s);
+    }
+    jstring jout = NULL;
+    jclass str_cls = (*env)->FindClass(env, "java/lang/String");
+    if (str_cls != NULL) {
+        jmethodID ctor = (*env)->GetMethodID(env, str_cls, "<init>", "([BLjava/lang/String;)V");
+        jstring utf8 = (*env)->NewStringUTF(env, "UTF-8");
+        if (ctor != NULL && utf8 != NULL) {
+            jout = (jstring)(*env)->NewObject(env, str_cls, ctor, arr, utf8);
+        }
+        if (utf8 != NULL) (*env)->DeleteLocalRef(env, utf8);
+        (*env)->DeleteLocalRef(env, str_cls);
+    }
+    (*env)->DeleteLocalRef(env, arr);
+    return jout;
+}
+
+static jobject plasma_jni_build_trap(JNIEnv *env, int32_t code, const char *safe_msg) {
+    jclass trap_cls = (*env)->FindClass(env, "blood/{{pfx}}/PlasmaTrapError");
+    if (trap_cls == NULL) return NULL;
+    jmethodID ctor = (*env)->GetMethodID(env, trap_cls, "<init>", "(ILjava/lang/String;)V");
+    jobject ex = NULL;
+    if (ctor != NULL) {
+        jstring jmsg = plasma_jni_utf8_to_jstring(env, safe_msg);
+        if (jmsg != NULL) {
+            ex = (*env)->NewObject(env, trap_cls, ctor, (jint)code, jmsg);
+            (*env)->DeleteLocalRef(env, jmsg);
+        }
+    }
+    (*env)->DeleteLocalRef(env, trap_cls);
+    return ex;
+}
+
+static int plasma_jni_check_trap(JNIEnv *env) {
+    int32_t code = {{sym_rt_last_trap_code}}();
+    if (code == 0) return 0;
+    const char *tmsg = {{sym_rt_last_trap_msg}}();
+    const char *safe_msg = tmsg ? tmsg : "unknown Blood trap";
+    jobject ex = plasma_jni_build_trap(env, code, safe_msg);
+    if (ex != NULL) {
+        (*env)->Throw(env, (jthrowable)ex);
+        (*env)->DeleteLocalRef(env, ex);
+        return 1;
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    jclass ex_cls = (*env)->FindClass(env, "java/lang/IllegalStateException");
+    if (ex_cls != NULL) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "Blood Plasma trap (code %d)", (int)code);
+        (*env)->ThrowNew(env, ex_cls, buf);
+        (*env)->DeleteLocalRef(env, ex_cls);
+    }
+    return 1;
+}
+
 static jbyteArray plasma_jni_finish(JNIEnv *env, uint32_t status, const uint8_t *scratch, uint64_t written, uint64_t spill) {
+    if ({{sym_rt_last_trap_code}}() != 0) {
+        if (spill != 0) {{pfx}}_buf_free(spill);
+        plasma_jni_check_trap(env);
+        return NULL;
+    }
     if (status != PLASMA_STATUS_OK) {
         if (spill != 0) {{pfx}}_buf_free(spill);
         jclass ex = (*env)->FindClass(env, "java/lang/IllegalStateException");
-        char msg[64];
-        snprintf(msg, sizeof(msg), "Blood Plasma FFI call failed (status %u)", status);
-        if (ex) (*env)->ThrowNew(env, ex, msg);
-        return NULL;
-    }
-    if (blood_last_trap_code() != 0) {
-        if (spill != 0) {{pfx}}_buf_free(spill);
-        jclass ex = (*env)->FindClass(env, "java/lang/IllegalStateException");
-        const char *tmsg = blood_last_trap_msg();
-        char msg[160];
-        snprintf(msg, sizeof(msg), "Blood Plasma trap: %s", tmsg ? tmsg : "unknown");
+        char msg[128];
+        if (status == PLASMA_STATUS_POISONED) {
+            snprintf(msg, sizeof(msg), "Blood Plasma FFI call failed (status 8: object handle poisoned by earlier trap)");
+        } else {
+            snprintf(msg, sizeof(msg), "Blood Plasma FFI call failed (status %u)", status);
+        }
         if (ex) (*env)->ThrowNew(env, ex, msg);
         return NULL;
     }
@@ -271,6 +523,13 @@ pub fn gen_kotlin(c: Contract) -> str {
     w.blank()
 
     w.open("internal object ${m.mod_pascal}Native {")
+    w.line("@JvmStatic external fun registerCurrentThread()")
+    w.line("@JvmStatic external fun unregisterCurrentThread()")
+    w.line("@JvmStatic external fun guardEnter()")
+    w.line("@JvmStatic external fun guardLeave()")
+    w.line("@JvmStatic external fun lastTrap(): PlasmaTrapError?")
+    w.line("@JvmStatic external fun lastTrapCode(): Int")
+    w.line("@JvmStatic external fun lastTrapMsg(): String?")
     w.line("@JvmStatic external fun abiHash(): Long")
     w.line("@JvmStatic external fun wireVersion(): Int")
     if m.has_async {
@@ -286,6 +545,17 @@ pub fn gen_kotlin(c: Contract) -> str {
     if m.has_watch_objects {
         w.line("@JvmStatic external fun watchNext(watchHandle: Long): Long")
     }
+    if m.has_owned_slices || m.has_soa {
+        w.line("@JvmStatic external fun directBuffer(ptr: Long, byteLen: Long): ByteBuffer")
+    }
+    for oe in m.owned_slice_elems {
+        if oe.used_as_owned_slice {
+            w.line("@JvmStatic external fun ${oe.drop_sym}(handle: Long): Int")
+        }
+    }
+    for lsoa in m.soa_records {
+        w.line("@JvmStatic external fun ${lsoa.drop_sym}(handle: Long): Int")
+    }
     for lf in m.functions {
         if lf.is_async {
             let sp = kt_jni_svc_params(lf.svcs, false)
@@ -296,7 +566,7 @@ pub fn gen_kotlin(c: Contract) -> str {
             let sep = if sp.is_empty() { "" } else { ", " }
             w.line("@JvmStatic external fun ${lf.def.c_symbol}_subscribe(${sp}${sep}input: ByteArray, capacity: Int): Long")
         } else {
-            emit_kt_native_decl(mut w, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
+            emit_kt_native_decl(mut w, m.c, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
         }
     }
     for lo in m.objects {
@@ -317,14 +587,14 @@ pub fn gen_kotlin(c: Contract) -> str {
                 w.line("@JvmStatic external fun ${md.c_symbol}_subscribe(${sp}${sep}input: ByteArray, capacity: Int): Long")
             } else if md.kind == .Constructor {
                 if md.pass_mode != .Wire {
-                    w.line("@JvmStatic external fun ${md.c_symbol}(${kt_jni_params(md.params, lm.svcs, false)}): Long")
+                    w.line("@JvmStatic external fun ${md.c_symbol}(${kt_jni_params(m.c, md.params, lm.svcs, false)}): Long")
                 } else {
                     let sp = kt_jni_svc_params(lm.svcs, false)
                     let sep = if sp.is_empty() { "" } else { ", " }
                     w.line("@JvmStatic external fun ${md.c_symbol}(${sp}${sep}input: ByteArray): ByteArray")
                 }
             } else {
-                emit_kt_native_decl(mut w, md.c_symbol, md.pass_mode, md.params, lm.svcs, md.ret, true)
+                emit_kt_native_decl(mut w, m.c, md.c_symbol, md.pass_mode, md.params, lm.svcs, md.ret, true)
             }
         }
     }
@@ -354,7 +624,7 @@ pub fn gen_kotlin(c: Contract) -> str {
                 w.line("val impl = target as ${s.name}")
                 if !op.params.is_empty() {
                     w.line("val r = PlasmaWireReader(inBytes)")
-                    for p in op.params { w.line("val p_${to_camel(p.name)} = ${kt_read_expr(p.ty)}") }
+                    for p in op.params { w.line("val p_${to_camel(p.name)} = ${kt_read_expr(m, p.ty)}") }
                 }
                 let args = std.text.Builder.new()
                 for i in 0..op.params.len() {
@@ -370,7 +640,7 @@ pub fn gen_kotlin(c: Contract) -> str {
                     } else {
                         w.line("val res = impl.${to_camel(op.name)}(${args.finish()})")
                         w.line("w.writeU8(0)")
-                        emit_kt_write(mut w, "res", op.ret, 0)
+                        emit_kt_write(mut w, m, "res", op.ret, 0)
                     }
                     w.dedent()
                     w.open("} catch (err: ${op.error_type}) {")
@@ -381,7 +651,7 @@ pub fn gen_kotlin(c: Contract) -> str {
                     w.line("impl.${to_camel(op.name)}(${args.finish()})")
                 } else {
                     w.line("val res = impl.${to_camel(op.name)}(${args.finish()})")
-                    emit_kt_write(mut w, "res", op.ret, 0)
+                    emit_kt_write(mut w, m, "res", op.ret, 0)
                 }
                 w.line("return w.toByteArray()")
                 w.close("}")
@@ -391,7 +661,7 @@ pub fn gen_kotlin(c: Contract) -> str {
     w.close("}")
     w.blank()
 
-    w.emit_block(KT_WIRE_RUNTIME_TMPL)
+    w.emit_template(KT_WIRE_RUNTIME_TMPL, vars)
     w.blank()
     if m.has_async || m.has_streams || m.has_watch_objects {
         w.open("private val plasmaExecutor = Executors.newCachedThreadPool { r ->")
@@ -400,46 +670,69 @@ pub fn gen_kotlin(c: Contract) -> str {
         w.blank()
     }
 
+    if m.max_tuple_arity >= 4 {
+        w.line("data class PlasmaTuple4<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)")
+        w.blank()
+    }
+    if m.has_owned_slices {
+        emit_kt_owned_slice_class(mut w, m.mod_pascal)
+    }
+    for rf in m.c.refined_types {
+        emit_kt_refined_type(mut w, rf)
+    }
+
     for lr in m.records {
         let r = lr.def
+        emit_doc_block(mut w, r.doc)
         if r.fields.is_empty() {
             w.line("object ${r.name}")
         } else {
             w.open("data class ${r.name}(")
             for i in 0..r.fields.len() {
                 let f = r.fields[i]
+                emit_doc_block(mut w, f.doc)
                 let comma = if i + 1 < r.fields.len() { "," } else { "" }
-                w.line("val ${to_camel(f.name)}: ${kt_type(f.ty)}${comma}")
+                let def_s = match format_kotlin_default(m.c, f.default_val, f.ty) {
+                    .Some(dv) => " = ${dv}"
+                    .None => ""
+                }
+                w.line("val ${to_camel(f.name)}: ${kt_type(f.ty)}${def_s}${comma}")
             }
             w.close(")")
         }
         w.blank()
     }
 
-    for e in m.c.enums { emit_kt_enum(mut w, e, false) }
-    for e in m.c.errors { emit_kt_enum(mut w, e, true) }
+    for lsoa in m.soa_records {
+        emit_kt_soa_types(mut w, m, lsoa)
+    }
+
+    for e in m.c.enums { emit_kt_enum(mut w, m.pfx, e, false) }
+    for e in m.c.errors { emit_kt_enum(mut w, m.pfx, e, true) }
+    for rf in m.c.refined_types { emit_kt_refined_codec(mut w, m, rf) }
     for lr in m.records {
-        emit_kt_record_codec(mut w, lr.def)
+        emit_kt_record_codec(mut w, m, lr.def)
         if lr.def.blittable {
             emit_kt_c_record_codec(mut w, m.c, lr.def)
         }
     }
-    for e in m.c.enums { emit_kt_enum_codec(mut w, e) }
-    for e in m.c.errors { emit_kt_enum_codec(mut w, e) }
+    for e in m.c.enums { emit_kt_enum_codec(mut w, m, e) }
+    for e in m.c.errors { emit_kt_enum_codec(mut w, m, e) }
 
     for ls in m.services {
-        w.line("/** Foreign Blood service capability (`needs { ${ls.name} }`). */")
+        emit_doc_block(mut w, append_doc_note(ls.def.doc, "Foreign Blood service capability (`needs { ${ls.name} }`)."))
         w.open("interface ${ls.name} {")
         for op in ls.def.ops {
+            emit_doc_block(mut w, op.doc)
             let rt = if op.ret.kind == .Unit { "" } else { ": ${kt_type(op.ret)}" }
-            w.line("fun ${to_camel(op.name)}(${kt_param_sig(op.params)})${rt}")
+            w.line("fun ${to_camel(op.name)}(${kt_param_sig(m.c, op.params)})${rt}")
         }
         w.close("}")
         w.blank()
     }
 
-    for lf in m.functions { emit_kt_fn(mut w, m.c, m.mod_pascal, lf) }
-    for lo in m.objects { emit_kt_object(mut w, m.c, m.mod_pascal, lo) }
+    for lf in m.functions { emit_kt_fn(mut w, m, lf) }
+    for lo in m.objects { emit_kt_object(mut w, m, lo) }
 
     w.finish()
 }
@@ -457,21 +750,59 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
 
     for ls in m.services { emit_jni_service_trampolines(mut w, m.pfx, ls) }
 
+    w.open("JNIEXPORT void JNICALL ${jni_cls}_registerCurrentThread(JNIEnv *env, jclass cls) {")
+    w.line("(void)env; (void)cls; plasma_jni_ensure_thread();")
+    w.close("}")
+    w.open("JNIEXPORT void JNICALL ${jni_cls}_unregisterCurrentThread(JNIEnv *env, jclass cls) {")
+    w.line("(void)env; (void)cls; plasma_jni_leave_thread();")
+    w.close("}")
+    w.open("JNIEXPORT void JNICALL ${jni_cls}_guardEnter(JNIEnv *env, jclass cls) {")
+    w.line("(void)env; (void)cls; plasma_jni_guard_enter();")
+    w.close("}")
+    w.open("JNIEXPORT void JNICALL ${jni_cls}_guardLeave(JNIEnv *env, jclass cls) {")
+    w.line("(void)env; (void)cls; plasma_jni_guard_leave();")
+    w.close("}")
+    w.open("JNIEXPORT jobject JNICALL ${jni_cls}_lastTrap(JNIEnv *env, jclass cls) {")
+    w.line("(void)cls;")
+    w.line("int32_t code = ${m.sym_rt_last_trap_code}();")
+    w.line("if (code == 0) return NULL;")
+    w.line("const char *msg = ${m.sym_rt_last_trap_msg}();")
+    w.line("return plasma_jni_build_trap(env, code, msg ? msg : \"unknown Blood trap\");")
+    w.close("}")
+    w.open("JNIEXPORT jint JNICALL ${jni_cls}_lastTrapCode(JNIEnv *env, jclass cls) {")
+    w.line("(void)env; (void)cls; return (jint)${m.sym_rt_last_trap_code}();")
+    w.close("}")
+    w.open("JNIEXPORT jstring JNICALL ${jni_cls}_lastTrapMsg(JNIEnv *env, jclass cls) {")
+    w.line("(void)cls;")
+    w.line("const char *msg = ${m.sym_rt_last_trap_msg}();")
+    w.line("return msg ? plasma_jni_utf8_to_jstring(env, msg) : NULL;")
+    w.close("}")
     w.open("JNIEXPORT jlong JNICALL ${jni_cls}_abiHash(JNIEnv *env, jclass cls) {")
-    w.line("(void)env; (void)cls; return (jlong)${m.sym_abi_hash}();")
+    w.line("(void)cls; plasma_jni_ensure_thread();")
+    w.line("jlong res = (jlong)${m.sym_abi_hash}();")
+    w.line("plasma_jni_check_trap(env);")
+    w.line("return res;")
     w.close("}")
     w.open("JNIEXPORT jint JNICALL ${jni_cls}_wireVersion(JNIEnv *env, jclass cls) {")
-    w.line("(void)env; (void)cls; return (jint)${m.sym_wire_version}();")
+    w.line("(void)cls; plasma_jni_ensure_thread();")
+    w.line("jint res = (jint)${m.sym_wire_version}();")
+    w.line("plasma_jni_check_trap(env);")
+    w.line("return res;")
     w.close("}")
     if m.has_async {
         w.open("JNIEXPORT jint JNICALL ${jni_cls}_asyncCancel(JNIEnv *env, jclass cls, jlong handle) {")
-        w.line("(void)env; (void)cls; return (jint)${m.sym_async_cancel}((uint64_t)handle);")
+        w.line("(void)env; (void)cls; plasma_jni_ensure_thread(); return (jint)${m.sym_async_cancel}((uint64_t)handle);")
         w.close("}")
         w.open("JNIEXPORT jbyteArray JNICALL ${jni_cls}_asyncAwait(JNIEnv *env, jclass cls, jlong handle) {")
-        w.line("(void)cls;")
+        w.line("(void)cls; plasma_jni_ensure_thread();")
         w.line("uint8_t scratch[4096];")
         w.line("uint64_t written = 0, spill = 0;")
         w.line("uint32_t st = ${m.sym_async_await}((uint64_t)handle, scratch, sizeof(scratch), &written, &spill);")
+        w.open("if (${m.sym_rt_last_trap_code}() != 0) {")
+        w.line("if (spill != 0) ${m.sym_buf_free}(spill);")
+        w.line("plasma_jni_check_trap(env);")
+        w.line("return NULL;")
+        w.close("}")
         w.open("if (st == PLASMA_STATUS_CANCELLED) {")
         w.line("if (spill != 0) ${m.sym_buf_free}(spill);")
         w.line("jclass ex = (*env)->FindClass(env, \"java/util/concurrent/CancellationException\");")
@@ -481,15 +812,20 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
         w.line("return plasma_jni_finish(env, st, scratch, written, spill);")
         w.close("}")
         w.open("JNIEXPORT jint JNICALL ${jni_cls}_asyncFree(JNIEnv *env, jclass cls, jlong handle) {")
-        w.line("(void)env; (void)cls; return (jint)${m.sym_async_free}((uint64_t)handle);")
+        w.line("(void)env; (void)cls; plasma_jni_ensure_thread(); return (jint)${m.sym_async_free}((uint64_t)handle);")
         w.close("}")
     }
     if m.has_sink_streams {
         w.open("JNIEXPORT jbyteArray JNICALL ${jni_cls}_streamNext(JNIEnv *env, jclass cls, jlong subHandle) {")
-        w.line("(void)cls;")
+        w.line("(void)cls; plasma_jni_ensure_thread();")
         w.line("uint8_t scratch[4096];")
         w.line("uint64_t written = 0, spill = 0;")
         w.line("uint32_t st = ${m.sym_stream_next}((uint64_t)subHandle, scratch, sizeof(scratch), &written, &spill);")
+        w.open("if (${m.sym_rt_last_trap_code}() != 0) {")
+        w.line("if (spill != 0) ${m.sym_buf_free}(spill);")
+        w.line("plasma_jni_check_trap(env);")
+        w.line("return NULL;")
+        w.close("}")
         w.open("if (st == PLASMA_STREAM_POLL_ERROR) {")
         w.line("if (spill != 0) ${m.sym_buf_free}(spill);")
         w.line("jclass ex = (*env)->FindClass(env, \"java/lang/IllegalStateException\");")
@@ -503,15 +839,38 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
         w.line("return plasma_jni_finish(env, PLASMA_STATUS_OK, scratch, written, spill);")
         w.close("}")
         w.open("JNIEXPORT jint JNICALL ${jni_cls}_streamClose(JNIEnv *env, jclass cls, jlong subHandle) {")
-        w.line("(void)env; (void)cls; return (jint)${m.sym_stream_close}((uint64_t)subHandle);")
+        w.line("(void)env; (void)cls; plasma_jni_ensure_thread(); return (jint)${m.sym_stream_close}((uint64_t)subHandle);")
         w.close("}")
         w.open("JNIEXPORT jint JNICALL ${jni_cls}_streamFree(JNIEnv *env, jclass cls, jlong subHandle) {")
-        w.line("(void)env; (void)cls; return (jint)${m.sym_stream_free}((uint64_t)subHandle);")
+        w.line("(void)env; (void)cls; plasma_jni_ensure_thread(); return (jint)${m.sym_stream_free}((uint64_t)subHandle);")
         w.close("}")
     }
     if m.has_watch_objects {
         w.open("JNIEXPORT jlong JNICALL ${jni_cls}_watchNext(JNIEnv *env, jclass cls, jlong watchHandle) {")
-        w.line("(void)env; (void)cls; return (jlong)${m.sym_watch_next}((uint64_t)watchHandle);")
+        w.line("(void)cls; plasma_jni_ensure_thread();")
+        w.line("jlong res = (jlong)${m.sym_watch_next}((uint64_t)watchHandle);")
+        w.line("plasma_jni_check_trap(env);")
+        w.line("return res;")
+        w.close("}")
+    }
+    if m.has_owned_slices || m.has_soa {
+        w.open("JNIEXPORT jobject JNICALL ${jni_cls}_directBuffer(JNIEnv *env, jclass cls, jlong ptr, jlong byteLen) {")
+        w.line("(void)cls;")
+        w.line("static uint8_t empty_sentinel = 0;")
+        w.line("if (ptr == 0 || byteLen <= 0) return (*env)->NewDirectByteBuffer(env, &empty_sentinel, 0);")
+        w.line("return (*env)->NewDirectByteBuffer(env, (void *)(uintptr_t)ptr, byteLen);")
+        w.close("}")
+    }
+    for oe in m.owned_slice_elems {
+        if oe.used_as_owned_slice {
+            w.open("JNIEXPORT jint JNICALL ${jni_cls}_${jni_mangle(oe.drop_sym)}(JNIEnv *env, jclass cls, jlong handle) {")
+            w.line("(void)env; (void)cls; return (jint)${oe.drop_sym}((uint64_t)handle);")
+            w.close("}")
+        }
+    }
+    for lsoa in m.soa_records {
+        w.open("JNIEXPORT jint JNICALL ${jni_cls}_${jni_mangle(lsoa.drop_sym)}(JNIEnv *env, jclass cls, jlong handle) {")
+        w.line("(void)env; (void)cls; return (jint)${lsoa.drop_sym}((uint64_t)handle);")
         w.close("}")
     }
     w.blank()
@@ -522,20 +881,29 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
         } else if lf.uses_stream_sink {
             emit_jni_stream_sub_impl(mut w, jni_cls, m.pfx, lf.def.c_symbol, lf.svcs, false)
         } else {
-            emit_jni_fn_impl(mut w, jni_cls, m.pfx, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.has_blittable_params, lf.def.ret, false)
+            emit_jni_fn_impl(mut w, m.c, jni_cls, m.pfx, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.has_blittable_params, lf.def.ret, false)
         }
     }
 
     for lo in m.objects {
         w.open("JNIEXPORT jint JNICALL ${jni_cls}_${jni_mangle(lo.drop_sym)}(JNIEnv *env, jclass cls, jlong handle) {")
-        w.line("(void)env; (void)cls; return (jint)${lo.drop_sym}((uint64_t)handle);")
+        w.line("(void)cls; plasma_jni_ensure_thread();")
+        w.line("jint res = (jint)${lo.drop_sym}((uint64_t)handle);")
+        w.line("plasma_jni_check_trap(env);")
+        w.line("return res;")
         w.close("}")
         if lo.has_watch {
             w.open("JNIEXPORT jlong JNICALL ${jni_cls}_${jni_mangle(lo.watch_sym)}(JNIEnv *env, jclass cls, jlong handle) {")
-            w.line("(void)env; (void)cls; return (jlong)${lo.watch_sym}((uint64_t)handle);")
+            w.line("(void)cls; plasma_jni_ensure_thread();")
+            w.line("jlong res = (jlong)${lo.watch_sym}((uint64_t)handle);")
+            w.line("plasma_jni_check_trap(env);")
+            w.line("return res;")
             w.close("}")
             w.open("JNIEXPORT jint JNICALL ${jni_cls}_${jni_mangle(lo.unwatch_sym)}(JNIEnv *env, jclass cls, jlong handle, jlong watchHandle) {")
-            w.line("(void)env; (void)cls; return (jint)${lo.unwatch_sym}((uint64_t)handle, (uint64_t)watchHandle);")
+            w.line("(void)cls; plasma_jni_ensure_thread();")
+            w.line("jint res = (jint)${lo.unwatch_sym}((uint64_t)handle, (uint64_t)watchHandle);")
+            w.line("plasma_jni_check_trap(env);")
+            w.line("return res;")
             w.close("}")
         }
         for lm in lo.methods {
@@ -546,12 +914,12 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
                 emit_jni_stream_sub_impl(mut w, jni_cls, m.pfx, md.c_symbol, lm.svcs, true)
             } else if md.kind == .Constructor {
                 if md.pass_mode != .Wire {
-                    emit_jni_fn_impl(mut w, jni_cls, m.pfx, md.c_symbol, md.pass_mode, md.params, lm.svcs, lm.has_blittable_params, TypeRef.prim(.U64), false)
+                    emit_jni_fn_impl(mut w, m.c, jni_cls, m.pfx, md.c_symbol, md.pass_mode, md.params, lm.svcs, lm.has_blittable_params, TypeRef.prim(.U64), false)
                 } else {
                     emit_jni_wire_impl(mut w, jni_cls, m.pfx, md.c_symbol, lm.svcs, false)
                 }
             } else {
-                emit_jni_fn_impl(mut w, jni_cls, m.pfx, md.c_symbol, md.pass_mode, md.params, lm.svcs, lm.has_blittable_params, md.ret, true)
+                emit_jni_fn_impl(mut w, m.c, jni_cls, m.pfx, md.c_symbol, md.pass_mode, md.params, lm.svcs, lm.has_blittable_params, md.ret, true)
             }
         }
     }
@@ -723,6 +1091,7 @@ priv fn emit_jni_async_start_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym
     }
     w.open("JNIEXPORT jlong JNICALL ${jni_cls}_${jni_mangle(sym)}_1start(JNIEnv *env, jclass cls, ${params.finish()}jbyteArray input) {")
     if svcs.is_empty() { w.line("(void)cls;") }
+    w.line("plasma_jni_ensure_thread();")
     emit_jni_svc_setup(mut w, pfx, svcs, " 0")
     w.line("jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;")
     w.line("jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;")
@@ -733,6 +1102,10 @@ priv fn emit_jni_async_start_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym
     w.line("uint64_t h = ${sym}_start(${args.finish()}(const uint8_t *)in_ptr, (size_t)in_len);")
     w.line("if (in_ptr) (*env)->ReleaseByteArrayElements(env, input, in_ptr, JNI_ABORT);")
     emit_jni_svc_teardown(mut w, svcs)
+    w.open("if (plasma_jni_check_trap(env)) {")
+    w.line("if (h != 0) ${pfx}_async_free(h);")
+    w.line("return 0;")
+    w.close("}")
     w.line("return (jlong)h;")
     w.close("}")
     w.blank()
@@ -749,6 +1122,7 @@ priv fn emit_jni_stream_sub_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym:
     }
     w.open("JNIEXPORT jlong JNICALL ${jni_cls}_${jni_mangle(sym)}_1subscribe(JNIEnv *env, jclass cls, ${params.finish()}jbyteArray input, jint capacity) {")
     if svcs.is_empty() { w.line("(void)cls;") }
+    w.line("plasma_jni_ensure_thread();")
     emit_jni_svc_setup(mut w, pfx, svcs, " 0")
     w.line("jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;")
     w.line("jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;")
@@ -759,6 +1133,10 @@ priv fn emit_jni_stream_sub_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym:
     w.line("uint64_t sub = ${sym}_subscribe(${args.finish()}(const uint8_t *)in_ptr, (size_t)in_len, (uint32_t)capacity);")
     w.line("if (in_ptr) (*env)->ReleaseByteArrayElements(env, input, in_ptr, JNI_ABORT);")
     emit_jni_svc_teardown(mut w, svcs)
+    w.open("if (plasma_jni_check_trap(env)) {")
+    w.line("if (sub != 0) { ${pfx}_stream_close(sub); ${pfx}_stream_free(sub); }")
+    w.line("return 0;")
+    w.close("}")
     w.line("return (jlong)sub;")
     w.close("}")
     w.blank()
@@ -775,6 +1153,7 @@ priv fn emit_jni_wire_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, 
     }
     w.open("JNIEXPORT jbyteArray JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls, ${params.finish()}jbyteArray input) {")
     if svcs.is_empty() { w.line("(void)cls;") }
+    w.line("plasma_jni_ensure_thread();")
     emit_jni_svc_setup(mut w, pfx, svcs, " NULL")
     w.line("jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;")
     w.line("jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;")
@@ -792,7 +1171,7 @@ priv fn emit_jni_wire_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, 
     w.blank()
 }
 
-priv fn emit_jni_fn_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, mode: PassMode, params: Vec<ParamDef>, svcs: Vec<str>, has_blittable: bool, ret: TypeRef, include_handle: bool) {
+priv fn emit_jni_fn_impl(mut w: CodeWriter, c: Contract, jni_cls: str, pfx: str, sym: str, mode: PassMode, params: Vec<ParamDef>, svcs: Vec<str>, has_blittable: bool, ret: TypeRef, include_handle: bool) {
     if mode == .Wire {
         emit_jni_wire_impl(mut w, jni_cls, pfx, sym, svcs, include_handle)
         return
@@ -805,69 +1184,119 @@ priv fn emit_jni_fn_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, mo
         if include_handle { ps.push_str("jlong handle"); pcnt += 1 }
         for s in svcs { if pcnt > 0 { ps.push_str(", ") }; ps.push_str("jobject j_svc_${to_snake(s)}"); pcnt += 1 }
         for p in params {
-            if pcnt > 0 { ps.push_str(", ") }
-            if p.ty.kind == .Slice || p.ty.kind == .Record {
+            if p.ty.kind == .SoAView {
+                if c.find_record(p.ty.name) is .Some(r) {
+                    for f in r.fields {
+                        if pcnt > 0 { ps.push_str(", ") }
+                        ps.push_str("jbyteArray ${p.name}_${f.name}")
+                        pcnt += 1
+                    }
+                }
+            } else if p.ty.kind == .Slice || p.ty.kind == .Record {
+                if pcnt > 0 { ps.push_str(", ") }
                 ps.push_str("jbyteArray ${p.name}")
+                pcnt += 1
             } else {
+                if pcnt > 0 { ps.push_str(", ") }
                 ps.push_str("${jni_c_type(p.ty)} ${p.name}")
+                pcnt += 1
             }
-            pcnt += 1
         }
         w.open("JNIEXPORT ${rt} JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls, ${ps.finish()}) {")
         if svcs.is_empty() { w.line("(void)cls;") }
+        w.line("plasma_jni_ensure_thread();")
         emit_jni_svc_setup(mut w, pfx, svcs, err_ret)
+        let raw_arrs: Vec<str> = []
         for p in params {
-            if p.ty.kind == .Slice && p.ty.args.len() > 0 { w.line("jbyte *${p.name}_raw = NULL;") }
+            if p.ty.kind == .SoAView {
+                if c.find_record(p.ty.name) is .Some(r) {
+                    for f in r.fields {
+                        let an = "${p.name}_${f.name}"
+                        w.line("void *${an}_buf = NULL;")
+                        raw_arrs.push(an)
+                    }
+                }
+            } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+                w.line("void *${p.name}_buf = NULL;")
+                raw_arrs.push(p.name.clone())
+            }
         }
         let args = std.text.Builder.new()
         let cnt: u64 = 0
         if include_handle { args.push_str("(uint64_t)handle"); cnt += 1 }
         for s in svcs { if cnt > 0 { args.push_str(", ") }; args.push_str("&vt_${to_snake(s)}"); cnt += 1 }
         for p in params {
-            if cnt > 0 { args.push_str(", ") }
-            if p.ty.kind == .Slice && p.ty.args.len() > 0 {
-                let elem_c = c_scalar_type(pfx, p.ty.args[0])
-                w.line("jsize ${p.name}_blen = ${p.name} ? (*env)->GetArrayLength(env, ${p.name}) : 0;")
-                w.line("${p.name}_raw = (${p.name} && ${p.name}_blen > 0) ? (*env)->GetByteArrayElements(env, ${p.name}, NULL) : NULL;")
-                w.open("if (${p.name}_blen > 0 && !${p.name}_raw) {")
-                for p2 in params {
-                    if p2.ty.kind == .Slice && p2.ty.args.len() > 0 {
-                        w.line("if (${p2.name}_raw) (*env)->ReleaseByteArrayElements(env, ${p2.name}, ${p2.name}_raw, JNI_ABORT);")
+            if p.ty.kind == .SoAView {
+                if c.find_record(p.ty.name) is .Some(r) {
+                    for f in r.fields {
+                        if cnt > 0 { args.push_str(", ") }
+                        let an = "${p.name}_${f.name}"
+                        let elem_c = c_scalar_type(pfx, f.ty)
+                        w.line("jsize ${an}_blen = ${an} ? (*env)->GetArrayLength(env, ${an}) : 0;")
+                        w.open("if (${an}_blen > 0) {")
+                        w.line("${an}_buf = malloc((size_t)${an}_blen);")
+                        w.open("if (!${an}_buf) {")
+                        for ra in raw_arrs { w.line("free(${ra}_buf);") }
+                        emit_jni_svc_teardown(mut w, svcs)
+                        w.line("return${err_ret};")
+                        w.close("}")
+                        w.line("(*env)->GetByteArrayRegion(env, ${an}, 0, ${an}_blen, (jbyte *)${an}_buf);")
+                        w.open("if ((*env)->ExceptionCheck(env)) {")
+                        for ra in raw_arrs { w.line("free(${ra}_buf);") }
+                        emit_jni_svc_teardown(mut w, svcs)
+                        w.line("return${err_ret};")
+                        w.close("}")
+                        w.close("}")
+                        args.push_str("(const ${elem_c} *)${an}_buf, (size_t)${an}_blen / sizeof(${elem_c})")
+                        cnt += 1
                     }
                 }
+            } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+                if cnt > 0 { args.push_str(", ") }
+                let elem_c = c_scalar_type(pfx, p.ty.args[0])
+                w.line("jsize ${p.name}_blen = ${p.name} ? (*env)->GetArrayLength(env, ${p.name}) : 0;")
+                w.open("if (${p.name}_blen > 0) {")
+                w.line("${p.name}_buf = malloc((size_t)${p.name}_blen);")
+                w.open("if (!${p.name}_buf) {")
+                for ra in raw_arrs { w.line("free(${ra}_buf);") }
                 emit_jni_svc_teardown(mut w, svcs)
                 w.line("return${err_ret};")
                 w.close("}")
-                args.push_str("(const ${elem_c} *)${p.name}_raw, (size_t)${p.name}_blen / sizeof(${elem_c})")
+                w.line("(*env)->GetByteArrayRegion(env, ${p.name}, 0, ${p.name}_blen, (jbyte *)${p.name}_buf);")
+                w.open("if ((*env)->ExceptionCheck(env)) {")
+                for ra in raw_arrs { w.line("free(${ra}_buf);") }
+                emit_jni_svc_teardown(mut w, svcs)
+                w.line("return${err_ret};")
+                w.close("}")
+                w.close("}")
+                args.push_str("(const ${elem_c} *)${p.name}_buf, (size_t)${p.name}_blen / sizeof(${elem_c})")
+                cnt += 1
             } else if p.ty.kind == .Record {
+                if cnt > 0 { args.push_str(", ") }
                 let rec_c = "${pfx}_${p.ty.name}"
                 w.open("if (!${p.name} || (*env)->GetArrayLength(env, ${p.name}) < (jsize)sizeof(${rec_c})) {")
-                w.line("jclass ex = (*env)->FindClass(env, \"java/lang/IllegalArgumentException\");")
-                w.line("if (ex) (*env)->ThrowNew(env, ex, \"Blood Plasma direct record byte[] is null or truncated\");")
-                for p2 in params {
-                    if p2.ty.kind == .Slice && p2.ty.args.len() > 0 {
-                        w.line("if (${p2.name}_raw) (*env)->ReleaseByteArrayElements(env, ${p2.name}, ${p2.name}_raw, JNI_ABORT);")
-                    }
-                }
+                w.line("jclass _ex = (*env)->FindClass(env, \"java/lang/IllegalArgumentException\");")
+                w.line("if (_ex) (*env)->ThrowNew(env, _ex, \"Invalid byte buffer length for ${rec_c}\");")
+                for ra in raw_arrs { w.line("free(${ra}_buf);") }
                 emit_jni_svc_teardown(mut w, svcs)
                 w.line("return${err_ret};")
                 w.close("}")
                 w.line("${rec_c} ${p.name}_val;")
                 w.line("(*env)->GetByteArrayRegion(env, ${p.name}, 0, (jsize)sizeof(${rec_c}), (jbyte *)&${p.name}_val);")
                 w.open("if ((*env)->ExceptionCheck(env)) {")
-                for p2 in params {
-                    if p2.ty.kind == .Slice && p2.ty.args.len() > 0 {
-                        w.line("if (${p2.name}_raw) (*env)->ReleaseByteArrayElements(env, ${p2.name}, ${p2.name}_raw, JNI_ABORT);")
-                    }
+                for ra in raw_arrs {
+                    w.line("free(${ra}_buf);")
                 }
                 emit_jni_svc_teardown(mut w, svcs)
                 w.line("return${err_ret};")
                 w.close("}")
                 args.push_str("${p.name}_val")
+                cnt += 1
             } else {
+                if cnt > 0 { args.push_str(", ") }
                 args.push_str("(${c_scalar_type(pfx, p.ty)})${p.name}")
+                cnt += 1
             }
-            cnt += 1
         }
         if ret.kind == .Unit {
             w.line("${sym}(${args.finish()});")
@@ -879,10 +1308,11 @@ priv fn emit_jni_fn_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, mo
         } else {
             w.line("${rt} res = (${rt})${sym}(${args.finish()});")
         }
-        for p in params {
-            if p.ty.kind == .Slice { w.line("if (${p.name}_raw) (*env)->ReleaseByteArrayElements(env, ${p.name}, ${p.name}_raw, JNI_ABORT);") }
+        for ra in raw_arrs {
+            w.line("free(${ra}_buf);")
         }
         emit_jni_svc_teardown(mut w, svcs)
+        w.line("if (plasma_jni_check_trap(env)) return${err_ret};")
         if ret.kind != .Unit { w.line("return res;") }
         w.close("}")
         w.blank()
@@ -899,22 +1329,25 @@ priv fn emit_jni_fn_impl(mut w: CodeWriter, jni_cls: str, pfx: str, sym: str, mo
     for s in svcs { if cnt > 0 { args.push_str(", ") }; args.push_str("&vt_${to_snake(s)}"); cnt += 1 }
     for p in params { if cnt > 0 { args.push_str(", ") }; args.push_str("(${c_scalar_type(pfx, p.ty)})${p.name}"); cnt += 1 }
     w.open("JNIEXPORT ${rt} JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls${ps.finish()}) {")
-    if svcs.is_empty() && ret.kind != .Record { w.line("(void)env; (void)cls;") }
-    else if svcs.is_empty() { w.line("(void)cls;") }
+    if svcs.is_empty() { w.line("(void)cls;") }
+    w.line("plasma_jni_ensure_thread();")
     emit_jni_svc_setup(mut w, pfx, svcs, err_ret)
     if ret.kind == .Unit {
         w.line("${sym}(${args.finish()});")
         emit_jni_svc_teardown(mut w, svcs)
+        w.line("plasma_jni_check_trap(env);")
     } else if ret.kind == .Record {
         let rec_c = "${pfx}_${ret.name}"
         w.line("${rec_c} res_val = ${sym}(${args.finish()});")
         emit_jni_svc_teardown(mut w, svcs)
+        w.line("plasma_jni_check_trap(env);")
         w.line("jbyteArray res = (*env)->NewByteArray(env, (jsize)sizeof(${rec_c}));")
         w.line("if (res) (*env)->SetByteArrayRegion(env, res, 0, (jsize)sizeof(${rec_c}), (const jbyte *)&res_val);")
         w.line("return res;")
     } else {
         w.line("${rt} res = (${rt})${sym}(${args.finish()});")
         emit_jni_svc_teardown(mut w, svcs)
+        w.line("if (plasma_jni_check_trap(env)) return${err_ret};")
         w.line("return res;")
     }
     w.close("}")
@@ -932,15 +1365,35 @@ priv fn kt_type(t: TypeRef) -> str {
         .I32 => "Int"
         .U32 => "UInt"
         .I64 => "Long"
-        .U64 => "ULong"
+        .U64 | .Instant => "ULong"
         .F32 => "Float"
         .F64 => "Double"
         .Str => "String"
         .Bytes => "ByteArray"
+        .Duration => "Duration"
+        .Timestamp => "Instant"
+        .Uuid => "UUID"
+        .Url => "URI"
         .Slice | .VecOf => if t.args.len() > 0 { "List<${kt_type(t.args[0])}>" } else { "ByteArray" }
+        .SetOf => if t.args.len() > 0 { "Set<${kt_type(t.args[0])}>" } else { "Set<String>" }
+        .BoxOf => if t.args.len() > 0 { kt_type(t.args[0]) } else { "UByte" }
+        .OwnedSlice => "PlasmaOwnedSlice"
+        .SoA => "${t.name}SoA"
+        .SoAView => "${t.name}SoAView"
         .Opt => if t.args.len() > 0 { "${kt_type(t.args[0])}?" } else { "Byte?" }
         .MapOf => if t.args.len() >= 2 { "Map<${kt_type(t.args[0])}, ${kt_type(t.args[1])}>" } else { "Map<String, String>" }
-        .Record | .Enum | .Object | .Error => t.name.clone()
+        .Tuple => {
+            if t.args.len() == 2 {
+                "Pair<${kt_type(t.args[0])}, ${kt_type(t.args[1])}>"
+            } else if t.args.len() == 3 {
+                "Triple<${kt_type(t.args[0])}, ${kt_type(t.args[1])}, ${kt_type(t.args[2])}>"
+            } else if t.args.len() == 4 {
+                "PlasmaTuple4<${kt_type(t.args[0])}, ${kt_type(t.args[1])}, ${kt_type(t.args[2])}, ${kt_type(t.args[3])}>"
+            } else {
+                "List<Any>"
+            }
+        }
+        .Record | .Enum | .Object | .Error | .Refined => t.name.clone()
     }
 }
 
@@ -966,24 +1419,200 @@ priv fn kt_jni_svc_params(svcs: Vec<str>, include_handle: bool) -> str {
     b.finish()
 }
 
-priv fn kt_jni_params(params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool) -> str {
+priv fn kt_jni_params(c: Contract, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool) -> str {
     let b = std.text.Builder.new()
     let cnt: u64 = 0
     if include_handle { b.push_str("handle: Long"); cnt += 1 }
     for s in svcs { if cnt > 0 { b.push_str(", ") }; b.push_str("${to_camel(s)}: Any"); cnt += 1 }
-    for p in params { if cnt > 0 { b.push_str(", ") }; b.push_str("${to_camel(p.name)}: ${kt_jni_type(p.ty)}"); cnt += 1 }
+    for p in params {
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) {
+                for f in r.fields {
+                    if cnt > 0 { b.push_str(", ") }
+                    b.push_str("${to_camel(p.name)}_${f.name}: ByteArray")
+                    cnt += 1
+                }
+            }
+        } else {
+            if cnt > 0 { b.push_str(", ") }
+            b.push_str("${to_camel(p.name)}: ${kt_jni_type(p.ty)}")
+            cnt += 1
+        }
+    }
     b.finish()
 }
 
-priv fn emit_kt_native_decl(mut w: CodeWriter, sym: str, mode: PassMode, params: Vec<ParamDef>, svcs: Vec<str>, ret: TypeRef, include_handle: bool) {
+priv fn emit_kt_native_decl(mut w: CodeWriter, c: Contract, sym: str, mode: PassMode, params: Vec<ParamDef>, svcs: Vec<str>, ret: TypeRef, include_handle: bool) {
     if mode != .Wire {
         let rt = if ret.kind == .Unit { "" } else { ": ${kt_jni_type(ret)}" }
-        w.line("@JvmStatic external fun ${sym}(${kt_jni_params(params, svcs, include_handle)})${rt}")
+        w.line("@JvmStatic external fun ${sym}(${kt_jni_params(c, params, svcs, include_handle)})${rt}")
     } else {
         let pfx_s = kt_jni_svc_params(svcs, include_handle)
         let sep = if pfx_s.is_empty() { "" } else { ", " }
         w.line("@JvmStatic external fun ${sym}(${pfx_s}${sep}input: ByteArray): ByteArray")
     }
+}
+
+priv fn emit_kt_owned_slice_class(mut w: CodeWriter, mod_pascal: str) {
+    w.line("/** Zero-copy direct ByteBuffer view over Blood memory (`plasma_rt.OwnedSlice<T>`). */")
+    w.open("class PlasmaOwnedSlice internal constructor(")
+    w.line("private val ptr: Long,")
+    w.line("val size: Int,")
+    w.line("val capacity: Int,")
+    w.line("private val handle: Long,")
+    w.line("private val elemBytes: Int,")
+    w.line("private val dropFn: (Long) -> Int")
+    w.close(") : AutoCloseable {")
+    w.indent()
+    w.line("private val rwLock = java.util.concurrent.locks.ReentrantReadWriteLock()")
+    w.line("private var open = true")
+    w.line("fun isEmpty(): Boolean = size == 0")
+    w.open("fun <R> withByteBuffer(block: (ByteBuffer) -> R): R {")
+    w.line("val rl = rwLock.readLock(); rl.lock()")
+    w.open("try {")
+    w.line("check(open) { \"PlasmaOwnedSlice has been closed\" }")
+    w.line("return block(${mod_pascal}Native.directBuffer(ptr, size.toLong() * elemBytes.toLong()).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer())")
+    w.close("} finally { rl.unlock() }")
+    w.close("}")
+    w.open("fun copyBytes(): ByteArray = withByteBuffer { bb ->")
+    w.line("val out = ByteArray(bb.remaining())")
+    w.line("bb.duplicate().get(out)")
+    w.line("out")
+    w.close("}")
+    w.line("@Deprecated(\"Use withByteBuffer or copyBytes for race-free scoped access\")")
+    w.open("fun unsafeByteBuffer(): ByteBuffer {")
+    w.line("val rl = rwLock.readLock(); rl.lock()")
+    w.open("try {")
+    w.line("check(open) { \"PlasmaOwnedSlice has been closed\" }")
+    w.line("return ${mod_pascal}Native.directBuffer(ptr, size.toLong() * elemBytes.toLong()).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()")
+    w.close("} finally { rl.unlock() }")
+    w.close("}")
+    w.line("@Deprecated(\"Use withByteBuffer\") fun unsafeDoubleBuffer(): java.nio.DoubleBuffer = unsafeByteBuffer().asDoubleBuffer()")
+    w.line("@Deprecated(\"Use withByteBuffer\") fun unsafeFloatBuffer(): java.nio.FloatBuffer = unsafeByteBuffer().asFloatBuffer()")
+    w.line("@Deprecated(\"Use withByteBuffer\") fun unsafeIntBuffer(): java.nio.IntBuffer = unsafeByteBuffer().asIntBuffer()")
+    w.line("@Deprecated(\"Use withByteBuffer\") fun unsafeLongBuffer(): java.nio.LongBuffer = unsafeByteBuffer().asLongBuffer()")
+    w.line("@Deprecated(\"Use withByteBuffer\") fun unsafeShortBuffer(): java.nio.ShortBuffer = unsafeByteBuffer().asShortBuffer()")
+    w.open("override fun close() {")
+    w.line("val wl = rwLock.writeLock(); wl.lock()")
+    w.line("val shouldDrop = try { if (open && handle != 0L) { open = false; true } else { open = false; false } } finally { wl.unlock() }")
+    w.line("if (shouldDrop) { dropFn(handle) }")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_kt_refined_type(mut w: CodeWriter, rf: RefinedDef) {
+    let bt = kt_type(rf.base)
+    let (var_expr, isuf, fsuf, len_e) = match rf.base.kind {
+        .U8 | .U16 | .U32 | .U64 | .Instant => ("value.toULong()", "uL", "", "")
+        .I8 | .I16 | .I32 | .I64 => ("value.toLong()", "L", "", "")
+        .F32 => ("value.toDouble()", "", "", "")
+        .F64 => ("value.toDouble()", "", "", "")
+        .Str => ("value", "", "", "value.toByteArray(StandardCharsets.UTF_8).size")
+        .Bytes | .VecOf | .SetOf | .MapOf => ("value", "", "", "value.size")
+        _ => ("value", "", "", "")
+    }
+    let pred = translate_refinement_pred(rf.predicate, var_expr, rf.base, .CLike, isuf, fsuf, len_e)
+    emit_doc_block(mut w, append_doc_note(rf.doc, "Refinement invariant: `${rf.predicate}`"))
+    w.open("data class ${rf.name}(val value: ${bt}) {")
+    w.open("init {")
+    w.line("require(check(value)) { \"${rf.name} refinement failed (${escape_kt_string_lit(rf.predicate)}): $$value\" }")
+    w.close("}")
+    w.open("companion object {")
+    w.line("fun check(value: ${bt}): Boolean = ${pred}")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_kt_refined_codec(mut w: CodeWriter, m: LoweredModule, rf: RefinedDef) {
+    let sn = to_snake(rf.name)
+    w.open("internal fun enc_${sn}(w: PlasmaWireWriter, v: ${rf.name}) {")
+    emit_kt_write(mut w, m, "v.value", rf.base, 0)
+    w.close("}")
+    w.line("internal fun dec_${sn}(r: PlasmaWireReader): ${rf.name} = ${rf.name}(${kt_read_expr(m, rf.base)})")
+    w.blank()
+}
+
+priv fn kt_elem_bytes(c: Contract, t: TypeRef) -> u64 {
+    let (sz, _) = c.c_type_layout(t)
+    if sz > 0 { sz } else { 1 }
+}
+
+priv fn emit_kt_soa_types(mut w: CodeWriter, m: LoweredModule, lsoa: LoweredSoA) {
+    let r = lsoa.def
+    emit_doc_block(mut w, append_doc_note(r.doc, "Zero-copy column input view for `${r.name}.SoA.View`."))
+    w.open("data class ${lsoa.name}SoAView(")
+    for i in 0..r.fields.len() {
+        let f = r.fields[i]
+        emit_doc_block(mut w, f.doc)
+        let comma = if i + 1 < r.fields.len() { "," } else { "" }
+        w.line("val ${to_camel(f.name)}: List<${kt_type(f.ty)}>${comma}")
+    }
+    w.close(")")
+    w.blank()
+
+    emit_doc_block(mut w, append_doc_note(r.doc, "Zero-copy direct-ByteBuffer Structure-of-Arrays container (`${r.name}.SoA`)."))
+    w.open("class ${lsoa.name}SoA internal constructor(")
+    w.line("val size: Int,")
+    w.line("private val handle: Long,")
+    for i in 0..r.fields.len() {
+        let comma = if i + 1 < r.fields.len() { "," } else { "" }
+        w.line("private val col_${r.fields[i].name}: Long${comma}")
+    }
+    w.close(") : AutoCloseable {")
+    w.indent()
+    w.line("private val rwLock = java.util.concurrent.locks.ReentrantReadWriteLock()")
+    w.line("private var open = true")
+    w.line("fun isEmpty(): Boolean = size == 0")
+    w.open("inner class Scope internal constructor() {")
+    w.line("internal var active = true")
+    for f in r.fields {
+        let eb = kt_elem_bytes(m.c, f.ty)
+        let fnm = to_camel(f.name)
+        emit_doc_block(mut w, f.doc)
+        w.open("fun ${fnm}Buffer(): ByteBuffer {")
+        w.line("check(active) { \"${lsoa.name}SoA.Scope is no longer active\" }")
+        w.line("return ${m.mod_pascal}Native.directBuffer(col_${f.name}, size.toLong() * ${eb}L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()")
+        w.close("}")
+        if f.ty.kind == .F64 {
+            w.line("fun ${fnm}Doubles(): java.nio.DoubleBuffer = ${fnm}Buffer().asDoubleBuffer()")
+        } else if f.ty.kind == .F32 {
+            w.line("fun ${fnm}Floats(): java.nio.FloatBuffer = ${fnm}Buffer().asFloatBuffer()")
+        } else if f.ty.kind is .I32 | .U32 {
+            w.line("fun ${fnm}Ints(): java.nio.IntBuffer = ${fnm}Buffer().asIntBuffer()")
+        } else if f.ty.kind is .I64 | .U64 {
+            w.line("fun ${fnm}Longs(): java.nio.LongBuffer = ${fnm}Buffer().asLongBuffer()")
+        }
+    }
+    w.close("}")
+    w.open("fun <R> withBuffers(block: (Scope) -> R): R {")
+    w.line("val rl = rwLock.readLock(); rl.lock()")
+    w.line("val scope = Scope()")
+    w.open("try {")
+    w.line("check(open) { \"${lsoa.name}SoA has been closed\" }")
+    w.line("return block(scope)")
+    w.close("} finally { scope.active = false; rl.unlock() }")
+    w.close("}")
+    for f in r.fields {
+        let eb = kt_elem_bytes(m.c, f.ty)
+        let fnm = to_camel(f.name)
+        w.line("@Deprecated(\"Use withBuffers for race-free scoped access\")")
+        w.open("fun unsafe${to_pascal(f.name)}Buffer(): ByteBuffer {")
+        w.line("val rl = rwLock.readLock(); rl.lock()")
+        w.open("try {")
+        w.line("check(open) { \"${lsoa.name}SoA has been closed\" }")
+        w.line("return ${m.mod_pascal}Native.directBuffer(col_${f.name}, size.toLong() * ${eb}L).order(ByteOrder.LITTLE_ENDIAN).asReadOnlyBuffer()")
+        w.close("} finally { rl.unlock() }")
+        w.close("}")
+    }
+    w.open("override fun close() {")
+    w.line("val wl = rwLock.writeLock(); wl.lock()")
+    w.line("val shouldDrop = try { if (open && handle != 0L) { open = false; true } else { open = false; false } } finally { wl.unlock() }")
+    w.line("if (shouldDrop) { ${m.mod_pascal}Native.${lsoa.drop_sym}(handle) }")
+    w.close("}")
+    w.close("}")
+    w.blank()
 }
 
 priv fn kt_to_jni_ret(expr: str, t: TypeRef) -> str {
@@ -997,17 +1626,25 @@ priv fn kt_to_jni_ret(expr: str, t: TypeRef) -> str {
     }
 }
 
-priv fn emit_kt_enum(mut w: CodeWriter, e: EnumDef, is_err: bool) {
+priv fn emit_kt_enum(mut w: CodeWriter, pfx: str, e: EnumDef, is_err: bool) {
+    emit_doc_block(mut w, e.doc)
     if is_err {
         w.open("sealed class ${e.name}(message: String) : Exception(message) {")
         for v in e.variants {
+            emit_doc_block(mut w, v.doc)
             if v.fields.is_empty() {
                 w.line("data object ${v.name} : ${e.name}(\"${e.name}.${v.name}\")")
             } else {
                 let ps = std.text.Builder.new()
                 for i in 0..v.fields.len() {
                     if i > 0 { ps.push_str(", ") }
-                    ps.push_str("val ${to_camel(v.fields[i].name)}: ${kt_type(v.fields[i].ty)}")
+                    let f = v.fields[i]
+                    let ft = if e.is_synthetic_union && f.ty.kind == .Error {
+                        "blood.${pfx}.${f.ty.name}"
+                    } else {
+                        kt_type(f.ty)
+                    }
+                    ps.push_str("val ${to_camel(f.name)}: ${ft}")
                 }
                 w.line("data class ${v.name}(${ps.finish()}) : ${e.name}(\"${e.name}.${v.name}\")")
             }
@@ -1017,6 +1654,7 @@ priv fn emit_kt_enum(mut w: CodeWriter, e: EnumDef, is_err: bool) {
         w.open("enum class ${e.name}(val tag: Int) {")
         for i in 0..e.variants.len() {
             let v = e.variants[i]
+            emit_doc_block(mut w, v.doc)
             let sep = if i + 1 < e.variants.len() { "," } else { ";" }
             w.line("${to_screaming(v.name)}(${v.tag})${sep}")
         }
@@ -1025,6 +1663,7 @@ priv fn emit_kt_enum(mut w: CodeWriter, e: EnumDef, is_err: bool) {
     } else {
         w.open("sealed interface ${e.name} {")
         for v in e.variants {
+            emit_doc_block(mut w, v.doc)
             if v.fields.is_empty() {
                 w.line("data object ${v.name} : ${e.name}")
             } else {
@@ -1041,22 +1680,22 @@ priv fn emit_kt_enum(mut w: CodeWriter, e: EnumDef, is_err: bool) {
     w.blank()
 }
 
-priv fn emit_kt_record_codec(mut w: CodeWriter, r: RecordDef) {
+priv fn emit_kt_record_codec(mut w: CodeWriter, m: LoweredModule, r: RecordDef) {
     let sn = to_snake(r.name)
     w.open("internal fun enc_${sn}(w: PlasmaWireWriter, v: ${r.name}) {")
-    for f in r.fields { emit_kt_write(mut w, "v.${to_camel(f.name)}", f.ty, 0) }
+    for f in r.fields { emit_kt_write(mut w, m, "v.${to_camel(f.name)}", f.ty, 0) }
     w.close("}")
     w.open("internal fun dec_${sn}(r: PlasmaWireReader): ${r.name} = ${r.name}(")
     for i in 0..r.fields.len() {
         let f = r.fields[i]
         let comma = if i + 1 < r.fields.len() { "," } else { "" }
-        w.line("${to_camel(f.name)} = ${kt_read_expr(f.ty)}${comma}")
+        w.line("${to_camel(f.name)} = ${kt_read_expr(m, f.ty)}${comma}")
     }
     w.close(")")
     w.blank()
 }
 
-priv fn emit_kt_enum_codec(mut w: CodeWriter, e: EnumDef) {
+priv fn emit_kt_enum_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef) {
     let sn = to_snake(e.name)
     w.open("internal fun enc_${sn}(w: PlasmaWireWriter, v: ${e.name}) {")
     if e.is_c_style && !e.is_error {
@@ -1069,7 +1708,7 @@ priv fn emit_kt_enum_codec(mut w: CodeWriter, e: EnumDef) {
             } else {
                 w.open("is ${e.name}.${v.name} -> {")
                 w.line("w.writeI32(${v.tag})")
-                for f in v.fields { emit_kt_write(mut w, "v.${to_camel(f.name)}", f.ty, 0) }
+                for f in v.fields { emit_kt_write(mut w, m, "v.${to_camel(f.name)}", f.ty, 0) }
                 w.close("}")
             }
         }
@@ -1085,7 +1724,7 @@ priv fn emit_kt_enum_codec(mut w: CodeWriter, e: EnumDef) {
             let args = std.text.Builder.new()
             for i in 0..v.fields.len() {
                 if i > 0 { args.push_str(", ") }
-                args.push_str("${to_camel(v.fields[i].name)} = ${kt_read_expr(v.fields[i].ty)}")
+                args.push_str("${to_camel(v.fields[i].name)} = ${kt_read_expr(m, v.fields[i].ty)}")
             }
             w.line("${v.tag} -> ${e.name}.${v.name}(${args.finish()})")
         }
@@ -1095,7 +1734,7 @@ priv fn emit_kt_enum_codec(mut w: CodeWriter, e: EnumDef) {
     w.blank()
 }
 
-priv fn emit_kt_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
+priv fn emit_kt_write(mut w: CodeWriter, m: LoweredModule, expr: str, t: TypeRef, d: u64) {
     match t.kind {
         .Unit => {}
         .Bool => w.line("w.writeBool(${expr})")
@@ -1105,25 +1744,41 @@ priv fn emit_kt_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .I32 => w.line("w.writeI32(${expr})")
         .U32 => w.line("w.writeI32(${expr}.toInt())")
         .I64 => w.line("w.writeI64(${expr})")
-        .U64 => w.line("w.writeI64(${expr}.toLong())")
+        .U64 | .Instant => w.line("w.writeI64(${expr}.toLong())")
         .F32 => w.line("w.writeF32(${expr})")
         .F64 => w.line("w.writeF64(${expr})")
         .Str => w.line("w.writeStr(${expr})")
         .Bytes => w.line("w.writeBytes(${expr})")
-        .Record | .Enum | .Error => w.line("enc_${to_snake(t.name)}(w, ${expr})")
-        .VecOf | .Slice => {
+        .Duration => w.line("w.writeDurationNanos(${expr})")
+        .Timestamp => w.line("w.writeI64(Math.addExact(Math.multiplyExact((${expr}).epochSecond, 1_000_000_000L), (${expr}).nano.toLong()))")
+        .Uuid => {
+            w.line("w.writeI64BE(${expr}.mostSignificantBits)")
+            w.line("w.writeI64BE(${expr}.leastSignificantBits)")
+        }
+        .Url => w.line("w.writeStr(${expr}.toString())")
+        .Record | .Enum | .Error | .Refined => w.line("enc_${to_snake(t.name)}(w, ${expr})")
+        .VecOf | .Slice | .SetOf => {
             if t.args.len() > 0 {
                 w.line("w.writeI32(${expr}.size)")
                 w.open("for (it_${d} in ${expr}) {")
-                emit_kt_write(mut w, "it_${d}", t.args[0], d + 1)
+                emit_kt_write(mut w, m, "it_${d}", t.args[0], d + 1)
                 w.close("}")
             }
+        }
+        .BoxOf => {
+            if t.args.len() > 0 { emit_kt_write(mut w, m, expr, t.args[0], d + 1) }
+        }
+        .Tuple => {
+            if t.args.len() >= 1 { emit_kt_write(mut w, m, "${expr}.first", t.args[0], d + 1) }
+            if t.args.len() >= 2 { emit_kt_write(mut w, m, "${expr}.second", t.args[1], d + 1) }
+            if t.args.len() >= 3 { emit_kt_write(mut w, m, "${expr}.third", t.args[2], d + 1) }
+            if t.args.len() >= 4 { emit_kt_write(mut w, m, "${expr}.fourth", t.args[3], d + 1) }
         }
         .Opt => {
             if t.args.len() > 0 {
                 w.open("(${expr}).let { ov_${d} ->")
                 w.open("if (ov_${d} != null) { w.writeU8(1)")
-                emit_kt_write(mut w, "ov_${d}", t.args[0], d + 1)
+                emit_kt_write(mut w, m, "ov_${d}", t.args[0], d + 1)
                 w.close("} else { w.writeU8(0) }")
                 w.close("}")
             }
@@ -1132,16 +1787,28 @@ priv fn emit_kt_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
             if t.args.len() >= 2 {
                 w.line("w.writeI32(${expr}.size)")
                 w.open("for ((k_${d}, v_${d}) in ${expr}) {")
-                emit_kt_write(mut w, "k_${d}", t.args[0], d + 1)
-                emit_kt_write(mut w, "v_${d}", t.args[1], d + 1)
+                emit_kt_write(mut w, m, "k_${d}", t.args[0], d + 1)
+                emit_kt_write(mut w, m, "v_${d}", t.args[1], d + 1)
                 w.close("}")
             }
         }
-        _ => w.line("w.writeI64(${expr}.rawHandle)")
+        .SoAView => {
+            if m.c.find_record(t.name) is .Some(r) {
+                for f in r.fields {
+                    let fnm = to_camel(f.name)
+                    w.line("w.writeI32(${expr}.${fnm}.size)")
+                    w.open("for (it_${d}_${f.name} in ${expr}.${fnm}) {")
+                    emit_kt_write(mut w, m, "it_${d}_${f.name}", f.ty, d + 1)
+                    w.close("}")
+                }
+            }
+        }
+        .Object => w.line("w.writeI64(${expr}.rawHandle)")
+        .OwnedSlice | .SoA => {}
     }
 }
 
-priv fn kt_read_expr(t: TypeRef) -> str {
+priv fn kt_read_expr(m: LoweredModule, t: TypeRef) -> str {
     match t.kind {
         .Unit => "Unit"
         .Bool => "r.readBool()"
@@ -1152,24 +1819,68 @@ priv fn kt_read_expr(t: TypeRef) -> str {
         .I32 => "r.readI32()"
         .U32 => "r.readI32().toUInt()"
         .I64 => "r.readI64()"
-        .U64 => "r.readI64().toULong()"
+        .U64 | .Instant => "r.readI64().toULong()"
         .F32 => "r.readF32()"
         .F64 => "r.readF64()"
         .Str => "r.readStr()"
         .Bytes => "r.readBytes()"
-        .Record | .Enum | .Error => "dec_${to_snake(t.name)}(r)"
-        .VecOf | .Slice => if t.args.len() > 0 { "List(r.readI32()) { ${kt_read_expr(t.args[0])} }" } else { "emptyList()" }
+        .Duration => "r.readI64().nanoseconds"
+        .Timestamp => "run { val ns = r.readI64(); Instant.ofEpochSecond(Math.floorDiv(ns, 1_000_000_000L), Math.floorMod(ns, 1_000_000_000L)) }"
+        .Uuid => "UUID(r.readI64BE(), r.readI64BE())"
+        .Url => "URI.create(r.readStr())"
+        .Record | .Enum | .Error | .Refined => "dec_${to_snake(t.name)}(r)"
+        .VecOf | .Slice => if t.args.len() > 0 { "run { r.enterDepth(); try { List(r.readI32()) { ${kt_read_expr(m, t.args[0])} } } finally { r.leaveDepth() } }" } else { "emptyList()" }
+        .SetOf => if t.args.len() > 0 { "run { r.enterDepth(); try { buildSet { repeat(r.readI32()) { add(${kt_read_expr(m, t.args[0])}) } } } finally { r.leaveDepth() } }" } else { "emptySet()" }
+        .BoxOf => if t.args.len() > 0 { "run { r.enterDepth(); try { ${kt_read_expr(m, t.args[0])} } finally { r.leaveDepth() } }" } else { "0u.toUByte()" }
+        .Tuple => {
+            if t.args.len() == 2 {
+                "Pair(${kt_read_expr(m, t.args[0])}, ${kt_read_expr(m, t.args[1])})"
+            } else if t.args.len() == 3 {
+                "Triple(${kt_read_expr(m, t.args[0])}, ${kt_read_expr(m, t.args[1])}, ${kt_read_expr(m, t.args[2])})"
+            } else if t.args.len() == 4 {
+                "PlasmaTuple4(${kt_read_expr(m, t.args[0])}, ${kt_read_expr(m, t.args[1])}, ${kt_read_expr(m, t.args[2])}, ${kt_read_expr(m, t.args[3])})"
+            } else { "emptyList()" }
+        }
+        .OwnedSlice => {
+            if t.args.len() > 0 {
+                let drop_sym = match m.find_slice_elem(t.args[0]) {
+                    .Some(oe) => oe.drop_sym
+                    .None => "${m.pfx}_slice_drop_${elem_type_key(t.args[0])}"
+                }
+                let eb = kt_elem_bytes(m.c, t.args[0])
+                "run { val ptr = r.readI64(); val sz = r.readI64().toInt(); val cap = r.readI64().toInt(); val h = r.readI64(); PlasmaOwnedSlice(ptr, sz, cap, h, ${eb}) { ${m.mod_pascal}Native.${drop_sym}(it) } }"
+            } else { "Unit" }
+        }
+        .SoA => {
+            if m.find_soa(t.name) is .Some(lsoa) {
+                let b = std.text.Builder.new()
+                b.push_str("run { val sz = r.readI64().toInt(); val h = r.readI64(); ")
+                for f in lsoa.def.fields { b.push_str("val c_${f.name} = r.readI64(); ") }
+                b.push_str("${lsoa.name}SoA(sz, h")
+                for f in lsoa.def.fields { b.push_str(", c_${f.name}") }
+                b.push_str(") }")
+                b.finish()
+            } else { "Unit" }
+        }
         .Object => "${t.name}(r.readI64())"
-        .Opt => if t.args.len() > 0 { "if (r.readU8() != 0) ${kt_read_expr(t.args[0])} else null" } else { "null" }
-        .MapOf => if t.args.len() >= 2 { "buildMap { repeat(r.readI32()) { put(${kt_read_expr(t.args[0])}, ${kt_read_expr(t.args[1])}) } }" } else { "emptyMap()" }
+        .Opt => if t.args.len() > 0 { "if (r.readU8() != 0) run { r.enterDepth(); try { ${kt_read_expr(m, t.args[0])} } finally { r.leaveDepth() } } else null" } else { "null" }
+        .MapOf => if t.args.len() >= 2 { "run { r.enterDepth(); try { buildMap { repeat(r.readI32()) { put(${kt_read_expr(m, t.args[0])}, ${kt_read_expr(m, t.args[1])}) } } } finally { r.leaveDepth() } }" } else { "emptyMap()" }
+        .SoAView => "Unit"
     }
 }
 
-priv fn kt_param_sig(params: Vec<ParamDef>) -> str {
+priv fn kt_param_sig(c: Contract, params: Vec<ParamDef>, allow_defaults: bool = false) -> str {
     let b = std.text.Builder.new()
     for i in 0..params.len() {
         if i > 0 { b.push_str(", ") }
-        b.push_str("${to_camel(params[i].name)}: ${kt_type(params[i].ty)}")
+        let p = params[i]
+        let def_s = if allow_defaults {
+            match format_kotlin_default(c, p.default_val, p.ty) {
+                .Some(dv) => " = ${dv}"
+                .None => ""
+            }
+        } else { "" }
+        b.push_str("${to_camel(p.name)}: ${kt_type(p.ty)}${def_s}")
     }
     b.finish()
 }
@@ -1185,7 +1896,7 @@ priv fn emit_kt_c_store_field(mut w: CodeWriter, off_expr: str, val_expr: str, t
         .U32 => w.line("bb.putInt(${off_expr}, ${val_expr}.toInt())")
         .Enum => w.line("bb.putInt(${off_expr}, ${val_expr}.tag)")
         .I64 => w.line("bb.putLong(${off_expr}, ${val_expr})")
-        .U64 => w.line("bb.putLong(${off_expr}, ${val_expr}.toLong())")
+        .U64 | .Instant => w.line("bb.putLong(${off_expr}, ${val_expr}.toLong())")
         .F32 => w.line("bb.putInt(${off_expr}, java.lang.Float.floatToRawIntBits(${val_expr}))")
         .F64 => w.line("bb.putLong(${off_expr}, java.lang.Double.doubleToRawLongBits(${val_expr}))")
         .Record => w.line("pack_c_${to_snake(t.name)}(bb, ${off_expr}, ${val_expr})")
@@ -1204,7 +1915,7 @@ priv fn kt_c_load_expr(off_expr: str, t: TypeRef) -> str {
         .U32 => "bb.getInt(${off_expr}).toUInt()"
         .Enum => "${t.name}.fromTag(bb.getInt(${off_expr}))"
         .I64 => "bb.getLong(${off_expr})"
-        .U64 => "bb.getLong(${off_expr}).toULong()"
+        .U64 | .Instant => "bb.getLong(${off_expr}).toULong()"
         .F32 => "java.lang.Float.intBitsToFloat(bb.getInt(${off_expr}))"
         .F64 => "java.lang.Double.longBitsToDouble(bb.getLong(${off_expr}))"
         .Record => "unpack_c_${to_snake(t.name)}(bb, ${off_expr})"
@@ -1236,7 +1947,6 @@ priv fn emit_kt_c_record_codec(mut w: CodeWriter, _c: Contract, r: RecordDef) {
     }
     w.blank()
 }
-
 priv fn kt_direct_arg_expr(c: Contract, p: ParamDef) -> str {
     let pn = to_camel(p.name)
     match p.ty.kind {
@@ -1270,7 +1980,7 @@ priv fn kt_direct_arg_expr(c: Contract, p: ParamDef) -> str {
                         .U32 => "_pbb.putInt(_pi * 4, _pv.toInt())"
                         .Enum => "_pbb.putInt(_pi * 4, _pv.tag)"
                         .I64 => "_pbb.putLong(_pi * 8, _pv)"
-                        .U64 => "_pbb.putLong(_pi * 8, _pv.toLong())"
+                        .U64 | .Instant => "_pbb.putLong(_pi * 8, _pv.toLong())"
                         .F32 => "_pbb.putInt(_pi * 4, java.lang.Float.floatToRawIntBits(_pv))"
                         .F64 => "_pbb.putLong(_pi * 8, java.lang.Double.doubleToRawLongBits(_pv))"
                         _ => ""
@@ -1279,8 +1989,38 @@ priv fn kt_direct_arg_expr(c: Contract, p: ParamDef) -> str {
                 } else { pn }
             } else { pn }
         }
+        .SoAView => {
+            if c.find_record(p.ty.name) is .Some(r) {
+                let b = std.text.Builder.new()
+                for i in 0..r.fields.len() {
+                    if i > 0 { b.push_str(", ") }
+                    let f = r.fields[i]
+                    b.push_str(kt_pack_prim_list_expr("${pn}.${to_camel(f.name)}", f.ty))
+                }
+                b.finish()
+            } else { pn }
+        }
         _ => pn
     }
+}
+
+priv fn kt_pack_prim_list_expr(list_expr: str, el: TypeRef) -> str {
+    let write_call = match el.kind {
+        .Bool => "writeBool(it)"
+        .I8 | .U8 => "writeU8(it.toInt())"
+        .I16 => "writeI16(it)"
+        .U16 => "writeI16(it.toShort())"
+        .I32 => "writeI32(it)"
+        .U32 => "writeI32(it.toInt())"
+        .I64 => "writeI64(it)"
+        .U64 => "writeI64(it.toLong())"
+        .F32 => "writeF32(it)"
+        .F64 => "writeF64(it)"
+        .Enum => "writeI32(it.tag)"
+        .Record => "enc_${to_snake(el.name)}(this, it)"
+        _ => "writeU8(0)"
+    }
+    "PlasmaWireWriter().apply { for (it in ${list_expr}) ${write_call} }.toByteArray()"
 }
 
 priv fn kt_wrap_direct_ret(expr: str, t: TypeRef) -> str {
@@ -1295,10 +2035,11 @@ priv fn kt_wrap_direct_ret(expr: str, t: TypeRef) -> str {
     }
 }
 
-priv fn kt_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+priv fn kt_param_sig_with_svcs(c: Contract, params: Vec<ParamDef>, svcs: Vec<str>) -> str {
     let b = std.text.Builder.new()
-    let cnt: u64 = 0
-    for p in params { if cnt > 0 { b.push_str(", ") }; b.push_str("${to_camel(p.name)}: ${kt_type(p.ty)}"); cnt += 1 }
+    let base = kt_param_sig(c, params, true)
+    b.push_str(base)
+    let cnt = params.len()
     for s in svcs { if cnt > 0 { b.push_str(", ") }; b.push_str("${to_camel(s)}: ${s}"); cnt += 1 }
     b.finish()
 }
@@ -1311,27 +2052,29 @@ priv fn kt_svc_arg_prefix(svcs: Vec<str>, include_handle: bool) -> str {
     b.finish()
 }
 
-priv fn emit_kt_wire_body(mut w: CodeWriter, mod_pascal: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool, error_type: str, ret: TypeRef, ctor_cls: str) {
+priv fn emit_kt_wire_body(mut w: CodeWriter, m: LoweredModule, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool, error_type: str, ret: TypeRef, ctor_cls: str) {
+    let mod_pascal = m.mod_pascal
     let sp = kt_svc_arg_prefix(svcs, include_handle)
     let sep = if sp.is_empty() { "" } else { ", " }
     w.line("val w = PlasmaWireWriter()")
-    for p in params { emit_kt_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_kt_write(mut w, m, to_camel(p.name), p.ty, 0) }
     w.line("val outBytes = ${mod_pascal}Native.${sym}(${sp}${sep}w.toByteArray())")
     w.line("val r = PlasmaWireReader(outBytes)")
     if !error_type.is_empty() { w.line("if (r.readU8() != 0) throw dec_${to_snake(error_type)}(r)") }
     if !ctor_cls.is_empty() {
         w.line("return ${ctor_cls}(r.readI64())")
     } else if ret.kind != .Unit {
-        w.line("return ${kt_read_expr(ret)}")
+        w.line("return ${kt_read_expr(m, ret)}")
     }
 }
 
-priv fn emit_kt_async_body(mut w: CodeWriter, mod_pascal: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool, error_type: str, ret: TypeRef, ctor_cls: str, ctor_drop_sym: str) {
+priv fn emit_kt_async_body(mut w: CodeWriter, m: LoweredModule, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool, error_type: str, ret: TypeRef, ctor_cls: str, ctor_drop_sym: str) {
+    let mod_pascal = m.mod_pascal
     let sp = kt_svc_arg_prefix(svcs, include_handle)
     let sep = if sp.is_empty() { "" } else { ", " }
     w.line("coroutineContext.ensureActive()")
     w.line("val w = PlasmaWireWriter()")
-    for p in params { emit_kt_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_kt_write(mut w, m, to_camel(p.name), p.ty, 0) }
     w.line("val asyncHandle = ${mod_pascal}Native.${sym}_start(${sp}${sep}w.toByteArray())")
     w.line("check(asyncHandle != 0L) { \"Blood Plasma async start failed\" }")
     let track_ctor_leak = !ctor_cls.is_empty() && !ctor_drop_sym.is_empty()
@@ -1402,16 +2145,17 @@ priv fn emit_kt_async_body(mut w: CodeWriter, mod_pascal: str, sym: str, params:
             if track_ctor_leak { w.line("createdHandle.set(0L)") }
             w.line("return ${ctor_cls}(r.readI64())")
         } else if ret.kind != .Unit {
-            w.line("return ${kt_read_expr(ret)}")
+            w.line("return ${kt_read_expr(m, ret)}")
         }
     }
 }
 
-priv fn emit_kt_sink_stream_body(mut w: CodeWriter, mod_pascal: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool, item_ty: TypeRef, cap_param: str) {
+priv fn emit_kt_sink_stream_body(mut w: CodeWriter, m: LoweredModule, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool, item_ty: TypeRef, cap_param: str) {
+    let mod_pascal = m.mod_pascal
     let sp = kt_svc_arg_prefix(svcs, include_handle)
     let sep = if sp.is_empty() { "" } else { ", " }
     w.line("val w = PlasmaWireWriter()")
-    for p in params { emit_kt_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_kt_write(mut w, m, to_camel(p.name), p.ty, 0) }
     w.line("val sub = ${mod_pascal}Native.${sym}_subscribe(${sp}${sep}w.toByteArray(), ${cap_param}.toInt())")
     w.line("if (sub == 0L) { close(); return@callbackFlow }")
     w.line("val started = AtomicBoolean(false)")
@@ -1427,7 +2171,7 @@ priv fn emit_kt_sink_stream_body(mut w: CodeWriter, mod_pascal: str, sym: str, p
         w.line("val item = Unit")
     } else {
         w.line("val r = PlasmaWireReader(frame)")
-        w.line("val item = ${kt_read_expr(item_ty)}")
+        w.line("val item = ${kt_read_expr(m, item_ty)}")
     }
     w.open("if (trySendBlocking(item).isClosed) {")
     w.line("${mod_pascal}Native.streamClose(sub)")
@@ -1457,39 +2201,59 @@ priv fn emit_kt_sink_stream_body(mut w: CodeWriter, mod_pascal: str, sym: str, p
     w.close("}")
 }
 
-priv fn emit_kt_fn(mut w: CodeWriter, c: Contract, mod_pascal: str, lf: LoweredFn) {
+priv fn emit_kt_soa_view_checks(mut w: CodeWriter, c: Contract, params: Vec<ParamDef>) {
+    for p in params {
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) && r.fields.len() >= 2 {
+                let pn = to_camel(p.name)
+                let f0 = to_camel(r.fields[0].name)
+                for fi in 1..r.fields.len() {
+                    let fnm = to_camel(r.fields[fi].name)
+                    w.line("require(${pn}.${fnm}.size == ${pn}.${f0}.size) { \"${r.name}SoAView column length mismatch\" }")
+                }
+            }
+        }
+    }
+}
+
+priv fn emit_kt_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
+    let mod_pascal = m.mod_pascal
     let f = lf.def
+    emit_doc_block(mut w, f.doc)
     if lf.uses_stream_sink {
-        let base_ps = kt_param_sig_with_svcs(f.params, lf.svcs)
+        let base_ps = kt_param_sig_with_svcs(m.c, f.params, lf.svcs)
         let sep = if base_ps.is_empty() { "" } else { ", " }
         let cap_p = safe_injected_param(f.params, "capacity", "streamCapacity")
         w.open("fun ${to_camel(f.name)}(${base_ps}${sep}${cap_p}: UInt = 64u): Flow<${kt_type(f.ret)}> = callbackFlow {")
-        emit_kt_sink_stream_body(mut w, mod_pascal, f.c_symbol, f.params, lf.svcs, false, f.ret, cap_p)
+        emit_kt_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, false, f.ret, cap_p)
         w.close("}")
         w.blank()
         return
     }
     let kw = if lf.is_async { "suspend fun" } else { "fun" }
     let rt = if lf.is_void { "" } else { ": ${kt_type(f.ret)}" }
-    w.open("${kw} ${to_camel(f.name)}(${kt_param_sig_with_svcs(f.params, lf.svcs)})${rt} {")
+    w.open("${kw} ${to_camel(f.name)}(${kt_param_sig_with_svcs(m.c, f.params, lf.svcs)})${rt} {")
+    emit_kt_soa_view_checks(mut w, m.c, f.params)
     if lf.is_async {
-        emit_kt_async_body(mut w, mod_pascal, f.c_symbol, f.params, lf.svcs, false, f.error_type, f.ret, "", "")
+        emit_kt_async_body(mut w, m, f.c_symbol, f.params, lf.svcs, false, f.error_type, f.ret, "", "")
     } else if f.pass_mode != .Wire {
         let args = std.text.Builder.new()
         let cnt: u64 = 0
         for s in lf.svcs { if cnt > 0 { args.push_str(", ") }; args.push_str(to_camel(s)); cnt += 1 }
-        for p in f.params { if cnt > 0 { args.push_str(", ") }; args.push_str(kt_direct_arg_expr(c, p)); cnt += 1 }
+        for p in f.params { if cnt > 0 { args.push_str(", ") }; args.push_str(kt_direct_arg_expr(m.c, p)); cnt += 1 }
         let call = "${mod_pascal}Native.${f.c_symbol}(${args.finish()})"
         w.line(if lf.is_void { call } else { "return ${kt_wrap_direct_ret(call, f.ret)}" })
     } else {
-        emit_kt_wire_body(mut w, mod_pascal, f.c_symbol, f.params, lf.svcs, false, f.error_type, f.ret, "")
+        emit_kt_wire_body(mut w, m, f.c_symbol, f.params, lf.svcs, false, f.error_type, f.ret, "")
     }
     w.close("}")
     w.blank()
 }
 
-priv fn emit_kt_object(mut w: CodeWriter, c: Contract, mod_pascal: str, lo: LoweredObject) {
+priv fn emit_kt_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
+    let mod_pascal = m.mod_pascal
     let o = lo.def
+    emit_doc_block(mut w, o.doc)
     w.open("class ${lo.name} internal constructor(internal val rawHandle: Long) : AutoCloseable {")
     w.line("private val closed = AtomicBoolean(false)")
     w.line("internal fun isClosed(): Boolean = closed.get()")
@@ -1503,19 +2267,21 @@ priv fn emit_kt_object(mut w: CodeWriter, c: Contract, mod_pascal: str, lo: Lowe
     for lm in lo.methods {
         let md = lm.def
         if md.kind != .Constructor { continue }
+        emit_doc_block(mut w, md.doc)
         let cname = if md.name == "new" { "create" } else { to_camel(md.name) }
         let kw = if lm.is_async { "suspend fun" } else { "fun" }
-        w.open("${kw} ${cname}(${kt_param_sig_with_svcs(md.params, lm.svcs)}): ${lo.name} {")
+        w.open("${kw} ${cname}(${kt_param_sig_with_svcs(m.c, md.params, lm.svcs)}): ${lo.name} {")
+        emit_kt_soa_view_checks(mut w, m.c, md.params)
         if lm.is_async {
-            emit_kt_async_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, false, md.error_type, md.ret, lo.name, lo.drop_sym)
+            emit_kt_async_body(mut w, m, md.c_symbol, md.params, lm.svcs, false, md.error_type, md.ret, lo.name, lo.drop_sym)
         } else if md.pass_mode != .Wire {
             let args = std.text.Builder.new()
             let cnt: u64 = 0
             for s in lm.svcs { if cnt > 0 { args.push_str(", ") }; args.push_str(to_camel(s)); cnt += 1 }
-            for p in md.params { if cnt > 0 { args.push_str(", ") }; args.push_str(kt_direct_arg_expr(c, p)); cnt += 1 }
+            for p in md.params { if cnt > 0 { args.push_str(", ") }; args.push_str(kt_direct_arg_expr(m.c, p)); cnt += 1 }
             w.line("return ${lo.name}(${mod_pascal}Native.${md.c_symbol}(${args.finish()}))")
         } else {
-            emit_kt_wire_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, false, md.error_type, md.ret, lo.name)
+            emit_kt_wire_body(mut w, m, md.c_symbol, md.params, lm.svcs, false, md.error_type, md.ret, lo.name)
         }
         w.close("}")
     }
@@ -1524,25 +2290,26 @@ priv fn emit_kt_object(mut w: CodeWriter, c: Contract, mod_pascal: str, lo: Lowe
     for lm in lo.methods {
         let md = lm.def
         if md.kind == .Constructor { continue }
+        emit_doc_block(mut w, md.doc)
         if lm.uses_stream_sink {
-            let base_ps = kt_param_sig_with_svcs(md.params, lm.svcs)
+            let base_ps = kt_param_sig_with_svcs(m.c, md.params, lm.svcs)
             let sep = if base_ps.is_empty() { "" } else { ", " }
             let cap_p = safe_injected_param(md.params, "capacity", "streamCapacity")
             w.open("fun ${to_camel(md.name)}(${base_ps}${sep}${cap_p}: UInt = 64u): Flow<${kt_type(md.ret)}> = callbackFlow {")
             w.line("check(!closed.get()) { \"${lo.name} handle has been closed\" }")
-            emit_kt_sink_stream_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, true, md.ret, cap_p)
+            emit_kt_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, true, md.ret, cap_p)
             w.close("}")
             w.blank()
             continue
         }
         if md.kind == .Stream {
             let mname = to_camel(md.name)
-            w.open("fun ${mname}(${kt_param_sig_with_svcs(md.params, lm.svcs)}): ${kt_type(md.ret)} {")
+            w.open("fun ${mname}(${kt_param_sig_with_svcs(m.c, md.params, lm.svcs)}): ${kt_type(md.ret)} {")
             w.line("check(!closed.get()) { \"${lo.name} handle has been closed\" }")
-            emit_kt_wire_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, true, md.error_type, md.ret, "")
+            emit_kt_wire_body(mut w, m, md.c_symbol, md.params, lm.svcs, true, md.error_type, md.ret, "")
             w.close("}")
             w.blank()
-            w.open("fun ${mname}Flow(${kt_param_sig_with_svcs(md.params, lm.svcs)}): Flow<${kt_type(md.ret)}> = callbackFlow {")
+            w.open("fun ${mname}Flow(${kt_param_sig_with_svcs(m.c, md.params, lm.svcs)}): Flow<${kt_type(md.ret)}> = callbackFlow {")
             w.line("check(!closed.get()) { \"${lo.name} handle has been closed\" }")
             w.line("val wh = AtomicLong(${mod_pascal}Native.${lo.watch_sym}(rawHandle))")
             w.line("if (wh.get() == 0L) { close(); return@callbackFlow }")
@@ -1586,18 +2353,19 @@ priv fn emit_kt_object(mut w: CodeWriter, c: Contract, mod_pascal: str, lo: Lowe
         }
         let kw = if lm.is_async { "suspend fun" } else { "fun" }
         let rt = if lm.is_void { "" } else { ": ${kt_type(md.ret)}" }
-        w.open("${kw} ${to_camel(md.name)}(${kt_param_sig_with_svcs(md.params, lm.svcs)})${rt} {")
+        w.open("${kw} ${to_camel(md.name)}(${kt_param_sig_with_svcs(m.c, md.params, lm.svcs)})${rt} {")
         w.line("check(!closed.get()) { \"${lo.name} handle has been closed\" }")
+        emit_kt_soa_view_checks(mut w, m.c, md.params)
         if lm.is_async {
-            emit_kt_async_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, true, md.error_type, md.ret, "", "")
+            emit_kt_async_body(mut w, m, md.c_symbol, md.params, lm.svcs, true, md.error_type, md.ret, "", "")
         } else if md.pass_mode != .Wire {
             let args = std.text.Builder.new()
             args.push_str(kt_svc_arg_prefix(lm.svcs, true))
-            for p in md.params { args.push_str(", ${kt_direct_arg_expr(c, p)}") }
+            for p in md.params { args.push_str(", ${kt_direct_arg_expr(m.c, p)}") }
             let call = "${mod_pascal}Native.${md.c_symbol}(${args.finish()})"
             w.line(if lm.is_void { call } else { "return ${kt_wrap_direct_ret(call, md.ret)}" })
         } else {
-            emit_kt_wire_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, true, md.error_type, md.ret, "")
+            emit_kt_wire_body(mut w, m, md.c_symbol, md.params, lm.svcs, true, md.error_type, md.ret, "")
         }
         w.close("}")
         w.blank()
@@ -1610,7 +2378,7 @@ priv fn emit_kt_object(mut w: CodeWriter, c: Contract, mod_pascal: str, lo: Lowe
         let snap_name = if lo.has_snapshot { to_camel(lo.snapshot_name) } else { "" }
         let snap_ty = if lo.has_snapshot { kt_type(lo.snapshot_ret) } else { "" }
         let obs_ty = if snap_ty.is_empty() { "Long" } else { snap_ty.clone() }
-        w.line("/** First-class Jetpack Compose reactive state holder backed by Blood `${lo.name}`. */")
+        emit_doc_block(mut w, append_doc_note(o.doc, "First-class Jetpack Compose reactive state holder backed by Blood `${lo.name}`."))
         w.open("class ${lo.name}Store(val core: ${lo.name}) : AutoCloseable {")
         w.line("private val listeners = CopyOnWriteArrayList<(${obs_ty}) -> Unit>()")
         w.line("private val refreshLock = Any()")
@@ -1703,7 +2471,7 @@ priv fn emit_kt_object(mut w: CodeWriter, c: Contract, mod_pascal: str, lo: Lowe
             let cnt: u64 = 0
             for p in md.params { if cnt > 0 { args.push_str(", ") }; args.push_str(to_camel(p.name)); cnt += 1 }
             for s in lm.svcs { if cnt > 0 { args.push_str(", ") }; args.push_str(to_camel(s)); cnt += 1 }
-            w.open("${kw} ${mname}(${kt_param_sig_with_svcs(md.params, lm.svcs)})${rt} {")
+            w.open("${kw} ${mname}(${kt_param_sig_with_svcs(m.c, md.params, lm.svcs)})${rt} {")
             if lm.is_void {
                 w.line("core.${mname}(${args.finish()})")
                 w.line("refresh()")

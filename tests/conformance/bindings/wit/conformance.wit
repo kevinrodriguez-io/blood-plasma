@@ -3,6 +3,16 @@
 package blood:conformance@0.1.0;
 
 interface conformance {
+  /// C-style `@repr(u32)` enum passed directly in registers & Blittable structs.
+  enum priority {
+    low,
+    normal,
+    high,
+    critical,
+  }
+
+  /// All numeric primitives + C-style enum in a Tier-1 `@repr(C)` Blittable struct
+  /// (exercises every integer width, signed/unsigned extremes, IEEE-754 floats, and C11 padding).
   record numeric-extremes {
     v-i8: s8,
     v-u8: u8,
@@ -17,35 +27,34 @@ interface conformance {
     priority: priority,
   }
 
+  /// Overaligned `@repr(C) @align(16)` struct verifying cross-language alignment proofs.
   record aligned16 {
     id: u64,
     weight: f64,
   }
 
+  /// Nested `@repr(C)` struct containing an overaligned `@align(16)` inner struct
+  /// (32 bytes, align 16, inner at offset 16).
   record outer-padded {
     tag: u8,
     inner: aligned16,
   }
 
+  /// Rich Tier-2 Wire leaf record containing Unicode strings, f64, and NUL-bearing byte slices.
   record inner-leaf {
     label: string,
     weight: f64,
     raw: list<u8>,
   }
 
+  /// Deeply nested Wire structure exercising `Option<Vec<Map<str, PayloadEnum>>>`.
   record nested-envelope {
     data: option<list<list<tuple<string, payload-enum>>>>,
     memo: option<string>,
     flag: bool,
   }
 
-  enum priority {
-    low,
-    normal,
-    high,
-    critical,
-  }
-
+  /// Tagged payload enum with unit, numeric, IEEE-754 float, Unicode/bytes, and nested record variants.
   variant payload-enum {
     empty,
     int-pair(tuple<s64, u64>),
@@ -54,12 +63,15 @@ interface conformance {
     nested(tuple<inner-leaf, priority>),
   }
 
+  /// Typed Blood error enum with both unit and payload variants.
   variant conformance-error {
     negative-input(s64),
     empty-key,
     overflow(string),
   }
 
+  /// Stateful cross-thread Blood object for double-close, use-after-close,
+  /// concurrent multi-threaded access, and leak-check conformance tests.
   resource stress-counter {
     constructor(name: string, initial: s64);
     value: func() -> s64;
@@ -82,7 +94,9 @@ interface conformance {
   echo-f32: func(v: f32) -> f32;
   echo-f64: func(v: f64) -> f64;
   echo-priority: func(p: priority) -> priority;
+  /// Exposes exact IEEE-754 bit pattern of an `f32` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals).
   f32-bits: func(v: f32) -> u32;
+  /// Exposes exact IEEE-754 bit pattern of an `f64` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals).
   f64-bits: func(v: f64) -> u64;
   echo-extremes: func(x: numeric-extremes) -> numeric-extremes;
   sum-outer-padded: func(xs: list<outer-padded>) -> f64;
@@ -90,10 +104,14 @@ interface conformance {
   echo-str: func(s: string) -> string;
   str-byte-len: func(s: string) -> u64;
   echo-bytes: func(data: list<u8>) -> list<u8>;
+  /// Generates a large ASCII payload (`>= 65536` bytes) exercising the `std.hot` spill path.
   make-spill-str: func(byte-len: u32, fill-ascii: u8) -> string;
   echo-envelope: func(env: nested-envelope) -> nested-envelope;
   validate-key: func(key: string, value: s64) -> result<string, conformance-error>;
+  /// `kind == 0` succeeds returning 42; `kind == 1` triggers `assert false`;
+  /// `kind == 2` triggers checked signed integer overflow.
   trigger-trap-direct: func(kind: u32) -> s64;
+  /// Wire-mode trap probe: `kind == 0` succeeds returning `"ok:<tag>"`; `kind != 0` traps.
   trigger-trap-wire: func(kind: u32, tag: string) -> string;
 }
 

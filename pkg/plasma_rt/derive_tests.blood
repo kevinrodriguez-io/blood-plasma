@@ -201,3 +201,161 @@ test "derived wire codecs reject hostile 0xFFFFFFFF lengths, invalid tags, inval
     let _ = TestPoint.decode_wire(mut c7, raw)?
     assert (try c7.expect_eof(raw)) == .Err(.TrailingBytes)
 }
+
+priv type TestPort = u16 where self > 0
+
+impl Data for TestPort {
+    fn plasma_type_name(_x: TestPort) -> str { "TestPort" }
+    fn plasma_layout_info() -> (u64, u64) { (2, 2) }
+    fn plasma_is_repr_c() -> bool { true }
+    fn encode_wire(x: TestPort, mut w: WireWriter) {
+        let raw: u16 = x
+        w.write_u16(raw)
+    }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> TestPort fails { WireError } {
+        let raw = cur.read_u16(data)?
+        match TestPort.check(raw) {
+            .Some(v) => v
+            .None => fail .InvalidValue
+        }
+    }
+}
+
+priv type TestPercent = u8 where self <= 100
+
+@repr(C) @derive(Copy, Eq, Show, std.SoA, plasma_rt.Data)
+priv struct TestParticle {
+    x: f64
+    y: f64
+    mass: f32
+}
+
+@derive(Eq, Show, plasma_rt.Data)
+priv enum TestExpr {
+    Lit(i64)
+    Neg { inner: Box<TestExpr> }
+    Add { lhs: Box<TestExpr>, rhs: Box<TestExpr> }
+}
+
+@derive(Eq, Show, plasma_rt.Data)
+priv struct TestRichBundle {
+    timeout: std.time.Duration
+    created_at: std.time.Timestamp
+    tick: std.time.Instant
+    id: std.Uuid
+    endpoint: std.url.Url
+    tags: Set<str>
+    pair: (i64, str)
+    triple: (u8, bool, f64)
+    port: TestPort
+    pct: TestPercent
+    expr: TestExpr
+}
+
+test "Issue #6 rich std types, recursive Box<T> enums, refinements, and std.SoA derive wire roundtrips" {
+    let tags: Set<str> = Set.new()
+    let _ = tags.insert("alpha")
+    let _ = tags.insert("beta")
+    let u = std.Uuid.parse("01020304-0506-0708-090a-0b0c0d0e0f10")?
+    let url = std.url.parse("https://blood-lang.org/plasma?v=6#soa")?
+    let expr = TestExpr.Add {
+        lhs: Box.new(.Lit(10))
+        rhs: Box.new(.Neg { inner: Box.new(.Lit(3)) })
+    }
+    let bundle = TestRichBundle {
+        timeout: std.time.Duration { ns: -2_500_000_000 }
+        created_at: std.time.Timestamp { ns: 1_700_000_000_123_456_789 }
+        tick: std.time.Instant { ns: 987_654_321 }
+        id: u
+        endpoint: url
+        tags: move tags
+        pair: (-42, "tuple-ok")
+        triple: (7u8, true, 3.25)
+        port: 8443u16
+        pct: 75u8
+        expr
+    }
+
+    let w = WireWriter.new()
+    bundle.encode_wire(mut w)
+    let raw = w.into_vec()
+    let cur = WireCursor.new()
+    let dec = TestRichBundle.decode_wire(mut cur, raw)?
+    cur.expect_eof(raw)?
+    assert dec.timeout == bundle.timeout
+    assert dec.created_at == bundle.created_at
+    assert dec.tick == bundle.tick
+    assert dec.id == bundle.id
+    assert dec.id.text() == "01020304-0506-0708-090a-0b0c0d0e0f10"
+    assert dec.endpoint.href() == "https://blood-lang.org/plasma?v=6#soa"
+    assert dec.tags.len() == 2
+    assert dec.tags.contains("alpha") && dec.tags.contains("beta")
+    assert dec.pair == (-42, "tuple-ok")
+    assert dec.triple == (7u8, true, 3.25)
+    assert dec.port == 8443u16
+    assert dec.pct == 75u8
+    assert dec.expr == bundle.expr
+
+    // Refinement wire check rejects invalid port (0) without trapping!
+    let bad_port: [u8; 2] = [0u8, 0u8]
+    let cp = WireCursor.new()
+    let rp: Result<TestPort, WireError> = try Data.decode_wire(mut cp, bad_port)
+    assert rp is .Err(.InvalidValue)
+
+    // Invalid URL wire check returns InvalidValue cleanly
+    let uw = WireWriter.new()
+    uw.write_str("not a valid url::://")
+    let bad_url = uw.into_vec()
+    let cu = WireCursor.new()
+    let ru: Result<std.url.Url, WireError> = try Data.decode_wire(mut cu, bad_url)
+    assert ru == .Err(.InvalidValue)
+
+    // Hostile recursive nesting exceeding MAX_WIRE_DEPTH fails MaxDepth instead of stack overflow
+    let dw = WireWriter.new()
+    for _i in 0..80 {
+        dw.write_tag(1) // TestExpr.Neg
+    }
+    dw.write_tag(0) // TestExpr.Lit
+    dw.write_i64(1)
+    let deep_raw = dw.into_vec()
+    let cd = WireCursor.new()
+    let rd = try TestExpr.decode_wire(mut cd, deep_raw)
+    assert rd == .Err(.MaxDepth)
+
+    // @derive(std.SoA, plasma_rt.Data) works cleanly on both Particle and Particle.SoA
+    let soa = TestParticle.SoA.new()
+    soa.push(TestParticle { x: 1.0, y: 2.0, mass: 3.5f32 })
+    soa.push(TestParticle { x: 4.0, y: 5.0, mass: 6.5f32 })
+    let v = soa.view_of()
+    assert v.x.len() == 2 && v.x[1] == 4.0 && v.mass[0] == 3.5f32
+
+    // OwnedSlice + PlasmaOwnedSlice descriptor wire roundtrip
+    let ov: Vec<f64> = [1.0, 2.5, 4.0]
+    let os = OwnedSlice.from_vec(move ov)
+    assert os.len() == 3 && os.view_of()[1] == 2.5
+    let desc = PlasmaOwnedSlice { ptr: 0x1000, len: 3, cap: 4, handle: 0xABCD }
+    let sw = WireWriter.new()
+    desc.encode_wire(mut sw)
+    let sraw = sw.into_vec()
+    let sc = WireCursor.new()
+    let sdec = PlasmaOwnedSlice.decode_wire(mut sc, sraw)?
+    sc.expect_eof(sraw)?
+    assert sdec == desc
+}
+
+@derive(Eq, Show, plasma_rt.Data)
+priv struct VecTreeNode {
+    children: Vec<VecTreeNode>
+}
+
+test "MAX_WIRE_DEPTH guards recursive Vec payloads against stack overflow" {
+    let w = WireWriter.new()
+    for _i in 0..80 {
+        w.write_len(1)
+    }
+    w.write_len(0)
+    let raw = w.into_vec()
+    let cur = WireCursor.new()
+    let res = try VecTreeNode.decode_wire(mut cur, raw)
+    assert res == .Err(.MaxDepth)
+}

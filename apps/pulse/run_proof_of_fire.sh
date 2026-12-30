@@ -86,8 +86,8 @@ echo "==> [Live 3/5] Running Swift 6 + SwiftUI Client (native Blood + @Observabl
 PULSE_URL="$URL" "$TARGET/pulse_swift_client"
 
 echo ""
-echo "==> [Live 4/5] Running Kotlin / JVM JNI Client (native Blood via JNI)..."
-"$JAVA_HOME_DIR/bin/java" -cp "$TARGET/pulse_jni_classes" blood.pulse.PulseNative "$TARGET/libpulse_jni.$LIB_EXT" "$URL"
+echo "==> [Live 4/5] Running Kotlin / JVM JNI Client (native Blood via JNI, -Xcheck:jni)..."
+"$JAVA_HOME_DIR/bin/java" -Xcheck:jni -cp "$TARGET/pulse_jni_classes" blood.pulse.PulseNative "$TARGET/libpulse_jni.$LIB_EXT" "$URL"
 
 echo ""
 echo "==> [Live 5/5] Running Rust Worker (--drain, claiming & executing via native Blood)..."

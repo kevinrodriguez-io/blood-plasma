@@ -65,6 +65,13 @@ pub fn priority_score(urgency: u32, impact: u32) -> u32 {
     (u * 6) + (imp * 4)
 }
 
+/// Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation`
+/// when `urgency == 0 || urgency > 10`; used to verify bidirectional dual-staticlib TLS isolation).
+@derive(plasma_rt.Export)
+pub fn checked_urgency(urgency: u32) -> u32 requires urgency > 0 && urgency <= 10 {
+    urgency
+}
+
 /// Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds.
 @derive(plasma_rt.Export)
 pub fn summarize_samples(samples: [MetricSample]) -> f64 {

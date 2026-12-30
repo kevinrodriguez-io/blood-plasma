@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -315,8 +316,132 @@ int main(void) {
         assert(ledger_ledger_unwatch(h, wh) == 1u);
     }
 
-    assert(ledger_ledger_drop(h) == 1u);
+    /* 7. Blood trap firewall propagation (integer_overflow, requires_violation, bounds_check)
+          and explicit thread lifecycle hooks */
+    {
+        assert(blood_thread_enter() == 0);
+        assert(blood_last_trap_code() == 0);
 
-    printf("PASS: C11 live test (with services, zero-polling async, cancel, push streams & watch)!\n");
+        /* integer_overflow on Tier 0 direct register call */
+        (void)ledger_add_cents(INT64_MAX, 1);
+        assert(blood_last_trap_code() != 0);
+        const char *ov_msg = blood_last_trap_msg();
+        assert(ov_msg != NULL && strstr(ov_msg, "integer_overflow") != NULL);
+
+        /* requires_violation on Tier 0 direct call */
+        (void)ledger_checked_positive(0);
+        assert(blood_last_trap_code() != 0);
+        const char *req_msg = blood_last_trap_msg();
+        assert(req_msg != NULL && strstr(req_msg, "requires_violation") != NULL);
+
+        /* Recovery: subsequent valid call clears trap state */
+        assert(ledger_checked_positive(42) == 42);
+        assert(blood_last_trap_code() == 0);
+
+        /* bounds_check on Tier 2 object method leaves object alive and usable */
+        uint8_t idx_in[8];
+        write_u64_le(idx_in, 999);
+        uint64_t nw = 0, nsp = 0;
+        (void)ledger_ledger_note_at(h, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp);
+        assert(blood_last_trap_code() != 0);
+        const char *bc_msg = blood_last_trap_msg();
+        assert(bc_msg != NULL && strstr(bc_msg, "bounds_check") != NULL);
+
+        /* Valid read recovers cleanly */
+        write_u64_le(idx_in, 0);
+        assert(ledger_ledger_note_at(h, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp) == PLASMA_STATUS_OK);
+        assert(blood_last_trap_code() == 0 && nsp == 0);
+        uint32_t note_len = read_u32_le(out_buf);
+        assert(note_len == 5 && memcmp(out_buf + 4, "audit", 5) == 0);
+
+        /* Cross-thread async worker trap propagates into caller TLS without hanging */
+        uint8_t trap_q[32];
+        write_u32_le(trap_q, 8);
+        memcpy(trap_q + 4, "__TRAP__", 8);
+        write_u64_le(trap_q + 12, 0);
+        double t_at = monotonic_sec();
+        uint64_t tah = ledger_fetch_quote_async_start(trap_q, 20);
+        assert(tah != 0);
+        uint64_t taw = 0, tasp = 0;
+        (void)ledger_async_await(tah, out_buf, sizeof(out_buf), &taw, &tasp);
+        assert(blood_last_trap_code() == 1);
+        assert(strstr(blood_last_trap_msg(), "integer_overflow") != NULL);
+        assert(monotonic_sec() - t_at < 2.0);
+        assert(ledger_checked_positive(5) == 5);
+        assert(blood_last_trap_code() == 0);
+
+        /* Cross-thread StreamSink producer trap delivers buffered items first, then propagates trap */
+        uint8_t trap_s[32];
+        write_u32_le(trap_s, 8);
+        memcpy(trap_s + 4, "__TRAP__", 8);
+        write_u32_le(trap_s + 12, 2);
+        write_u64_le(trap_s + 16, 0);
+        double t_st = monotonic_sec();
+        uint64_t tsub = ledger_stream_ticks_subscribe(trap_s, 24, 4u);
+        assert(tsub != 0);
+        int tcount = 0;
+        while (1) {
+            uint32_t pst = ledger_stream_next(tsub, out_buf, sizeof(out_buf), &taw, &tasp);
+            if (blood_last_trap_code() != 0) {
+                assert(blood_last_trap_code() == 1);
+                assert(strstr(blood_last_trap_msg(), "integer_overflow") != NULL);
+                break;
+            }
+            assert(pst == PLASMA_STREAM_POLL_ITEM && tasp == 0 && taw == 24);
+            tcount++;
+            assert(read_i64_le(out_buf) == tcount);
+        }
+        assert(tcount == 2);
+        assert(ledger_stream_free(tsub) == 1u);
+        assert(monotonic_sec() - t_st < 2.0);
+        assert(ledger_checked_positive(6) == 6);
+        assert(blood_last_trap_code() == 0);
+
+        /* Mutating trap + service-method trap poison handle cleanly -> PLASMA_STATUS_POISONED (8) + clean drop */
+        uint8_t doomed_in[32];
+        write_u32_le(doomed_in, 6);
+        memcpy(doomed_in + 4, "Doomed", 6);
+        write_i64_le(doomed_in + 10, 100);
+        assert(ledger_ledger_new(doomed_in, 18, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+        ledger_Ledger_handle h_mut = (ledger_Ledger_handle)read_i64_le(out_buf + 1);
+        uint8_t ov_dep[32];
+        write_i64_le(ov_dep, INT64_MAX);
+        write_u32_le(ov_dep + 8, 2);
+        ov_dep[12] = 'o'; ov_dep[13] = 'v';
+        (void)ledger_ledger_deposit(h_mut, ov_dep, 14, out_buf, sizeof(out_buf), &written, &spill);
+        assert(blood_last_trap_code() == 1 && strstr(blood_last_trap_msg(), "integer_overflow") != NULL);
+        assert(ledger_ledger_deposit(h_mut, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_POISONED);
+        assert(ledger_ledger_note_at(h_mut, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp) == PLASMA_STATUS_POISONED);
+        assert(ledger_ledger_drop(h_mut) == 1u);
+
+        assert(ledger_ledger_new(doomed_in, 18, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+        ledger_Ledger_handle h_svc = (ledger_Ledger_handle)read_i64_le(out_buf + 1);
+        (void)ledger_ledger_deposit_audited(h_svc, &vt, ov_dep, 14, out_buf, sizeof(out_buf), &written, &spill);
+        assert(blood_last_trap_code() == 1 && strstr(blood_last_trap_msg(), "integer_overflow") != NULL);
+        assert(ledger_ledger_deposit_audited(h_svc, &vt, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_POISONED);
+        assert(ledger_ledger_note_at(h_svc, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp) == PLASMA_STATUS_POISONED);
+        assert(ledger_ledger_drop(h_svc) == 1u);
+
+        /* Read-only trap leaves reads working, mutators/services return STATUS_POISONED (8)
+           without busy-spin, without cascade-poisoning cell, and without stuck STATUS_REENTRANT (4) */
+        assert(ledger_ledger_new(doomed_in, 18, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+        ledger_Ledger_handle h_ro = (ledger_Ledger_handle)read_i64_le(out_buf + 1);
+        assert(ledger_ledger_deposit(h_ro, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+        write_u64_le(idx_in, 999);
+        (void)ledger_ledger_note_at(h_ro, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp);
+        assert(blood_last_trap_code() == 4 && strstr(blood_last_trap_msg(), "bounds_check") != NULL);
+        write_u64_le(idx_in, 0);
+        assert(ledger_ledger_note_at(h_ro, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp) == PLASMA_STATUS_OK);
+        assert(ledger_ledger_deposit(h_ro, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_POISONED);
+        assert(ledger_ledger_deposit_audited(h_ro, &vt, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_POISONED);
+        /* Reads STILL succeed after mutator & service calls saw STATUS_POISONED (zero poison-cascade!) */
+        assert(ledger_ledger_note_at(h_ro, idx_in, 8, out_buf, sizeof(out_buf), &nw, &nsp) == PLASMA_STATUS_OK);
+        assert(ledger_ledger_drop(h_ro) == 1u);
+    }
+
+    assert(ledger_ledger_drop(h) == 1u);
+    blood_thread_leave();
+
+    printf("PASS: C11 live test (with services, zero-polling async, cancel, push streams, watch & trap firewall)!\n");
     return 0;
 }

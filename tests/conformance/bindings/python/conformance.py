@@ -4,13 +4,79 @@ from __future__ import annotations
 
 import ctypes
 import struct
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol, Sequence
 
 PLASMA_ABI_HASH: int = 0x1dc386160bed317f
 PLASMA_WIRE_VERSION: int = 1
+
+class PlasmaTrapError(RuntimeError):
+    """Raised when Blood code triggers a runtime trap across the Plasma FFI firewall."""
+    __slots__ = ("code", "trap_message")
+    def __init__(self, code: int, trap_message: str) -> None:
+        self.code = code
+        self.trap_message = trap_message
+        super().__init__(f"Blood Plasma trap (code {code}): {trap_message}")
+
+class _PlasmaThreadToken:
+    __slots__ = ("_enter_fn", "_leave_fn", "_registered", "_guard_depth")
+    def __init__(self, enter_fn: Any, leave_fn: Any) -> None:
+        self._enter_fn = enter_fn
+        self._leave_fn = None
+        self._registered = False
+        self._guard_depth = 0
+        enter_fn()
+        self._leave_fn = leave_fn
+        self._registered = True
+    def ensure_entered(self) -> None:
+        if not self._registered:
+            self._enter_fn()
+            self._registered = True
+    def guard_enter(self) -> None:
+        self.ensure_entered()
+        self._guard_depth += 1
+    def guard_leave(self) -> None:
+        if self._guard_depth > 0:
+            self._guard_depth -= 1
+            if self._guard_depth == 0 and self._registered:
+                self._registered = False
+                fn = self._leave_fn
+                if fn is not None:
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+    def leave(self) -> None:
+        self._guard_depth = 0
+        if self._registered:
+            self._registered = False
+            fn = self._leave_fn
+            if fn is not None:
+                try:
+                    fn()
+                except Exception:
+                    pass
+    def __del__(self) -> None:
+        self.leave()
+
+class PlasmaThreadGuard:
+    """Context manager for explicit Blood runtime thread registration and teardown.
+    Shares refcounted per-thread state with automatic TLS registration so nested guards
+    and `unregister_current_thread()` never double-call `thread_leave()`."""
+    __slots__ = ("_lib", "_active")
+    def __init__(self, lib: Any) -> None:
+        self._lib = lib
+        self._active = True
+        lib._guard_enter()
+    def close(self) -> None:
+        if self._active:
+            self._active = False
+            self._lib._guard_leave()
+    def __enter__(self) -> PlasmaThreadGuard: return self
+    def __exit__(self, *_: object) -> None: self.close()
 
 class PlasmaWireWriter:
     __slots__ = ("buf",)
@@ -33,8 +99,34 @@ class PlasmaWireWriter:
     def finish(self) -> bytes: return bytes(self.buf)
 
 class PlasmaWireReader:
-    __slots__ = ("data", "pos")
-    def __init__(self, data: bytes) -> None: self.data = data; self.pos = 0
+    __slots__ = ("data", "pos", "_depth")
+    def __init__(self, data: bytes) -> None: self.data = data; self.pos = 0; self._depth = 0
+    def _enter_depth(self) -> None:
+        self._depth += 1
+        if self._depth > 64: raise ValueError("plasma wire max depth exceeded")
+    def _leave_depth(self) -> None:
+        if self._depth > 0: self._depth -= 1
+    def read_list(self, read_elem: Any) -> list[Any]:
+        self._enter_depth()
+        try: return [read_elem(self) for _ in range(self.read_u32())]
+        finally: self._leave_depth()
+    def read_set(self, read_elem: Any) -> set[Any]:
+        self._enter_depth()
+        try: return {read_elem(self) for _ in range(self.read_u32())}
+        finally: self._leave_depth()
+    def read_map(self, read_key: Any, read_val: Any) -> dict[Any, Any]:
+        self._enter_depth()
+        try: return {read_key(self): read_val(self) for _ in range(self.read_u32())}
+        finally: self._leave_depth()
+    def read_opt(self, read_elem: Any) -> Any:
+        if self.read_u8() == 0: return None
+        self._enter_depth()
+        try: return read_elem(self)
+        finally: self._leave_depth()
+    def read_box(self, read_elem: Any) -> Any:
+        self._enter_depth()
+        try: return read_elem(self)
+        finally: self._leave_depth()
     def _take(self, fmt: str, n: int) -> Any:
         v = struct.unpack_from(fmt, self.data, self.pos)[0]; self.pos += n; return v
     def read_u8(self) -> int: return self._take("<B", 1)
@@ -68,6 +160,13 @@ def _aligned_array(c_type: Any, items: Sequence[Any], align: int) -> tuple[Any, 
         arr[i] = item
     return raw, ctypes.byref(arr)
 
+class Priority(IntEnum):
+    """C-style `@repr(u32)` enum passed directly in registers & Blittable structs."""
+    LOW = 0
+    NORMAL = 1
+    HIGH = 2
+    CRITICAL = 3
+
 class _C_NumericExtremes(ctypes.Structure):
     _fields_ = [
         ("v_i8", ctypes.c_int8),
@@ -86,6 +185,9 @@ class _C_NumericExtremes(ctypes.Structure):
 
 @dataclass(frozen=True, slots=True)
 class NumericExtremes:
+    """All numeric primitives + C-style enum in a Tier-1 `@repr(C)` Blittable struct
+    (exercises every integer width, signed/unsigned extremes, IEEE-754 floats, and C11 padding).
+    """
     v_i8: int
     v_u8: int
     v_i16: int
@@ -109,6 +211,7 @@ class _C_Aligned16(ctypes.Structure):
 
 @dataclass(frozen=True, slots=True)
 class Aligned16:
+    """Overaligned `@repr(C) @align(16)` struct verifying cross-language alignment proofs."""
     id: int
     weight: float
     def _to_c(self) -> _C_Aligned16: return _C_Aligned16(id=self.id, weight=self.weight)
@@ -124,6 +227,9 @@ class _C_OuterPadded(ctypes.Structure):
 
 @dataclass(frozen=True, slots=True)
 class OuterPadded:
+    """Nested `@repr(C)` struct containing an overaligned `@align(16)` inner struct
+    (32 bytes, align 16, inner at offset 16).
+    """
     tag: int
     inner: Aligned16
     def _to_c(self) -> _C_OuterPadded: return _C_OuterPadded(tag=self.tag, inner=self.inner._to_c())
@@ -132,22 +238,19 @@ class OuterPadded:
 
 @dataclass(frozen=True, slots=True)
 class InnerLeaf:
+    """Rich Tier-2 Wire leaf record containing Unicode strings, f64, and NUL-bearing byte slices."""
     label: str
     weight: float
     raw: bytes
 
 @dataclass(frozen=True, slots=True)
 class NestedEnvelope:
+    """Deeply nested Wire structure exercising `Option<Vec<Map<str, PayloadEnum>>>`."""
     data: list[dict[str, PayloadEnum]] | None
     memo: str | None
     flag: bool
 
-class Priority(IntEnum):
-    LOW = 0
-    NORMAL = 1
-    HIGH = 2
-    CRITICAL = 3
-
+# Tagged payload enum with unit, numeric, IEEE-754 float, Unicode/bytes, and nested record variants.
 @dataclass(frozen=True, slots=True)
 class PayloadEnum_Empty:
     pass
@@ -167,9 +270,10 @@ class PayloadEnum_TextBlob:
 class PayloadEnum_Nested:
     leaf: InnerLeaf
     priority: Priority
+PayloadEnum = PayloadEnum_Empty | PayloadEnum_IntPair | PayloadEnum_FloatSpecial | PayloadEnum_TextBlob | PayloadEnum_Nested
 
 class ConformanceError(Exception):
-    pass
+    """Typed Blood error enum with both unit and payload variants."""
 
 class ConformanceError_NegativeInput(ConformanceError):
     def __init__(self, value: int) -> None:
@@ -257,8 +361,8 @@ def _enc_nested_envelope(w: PlasmaWireWriter, v: NestedEnvelope) -> None:
     w.write_bool(v.flag)
 def _dec_nested_envelope(r: PlasmaWireReader) -> NestedEnvelope:
     return NestedEnvelope(
-        data=([{r.read_str(): _dec_payload_enum(r) for _ in range(r.read_u32())} for _ in range(r.read_u32())] if r.read_u8() != 0 else None),
-        memo=(r.read_str() if r.read_u8() != 0 else None),
+        data=r.read_opt(lambda r: r.read_list(lambda r: r.read_map(lambda r: r.read_str(), lambda r: _dec_payload_enum(r)))),
+        memo=r.read_opt(lambda r: r.read_str()),
         flag=r.read_bool(),
     )
 
@@ -322,8 +426,21 @@ def _enc_conformance_error(w: PlasmaWireWriter, err: ConformanceError) -> None:
 class ConformanceLibrary:
     def __init__(self, lib_path: str | Path) -> None:
         self._lib = ctypes.CDLL(str(lib_path))
+        self._tls = threading.local()
+        self._lib.blood_thread_enter.argtypes = []
+        self._lib.blood_thread_enter.restype = ctypes.c_int32
+        self._lib.blood_thread_leave.argtypes = []
+        self._lib.blood_thread_leave.restype = None
+        self._lib.blood_last_trap_code.argtypes = []
+        self._lib.blood_last_trap_code.restype = ctypes.c_int32
+        self._lib.blood_last_trap_msg.argtypes = []
+        self._lib.blood_last_trap_msg.restype = ctypes.c_char_p
+        self._lib.blood_cdylib_last_trap.argtypes = []
+        self._lib.blood_cdylib_last_trap.restype = ctypes.c_int32
+        self._ensure_thread()
         self._lib.conformance_abi_hash.restype = ctypes.c_uint64
         got = int(self._lib.conformance_abi_hash())
+        self._check_trap()
         if got != PLASMA_ABI_HASH:
             raise RuntimeError(f"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}")
         self._lib.conformance_wire_version.restype = ctypes.c_uint32
@@ -333,10 +450,6 @@ class ConformanceLibrary:
         self._lib.conformance_buf_free.restype = ctypes.c_uint32
         self._lib.conformance_buf_create.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         self._lib.conformance_buf_create.restype = ctypes.c_uint64
-        self._lib.blood_last_trap_code.argtypes = []
-        self._lib.blood_last_trap_code.restype = ctypes.c_int32
-        self._lib.blood_last_trap_msg.argtypes = []
-        self._lib.blood_last_trap_msg.restype = ctypes.c_char_p
         self._lib.conformance_echo_bool.argtypes = [ctypes.c_bool]
         self._lib.conformance_echo_bool.restype = ctypes.c_bool
         self._lib.conformance_echo_i8.argtypes = [ctypes.c_int8]
@@ -404,7 +517,62 @@ class ConformanceLibrary:
         self._lib.conformance_stress_counter_notes.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
         self._lib.conformance_stress_counter_notes.restype = ctypes.c_uint32
 
+    def _ensure_thread(self) -> _PlasmaThreadToken:
+        tok = getattr(self._tls, "token", None)
+        if tok is None:
+            tok = _PlasmaThreadToken(
+                self._lib.blood_thread_enter,
+                self._lib.blood_thread_leave,
+            )
+            self._tls.token = tok
+        else:
+            tok.ensure_entered()
+        return tok
+
+    def _guard_enter(self) -> None:
+        tok = getattr(self._tls, "token", None)
+        if tok is None:
+            tok = _PlasmaThreadToken(
+                self._lib.blood_thread_enter,
+                self._lib.blood_thread_leave,
+            )
+            self._tls.token = tok
+            tok._guard_depth = 1
+        else:
+            tok.guard_enter()
+
+    def _guard_leave(self) -> None:
+        tok = getattr(self._tls, "token", None)
+        if tok is not None:
+            tok.guard_leave()
+
+    def register_current_thread(self) -> None:
+        self._ensure_thread()
+
+    def unregister_current_thread(self) -> None:
+        tok = getattr(self._tls, "token", None)
+        if tok is not None:
+            tok.leave()
+
+    def thread_scope(self) -> PlasmaThreadGuard:
+        return PlasmaThreadGuard(self)
+
+    def last_trap(self) -> PlasmaTrapError | None:
+        """Reads the current thread's Blood trap state (persists until overwritten by the next FFI call)."""
+        code = int(self._lib.blood_last_trap_code())
+        if code == 0:
+            return None
+        raw_msg = self._lib.blood_last_trap_msg()
+        msg = raw_msg.decode("utf-8", errors="replace") if raw_msg else "unknown Blood trap"
+        return PlasmaTrapError(code, msg)
+
+    def _check_trap(self) -> None:
+        trap = self.last_trap()
+        if trap is not None:
+            raise trap
+
     def _call_wire(self, sym: str, payload: bytes, handle: int | None = None, vt_ptrs: tuple[Any, ...] = ()) -> bytes:
+        self._ensure_thread()
         fn = getattr(self._lib, sym)
         in_buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload) if payload else None
         scratch = (ctypes.c_uint8 * 4096)()
@@ -414,14 +582,15 @@ class ConformanceLibrary:
             st = fn(*vt_ptrs, in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))
         else:
             st = fn(handle, *vt_ptrs, in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))
+        trap = self.last_trap()
+        if trap is not None:
+            if spill.value != 0: self._lib.conformance_buf_free(spill.value)
+            raise trap
         if st != 0:
             if spill.value != 0: self._lib.conformance_buf_free(spill.value)
+            if st == 8:
+                raise RuntimeError(f"Plasma FFI call {sym} failed with status 8 (object handle poisoned by earlier Blood trap)")
             raise RuntimeError(f"Plasma FFI call {sym} failed with status {st}")
-        if int(self._lib.blood_last_trap_code()) != 0:
-            if spill.value != 0: self._lib.conformance_buf_free(spill.value)
-            raw_msg = self._lib.blood_last_trap_msg()
-            msg = raw_msg.decode("utf-8", errors="replace") if raw_msg else "unknown"
-            raise RuntimeError(f"Plasma Blood trap in {sym}: {msg}")
         if spill.value == 0:
             return bytes(scratch[:written.value])
         try:
@@ -433,56 +602,109 @@ class ConformanceLibrary:
         return bytes(out_arr)
 
     def echo_bool(self, v: bool) -> bool:
-        return self._lib.conformance_echo_bool(v)
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_bool(v)
+        self._check_trap()
+        return _res
 
     def echo_i8(self, v: int) -> int:
-        return self._lib.conformance_echo_i8(v)
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_i8(v)
+        self._check_trap()
+        return _res
 
     def echo_u8(self, v: int) -> int:
-        return self._lib.conformance_echo_u8(v)
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_u8(v)
+        self._check_trap()
+        return _res
 
     def echo_i16(self, v: int) -> int:
-        return self._lib.conformance_echo_i16(v)
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_i16(v)
+        self._check_trap()
+        return _res
 
     def echo_u16(self, v: int) -> int:
-        return self._lib.conformance_echo_u16(v)
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_u16(v)
+        self._check_trap()
+        return _res
 
     def echo_i32(self, v: int) -> int:
-        return self._lib.conformance_echo_i32(v)
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_i32(v)
+        self._check_trap()
+        return _res
 
     def echo_u32(self, v: int) -> int:
-        return self._lib.conformance_echo_u32(v)
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_u32(v)
+        self._check_trap()
+        return _res
 
     def echo_i64(self, v: int) -> int:
-        return self._lib.conformance_echo_i64(v)
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_i64(v)
+        self._check_trap()
+        return _res
 
     def echo_u64(self, v: int) -> int:
-        return self._lib.conformance_echo_u64(v)
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_u64(v)
+        self._check_trap()
+        return _res
 
     def echo_f32(self, v: float) -> float:
-        return self._lib.conformance_echo_f32(v)
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_f32(v)
+        self._check_trap()
+        return _res
 
     def echo_f64(self, v: float) -> float:
-        return self._lib.conformance_echo_f64(v)
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_f64(v)
+        self._check_trap()
+        return _res
 
     def echo_priority(self, p: Priority) -> Priority:
-        return Priority(self._lib.conformance_echo_priority(p))
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_priority(p)
+        self._check_trap()
+        return Priority(_res)
 
     def f32_bits(self, v: float) -> int:
-        return self._lib.conformance_f32_bits(v)
+        """Exposes exact IEEE-754 bit pattern of an `f32` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals)."""
+        self._ensure_thread()
+        _res = self._lib.conformance_f32_bits(v)
+        self._check_trap()
+        return _res
 
     def f64_bits(self, v: float) -> int:
-        return self._lib.conformance_f64_bits(v)
+        """Exposes exact IEEE-754 bit pattern of an `f64` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals)."""
+        self._ensure_thread()
+        _res = self._lib.conformance_f64_bits(v)
+        self._check_trap()
+        return _res
 
     def echo_extremes(self, x: NumericExtremes) -> NumericExtremes:
-        return NumericExtremes._from_c(self._lib.conformance_echo_extremes(x._to_c()))
+        self._ensure_thread()
+        _res = self._lib.conformance_echo_extremes(x._to_c())
+        self._check_trap()
+        return NumericExtremes._from_c(_res)
 
     def sum_outer_padded(self, xs: Sequence[OuterPadded]) -> float:
         _keep_0, _ptr_0 = _aligned_array(_C_OuterPadded, [x._to_c() for x in xs], 16)
-        return self._lib.conformance_sum_outer_padded(_ptr_0, len(xs))
+        self._ensure_thread()
+        _res = self._lib.conformance_sum_outer_padded(_ptr_0, len(xs))
+        self._check_trap()
+        return _res
 
     def dot_f64_slices(self, a: Sequence[float], b: Sequence[float]) -> float:
-        return self._lib.conformance_dot_f64_slices((ctypes.c_double * len(a))(*a), len(a), (ctypes.c_double * len(b))(*b), len(b))
+        self._ensure_thread()
+        _res = self._lib.conformance_dot_f64_slices((ctypes.c_double * len(a))(*a), len(a), (ctypes.c_double * len(b))(*b), len(b))
+        self._check_trap()
+        return _res
 
     def echo_str(self, s: str) -> str:
         w = PlasmaWireWriter()
@@ -506,6 +728,7 @@ class ConformanceLibrary:
         return r.read_bytes()
 
     def make_spill_str(self, byte_len: int, fill_ascii: int) -> str:
+        """Generates a large ASCII payload (`>= 65536` bytes) exercising the `std.hot` spill path."""
         w = PlasmaWireWriter()
         w.write_u32(byte_len)
         w.write_u8(fill_ascii)
@@ -530,9 +753,16 @@ class ConformanceLibrary:
         return r.read_str()
 
     def trigger_trap_direct(self, kind: int) -> int:
-        return self._lib.conformance_trigger_trap_direct(kind)
+        """`kind == 0` succeeds returning 42; `kind == 1` triggers `assert false`;
+        `kind == 2` triggers checked signed integer overflow.
+        """
+        self._ensure_thread()
+        _res = self._lib.conformance_trigger_trap_direct(kind)
+        self._check_trap()
+        return _res
 
     def trigger_trap_wire(self, kind: int, tag: str) -> str:
+        """Wire-mode trap probe: `kind == 0` succeeds returning `"ok:<tag>"`; `kind != 0` traps."""
         w = PlasmaWireWriter()
         w.write_u32(kind)
         w.write_str(tag)
@@ -550,6 +780,9 @@ class ConformanceLibrary:
         return StressCounter(self, r.read_u64())
 
 class StressCounter:
+    """Stateful cross-thread Blood object for double-close, use-after-close,
+    concurrent multi-threaded access, and leak-check conformance tests.
+    """
     __slots__ = ("_lib", "_handle")
     def __init__(self, lib: ConformanceLibrary, handle: int) -> None:
         self._lib = lib; self._handle = handle
@@ -562,10 +795,16 @@ class StressCounter:
     def __del__(self) -> None: self.close()
 
     def value(self) -> int:
-        return self._lib._lib.conformance_stress_counter_value(self._handle)
+        self._lib._ensure_thread()
+        _res = self._lib._lib.conformance_stress_counter_value(self._handle)
+        self._lib._check_trap()
+        return _res
 
     def add(self, delta: int) -> int:
-        return self._lib._lib.conformance_stress_counter_add(self._handle, delta)
+        self._lib._ensure_thread()
+        _res = self._lib._lib.conformance_stress_counter_add(self._handle, delta)
+        self._lib._check_trap()
+        return _res
 
     def checked_add(self, delta: int) -> int:
         w = PlasmaWireWriter()
@@ -592,5 +831,5 @@ class StressCounter:
         w = PlasmaWireWriter()
         out = self._lib._call_wire("conformance_stress_counter_notes", w.finish(), self._handle)
         r = PlasmaWireReader(out)
-        return [r.read_str() for _ in range(r.read_u32())]
+        return r.read_list(lambda r: r.read_str())
 

@@ -35,6 +35,7 @@ internal sealed class PlasmaWireWriter
     public void WriteF64(double v) => WriteI64(BitConverter.DoubleToInt64Bits(v));
     public void WriteStr(string s) { var b = Encoding.UTF8.GetBytes(s); WriteU32((uint)b.Length); Ensure(b.Length); b.CopyTo(_buf, _pos); _pos += b.Length; }
     public void WriteBytes(byte[] b) { WriteU32((uint)b.Length); Ensure(b.Length); b.CopyTo(_buf, _pos); _pos += b.Length; }
+    public void WriteUuid(Guid g) { Ensure(16); g.TryWriteBytes(_buf.AsSpan(_pos, 16), bigEndian: true, out _); _pos += 16; }
     public ReadOnlySpan<byte> AsSpan() => _buf.AsSpan(0, _pos);
 }
 
@@ -42,6 +43,9 @@ internal ref struct PlasmaWireReader(ReadOnlySpan<byte> data)
 {
     private readonly ReadOnlySpan<byte> _data = data;
     private int _pos = 0;
+    private int _depth = 0;
+    public void EnterDepth() { if (++_depth > 64) throw new InvalidOperationException("Blood Plasma max wire depth exceeded"); }
+    public void LeaveDepth() { if (_depth > 0) _depth--; }
     public byte ReadU8() => _data[_pos++];
     public sbyte ReadI8() => (sbyte)_data[_pos++];
     public bool ReadBool() => ReadU8() != 0;
@@ -55,6 +59,7 @@ internal ref struct PlasmaWireReader(ReadOnlySpan<byte> data)
     public double ReadF64() => BitConverter.Int64BitsToDouble(ReadI64());
     public string ReadStr() { int n = (int)ReadU32(); var s = Encoding.UTF8.GetString(_data.Slice(_pos, n)); _pos += n; return s; }
     public byte[] ReadBytes() { int n = (int)ReadU32(); var b = _data.Slice(_pos, n).ToArray(); _pos += n; return b; }
+    public Guid ReadUuid() { var g = new Guid(_data.Slice(_pos, 16), bigEndian: true); _pos += 16; return g; }
 }
 
 internal static class PlasmaHelpers
@@ -62,35 +67,222 @@ internal static class PlasmaHelpers
     public delegate T ElemReader<T>(ref PlasmaWireReader r);
     public static List<T> ReadList<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
     {
-        int n = (int)r.ReadU32();
-        var list = new List<T>(Math.Min(n, 4096));
-        for (int i = 0; i < n; i++) list.Add(readElem(ref r));
-        return list;
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var list = new List<T>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) list.Add(readElem(ref r));
+            return list;
+        }
+        finally { r.LeaveDepth(); }
+    }
+    public static HashSet<T> ReadSet<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
+    {
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var set = new HashSet<T>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) set.Add(readElem(ref r));
+            return set;
+        }
+        finally { r.LeaveDepth(); }
     }
     public static Dictionary<K, V> ReadDict<K, V>(ref PlasmaWireReader r, ElemReader<K> readKey, ElemReader<V> readVal) where K : notnull
     {
-        int n = (int)r.ReadU32();
-        var dict = new Dictionary<K, V>(Math.Min(n, 4096));
-        for (int i = 0; i < n; i++) { var k = readKey(ref r); dict[k] = readVal(ref r); }
-        return dict;
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var dict = new Dictionary<K, V>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) { var k = readKey(ref r); dict[k] = readVal(ref r); }
+            return dict;
+        }
+        finally { r.LeaveDepth(); }
+    }
+    public static T ReadBox<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
+    {
+        r.EnterDepth();
+        try { return readElem(ref r); }
+        finally { r.LeaveDepth(); }
     }
 }
+{{#if has_owned_slices}}
+
+/// <summary>Thread-safe zero-copy ReadOnlySpan view over Blood-owned memory (`plasma_rt.OwnedSlice&lt;T&gt;`). Prefer WithSpan for race-free scoped access.</summary>
+public sealed class PlasmaOwnedSlice<T> : IDisposable where T : unmanaged
+{
+    public delegate TResult SpanFunc<TResult>(ReadOnlySpan<T> span);
+    private readonly object _lock = new();
+    private ulong _ptr;
+    private int _len;
+    private readonly int _cap;
+    private ulong _handle;
+    private readonly Func<ulong, uint> _dropFn;
+    internal PlasmaOwnedSlice(ulong ptr, ulong len, ulong cap, ulong handle, Func<ulong, uint> dropFn)
+    {
+        _ptr = ptr; _len = checked((int)len); _cap = checked((int)cap); _handle = handle; _dropFn = dropFn;
+    }
+    public int Length { get { lock (_lock) return _len; } }
+    public int Capacity => _cap;
+    public bool IsEmpty => Length == 0;
+    [Obsolete("Use WithSpan or ToArray for race-free scoped access")]
+    public unsafe ReadOnlySpan<T> UnsafeSpan
+    {
+        get
+        {
+            lock (_lock)
+            {
+                if (_len == 0 || _ptr == 0 || _handle == 0) return ReadOnlySpan<T>.Empty;
+                return new ReadOnlySpan<T>((void*)(nuint)_ptr, _len);
+            }
+        }
+    }
+    public unsafe TResult WithSpan<TResult>(SpanFunc<TResult> fn)
+    {
+        lock (_lock)
+        {
+            var span = (_len > 0 && _ptr != 0 && _handle != 0)
+                ? new ReadOnlySpan<T>((void*)(nuint)_ptr, _len)
+                : ReadOnlySpan<T>.Empty;
+            return fn(span);
+        }
+    }
+    public T[] ToArray() => WithSpan(static s => s.ToArray());
+    public void Dispose()
+    {
+        ulong h;
+        lock (_lock)
+        {
+            h = _handle;
+            _handle = 0;
+            _ptr = 0;
+            _len = 0;
+        }
+        if (h != 0) _dropFn(h);
+        GC.SuppressFinalize(this);
+    }
+    ~PlasmaOwnedSlice() => Dispose();
+}
+{{/if}}
 
 {{#if has_streams}}
 public readonly record struct PlasmaUnit;
 {{/if}}
+public sealed class PlasmaTrapError : Exception
+{
+    public int Code { get; }
+    public string TrapMessage { get; }
+    public PlasmaTrapError(int code, string trapMessage)
+        : base($"Blood Plasma trap (code {code}): {trapMessage}")
+    {
+        Code = code;
+        TrapMessage = trapMessage;
+    }
+}
+
+internal static class PlasmaThreadHook
+{
+    [ThreadStatic]
+    private static bool _registered;
+    [ThreadStatic]
+    private static uint _guardDepth;
+
+    public static void EnsureRegistered()
+    {
+        if (!_registered)
+        {
+            _ = {{mod_pascal}}Plasma.Native.{{sym_rt_thread_enter}}();
+            _registered = true;
+        }
+    }
+
+    public static void RegisterCurrentThread() => EnsureRegistered();
+
+    public static void GuardEnter()
+    {
+        EnsureRegistered();
+        _guardDepth += 1u;
+    }
+
+    public static void GuardLeave()
+    {
+        if (_guardDepth > 0u)
+        {
+            _guardDepth -= 1u;
+            if (_guardDepth == 0u && _registered)
+            {
+                _registered = false;
+                {{mod_pascal}}Plasma.Native.{{sym_rt_thread_leave}}();
+            }
+        }
+    }
+
+    public static void UnregisterCurrentThread()
+    {
+        _guardDepth = 0u;
+        if (_registered)
+        {
+            _registered = false;
+            {{mod_pascal}}Plasma.Native.{{sym_rt_thread_leave}}();
+        }
+    }
+}
+
+/// <summary>
+/// Scoped helper for deterministic Blood runtime thread registration and teardown.
+/// Note: .NET <c>[ThreadStatic]</c> fields do not run destructors on OS thread exit; wrap
+/// short-lived worker threads in <c>using var _ = new PlasmaThreadGuard();</c> or call
+/// <c>UnregisterCurrentThread()</c> before the thread exits.
+/// </summary>
+public sealed class PlasmaThreadGuard : IDisposable
+{
+    private bool _active = true;
+    public PlasmaThreadGuard() => PlasmaThreadHook.GuardEnter();
+    public void Dispose()
+    {
+        if (_active)
+        {
+            _active = false;
+            PlasmaThreadHook.GuardLeave();
+        }
+    }
+}
+
 internal static class PlasmaTransport
 {
+    public static PlasmaTrapError? LastTrap()
+    {
+        int code = {{mod_pascal}}Plasma.Native.{{sym_rt_last_trap_code}}();
+        if (code == 0) return null;
+        nint msgPtr = {{mod_pascal}}Plasma.Native.{{sym_rt_last_trap_msg}}();
+        string msg = msgPtr != 0 ? (Marshal.PtrToStringUTF8(msgPtr) ?? "unknown Blood trap") : "unknown Blood trap";
+        return new PlasmaTrapError(code, msg);
+    }
+
+    public static void CheckTrap()
+    {
+        var trap = LastTrap();
+        if (trap is not null) throw trap;
+    }
+
+    private static string FormatStatusError(uint st) =>
+        st == 8u
+            ? "Plasma FFI failed with status 8 (object handle poisoned by earlier Blood trap)"
+            : $"Plasma FFI failed with status {st}";
+
     public unsafe delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
     public static unsafe byte[] CallWire(ReadOnlySpan<byte> input, WireInvoker invoker)
     {
+        PlasmaThreadHook.EnsureRegistered();
         byte* scratch = stackalloc byte[4096];
         fixed (byte* inPtr = input)
         {
             uint st = invoker(inPtr, (nuint)input.Length, scratch, 4096, out ulong written, out ulong spill);
-            if (st != 0) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException($"Plasma FFI failed with status {st}"); }
-            int trap = {{mod_pascal}}Plasma.Native.blood_last_trap_code();
-            if (trap != 0) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException($"Plasma Blood trap (code {trap})"); }
+            var trap = LastTrap();
+            if (trap is not null) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw trap; }
+            if (st != 0) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException(FormatStatusError(st)); }
             if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
             byte[] outArr;
             try { outArr = new byte[(int)written]; } catch { {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw; }
@@ -104,18 +296,29 @@ internal static class PlasmaTransport
     public unsafe delegate ulong AsyncStarter(byte* inPtr, nuint inLen);
     public static unsafe ulong StartAsync(ReadOnlySpan<byte> input, AsyncStarter starter)
     {
+        PlasmaThreadHook.EnsureRegistered();
         fixed (byte* inPtr = input)
         {
-            return starter(inPtr, (nuint)input.Length);
+            ulong h = starter(inPtr, (nuint)input.Length);
+            var trap = LastTrap();
+            if (trap is not null)
+            {
+                if (h != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_async_free(h);
+                throw trap;
+            }
+            return h;
         }
     }
     private static unsafe byte[] AwaitAsyncBlocking(ulong handle, int[] doneFlag, CancellationToken ct)
     {
+        PlasmaThreadHook.EnsureRegistered();
         byte* scratch = stackalloc byte[4096];
         uint st = {{mod_pascal}}Plasma.Native.{{pfx}}_async_await(handle, scratch, 4096, out ulong written, out ulong spill);
         Volatile.Write(ref doneFlag[0], 1);
+        var trap = LastTrap();
+        if (trap is not null) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw trap; }
         if (st == 6u) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new OperationCanceledException(ct); }
-        if (st != 0) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException($"Plasma async FFI failed with status {st}"); }
+        if (st != 0) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException(FormatStatusError(st)); }
         if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
         byte[] outArr;
         try { outArr = new byte[(int)written]; } catch { {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw; }
@@ -126,7 +329,7 @@ internal static class PlasmaTransport
     {
         if (handle == 0) throw new InvalidOperationException("Blood Plasma async start failed");
         var doneFlag = new int[1];
-        using var reg = ct.Register(() => { if (Volatile.Read(ref doneFlag[0]) == 0) {{mod_pascal}}Plasma.Native.{{pfx}}_async_cancel(handle); });
+        using var reg = ct.Register(() => { if (Volatile.Read(ref doneFlag[0]) == 0) { PlasmaThreadHook.EnsureRegistered(); {{mod_pascal}}Plasma.Native.{{pfx}}_async_cancel(handle); } });
         return await RunBlocking(() => AwaitAsyncBlocking(handle, doneFlag, ct)).ConfigureAwait(false);
     }
 {{/if}}
@@ -134,15 +337,30 @@ internal static class PlasmaTransport
     public unsafe delegate ulong StreamSubscriber(byte* inPtr, nuint inLen, uint capacity);
     public static unsafe ulong SubscribeStream(ReadOnlySpan<byte> input, uint capacity, StreamSubscriber subscriber)
     {
+        PlasmaThreadHook.EnsureRegistered();
         fixed (byte* inPtr = input)
         {
-            return subscriber(inPtr, (nuint)input.Length, capacity);
+            ulong sub = subscriber(inPtr, (nuint)input.Length, capacity);
+            var trap = LastTrap();
+            if (trap is not null)
+            {
+                if (sub != 0)
+                {
+                    {{mod_pascal}}Plasma.Native.{{pfx}}_stream_close(sub);
+                    {{mod_pascal}}Plasma.Native.{{pfx}}_stream_free(sub);
+                }
+                throw trap;
+            }
+            return sub;
         }
     }
     public static unsafe byte[]? StreamNext(ulong subHandle)
     {
+        PlasmaThreadHook.EnsureRegistered();
         byte* scratch = stackalloc byte[4096];
         uint st = {{mod_pascal}}Plasma.Native.{{pfx}}_stream_next(subHandle, scratch, 4096, out ulong written, out ulong spill);
+        var trap = LastTrap();
+        if (trap is not null) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw trap; }
         if (st == 3u) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException("Plasma stream spill allocation failed"); }
         if (st != 1u) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); return null; }
         if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
@@ -183,7 +401,7 @@ public sealed class {{obj}} : IDisposable
     public void Dispose()
     {
         long h = Interlocked.Exchange(ref _handle, 0);
-        if (h != 0) {{mod_pascal}}Plasma.Native.{{drop_sym}}((ulong)h);
+        if (h != 0) { PlasmaThreadHook.EnsureRegistered(); {{mod_pascal}}Plasma.Native.{{drop_sym}}((ulong)h); }
         GC.SuppressFinalize(this);
     }
     ~{{obj}}() => Dispose();
@@ -207,9 +425,16 @@ pub fn gen_csharp(c: Contract) -> str {
     w.line("public const uint WireVersion = 1u;")
     w.line("private const string LibName = \"${m.pfx}_plasma\";")
     w.blank()
+    w.line("public static void RegisterCurrentThread() => PlasmaThreadHook.RegisterCurrentThread();")
+    w.line("public static void UnregisterCurrentThread() => PlasmaThreadHook.UnregisterCurrentThread();")
+    w.line("public static PlasmaTrapError? LastTrap() => PlasmaTransport.LastTrap();")
+    w.line("public static void CheckTrap() => PlasmaTransport.CheckTrap();")
+    w.blank()
     w.line("public static void VerifyAbi()")
     w.open("{")
+    w.line("PlasmaThreadHook.EnsureRegistered();")
     w.line("ulong actual = Native.${m.sym_abi_hash}();")
+    w.line("PlasmaTransport.CheckTrap();")
     w.line("if (actual != ExpectedAbiHash)")
     w.line("    throw new InvalidOperationException($$\"Blood Plasma ABI mismatch: expected 0x{ExpectedAbiHash:x16}, got 0x{actual:x16}\");")
     for lr in m.records {
@@ -240,7 +465,11 @@ pub fn gen_csharp(c: Contract) -> str {
     // Native [LibraryImport] declarations
     w.line("internal static unsafe partial class Native")
     w.open("{")
-    w.line("[LibraryImport(LibName)] internal static partial int blood_last_trap_code();")
+    w.line("[LibraryImport(LibName)] internal static partial int ${m.sym_rt_thread_enter}();")
+    w.line("[LibraryImport(LibName)] internal static partial void ${m.sym_rt_thread_leave}();")
+    w.line("[LibraryImport(LibName)] internal static partial int ${m.sym_rt_last_trap_code}();")
+    w.line("[LibraryImport(LibName)] internal static partial nint ${m.sym_rt_last_trap_msg}();")
+    w.line("[LibraryImport(LibName)] internal static partial int ${m.sym_rt_cdylib_last_trap}();")
     w.line("[LibraryImport(LibName)] internal static partial ulong ${m.sym_abi_hash}();")
     w.line("[LibraryImport(LibName)] internal static partial uint ${m.sym_wire_version}();")
     w.line("[LibraryImport(LibName)] internal static partial ulong ${m.sym_buf_drain}(ulong handle, byte* dstPtr, nuint dstLen);")
@@ -262,13 +491,21 @@ pub fn gen_csharp(c: Contract) -> str {
         w.line("[LibraryImport(LibName)] internal static partial ulong ${m.sym_watch_next}(ulong watchHandle);")
         w.line("[LibraryImport(LibName)] internal static partial ulong ${m.sym_watch_try_next}(ulong watchHandle);")
     }
+    for oe in m.owned_slice_elems {
+        if oe.used_as_owned_slice {
+            w.line("[LibraryImport(LibName)] internal static partial uint ${oe.drop_sym}(ulong handle);")
+        }
+    }
+    for lsoa in m.soa_records {
+        w.line("[LibraryImport(LibName)] internal static partial uint ${lsoa.drop_sym}(ulong handle);")
+    }
     for lf in m.functions {
         if lf.is_async {
             emit_cs_async_pinvoke(mut w, lf.def.c_symbol, lf.svcs, false)
         } else if lf.uses_stream_sink {
             emit_cs_stream_pinvoke(mut w, lf.def.c_symbol, lf.svcs, false)
         } else {
-            emit_cs_pinvoke(mut w, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
+            emit_cs_pinvoke(mut w, m.c, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
         }
     }
     for lo in m.objects {
@@ -285,12 +522,12 @@ pub fn gen_csharp(c: Contract) -> str {
                 emit_cs_stream_pinvoke(mut w, md.c_symbol, lm.svcs, true)
             } else if md.kind == .Constructor {
                 if md.pass_mode != .Wire {
-                    emit_cs_pinvoke(mut w, md.c_symbol, md.pass_mode, md.params, lm.svcs, TypeRef.prim(.U64), false)
+                    emit_cs_pinvoke(mut w, m.c, md.c_symbol, md.pass_mode, md.params, lm.svcs, TypeRef.prim(.U64), false)
                 } else {
                     emit_cs_wire_pinvoke(mut w, md.c_symbol, lm.svcs, false)
                 }
             } else {
-                emit_cs_pinvoke(mut w, md.c_symbol, md.pass_mode, md.params, lm.svcs, md.ret, true)
+                emit_cs_pinvoke(mut w, m.c, md.c_symbol, md.pass_mode, md.params, lm.svcs, md.ret, true)
             }
         }
     }
@@ -304,13 +541,35 @@ pub fn gen_csharp(c: Contract) -> str {
     w.emit_template(CS_WIRE_RUNTIME_TMPL, vars)
     w.blank()
 
+    // Refined wrapper structs
+    for rf in m.c.refined_types {
+        emit_cs_refined_type(mut w, rf)
+    }
+
     // Records
     for lr in m.records {
         let r = lr.def
+        emit_doc_csharp(mut w, r.doc)
+        if !(r.blittable && lr.is_overaligned && r.c_size > 0) {
+            for f in r.fields {
+                if !f.doc.is_empty() {
+                    let single = escape_xml_doc(f.doc).replace("\n", " ")
+                    w.line("/// <param name=\"${to_pascal(f.name)}\">${single}</param>")
+                }
+            }
+        }
         let ps = std.text.Builder.new()
+        let def_start = cs_first_field_default_idx(m.c, r.fields)
         for i in 0..r.fields.len() {
             if i > 0 { ps.push_str(", ") }
-            ps.push_str("${cs_type(r.fields[i].ty)} ${to_pascal(r.fields[i].name)}")
+            let f = r.fields[i]
+            let ds = if i >= def_start {
+                match format_cs_default(m.c, f.default_val, f.ty) {
+                    .Some(dv) => " = ${dv}"
+                    .None => ""
+                }
+            } else { "" }
+            ps.push_str("${cs_type(f.ty)} ${to_pascal(f.name)}${ds}")
         }
         if r.blittable {
             if lr.is_overaligned && r.c_size > 0 {
@@ -321,6 +580,7 @@ pub fn gen_csharp(c: Contract) -> str {
                 // for @align(N) and transitively overaligned structs (CLR LayoutKind.Sequential
                 // cannot raise field alignment above natural 8-byte alignment).
                 for f in r.fields {
+                    emit_doc_csharp(mut w, f.doc)
                     w.line("[FieldOffset(${f.offset})] public readonly ${cs_type(f.ty)} ${to_pascal(f.name)};")
                 }
                 let cps = std.text.Builder.new()
@@ -337,20 +597,68 @@ pub fn gen_csharp(c: Contract) -> str {
                 w.line("public readonly record struct ${r.name}(${ps.finish()});")
             }
         } else {
-            w.line("public sealed record ${r.name}(${ps.finish()});")
+            let has_rt_defs = false
+            for f in r.fields {
+                if format_cs_default(m.c, f.default_val, f.ty).is_none() && format_cs_runtime_default(m.c, f.default_val, f.ty).is_some() {
+                    has_rt_defs = true
+                }
+            }
+            if has_rt_defs {
+                w.line("public sealed record ${r.name}(${ps.finish()})")
+                w.open("{")
+                let fp = std.text.Builder.new()
+                let fa = std.text.Builder.new()
+                let f_rt_start = cs_first_field_runtime_default_idx(m.c, r.fields)
+                for i in 0..r.fields.len() {
+                    if i > 0 { fp.push_str(", "); fa.push_str(", ") }
+                    let f = r.fields[i]
+                    let pn = to_camel(f.name)
+                    if i >= f_rt_start {
+                        if format_cs_default(m.c, f.default_val, f.ty) is .Some(lit) {
+                            fp.push_str("${cs_type(f.ty)} ${pn} = ${lit}")
+                            fa.push_str(pn)
+                        } else if format_cs_runtime_default(m.c, f.default_val, f.ty) is .Some(rt_expr) {
+                            let opt_t = if f.ty.kind == .Opt { cs_type(f.ty) } else { "${cs_type(f.ty)}?" }
+                            fp.push_str("${opt_t} ${pn} = null")
+                            fa.push_str("${pn} ?? ${rt_expr}")
+                        } else {
+                            fp.push_str("${cs_type(f.ty)} ${pn}")
+                            fa.push_str(pn)
+                        }
+                    } else {
+                        fp.push_str("${cs_type(f.ty)} ${pn}")
+                        fa.push_str(pn)
+                    }
+                }
+                w.line("/// <summary>Factory applying Blood runtime default values (such as refined types and empty containers).</summary>")
+                w.line("public static ${r.name} Create(${fp.finish()}) => new(${fa.finish()});")
+                w.close("}")
+            } else {
+                w.line("public sealed record ${r.name}(${ps.finish()});")
+            }
         }
     }
     w.blank()
 
+    // Zero-copy `@derive(std.SoA)` types
+    for lsoa in m.soa_records {
+        emit_cs_soa_types(mut w, m.mod_pascal, lsoa)
+    }
+
     // Enums & Typed Exceptions
     for e in m.c.enums {
+        emit_doc_csharp(mut w, e.doc)
         if e.is_c_style {
             w.open("public enum ${e.name} : uint {")
-            for v in e.variants { w.line("${v.name} = ${v.tag}u,") }
+            for v in e.variants {
+                emit_doc_csharp(mut w, v.doc)
+                w.line("${v.name} = ${v.tag}u,")
+            }
             w.close("}")
         } else {
             w.line("public abstract record ${e.name};")
             for v in e.variants {
+                emit_doc_csharp(mut w, v.doc)
                 let ps = std.text.Builder.new()
                 for i in 0..v.fields.len() {
                     if i > 0 { ps.push_str(", ") }
@@ -363,21 +671,24 @@ pub fn gen_csharp(c: Contract) -> str {
     }
 
     for e in m.c.errors {
+        emit_doc_csharp(mut w, e.doc)
         w.line("public class ${e.name}Exception : Exception")
         w.open("{")
         w.line("public uint Tag { get; }")
         w.line("public ${e.name}Exception(uint tag, string message) : base(message) { Tag = tag; }")
         w.close("}")
         for v in e.variants {
+            let vcls = cs_err_variant_cls(m.c, e, v)
+            emit_doc_csharp(mut w, v.doc)
             let ps = std.text.Builder.new()
             for i in 0..v.fields.len() {
                 if i > 0 { ps.push_str(", ") }
                 ps.push_str("${cs_type(v.fields[i].ty)} ${to_camel(v.fields[i].name)}")
             }
-            w.line("public sealed class ${v.name}Exception : ${e.name}Exception")
+            w.line("public sealed class ${vcls} : ${e.name}Exception")
             w.open("{")
             for f in v.fields { w.line("public ${cs_type(f.ty)} ${to_pascal(f.name)} { get; }") }
-            w.open("public ${v.name}Exception(${ps.finish()}) : base(${v.tag}u, \"${e.name}.${v.name}\") {")
+            w.open("public ${vcls}(${ps.finish()}) : base(${v.tag}u, \"${e.name}.${v.name}\") {")
             for f in v.fields { w.line("${to_pascal(f.name)} = ${to_camel(f.name)};") }
             w.close("}")
             w.close("}")
@@ -385,20 +696,203 @@ pub fn gen_csharp(c: Contract) -> str {
         w.blank()
     }
 
-    for ls in m.services { emit_cs_service(mut w, m.mod_pascal, m.pfx, ls) }
+    for ls in m.services { emit_cs_service(mut w, m, ls) }
 
     // Wire Codecs
     w.line("internal static class PlasmaCodecs")
     w.open("{")
-    for lr in m.records { emit_cs_record_codec(mut w, lr.def) }
-    for e in m.c.enums { emit_cs_enum_codec(mut w, e) }
-    for e in m.c.errors { emit_cs_error_codec(mut w, e) }
+    for rf in m.c.refined_types { emit_cs_refined_codec(mut w, m, rf) }
+    for lr in m.records { emit_cs_record_codec(mut w, m, lr.def) }
+    for e in m.c.enums { emit_cs_enum_codec(mut w, m, e) }
+    for e in m.c.errors { emit_cs_error_codec(mut w, m, e) }
     w.close("}")
     w.blank()
 
     for lo in m.objects { emit_cs_object(mut w, m, lo) }
 
     w.finish()
+}
+
+priv fn cs_err_variant_cls(c: Contract, e: EnumDef, v: VariantDef) -> str {
+    if e.is_synthetic_union { return "${e.name}_${v.name}Exception" }
+    let hits: u64 = 0
+    for oe in c.errors {
+        if oe.is_synthetic_union { continue }
+        for ov in oe.variants {
+            if ov.name == v.name { hits += 1 }
+        }
+    }
+    if hits > 1 { "${e.name}_${v.name}Exception" } else { "${v.name}Exception" }
+}
+
+priv fn cs_first_field_default_idx(c: Contract, fields: Vec<FieldDef>) -> u64 {
+    let idx = fields.len()
+    while idx > 0 {
+        if format_cs_default(c, fields[idx - 1].default_val, fields[idx - 1].ty).is_some() {
+            idx -= 1
+        } else {
+            break
+        }
+    }
+    idx
+}
+
+priv fn cs_first_param_default_idx(c: Contract, params: Vec<ParamDef>, allow_defaults: bool) -> u64 {
+    if !allow_defaults { return params.len() }
+    let idx = params.len()
+    while idx > 0 {
+        if format_cs_default(c, params[idx - 1].default_val, params[idx - 1].ty).is_some() {
+            idx -= 1
+        } else {
+            break
+        }
+    }
+    idx
+}
+
+priv fn cs_first_field_runtime_default_idx(c: Contract, fields: Vec<FieldDef>) -> u64 {
+    let idx = fields.len()
+    while idx > 0 {
+        if format_cs_runtime_default(c, fields[idx - 1].default_val, fields[idx - 1].ty).is_some() {
+            idx -= 1
+        } else {
+            break
+        }
+    }
+    idx
+}
+
+priv fn cs_first_runtime_default_idx(c: Contract, params: Vec<ParamDef>, allow_defaults: bool) -> u64 {
+    if !allow_defaults { return params.len() }
+    let idx = params.len()
+    while idx > 0 {
+        if format_cs_runtime_default(c, params[idx - 1].default_val, params[idx - 1].ty).is_some() {
+            idx -= 1
+        } else {
+            break
+        }
+    }
+    idx
+}
+
+priv fn emit_cs_refined_type(mut w: CodeWriter, rf: RefinedDef) {
+    let bt = cs_type(rf.base)
+    let isuf = match rf.base.kind {
+        .U64 | .Instant => "UL"
+        .I64 => "L"
+        .U32 => "u"
+        _ => ""
+    }
+    let fsuf = match rf.base.kind {
+        .F32 => "f"
+        .F64 => "d"
+        _ => ""
+    }
+    let len_e = match rf.base.kind {
+        .Str => "Encoding.UTF8.GetByteCount(value)"
+        .Bytes => "value.Length"
+        .VecOf | .SetOf | .MapOf => "value.Count"
+        _ => ""
+    }
+    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .CLike, isuf, fsuf, len_e)
+    emit_doc_csharp(mut w, append_doc_note(rf.doc, "Refinement invariant: ${rf.predicate}"))
+    w.line("public readonly record struct ${rf.name}")
+    w.open("{")
+    w.line("public ${bt} Value { get; }")
+    w.line("public static bool Check(${bt} value) => ${pred};")
+    w.open("public ${rf.name}(${bt} value) {")
+    w.line("if (!Check(value)) throw new ArgumentOutOfRangeException(nameof(value), value, \"${rf.name} refinement failed: ${escape_string_lit(rf.predicate)}\");")
+    w.line("Value = value;")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_cs_refined_codec(mut w: CodeWriter, m: LoweredModule, rf: RefinedDef) {
+    let sn = to_snake(rf.name)
+    w.open("public static void Enc_${sn}(PlasmaWireWriter w, ${rf.name} v) {")
+    emit_cs_write(mut w, m, "v.Value", rf.base, 0)
+    w.close("}")
+    w.line("public static ${rf.name} Dec_${sn}(ref PlasmaWireReader r) => new ${rf.name}(${cs_read_expr(m, rf.base)});")
+}
+
+priv fn emit_cs_soa_types(mut w: CodeWriter, mod_pascal: str, lsoa: LoweredSoA) {
+    let r = lsoa.def
+    emit_doc_csharp(mut w, append_doc_note(r.doc, "Zero-copy column input view for ${r.name}.SoA.View."))
+    w.line("public readonly ref struct ${lsoa.name}SoAView")
+    w.open("{")
+    for f in r.fields {
+        emit_doc_csharp(mut w, f.doc)
+        w.line("public ReadOnlySpan<${cs_type(f.ty)}> ${to_pascal(f.name)} { get; }")
+    }
+    let ps = std.text.Builder.new()
+    for i in 0..r.fields.len() {
+        if i > 0 { ps.push_str(", ") }
+        ps.push_str("ReadOnlySpan<${cs_type(r.fields[i].ty)}> ${to_camel(r.fields[i].name)}")
+    }
+    w.open("public ${lsoa.name}SoAView(${ps.finish()}) {")
+    for f in r.fields { w.line("${to_pascal(f.name)} = ${to_camel(f.name)};") }
+    w.close("}")
+    w.close("}")
+    w.blank()
+
+    emit_doc_csharp(mut w, append_doc_note(r.doc, "Thread-safe zero-copy ReadOnlySpan Structure-of-Arrays owner for ${r.name}.SoA. Prefer WithView for race-free scoped access."))
+    w.line("public sealed class ${lsoa.name}SoA : IDisposable")
+    w.open("{")
+    w.line("public delegate TResult ViewFunc<TResult>(${lsoa.name}SoAView view);")
+    w.line("private readonly object _lock = new();")
+    w.line("private int _len;")
+    w.line("private ulong _handle;")
+    for f in r.fields { w.line("private ulong _col_${f.name};") }
+    let cp = std.text.Builder.new()
+    cp.push_str("ulong len, ulong handle")
+    for f in r.fields { cp.push_str(", ulong col_${f.name}") }
+    w.open("internal ${lsoa.name}SoA(${cp.finish()}) {")
+    w.line("_len = checked((int)len); _handle = handle;")
+    for f in r.fields { w.line("_col_${f.name} = col_${f.name};") }
+    w.close("}")
+    w.line("public int Length { get { lock (_lock) return _len; } }")
+    w.line("public bool IsEmpty => Length == 0;")
+    for f in r.fields {
+        let ct = cs_type(f.ty)
+        emit_doc_csharp(mut w, f.doc)
+        w.line("[Obsolete(\"Use WithView for race-free scoped access\")]")
+        w.open("public unsafe ReadOnlySpan<${ct}> Unsafe${to_pascal(f.name)} {")
+        w.open("get {")
+        w.open("lock (_lock) {")
+        w.line("if (_len == 0 || _col_${f.name} == 0 || _handle == 0) return ReadOnlySpan<${ct}>.Empty;")
+        w.line("return new ReadOnlySpan<${ct}>((void*)(nuint)_col_${f.name}, _len);")
+        w.close("}")
+        w.close("}")
+        w.close("}")
+    }
+    let va = std.text.Builder.new()
+    for i in 0..r.fields.len() {
+        if i > 0 { va.push_str(", ") }
+        let fl = r.fields[i]
+        let ct = cs_type(fl.ty)
+        va.push_str("(_len > 0 && _col_${fl.name} != 0 && _handle != 0) ? new ReadOnlySpan<${ct}>((void*)(nuint)_col_${fl.name}, _len) : ReadOnlySpan<${ct}>.Empty")
+    }
+    let va_s = va.finish()
+    w.line("[Obsolete(\"Use WithView for race-free scoped access\")]")
+    w.open("public unsafe ${lsoa.name}SoAView UnsafeAsView() {")
+    w.line("lock (_lock) return new ${lsoa.name}SoAView(${va_s});")
+    w.close("}")
+    w.open("public unsafe TResult WithView<TResult>(ViewFunc<TResult> fn) {")
+    w.line("lock (_lock) return fn(new ${lsoa.name}SoAView(${va_s}));")
+    w.close("}")
+    w.open("public void Dispose() {")
+    w.line("ulong h;")
+    w.open("lock (_lock) {")
+    w.line("h = _handle; _handle = 0; _len = 0;")
+    for f in r.fields { w.line("_col_${f.name} = 0;") }
+    w.close("}")
+    w.line("if (h != 0) ${mod_pascal}Plasma.Native.${lsoa.drop_sym}(h);")
+    w.line("GC.SuppressFinalize(this);")
+    w.close("}")
+    w.line("~${lsoa.name}SoA() => Dispose();")
+    w.close("}")
+    w.blank()
 }
 
 priv fn cs_type(t: TypeRef) -> str {
@@ -412,18 +906,37 @@ priv fn cs_type(t: TypeRef) -> str {
         .I32 => "int"
         .U32 => "uint"
         .I64 => "long"
-        .U64 => "ulong"
+        .U64 | .Instant => "ulong"
         .F32 => "float"
         .F64 => "double"
         .Str => "string"
         .Bytes => "byte[]"
+        .Duration => "TimeSpan"
+        .Timestamp => "DateTimeOffset"
+        .Uuid => "Guid"
+        .Url => "Uri"
         .Slice => if t.args.len() > 0 { "ReadOnlySpan<${cs_type(t.args[0])}>" } else { "ReadOnlySpan<byte>" }
         .VecOf => if t.args.len() > 0 { "List<${cs_type(t.args[0])}>" } else { "byte[]" }
+        .SetOf => if t.args.len() > 0 { "HashSet<${cs_type(t.args[0])}>" } else { "HashSet<string>" }
+        .BoxOf => if t.args.len() > 0 { cs_type(t.args[0]) } else { "byte" }
+        .OwnedSlice => if t.args.len() > 0 { "PlasmaOwnedSlice<${cs_type(t.args[0])}>" } else { "PlasmaOwnedSlice<byte>" }
+        .SoA => "${t.name}SoA"
+        .SoAView => "${t.name}SoAView"
         .Opt => if t.args.len() > 0 {
             if t.args[0].kind == .Opt { cs_type(t.args[0]) } else { "${cs_type(t.args[0])}?" }
         } else { "byte?" }
         .MapOf => if t.args.len() >= 2 { "Dictionary<${cs_type(t.args[0])}, ${cs_type(t.args[1])}>" } else { "Dictionary<string, string>" }
-        .Record | .Enum | .Object => t.name.clone()
+        .Tuple => {
+            let b = std.text.Builder.new()
+            b.push_str("(")
+            for i in 0..t.args.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_str(cs_type(t.args[i]))
+            }
+            b.push_str(")")
+            b.finish()
+        }
+        .Record | .Enum | .Object | .Refined => t.name.clone()
         .Error => "${t.name}Exception"
     }
 }
@@ -447,11 +960,17 @@ priv fn cs_unmanaged_scalar(t: TypeRef) -> str {
     }
 }
 
-priv fn emit_cs_service(mut w: CodeWriter, mod_pascal: str, pfx: str, ls: LoweredService) {
+priv fn emit_cs_service(mut w: CodeWriter, m: LoweredModule, ls: LoweredService) {
+    let mod_pascal = m.mod_pascal
+    let pfx = m.pfx
     let s = ls.def
+    emit_doc_csharp(mut w, s.doc)
     w.line("public interface I${s.name}")
     w.open("{")
-    for op in s.ops { w.line("${cs_type(op.ret)} ${to_pascal(op.name)}(${cs_param_sig(op.params)});") }
+    for op in s.ops {
+        emit_doc_csharp(mut w, op.doc)
+        w.line("${cs_type(op.ret)} ${to_pascal(op.name)}(${cs_param_sig(op.params)});")
+    }
     w.close("}")
     w.blank()
     w.line("[StructLayout(LayoutKind.Sequential)]")
@@ -520,10 +1039,10 @@ priv fn emit_cs_service(mut w: CodeWriter, mod_pascal: str, pfx: str, ls: Lowere
                 for p in op.params {
                     let pn = to_camel(p.name)
                     if p.ty.kind == .Slice && p.ty.args.len() > 0 {
-                        w.line("var p_${pn}_list = ${cs_read_expr(p.ty)};")
+                        w.line("var p_${pn}_list = ${cs_read_expr(m, p.ty)};")
                         w.line("ReadOnlySpan<${cs_type(p.ty.args[0])}> p_${pn} = CollectionsMarshal.AsSpan(p_${pn}_list);")
                     } else {
-                        w.line("${cs_type(p.ty)} p_${pn} = ${cs_read_expr(p.ty)};")
+                        w.line("${cs_type(p.ty)} p_${pn} = ${cs_read_expr(m, p.ty)};")
                     }
                 }
             }
@@ -541,7 +1060,7 @@ priv fn emit_cs_service(mut w: CodeWriter, mod_pascal: str, pfx: str, ls: Lowere
                 } else {
                     w.line("var val = impl.${mname}(${args.finish()});")
                     w.line("w.WriteU8(0);")
-                    emit_cs_write(mut w, "val", op.ret, 0)
+                    emit_cs_write(mut w, m, "val", op.ret, 0)
                 }
                 w.dedent()
                 w.open("} catch (${op.error_type}Exception err) {")
@@ -552,7 +1071,7 @@ priv fn emit_cs_service(mut w: CodeWriter, mod_pascal: str, pfx: str, ls: Lowere
                 w.line("impl.${mname}(${args.finish()});")
             } else {
                 w.line("var val = impl.${mname}(${args.finish()});")
-                emit_cs_write(mut w, "val", op.ret, 0)
+                emit_cs_write(mut w, m, "val", op.ret, 0)
             }
             w.emit_template(CS_CB_FINISH_TMPL, tmpl_vars([tmpl_kv("mod_pascal", mod_pascal), tmpl_kv("pfx", pfx)]))
             w.dedent()
@@ -595,7 +1114,7 @@ priv fn emit_cs_wire_pinvoke(mut w: CodeWriter, sym: str, svcs: Vec<str>, includ
     w.line("[LibraryImport(LibName)] internal static partial uint ${sym}(${pfx_p.finish()}byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong outWritten, out ulong outHandle);")
 }
 
-priv fn emit_cs_pinvoke(mut w: CodeWriter, sym: str, mode: PassMode, params: Vec<ParamDef>, svcs: Vec<str>, ret: TypeRef, include_handle: bool) {
+priv fn emit_cs_pinvoke(mut w: CodeWriter, c: Contract, sym: str, mode: PassMode, params: Vec<ParamDef>, svcs: Vec<str>, ret: TypeRef, include_handle: bool) {
     if mode == .Wire {
         emit_cs_wire_pinvoke(mut w, sym, svcs, include_handle)
         return
@@ -605,13 +1124,23 @@ priv fn emit_cs_pinvoke(mut w: CodeWriter, sym: str, mode: PassMode, params: Vec
     if include_handle { ps.push_str("ulong handle"); cnt += 1 }
     for s in svcs { if cnt > 0 { ps.push_str(", ") }; ps.push_str("${s}VTable* vt_${to_snake(s)}"); cnt += 1 }
     for p in params {
-        if cnt > 0 { ps.push_str(", ") }
-        if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) {
+                for f in r.fields {
+                    if cnt > 0 { ps.push_str(", ") }
+                    ps.push_str("${cs_type(f.ty)}* ${to_camel(p.name)}_${f.name}Ptr, nuint ${to_camel(p.name)}_${f.name}Len")
+                    cnt += 1
+                }
+            }
+        } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+            if cnt > 0 { ps.push_str(", ") }
             ps.push_str("${cs_type(p.ty.args[0])}* ${to_camel(p.name)}Ptr, nuint ${to_camel(p.name)}Len")
+            cnt += 1
         } else {
+            if cnt > 0 { ps.push_str(", ") }
             ps.push_str("${cs_pinvoke_type(p.ty)} ${to_camel(p.name)}")
+            cnt += 1
         }
-        cnt += 1
     }
     let ret_attr = if ret.kind == .Bool { "[return: MarshalAs(UnmanagedType.I1)] " } else { "" }
     w.line("[LibraryImport(LibName)] ${ret_attr}internal static partial ${cs_type(ret)} ${sym}(${ps.finish()});")
@@ -646,10 +1175,22 @@ priv fn cs_async_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> s
     b.finish()
 }
 
-priv fn cs_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+priv fn cs_param_sig_with_svcs(c: Contract, params: Vec<ParamDef>, svcs: Vec<str>, allow_defaults: bool = true) -> str {
+    let def_start = cs_first_param_default_idx(c, params, allow_defaults && svcs.is_empty())
     let b = std.text.Builder.new()
     let cnt: u64 = 0
-    for p in params { if cnt > 0 { b.push_str(", ") }; b.push_str("${cs_type(p.ty)} ${to_camel(p.name)}"); cnt += 1 }
+    for i in 0..params.len() {
+        let p = params[i]
+        if cnt > 0 { b.push_str(", ") }
+        let ds = if i >= def_start {
+            match format_cs_default(c, p.default_val, p.ty) {
+                .Some(dv) => " = ${dv}"
+                .None => ""
+            }
+        } else { "" }
+        b.push_str("${cs_type(p.ty)} ${to_camel(p.name)}${ds}")
+        cnt += 1
+    }
     for s in svcs { if cnt > 0 { b.push_str(", ") }; b.push_str("I${s} ${to_camel(s)}"); cnt += 1 }
     b.finish()
 }
@@ -681,48 +1222,79 @@ priv fn cs_vt_prefix(svcs: Vec<str>, handle_expr: str) -> str {
     b.finish()
 }
 
-priv fn emit_cs_direct_body(mut w: CodeWriter, native_pfx: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, slice_indices: Vec<u64>, handle_expr: str, ret: TypeRef, ctor_cls: str) {
+priv fn emit_cs_direct_body(mut w: CodeWriter, c: Contract, native_pfx: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, slice_indices: Vec<u64>, handle_expr: str, ret: TypeRef, ctor_cls: str) {
     let args = std.text.Builder.new()
     let cnt: u64 = 0
     if !handle_expr.is_empty() { args.push_str(handle_expr); cnt += 1 }
     for s in svcs { if cnt > 0 { args.push_str(", ") }; args.push_str("pvt_${to_snake(s)}"); cnt += 1 }
     for i in 0..params.len() {
-        if cnt > 0 { args.push_str(", ") }
         let pn = to_camel(params[i].name)
-        if params[i].ty.kind == .Slice {
+        if params[i].ty.kind == .SoAView {
+            if c.find_record(params[i].ty.name) is .Some(r) {
+                for f in r.fields {
+                    if cnt > 0 { args.push_str(", ") }
+                    args.push_str("p_${pn}_${f.name}, (nuint)${pn}.${to_pascal(f.name)}.Length")
+                    cnt += 1
+                }
+            }
+        } else if params[i].ty.kind == .Slice {
+            if cnt > 0 { args.push_str(", ") }
             args.push_str("p_${pn}, (nuint)${pn}.Length")
+            cnt += 1
         } else if params[i].ty.kind == .Enum {
+            if cnt > 0 { args.push_str(", ") }
             args.push_str("(uint)${pn}")
+            cnt += 1
         } else {
+            if cnt > 0 { args.push_str(", ") }
             args.push_str(pn)
+            cnt += 1
         }
-        cnt += 1
     }
     let call_expr = "${native_pfx}.${sym}(${args.finish()})"
-    let stmt = if !ctor_cls.is_empty() {
-        "return new ${ctor_cls}(${call_expr});"
-    } else if ret.kind == .Unit {
-        "${call_expr};"
-    } else if ret.kind == .Enum {
-        "return (${ret.name})${call_expr};"
-    } else {
-        "return ${call_expr};"
-    }
+    let close_n: u64 = 0
+    w.line("PlasmaThreadHook.EnsureRegistered();")
     for idx in slice_indices {
         let sp = params[idx]
         let spn = to_camel(sp.name)
-        w.line("fixed (${cs_type(sp.ty.args[0])}* p_${spn} = ${spn})")
-        w.open("{")
+        if sp.ty.kind == .SoAView {
+            if c.find_record(sp.ty.name) is .Some(r) {
+                for f in r.fields {
+                    w.line("fixed (${cs_type(f.ty)}* p_${spn}_${f.name} = ${spn}.${to_pascal(f.name)})")
+                    w.open("{")
+                    close_n += 1
+                }
+            }
+        } else {
+            w.line("fixed (${cs_type(sp.ty.args[0])}* p_${spn} = ${spn})")
+            w.open("{")
+            close_n += 1
+        }
     }
-    w.line(stmt)
-    for _idx in slice_indices {
+    if !ctor_cls.is_empty() {
+        w.line("ulong _h = ${call_expr};")
+        w.line("PlasmaTransport.CheckTrap();")
+        w.line("return new ${ctor_cls}(_h);")
+    } else if ret.kind == .Unit {
+        w.line("${call_expr};")
+        w.line("PlasmaTransport.CheckTrap();")
+    } else if ret.kind == .Enum {
+        w.line("var _res = ${call_expr};")
+        w.line("PlasmaTransport.CheckTrap();")
+        w.line("return (${ret.name})_res;")
+    } else {
+        w.line("var _res = ${call_expr};")
+        w.line("PlasmaTransport.CheckTrap();")
+        w.line("return _res;")
+    }
+    for _k in 0..close_n {
         w.close("}")
     }
 }
 
-priv fn emit_cs_wire_body(mut w: CodeWriter, native_pfx: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
+priv fn emit_cs_wire_body(mut w: CodeWriter, m: LoweredModule, native_pfx: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
     w.line("var w = new PlasmaWireWriter();")
-    for p in params { emit_cs_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_cs_write(mut w, m, to_camel(p.name), p.ty, 0) }
     if svcs.is_empty() && handle_expr.is_empty() {
         w.line("var bytes = PlasmaTransport.CallWire(w.AsSpan(), ${native_pfx}.${sym});")
     } else {
@@ -735,7 +1307,7 @@ priv fn emit_cs_wire_body(mut w: CodeWriter, native_pfx: str, sym: str, params: 
     if !ctor_cls.is_empty() {
         w.line("return new ${ctor_cls}(r.ReadU64());")
     } else if ret.kind != .Unit {
-        w.line("return ${cs_read_expr(ret)};")
+        w.line("return ${cs_read_expr(m, ret)};")
     }
 }
 
@@ -755,12 +1327,12 @@ priv fn emit_cs_stream_sub_helper(mut w: CodeWriter, native_pfx: str, sym: str, 
     }
 }
 
-priv fn emit_cs_async_body(mut w: CodeWriter, sym: str, params: Vec<ParamDef>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str, ct_param: str) {
+priv fn emit_cs_async_body(mut w: CodeWriter, m: LoweredModule, sym: str, params: Vec<ParamDef>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str, ct_param: str) {
     w.line("${ct_param}.ThrowIfCancellationRequested();")
     w.line("var w = new PlasmaWireWriter();")
     for p in params {
         let pexpr = if p.ty.kind == .Slice { "${to_camel(p.name)}.Span" } else { to_camel(p.name) }
-        emit_cs_write(mut w, pexpr, p.ty, 0)
+        emit_cs_write(mut w, m, pexpr, p.ty, 0)
     }
     if handle_expr.is_empty() {
         w.line("ulong asyncHandle = _Start_${sym}(w.AsSpan());")
@@ -784,7 +1356,7 @@ priv fn emit_cs_async_body(mut w: CodeWriter, sym: str, params: Vec<ParamDef>, h
         w.open("static ${cs_type(ret)} Decode(byte[] data) {")
         w.line("var r = new PlasmaWireReader(data);")
         if !error_type.is_empty() { w.line("if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_${to_snake(error_type)}(ref r);") }
-        w.line("return ${cs_read_expr(ret)};")
+        w.line("return ${cs_read_expr(m, ret)};")
         w.close("}")
         w.line("return Decode(bytes);")
     } else {
@@ -802,7 +1374,7 @@ priv fn emit_cs_sink_stream_body(mut w: CodeWriter, m: LoweredModule, native_pfx
     w.line("var w = new PlasmaWireWriter();")
     for p in params {
         let pexpr = if p.ty.kind == .Slice { "${to_camel(p.name)}.Span" } else { to_camel(p.name) }
-        emit_cs_write(mut w, pexpr, p.ty, 0)
+        emit_cs_write(mut w, m, pexpr, p.ty, 0)
     }
     if handle_expr.is_empty() {
         w.line("ulong sub = _Sub_${sym}(w.AsSpan(), ${cap_param});")
@@ -813,11 +1385,11 @@ priv fn emit_cs_sink_stream_body(mut w: CodeWriter, m: LoweredModule, native_pfx
     if item_ty.kind != .Unit {
         w.open("static ${elem_ty} Decode(byte[] data) {")
         w.line("var r = new PlasmaWireReader(data);")
-        w.line("return ${cs_read_expr(item_ty)};")
+        w.line("return ${cs_read_expr(m, item_ty)};")
         w.close("}")
     }
     w.open("try {")
-    w.line("using var reg = ${ct_param}.Register(() => ${native_pfx}.${m.sym_stream_close}(sub));")
+    w.line("using var reg = ${ct_param}.Register(() => { PlasmaThreadHook.EnsureRegistered(); ${native_pfx}.${m.sym_stream_close}(sub); });")
     w.open("while (true) {")
     w.line("${ct_param}.ThrowIfCancellationRequested();")
     w.line("var frame = await PlasmaTransport.RunBlocking(() => PlasmaTransport.StreamNext(sub)).ConfigureAwait(false);")
@@ -833,13 +1405,60 @@ priv fn emit_cs_sink_stream_body(mut w: CodeWriter, m: LoweredModule, native_pfx
     w.close("}")
     w.dedent()
     w.open("} finally {")
+    w.line("PlasmaThreadHook.EnsureRegistered();")
     w.line("${native_pfx}.${m.sym_stream_close}(sub);")
     w.line("${native_pfx}.${m.sym_stream_free}(sub);")
     w.close("}")
 }
 
+priv fn emit_cs_soa_view_checks(mut w: CodeWriter, c: Contract, params: Vec<ParamDef>) {
+    for p in params {
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) && r.fields.len() >= 2 {
+                let pn = to_camel(p.name)
+                let f0 = to_pascal(r.fields[0].name)
+                let cond = std.text.Builder.new()
+                for fi in 1..r.fields.len() {
+                    if fi > 1 { cond.push_str(" || ") }
+                    cond.push_str("${pn}.${to_pascal(r.fields[fi].name)}.Length != ${pn}.${f0}.Length")
+                }
+                w.line("if (${cond.finish()}) throw new ArgumentException(\"${r.name}SoAView column length mismatch\", nameof(${pn}));")
+            }
+        }
+    }
+}
+
+priv fn emit_cs_runtime_default_overloads(mut w: CodeWriter, c: Contract, doc: str, mods: str, ret_ty: str, name: str, params: Vec<ParamDef>, svcs: Vec<str>) {
+    if !svcs.is_empty() { return }
+    let lit_start = cs_first_param_default_idx(c, params, true)
+    let rt_start = cs_first_runtime_default_idx(c, params, true)
+    if rt_start >= lit_start { return }
+    for arity in rt_start..lit_start {
+        emit_doc_csharp(mut w, doc)
+        let ps = std.text.Builder.new()
+        let args = std.text.Builder.new()
+        for i in 0..params.len() {
+            let p = params[i]
+            if i < arity {
+                if i > 0 { ps.push_str(", "); args.push_str(", ") }
+                ps.push_str("${cs_type(p.ty)} ${to_camel(p.name)}")
+                args.push_str(to_camel(p.name))
+            } else {
+                if i > 0 { args.push_str(", ") }
+                let expr = match format_cs_runtime_default(c, p.default_val, p.ty) {
+                    .Some(e) => e
+                    .None => "default!"
+                }
+                args.push_str(expr)
+            }
+        }
+        w.line("${mods} ${ret_ty} ${name}(${ps.finish()}) => ${name}(${args.finish()});")
+    }
+}
+
 priv fn emit_cs_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let f = lf.def
+    emit_doc_csharp(mut w, f.doc)
     if lf.is_async {
         emit_cs_async_start_helper(mut w, "Native", f.c_symbol, false)
         let base_ps = cs_async_param_sig_with_svcs(f.params, lf.svcs)
@@ -848,7 +1467,7 @@ priv fn emit_cs_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
         let ret_t = if lf.is_void { "Task" } else { "Task<${cs_type(f.ret)}>" }
         w.line("public static async ${ret_t} ${to_pascal(f.name)}(${base_ps}${sep}CancellationToken ${ct_p} = default)")
         w.open("{")
-        emit_cs_async_body(mut w, f.c_symbol, f.params, "", f.error_type, f.ret, "", ct_p)
+        emit_cs_async_body(mut w, m, f.c_symbol, f.params, "", f.error_type, f.ret, "", ct_p)
         w.close("}")
         w.blank()
         return
@@ -866,28 +1485,32 @@ priv fn emit_cs_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
         w.blank()
         return
     }
-    w.line("public static unsafe ${cs_type(f.ret)} ${to_pascal(f.name)}(${cs_param_sig_with_svcs(f.params, lf.svcs)})")
+    w.line("public static unsafe ${cs_type(f.ret)} ${to_pascal(f.name)}(${cs_param_sig_with_svcs(m.c, f.params, lf.svcs, true)})")
     w.open("{")
+    emit_cs_soa_view_checks(mut w, m.c, f.params)
     emit_cs_svc_open(mut w, lf.svcs)
     if f.pass_mode != .Wire {
-        emit_cs_direct_body(mut w, "Native", f.c_symbol, f.params, lf.svcs, lf.slice_indices, "", f.ret, "")
+        emit_cs_direct_body(mut w, m.c, "Native", f.c_symbol, f.params, lf.svcs, lf.slice_indices, "", f.ret, "")
     } else {
-        emit_cs_wire_body(mut w, "Native", f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
+        emit_cs_wire_body(mut w, m, "Native", f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
     }
     emit_cs_svc_close(mut w, lf.svcs)
     w.close("}")
+    emit_cs_runtime_default_overloads(mut w, m.c, f.doc, "public static unsafe", cs_type(f.ret), to_pascal(f.name), f.params, lf.svcs)
     w.blank()
 }
 
 priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
     let mod_pascal = m.mod_pascal
     let native_pfx = "${mod_pascal}Plasma.Native"
+    emit_doc_csharp(mut w, lo.def.doc)
     w.emit_template(CS_OBJECT_HEADER_TMPL, tmpl_vars([tmpl_kv("obj", lo.name), tmpl_kv("mod_pascal", mod_pascal), tmpl_kv("drop_sym", lo.drop_sym)]))
     w.blank()
     w.indent()
     for lm in lo.methods {
         let md = lm.def
-        let ps = cs_param_sig_with_svcs(md.params, lm.svcs)
+        emit_doc_csharp(mut w, md.doc)
+        let ps = cs_param_sig_with_svcs(m.c, md.params, lm.svcs, true)
         let aps = cs_async_param_sig_with_svcs(md.params, lm.svcs)
         if md.kind == .Constructor {
             let cname = if md.name == "new" { "Create" } else { to_pascal(md.name) }
@@ -897,20 +1520,22 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 let ct_p = safe_injected_param(md.params, "ct", "cancellationToken")
                 w.line("public static async Task<${lo.name}> ${cname}(${aps}${sep}CancellationToken ${ct_p} = default)")
                 w.open("{")
-                emit_cs_async_body(mut w, md.c_symbol, md.params, "", md.error_type, md.ret, lo.name, ct_p)
+                emit_cs_async_body(mut w, m, md.c_symbol, md.params, "", md.error_type, md.ret, lo.name, ct_p)
                 w.close("}")
                 continue
             }
             w.line("public static unsafe ${lo.name} ${cname}(${ps})")
             w.open("{")
+            emit_cs_soa_view_checks(mut w, m.c, md.params)
             emit_cs_svc_open(mut w, lm.svcs)
             if md.pass_mode != .Wire {
-                emit_cs_direct_body(mut w, native_pfx, md.c_symbol, md.params, lm.svcs, lm.slice_indices, "", TypeRef.prim(.U64), lo.name)
+                emit_cs_direct_body(mut w, m.c, native_pfx, md.c_symbol, md.params, lm.svcs, lm.slice_indices, "", TypeRef.prim(.U64), lo.name)
             } else {
-                emit_cs_wire_body(mut w, native_pfx, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
+                emit_cs_wire_body(mut w, m, native_pfx, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
             }
             emit_cs_svc_close(mut w, lm.svcs)
             w.close("}")
+            emit_cs_runtime_default_overloads(mut w, m.c, md.doc, "public static unsafe", lo.name, cname, md.params, lm.svcs)
         } else if lm.is_async {
             emit_cs_async_start_helper(mut w, native_pfx, md.c_symbol, true)
             let sep = if aps.is_empty() { "" } else { ", " }
@@ -920,7 +1545,7 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
             w.open("{")
             w.line("ulong h = RawHandle;")
             w.line("if (h == 0) throw new ObjectDisposedException(nameof(${lo.name}));")
-            emit_cs_async_body(mut w, md.c_symbol, md.params, "h", md.error_type, md.ret, "", ct_p)
+            emit_cs_async_body(mut w, m, md.c_symbol, md.params, "h", md.error_type, md.ret, "", ct_p)
             w.close("}")
         } else if lm.uses_stream_sink {
             emit_cs_stream_sub_helper(mut w, native_pfx, md.c_symbol, true)
@@ -938,14 +1563,16 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
             w.open("{")
             w.line("ulong h = RawHandle;")
             w.line("if (h == 0) throw new ObjectDisposedException(nameof(${lo.name}));")
+            emit_cs_soa_view_checks(mut w, m.c, md.params)
             emit_cs_svc_open(mut w, lm.svcs)
             if md.pass_mode != .Wire {
-                emit_cs_direct_body(mut w, native_pfx, md.c_symbol, md.params, lm.svcs, lm.slice_indices, "h", md.ret, "")
+                emit_cs_direct_body(mut w, m.c, native_pfx, md.c_symbol, md.params, lm.svcs, lm.slice_indices, "h", md.ret, "")
             } else {
-                emit_cs_wire_body(mut w, native_pfx, md.c_symbol, md.params, lm.svcs, "h", md.error_type, md.ret, "")
+                emit_cs_wire_body(mut w, m, native_pfx, md.c_symbol, md.params, lm.svcs, "h", md.error_type, md.ret, "")
             }
             emit_cs_svc_close(mut w, lm.svcs)
             w.close("}")
+            emit_cs_runtime_default_overloads(mut w, m.c, md.doc, "public unsafe", cs_type(md.ret), to_pascal(md.name), md.params, lm.svcs)
             if md.kind == .Stream {
                 let sep = if aps.is_empty() { "" } else { ", " }
                 let ct_p = safe_injected_param(md.params, "ct", "cancellationToken")
@@ -967,9 +1594,11 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 w.line("${ct_p}.ThrowIfCancellationRequested();")
                 w.line("ulong h = RawHandle;")
                 w.line("if (h == 0) throw new ObjectDisposedException(nameof(${lo.name}));")
+                w.line("PlasmaThreadHook.EnsureRegistered();")
                 w.line("long wh = (long)${native_pfx}.${lo.watch_sym}(h);")
+                w.line("PlasmaTransport.CheckTrap();")
                 w.line("if (wh == 0) yield break;")
-                w.line("void Unwatch() { long cur = Interlocked.Exchange(ref wh, 0); if (cur != 0) ${native_pfx}.${lo.unwatch_sym}(h, (ulong)cur); }")
+                w.line("void Unwatch() { long cur = Interlocked.Exchange(ref wh, 0); if (cur != 0) { PlasmaThreadHook.EnsureRegistered(); ${native_pfx}.${lo.unwatch_sym}(h, (ulong)cur); } }")
                 w.open("try {")
                 w.line("using var reg = ${ct_p}.Register(Unwatch);")
                 if lm.is_void {
@@ -982,7 +1611,7 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 w.line("${ct_p}.ThrowIfCancellationRequested();")
                 w.line("ulong curWh = (ulong)Volatile.Read(ref wh);")
                 w.line("if (curWh == 0) { ${ct_p}.ThrowIfCancellationRequested(); yield break; }")
-                w.line("ulong rev = await PlasmaTransport.RunBlocking(() => ${native_pfx}.${m.sym_watch_next}(curWh)).ConfigureAwait(false);")
+                w.line("ulong rev = await PlasmaTransport.RunBlocking(() => { PlasmaThreadHook.EnsureRegistered(); return ${native_pfx}.${m.sym_watch_next}(curWh); }).ConfigureAwait(false);")
                 w.open("if (rev == 0 || RawHandle == 0) {")
                 w.line("${ct_p}.ThrowIfCancellationRequested();")
                 w.line("yield break;")
@@ -1006,20 +1635,20 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
     w.blank()
 }
 
-priv fn emit_cs_record_codec(mut w: CodeWriter, r: RecordDef) {
+priv fn emit_cs_record_codec(mut w: CodeWriter, m: LoweredModule, r: RecordDef) {
     let sn = to_snake(r.name)
     w.open("public static void Enc_${sn}(PlasmaWireWriter w, ${r.name} v) {")
-    for f in r.fields { emit_cs_write(mut w, "v.${to_pascal(f.name)}", f.ty, 0) }
+    for f in r.fields { emit_cs_write(mut w, m, "v.${to_pascal(f.name)}", f.ty, 0) }
     w.close("}")
     w.open("public static ${r.name} Dec_${sn}(ref PlasmaWireReader r) => new ${r.name}(")
     for i in 0..r.fields.len() {
         let comma = if i + 1 < r.fields.len() { "," } else { "" }
-        w.line("${cs_read_expr(r.fields[i].ty)}${comma}")
+        w.line("${cs_read_expr(m, r.fields[i].ty)}${comma}")
     }
     w.close(");")
 }
 
-priv fn emit_cs_enum_codec(mut w: CodeWriter, e: EnumDef) {
+priv fn emit_cs_enum_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef) {
     let sn = to_snake(e.name)
     if e.is_c_style {
         w.line("public static void Enc_${sn}(PlasmaWireWriter w, ${e.name} v) => w.WriteU32((uint)v);")
@@ -1029,7 +1658,7 @@ priv fn emit_cs_enum_codec(mut w: CodeWriter, e: EnumDef) {
     w.open("public static void Enc_${sn}(PlasmaWireWriter w, ${e.name} v) {")
     for v in e.variants {
         w.open("if (v is ${e.name}_${v.name} x_${v.tag}) { w.WriteU32(${v.tag}u);")
-        for f in v.fields { emit_cs_write(mut w, "x_${v.tag}.${to_pascal(f.name)}", f.ty, 0) }
+        for f in v.fields { emit_cs_write(mut w, m, "x_${v.tag}.${to_pascal(f.name)}", f.ty, 0) }
         w.line("return;")
         w.close("}")
     }
@@ -1039,7 +1668,7 @@ priv fn emit_cs_enum_codec(mut w: CodeWriter, e: EnumDef) {
         let args = std.text.Builder.new()
         for i in 0..v.fields.len() {
             if i > 0 { args.push_str(", ") }
-            args.push_str(cs_read_expr(v.fields[i].ty))
+            args.push_str(cs_read_expr(m, v.fields[i].ty))
         }
         w.line("${v.tag}u => new ${e.name}_${v.name}(${args.finish()}),")
     }
@@ -1047,23 +1676,25 @@ priv fn emit_cs_enum_codec(mut w: CodeWriter, e: EnumDef) {
     w.close("};")
 }
 
-priv fn emit_cs_error_codec(mut w: CodeWriter, e: EnumDef) {
+priv fn emit_cs_error_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef) {
     let sn = to_snake(e.name)
     w.open("public static ${e.name}Exception Dec_${sn}(ref PlasmaWireReader r) => r.ReadU32() switch {")
     for v in e.variants {
+        let vcls = cs_err_variant_cls(m.c, e, v)
         let args = std.text.Builder.new()
         for i in 0..v.fields.len() {
             if i > 0 { args.push_str(", ") }
-            args.push_str(cs_read_expr(v.fields[i].ty))
+            args.push_str(cs_read_expr(m, v.fields[i].ty))
         }
-        w.line("${v.tag}u => new ${v.name}Exception(${args.finish()}),")
+        w.line("${v.tag}u => new ${vcls}(${args.finish()}),")
     }
     w.line("var t => new ${e.name}Exception(t, \"unknown error\")")
     w.close("};")
     w.open("public static void Enc_${sn}(PlasmaWireWriter w, ${e.name}Exception err) {")
     for v in e.variants {
-        w.open("if (err is ${v.name}Exception x_${v.tag}) { w.WriteU32(${v.tag}u);")
-        for f in v.fields { emit_cs_write(mut w, "x_${v.tag}.${to_pascal(f.name)}", f.ty, 0) }
+        let vcls = cs_err_variant_cls(m.c, e, v)
+        w.open("if (err is ${vcls} x_${v.tag}) { w.WriteU32(${v.tag}u);")
+        for f in v.fields { emit_cs_write(mut w, m, "x_${v.tag}.${to_pascal(f.name)}", f.ty, 0) }
         w.line("return;")
         w.close("}")
     }
@@ -1071,7 +1702,7 @@ priv fn emit_cs_error_codec(mut w: CodeWriter, e: EnumDef) {
     w.close("}")
 }
 
-priv fn emit_cs_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
+priv fn emit_cs_write(mut w: CodeWriter, m: LoweredModule, expr: str, t: TypeRef, d: u64) {
     match t.kind {
         .Unit => {}
         .Bool => w.line("w.WriteBool(${expr});")
@@ -1082,17 +1713,21 @@ priv fn emit_cs_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .I32 => w.line("w.WriteI32(${expr});")
         .U32 => w.line("w.WriteU32(${expr});")
         .I64 => w.line("w.WriteI64(${expr});")
-        .U64 => w.line("w.WriteU64(${expr});")
+        .U64 | .Instant => w.line("w.WriteU64(${expr});")
         .F32 => w.line("w.WriteF32(${expr});")
         .F64 => w.line("w.WriteF64(${expr});")
         .Str => w.line("w.WriteStr(${expr});")
         .Bytes => w.line("w.WriteBytes(${expr});")
-        .Record | .Enum | .Error => w.line("PlasmaCodecs.Enc_${to_snake(t.name)}(w, ${expr});")
-        .VecOf => {
+        .Duration => w.line("w.WriteI64(checked(${expr}.Ticks * 100L));")
+        .Timestamp => w.line("w.WriteI64(checked((${expr}.ToUniversalTime().Ticks - DateTimeOffset.UnixEpoch.Ticks) * 100L));")
+        .Uuid => w.line("w.WriteUuid(${expr});")
+        .Url => w.line("w.WriteStr(${expr}.IsAbsoluteUri ? ${expr}.AbsoluteUri : ${expr}.OriginalString);")
+        .Record | .Enum | .Error | .Refined => w.line("PlasmaCodecs.Enc_${to_snake(t.name)}(w, ${expr});")
+        .VecOf | .SetOf => {
             if t.args.len() > 0 {
                 w.line("w.WriteU32((uint)${expr}.Count);")
                 w.open("foreach (var it_${d} in ${expr}) {")
-                emit_cs_write(mut w, "it_${d}", t.args[0], d + 1)
+                emit_cs_write(mut w, m, "it_${d}", t.args[0], d + 1)
                 w.close("}")
             }
         }
@@ -1100,14 +1735,22 @@ priv fn emit_cs_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
             if t.args.len() > 0 {
                 w.line("w.WriteU32((uint)${expr}.Length);")
                 w.open("foreach (var it_${d} in ${expr}) {")
-                emit_cs_write(mut w, "it_${d}", t.args[0], d + 1)
+                emit_cs_write(mut w, m, "it_${d}", t.args[0], d + 1)
                 w.close("}")
+            }
+        }
+        .BoxOf => {
+            if t.args.len() > 0 { emit_cs_write(mut w, m, expr, t.args[0], d + 1) }
+        }
+        .Tuple => {
+            for ti in 0..t.args.len() {
+                emit_cs_write(mut w, m, "${expr}.Item${ti + 1}", t.args[ti], d + 1)
             }
         }
         .Opt => {
             if t.args.len() > 0 {
                 w.open("{ if (${expr} is { } opt_${d}) { w.WriteU8(1);")
-                emit_cs_write(mut w, "opt_${d}", t.args[0], d + 1)
+                emit_cs_write(mut w, m, "opt_${d}", t.args[0], d + 1)
                 w.close("} else { w.WriteU8(0); } }")
             }
         }
@@ -1115,20 +1758,32 @@ priv fn emit_cs_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
             if t.args.len() >= 2 {
                 w.line("w.WriteU32((uint)${expr}.Count);")
                 w.open("foreach (var kv_${d} in ${expr}) {")
-                emit_cs_write(mut w, "kv_${d}.Key", t.args[0], d + 1)
-                emit_cs_write(mut w, "kv_${d}.Value", t.args[1], d + 1)
+                emit_cs_write(mut w, m, "kv_${d}.Key", t.args[0], d + 1)
+                emit_cs_write(mut w, m, "kv_${d}.Value", t.args[1], d + 1)
                 w.close("}")
             }
         }
+        .SoAView => {
+            if m.c.find_record(t.name) is .Some(r) {
+                for f in r.fields {
+                    let gp = to_pascal(f.name)
+                    w.line("w.WriteU32((uint)${expr}.${gp}.Length);")
+                    w.open("foreach (var it_${d}_${f.name} in ${expr}.${gp}) {")
+                    emit_cs_write(mut w, m, "it_${d}_${f.name}", f.ty, d + 1)
+                    w.close("}")
+                }
+            }
+        }
         .Object => w.line("w.WriteU64(${expr}.RawHandle);")
+        .OwnedSlice | .SoA => {}
     }
 }
 
-priv fn cs_read_expr(t: TypeRef) -> str {
-    cs_read_expr_with("r", t, 0)
+priv fn cs_read_expr(m: LoweredModule, t: TypeRef) -> str {
+    cs_read_expr_with(m, "r", t, 0)
 }
 
-priv fn cs_read_expr_with(rv: str, t: TypeRef, depth: u64) -> str {
+priv fn cs_read_expr_with(m: LoweredModule, rv: str, t: TypeRef, depth: u64) -> str {
     let next_rv = if depth == 0 { "rr" } else { "rr_${depth}" }
     match t.kind {
         .Unit => ""
@@ -1140,18 +1795,53 @@ priv fn cs_read_expr_with(rv: str, t: TypeRef, depth: u64) -> str {
         .I32 => "${rv}.ReadI32()"
         .U32 => "${rv}.ReadU32()"
         .I64 => "${rv}.ReadI64()"
-        .U64 => "${rv}.ReadU64()"
+        .U64 | .Instant => "${rv}.ReadU64()"
         .F32 => "${rv}.ReadF32()"
         .F64 => "${rv}.ReadF64()"
         .Str => "${rv}.ReadStr()"
         .Bytes => "${rv}.ReadBytes()"
-        .Record | .Enum | .Error => "PlasmaCodecs.Dec_${to_snake(t.name)}(ref ${rv})"
-        .VecOf | .Slice => if t.args.len() > 0 { "PlasmaHelpers.ReadList(ref ${rv}, (ref PlasmaWireReader ${next_rv}) => ${cs_read_expr_with(next_rv, t.args[0], depth + 1)})" } else { "new List<byte>()" }
+        .Duration => "TimeSpan.FromTicks(${rv}.ReadI64() / 100L)"
+        .Timestamp => "new DateTimeOffset(DateTimeOffset.UnixEpoch.Ticks + (${rv}.ReadI64() / 100L), TimeSpan.Zero)"
+        .Uuid => "${rv}.ReadUuid()"
+        .Url => "new Uri(${rv}.ReadStr())"
+        .Record | .Enum | .Error | .Refined => "PlasmaCodecs.Dec_${to_snake(t.name)}(ref ${rv})"
+        .VecOf | .Slice => if t.args.len() > 0 { "PlasmaHelpers.ReadList(ref ${rv}, (ref PlasmaWireReader ${next_rv}) => ${cs_read_expr_with(m, next_rv, t.args[0], depth + 1)})" } else { "new List<byte>()" }
+        .SetOf => if t.args.len() > 0 { "PlasmaHelpers.ReadSet(ref ${rv}, (ref PlasmaWireReader ${next_rv}) => ${cs_read_expr_with(m, next_rv, t.args[0], depth + 1)})" } else { "new HashSet<string>()" }
+        .BoxOf => if t.args.len() > 0 { "PlasmaHelpers.ReadBox(ref ${rv}, (ref PlasmaWireReader ${next_rv}) => ${cs_read_expr_with(m, next_rv, t.args[0], depth + 1)})" } else { "(byte)0" }
+        .Tuple => {
+            let b = std.text.Builder.new()
+            b.push_str("(")
+            for ti in 0..t.args.len() {
+                if ti > 0 { b.push_str(", ") }
+                b.push_str(cs_read_expr_with(m, rv, t.args[ti], depth + 1))
+            }
+            b.push_str(")")
+            b.finish()
+        }
+        .OwnedSlice => {
+            if t.args.len() > 0 {
+                let drop_sym = match m.find_slice_elem(t.args[0]) {
+                    .Some(oe) => oe.drop_sym
+                    .None => "${m.pfx}_slice_drop_${elem_type_key(t.args[0])}"
+                }
+                "new PlasmaOwnedSlice<${cs_type(t.args[0])}>(${rv}.ReadU64(), ${rv}.ReadU64(), ${rv}.ReadU64(), ${rv}.ReadU64(), ${m.mod_pascal}Plasma.Native.${drop_sym})"
+            } else { "" }
+        }
+        .SoA => {
+            if m.find_soa(t.name) is .Some(lsoa) {
+                let b = std.text.Builder.new()
+                b.push_str("new ${lsoa.name}SoA(${rv}.ReadU64(), ${rv}.ReadU64()")
+                for _f in lsoa.def.fields { b.push_str(", ${rv}.ReadU64()") }
+                b.push_str(")")
+                b.finish()
+            } else { "" }
+        }
         .Opt => if t.args.len() > 0 {
             let opt_ty = cs_type(t)
-            "(${rv}.ReadU8() != 0 ? (${opt_ty}) ${cs_read_expr_with(rv, t.args[0], depth)} : (${opt_ty}) null)"
+            "(${rv}.ReadU8() != 0 ? (${opt_ty}) PlasmaHelpers.ReadBox(ref ${rv}, (ref PlasmaWireReader ${next_rv}) => ${cs_read_expr_with(m, next_rv, t.args[0], depth + 1)}) : (${opt_ty}) null)"
         } else { "null" }
-        .MapOf => if t.args.len() >= 2 { "PlasmaHelpers.ReadDict(ref ${rv}, (ref PlasmaWireReader ${next_rv}) => ${cs_read_expr_with(next_rv, t.args[0], depth + 1)}, (ref PlasmaWireReader ${next_rv}) => ${cs_read_expr_with(next_rv, t.args[1], depth + 1)})" } else { "new Dictionary<string, string>()" }
+        .MapOf => if t.args.len() >= 2 { "PlasmaHelpers.ReadDict(ref ${rv}, (ref PlasmaWireReader ${next_rv}) => ${cs_read_expr_with(m, next_rv, t.args[0], depth + 1)}, (ref PlasmaWireReader ${next_rv}) => ${cs_read_expr_with(m, next_rv, t.args[1], depth + 1)})" } else { "new Dictionary<string, string>()" }
         .Object => "new ${t.name}(${rv}.ReadU64())"
+        .SoAView => ""
     }
 }

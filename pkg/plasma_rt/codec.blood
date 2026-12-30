@@ -6,6 +6,11 @@ namespace plasma_rt
 // and `@derive(plasma_rt.Error)` compose arbitrarily nested structs/enums/collections
 // directly at compile time during `blood check`.
 
+/// Delegates `Data.plasma_is_repr_c()` for generic / refined type wrappers.
+pub fn data_is_repr_c<T: Data>() -> bool {
+    T.plasma_is_repr_c()
+}
+
 impl Data for () {
     fn plasma_type_name(_x: ()) -> str { "()" }
     fn plasma_layout_info() -> (u64, u64) { (0, 1) }
@@ -126,6 +131,7 @@ impl<T: Data> Data for Vec<T> {
         }
     }
     fn decode_wire(mut cur: WireCursor, data: [u8]) -> Vec<T> fails { WireError } {
+        cur.enter_depth()?
         let n = cur.read_len(data)?
         let out: Vec<T> = Vec.with_capacity(safe_init_cap(n, cur.remaining(data)))
         for _i in 0..n {
@@ -134,6 +140,7 @@ impl<T: Data> Data for Vec<T> {
             if cur.pos == before && n > 1 { fail .Truncated }
             out.push(move item)
         }
+        cur.leave_depth()
         out
     }
 }
@@ -153,7 +160,9 @@ impl<T: Data> Data for Option<T> {
     }
     fn decode_wire(mut cur: WireCursor, data: [u8]) -> Option<T> fails { WireError } {
         if cur.read_opt_some(data)? {
+            cur.enter_depth()?
             let v: T = Data.decode_wire(mut cur, data)?
+            cur.leave_depth()
             .Some(move v)
         } else {
             .None
@@ -173,6 +182,7 @@ impl<K: Data + std.Eq + std.Hash, V: Data> Data for Map<K, V> {
         }
     }
     fn decode_wire(mut cur: WireCursor, data: [u8]) -> Map<K, V> fails { WireError } {
+        cur.enter_depth()?
         let n = cur.read_len(data)?
         let out: Map<K, V> = Map.new()
         for _i in 0..n {
@@ -182,6 +192,158 @@ impl<K: Data + std.Eq + std.Hash, V: Data> Data for Map<K, V> {
             if cur.pos == before && n > 1 { fail .Truncated }
             out.insert(move k, move v)
         }
+        cur.leave_depth()
         out
+    }
+}
+
+impl Data for std.time.Duration {
+    fn plasma_type_name(_x: std.time.Duration) -> str { "Duration" }
+    fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<std.time.Duration>(), std.mem.align_of<std.time.Duration>()) }
+    fn plasma_is_repr_c() -> bool { false }
+    fn encode_wire(x: std.time.Duration, mut w: WireWriter) { w.write_duration(x) }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> std.time.Duration fails { WireError } { cur.read_duration(data)? }
+}
+
+impl Data for std.time.Timestamp {
+    fn plasma_type_name(_x: std.time.Timestamp) -> str { "Timestamp" }
+    fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<std.time.Timestamp>(), std.mem.align_of<std.time.Timestamp>()) }
+    fn plasma_is_repr_c() -> bool { false }
+    fn encode_wire(x: std.time.Timestamp, mut w: WireWriter) { w.write_timestamp(x) }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> std.time.Timestamp fails { WireError } { cur.read_timestamp(data)? }
+}
+
+impl Data for std.time.Instant {
+    fn plasma_type_name(_x: std.time.Instant) -> str { "Instant" }
+    fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<std.time.Instant>(), std.mem.align_of<std.time.Instant>()) }
+    fn plasma_is_repr_c() -> bool { false }
+    fn encode_wire(x: std.time.Instant, mut w: WireWriter) { w.write_instant(x) }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> std.time.Instant fails { WireError } { cur.read_instant(data)? }
+}
+
+impl Data for std.Uuid {
+    fn plasma_type_name(_x: std.Uuid) -> str { "Uuid" }
+    fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<std.Uuid>(), std.mem.align_of<std.Uuid>()) }
+    fn plasma_is_repr_c() -> bool { false }
+    fn encode_wire(x: std.Uuid, mut w: WireWriter) { w.write_uuid(x) }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> std.Uuid fails { WireError } { cur.read_uuid(data)? }
+}
+
+impl Data for std.url.Url {
+    fn plasma_type_name(_x: std.url.Url) -> str { "Url" }
+    fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<std.url.Url>(), std.mem.align_of<std.url.Url>()) }
+    fn plasma_is_repr_c() -> bool { false }
+    fn encode_wire(x: std.url.Url, mut w: WireWriter) { w.write_url(x) }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> std.url.Url fails { WireError } { cur.read_url(data)? }
+}
+
+impl<T: Data + std.Eq + std.Hash> Data for Set<T> {
+    fn plasma_type_name(_x: Set<T>) -> str { "Set" }
+    fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<Set<T>>(), std.mem.align_of<Set<T>>()) }
+    fn plasma_is_repr_c() -> bool { false }
+    fn encode_wire(x: Set<T>, mut w: WireWriter) {
+        w.write_len(x.len())
+        x.for_each { item =>
+            Data.encode_wire(item, mut w)
+        }
+    }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> Set<T> fails { WireError } {
+        cur.enter_depth()?
+        let n = cur.read_len(data)?
+        let out: Set<T> = Set.with_capacity(safe_init_cap(n, cur.remaining(data)))
+        for _i in 0..n {
+            let before = cur.pos
+            let item: T = Data.decode_wire(mut cur, data)?
+            if cur.pos == before && n > 65536 { fail .Truncated }
+            let _ = out.insert(move item)
+        }
+        cur.leave_depth()
+        out
+    }
+}
+
+impl<T: Data> Data for Box<T> {
+    fn plasma_type_name(_x: Box<T>) -> str { "Box" }
+    fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<Box<T>>(), std.mem.align_of<Box<T>>()) }
+    fn plasma_is_repr_c() -> bool { false }
+    fn encode_wire(x: Box<T>, mut w: WireWriter) {
+        let s = x.view_of()
+        Data.encode_wire(s[0], mut w)
+    }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> Box<T> fails { WireError } {
+        cur.enter_depth()?
+        let v: T = Data.decode_wire(mut cur, data)?
+        cur.leave_depth()
+        Box.new(move v)
+    }
+}
+
+impl<A: Data, B: Data> Data for (A, B) {
+    fn plasma_type_name(_x: (A, B)) -> str { "Tuple2" }
+    fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<(A, B)>(), std.mem.align_of<(A, B)>()) }
+    fn plasma_is_repr_c() -> bool { false }
+    fn encode_wire(x: (A, B), mut w: WireWriter) {
+        Data.encode_wire(x.0, mut w)
+        Data.encode_wire(x.1, mut w)
+    }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> (A, B) fails { WireError } {
+        let a: A = Data.decode_wire(mut cur, data)?
+        let b: B = Data.decode_wire(mut cur, data)?
+        (move a, move b)
+    }
+}
+
+impl<A: Data, B: Data, C: Data> Data for (A, B, C) {
+    fn plasma_type_name(_x: (A, B, C)) -> str { "Tuple3" }
+    fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<(A, B, C)>(), std.mem.align_of<(A, B, C)>()) }
+    fn plasma_is_repr_c() -> bool { false }
+    fn encode_wire(x: (A, B, C), mut w: WireWriter) {
+        Data.encode_wire(x.0, mut w)
+        Data.encode_wire(x.1, mut w)
+        Data.encode_wire(x.2, mut w)
+    }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> (A, B, C) fails { WireError } {
+        let a: A = Data.decode_wire(mut cur, data)?
+        let b: B = Data.decode_wire(mut cur, data)?
+        let c: C = Data.decode_wire(mut cur, data)?
+        (move a, move b, move c)
+    }
+}
+
+impl<A: Data, B: Data, C: Data, D: Data> Data for (A, B, C, D) {
+    fn plasma_type_name(_x: (A, B, C, D)) -> str { "Tuple4" }
+    fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<(A, B, C, D)>(), std.mem.align_of<(A, B, C, D)>()) }
+    fn plasma_is_repr_c() -> bool { false }
+    fn encode_wire(x: (A, B, C, D), mut w: WireWriter) {
+        Data.encode_wire(x.0, mut w)
+        Data.encode_wire(x.1, mut w)
+        Data.encode_wire(x.2, mut w)
+        Data.encode_wire(x.3, mut w)
+    }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> (A, B, C, D) fails { WireError } {
+        let a: A = Data.decode_wire(mut cur, data)?
+        let b: B = Data.decode_wire(mut cur, data)?
+        let c: C = Data.decode_wire(mut cur, data)?
+        let d: D = Data.decode_wire(mut cur, data)?
+        (move a, move b, move c, move d)
+    }
+}
+
+impl Data for PlasmaOwnedSlice {
+    fn plasma_type_name(_x: PlasmaOwnedSlice) -> str { "PlasmaOwnedSlice" }
+    fn plasma_layout_info() -> (u64, u64) { (std.mem.size_of<PlasmaOwnedSlice>(), std.mem.align_of<PlasmaOwnedSlice>()) }
+    fn plasma_is_repr_c() -> bool { true }
+    fn encode_wire(x: PlasmaOwnedSlice, mut w: WireWriter) {
+        w.write_u64(x.ptr)
+        w.write_u64(x.len)
+        w.write_u64(x.cap)
+        w.write_u64(x.handle)
+    }
+    fn decode_wire(mut cur: WireCursor, data: [u8]) -> PlasmaOwnedSlice fails { WireError } {
+        let ptr = cur.read_u64(data)?
+        let len = cur.read_u64(data)?
+        let cap = cur.read_u64(data)?
+        let handle = cur.read_u64(data)?
+        PlasmaOwnedSlice { ptr, len, cap, handle }
     }
 }

@@ -10,6 +10,57 @@ const TS_WIRE_RUNTIME_TMPL: str = r#"
 
 export const PLASMA_ABI_HASH = 0x{{abi_hash_hex}}n;
 export const PLASMA_WIRE_VERSION = 1;
+
+{{#if is_ts}}
+const PLASMA_TRAP_NAMES: Record<number, string> = {
+{{else}}
+const PLASMA_TRAP_NAMES = {
+{{/if}}
+  1: "integer_overflow",
+  2: "division_by_zero",
+  3: "shift_out_of_bounds",
+  4: "bounds_check",
+  5: "requires_violation",
+  6: "ensures_violation",
+  7: "arena_out_of_memory",
+  8: "step_budget_exceeded",
+  9: "assertion_failed",
+  10: "utf8_boundary",
+  11: "heap_budget_exceeded",
+  12: "callback_off_thread",
+  13: "host_memory_limit",
+  14: "host_depth_limit",
+  15: "buffer_copy_budget_exceeded",
+  16: "host_step_limit",
+  17: "empty_read",
+  18: "use_after_free",
+  19: "double_free",
+  20: "change_under_view",
+  21: "deadlock",
+};
+
+export class PlasmaTrapError extends Error {
+{{#if is_ts}}
+  readonly code: number;
+  readonly trapMessage: string;
+  readonly line: number;
+  constructor(code: number, trapMessage: string, line = 0) {
+    super(`Blood Plasma trap (code ${code}): ${trapMessage}`);
+    this.name = "PlasmaTrapError";
+    this.code = code;
+    this.trapMessage = trapMessage;
+    this.line = line;
+  }
+{{else}}
+  constructor(code, trapMessage, line = 0) {
+    super(`Blood Plasma trap (code ${code}): ${trapMessage}`);
+    this.name = "PlasmaTrapError";
+    this.code = code;
+    this.trapMessage = trapMessage;
+    this.line = line;
+  }
+{{/if}}
+}
 {{#if has_async}}
 
 function plasmaAbortError() {
@@ -55,6 +106,33 @@ export class PlasmaWireWriter {
   writeF64(v: number): void { this.ensure(8); this.view.setFloat64(this.pos, v, true); this.pos += 8; }
   writeStr(s: string): void { const b = textEncoder.encode(s); this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeBytes(b: Uint8Array): void { this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
+  writeUuid(s: string): void {
+    if (!/^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$/.test(s)) {
+      throw new RangeError(`Invalid UUID: ${s}`);
+    }
+    const hex = s.replace(/-/g, "");
+    this.ensure(16);
+    for (let i = 0; i < 16; i++) this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  writeDuration(ms: number): void {
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Duration must be finite");
+    const whole = Math.trunc(ms);
+    const frac = Math.round((ms - whole) * 1_000_000);
+    const ns = BigInt(whole) * 1_000_000n + BigInt(frac);
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Duration out of i64 nanosecond range: ${ms}ms`);
+    }
+    this.writeI64(ns);
+  }
+  writeTimestamp(d: Date): void {
+    const ms = d.getTime();
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Timestamp must be a valid Date");
+    const ns = BigInt(Math.trunc(ms)) * 1_000_000n;
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Timestamp out of i64 nanosecond range: ${d.toISOString()}`);
+    }
+    this.writeI64(ns);
+  }
   finish(): Uint8Array { return this.buf.subarray(0, this.pos); }
 }
 
@@ -62,7 +140,10 @@ export class PlasmaWireReader {
   private readonly data: Uint8Array;
   private readonly view: DataView;
   private pos = 0;
+  private depth = 0;
   constructor(data: Uint8Array) { this.data = data; this.view = new DataView(data.buffer, data.byteOffset, data.byteLength); }
+  enterDepth(): void { if (++this.depth > 64) throw new Error("plasma wire max depth exceeded"); }
+  leaveDepth(): void { if (this.depth > 0) this.depth--; }
   readU8(): number { return this.data[this.pos++]; }
   readI8(): number { return this.view.getInt8(this.pos++); }
   readBool(): boolean { return this.readU8() !== 0; }
@@ -76,6 +157,11 @@ export class PlasmaWireReader {
   readF64(): number { const v = this.view.getFloat64(this.pos, true); this.pos += 8; return v; }
   readStr(): string { const n = this.readU32(); const s = textDecoder.decode(this.data.subarray(this.pos, this.pos + n)); this.pos += n; return s; }
   readBytes(): Uint8Array { const n = this.readU32(); const b = this.data.slice(this.pos, this.pos + n); this.pos += n; return b; }
+  readUuid(): string {
+    let h = "";
+    for (let i = 0; i < 16; i++) h += this.data[this.pos++].toString(16).padStart(2, "0");
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+  }
 }
 {{else}}
 export class PlasmaWireWriter {
@@ -98,11 +184,40 @@ export class PlasmaWireWriter {
   writeF64(v) { this.ensure(8); this.view.setFloat64(this.pos, v, true); this.pos += 8; }
   writeStr(s) { const b = textEncoder.encode(s); this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeBytes(b) { this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
+  writeUuid(s) {
+    if (!/^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$/.test(s)) {
+      throw new RangeError(`Invalid UUID: ${s}`);
+    }
+    const hex = s.replace(/-/g, "");
+    this.ensure(16);
+    for (let i = 0; i < 16; i++) this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  writeDuration(ms) {
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Duration must be finite");
+    const whole = Math.trunc(ms);
+    const frac = Math.round((ms - whole) * 1_000_000);
+    const ns = BigInt(whole) * 1_000_000n + BigInt(frac);
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Duration out of i64 nanosecond range: ${ms}ms`);
+    }
+    this.writeI64(ns);
+  }
+  writeTimestamp(d) {
+    const ms = d.getTime();
+    if (!Number.isFinite(ms)) throw new RangeError("Blood Plasma Timestamp must be a valid Date");
+    const ns = BigInt(Math.trunc(ms)) * 1_000_000n;
+    if (ns < -9223372036854775808n || ns > 9223372036854775807n) {
+      throw new RangeError(`Blood Plasma Timestamp out of i64 nanosecond range: ${d.toISOString()}`);
+    }
+    this.writeI64(ns);
+  }
   finish() { return this.buf.subarray(0, this.pos); }
 }
 
 export class PlasmaWireReader {
-  constructor(data) { this.data = data; this.view = new DataView(data.buffer, data.byteOffset, data.byteLength); this.pos = 0; }
+  constructor(data) { this.data = data; this.view = new DataView(data.buffer, data.byteOffset, data.byteLength); this.pos = 0; this.depth = 0; }
+  enterDepth() { if (++this.depth > 64) throw new Error("plasma wire max depth exceeded"); }
+  leaveDepth() { if (this.depth > 0) this.depth--; }
   readU8() { return this.data[this.pos++]; }
   readI8() { return this.view.getInt8(this.pos++); }
   readBool() { return this.readU8() !== 0; }
@@ -116,16 +231,25 @@ export class PlasmaWireReader {
   readF64() { const v = this.view.getFloat64(this.pos, true); this.pos += 8; return v; }
   readStr() { const n = this.readU32(); const s = textDecoder.decode(this.data.subarray(this.pos, this.pos + n)); this.pos += n; return s; }
   readBytes() { const n = this.readU32(); const b = this.data.slice(this.pos, this.pos + n); this.pos += n; return b; }
+  readUuid() {
+    let h = "";
+    for (let i = 0; i < 16; i++) h += this.data[this.pos++].toString(16).padStart(2, "0");
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+  }
 }
 {{/if}}
 "#
 
 const TS_WASM_EXPORTS_TMPL: str = r#"
+/* Note: WASM exports are instance-scoped (`blood_alloc`, `blood_free`, `__blood_last_trap_ptr`),
+ * so multiple WASM modules isolate naturally per instance; `--rt-prefix` applies to native linkage. */
 export interface {{mod_pascal}}WasmExports {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?: () => void;
+  __blood_last_trap_ptr?: () => number;
   blood_alloc(size: number, align: number): number;
   blood_free(ptr: number, size: number): void;
+  blood_last_trap_code?: () => number;
   {{pfx}}_abi_hash(): bigint;
   {{pfx}}_wire_version(): number;
   {{pfx}}_buf_drain(handle: bigint, dstPtr: number, dstLen: number): bigint;
@@ -153,6 +277,83 @@ export interface {{mod_pascal}}WasmExports {
 
 const TS_CALL_WIRE_TMPL: str = r#"
 {{#if is_ts}}
+_clearWasmTrap(): void {
+{{else}}
+_clearWasmTrap() {
+{{/if}}
+  const fn = this.exports.__blood_last_trap_ptr;
+  if (typeof fn !== "function") return;
+  const ptr = fn() >>> 0;
+  if (ptr === 0) return;
+  const buf = this.exports.memory.buffer;
+  if (ptr + 16 <= buf.byteLength) {
+    new DataView(buf).setInt32(ptr, 0, true);
+  }
+}
+
+{{#if is_ts}}
+_readWasmTrap(): PlasmaTrapError | null {
+{{else}}
+_readWasmTrap() {
+{{/if}}
+  const fn = this.exports.__blood_last_trap_ptr;
+  if (typeof fn !== "function") return null;
+  const ptr = fn() >>> 0;
+  if (ptr === 0) return null;
+  const buf = this.exports.memory.buffer;
+  if (ptr + 16 > buf.byteLength) return null;
+  const dv = new DataView(buf);
+  const code = dv.getInt32(ptr, true);
+  if (code === 0) return null;
+  const line = dv.getInt32(ptr + 4, true);
+  const msgPtrOrSite = dv.getUint32(ptr + 8, true);
+  const msgLen = dv.getUint32(ptr + 12, true);
+  dv.setInt32(ptr, 0, true);
+  {{#if is_ts}}
+  let msg: string;
+  {{else}}
+  let msg;
+  {{/if}}
+  if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= buf.byteLength) {
+    msg = textDecoder.decode(new Uint8Array(buf, msgPtrOrSite, msgLen));
+  } else {
+    const kind = PLASMA_TRAP_NAMES[code] ?? `trap_${code}`;
+    const loc = line > 0 ? ` at line ${line}` : (msgPtrOrSite !== 0 ? ` (site 0x${msgPtrOrSite.toString(16)})` : "");
+    msg = `trap: ${kind}${loc}`;
+  }
+  return new PlasmaTrapError(code, msg, line);
+}
+
+/* Reads and clears the WASM instance's 16-byte trap record (note: WASM clears on read,
+ * whereas native bindings preserve TLS trap state until the next Blood FFI call overwrites it). */
+{{#if is_ts}}
+lastTrap(): PlasmaTrapError | null {
+{{else}}
+lastTrap() {
+{{/if}}
+  return this._readWasmTrap();
+}
+
+{{#if is_ts}}
+_callWasm<T>(fn: () => T): T {
+{{else}}
+_callWasm(fn) {
+{{/if}}
+  this._clearWasmTrap();
+  try {
+    const res = fn();
+    const trap = this._readWasmTrap();
+    if (trap !== null) throw trap;
+    return res;
+  } catch (err) {
+    if (err instanceof PlasmaTrapError) throw err;
+    const trap = this._readWasmTrap();
+    if (trap !== null) throw trap;
+    throw err;
+  }
+}
+
+{{#if is_ts}}
 callWire(sym: string, input: Uint8Array, handle?: bigint, vtPtrs: readonly number[] = []): Uint8Array {
 {{else}}
 callWire(sym, input, handle, vtPtrs = []) {
@@ -160,6 +361,7 @@ callWire(sym, input, handle, vtPtrs = []) {
   const e = this.exports;
   const outCap = 4096;
   let inPtr = 0, outPtr = 0, metaPtr = 0;
+  let spillHandled = false;
   try {
     if (input.length > 0) {
       inPtr = e.blood_alloc(input.length, 16) >>> 0;
@@ -169,28 +371,48 @@ callWire(sym, input, handle, vtPtrs = []) {
     outPtr = e.blood_alloc(outCap, 16) >>> 0;
     metaPtr = e.blood_alloc(16, 8) >>> 0;
     if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (scratch)");
+    const initDv = new DataView(e.memory.buffer);
+    initDv.setBigUint64(metaPtr, 0n, true);
+    initDv.setBigUint64(metaPtr + 8, 0n, true);
     {{#if is_ts}}
     const fn = e[sym] as (...args: unknown[]) => number;
     {{else}}
     const fn = e[sym];
     {{/if}}
-    const st = handle !== undefined
-      ? fn(handle, ...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
-      : fn(...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8);
+    const st = this._callWasm(() =>
+      handle !== undefined
+        ? fn(handle, ...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
+        : fn(...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
+    );
     const dv = new DataView(e.memory.buffer);
     const written = Number(dv.getBigUint64(metaPtr, true));
     const spill = dv.getBigUint64(metaPtr + 8, true);
-    if (st !== 0) { if (spill !== 0n) e.{{pfx}}_buf_free(spill); throw new Error(`Plasma FFI error ${st}`); }
-    if (spill === 0n) return new Uint8Array(e.memory.buffer, outPtr, written).slice();
+    if (st !== 0) {
+      spillHandled = true;
+      if (spill !== 0n) e.{{pfx}}_buf_free(spill);
+      if (st === 8) throw new Error("Plasma FFI error 8 (object handle poisoned by earlier Blood trap)");
+      throw new Error(`Plasma FFI error ${st}`);
+    }
+    if (spill === 0n) {
+      spillHandled = true;
+      return new Uint8Array(e.memory.buffer, outPtr, written).slice();
+    }
     let bigPtr = 0;
     try {
       bigPtr = e.blood_alloc(written, 16) >>> 0;
       if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (spill)");
+      spillHandled = true;
       e.{{pfx}}_buf_drain(spill, bigPtr, written);
       return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
-    } catch (err) { if (bigPtr === 0) e.{{pfx}}_buf_free(spill); throw err; }
-    finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+    } catch (err) {
+      if (!spillHandled) { spillHandled = true; e.{{pfx}}_buf_free(spill); }
+      throw err;
+    } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
   } finally {
+    if (metaPtr !== 0 && !spillHandled) {
+      const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+      if (leakedSpill !== 0n) e.{{pfx}}_buf_free(leakedSpill);
+    }
     if (inPtr !== 0) e.blood_free(inPtr, input.length);
     if (outPtr !== 0) e.blood_free(outPtr, outCap);
     if (metaPtr !== 0) e.blood_free(metaPtr, 16);
@@ -216,9 +438,11 @@ callAsyncStart(sym, input, handle, vtPtrs = []) {
     {{else}}
     const fn = e[sym];
     {{/if}}
-    const h = handle !== undefined
-      ? fn(handle, ...vtPtrs, inPtr, input.length)
-      : fn(...vtPtrs, inPtr, input.length);
+    const h = this._callWasm(() =>
+      handle !== undefined
+        ? fn(handle, ...vtPtrs, inPtr, input.length)
+        : fn(...vtPtrs, inPtr, input.length)
+    );
     return BigInt.asUintN(64, h);
   } finally {
     if (inPtr !== 0) e.blood_free(inPtr, input.length);
@@ -238,30 +462,46 @@ async drainAsync(asyncHandle, signal) {
   const outCap = 4096;
   let outPtr = 0, metaPtr = 0;
   let consumed = false;
+  let spillHandled = false;
   try {
     await Promise.resolve();
     if (signal?.aborted) throw plasmaAbortError();
     outPtr = e.blood_alloc(outCap, 16) >>> 0;
     metaPtr = e.blood_alloc(16, 8) >>> 0;
     if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (async scratch)");
+    const initDv = new DataView(e.memory.buffer);
+    initDv.setBigUint64(metaPtr, 0n, true);
+    initDv.setBigUint64(metaPtr + 8, 0n, true);
     consumed = true;
-    const st = e.{{pfx}}_async_await(asyncHandle, outPtr, outCap, metaPtr, metaPtr + 8);
+    const st = this._callWasm(() => e.{{pfx}}_async_await(asyncHandle, outPtr, outCap, metaPtr, metaPtr + 8));
     const dv = new DataView(e.memory.buffer);
     const written = Number(dv.getBigUint64(metaPtr, true));
     const spill = dv.getBigUint64(metaPtr + 8, true);
-    if (st === 6) { if (spill !== 0n) e.{{pfx}}_buf_free(spill); throw plasmaAbortError(); }
-    if (st !== 0) { if (spill !== 0n) e.{{pfx}}_buf_free(spill); throw new Error(`Plasma async FFI error ${st}`); }
-    if (spill === 0n) return new Uint8Array(e.memory.buffer, outPtr, written).slice();
+    if (st === 6) { spillHandled = true; if (spill !== 0n) e.{{pfx}}_buf_free(spill); throw plasmaAbortError(); }
+    if (st !== 0) {
+      spillHandled = true;
+      if (spill !== 0n) e.{{pfx}}_buf_free(spill);
+      if (st === 8) throw new Error("Plasma async FFI error 8 (object handle poisoned by earlier Blood trap)");
+      throw new Error(`Plasma async FFI error ${st}`);
+    }
+    if (spill === 0n) { spillHandled = true; return new Uint8Array(e.memory.buffer, outPtr, written).slice(); }
     let bigPtr = 0;
     try {
       bigPtr = e.blood_alloc(written, 16) >>> 0;
       if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (async spill)");
+      spillHandled = true;
       e.{{pfx}}_buf_drain(spill, bigPtr, written);
       return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
-    } catch (err) { if (bigPtr === 0) e.{{pfx}}_buf_free(spill); throw err; }
-    finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+    } catch (err) {
+      if (!spillHandled) { spillHandled = true; e.{{pfx}}_buf_free(spill); }
+      throw err;
+    } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
   } finally {
     signal?.removeEventListener("abort", onAbort);
+    if (metaPtr !== 0 && !spillHandled) {
+      const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+      if (leakedSpill !== 0n) e.{{pfx}}_buf_free(leakedSpill);
+    }
     if (!consumed) e.{{pfx}}_async_free(asyncHandle);
     if (outPtr !== 0) e.blood_free(outPtr, outCap);
     if (metaPtr !== 0) e.blood_free(metaPtr, 16);
@@ -288,9 +528,11 @@ callStreamSubscribe(sym, input, capacity, handle, vtPtrs = []) {
     {{else}}
     const fn = e[sym];
     {{/if}}
-    const h = handle !== undefined
-      ? fn(handle, ...vtPtrs, inPtr, input.length, capacity >>> 0)
-      : fn(...vtPtrs, inPtr, input.length, capacity >>> 0);
+    const h = this._callWasm(() =>
+      handle !== undefined
+        ? fn(handle, ...vtPtrs, inPtr, input.length, capacity >>> 0)
+        : fn(...vtPtrs, inPtr, input.length, capacity >>> 0)
+    );
     return BigInt.asUintN(64, h);
   } finally {
     if (inPtr !== 0) e.blood_free(inPtr, input.length);
@@ -305,26 +547,37 @@ tryNextStreamFrame(subHandle) {
   const e = this.exports;
   const outCap = 4096;
   let outPtr = 0, metaPtr = 0;
+  let spillHandled = false;
   try {
     outPtr = e.blood_alloc(outCap, 16) >>> 0;
     metaPtr = e.blood_alloc(16, 8) >>> 0;
     if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (stream scratch)");
-    const st = e.{{pfx}}_stream_try_next(subHandle, outPtr, outCap, metaPtr, metaPtr + 8);
+    const initDv = new DataView(e.memory.buffer);
+    initDv.setBigUint64(metaPtr, 0n, true);
+    initDv.setBigUint64(metaPtr + 8, 0n, true);
+    const st = this._callWasm(() => e.{{pfx}}_stream_try_next(subHandle, outPtr, outCap, metaPtr, metaPtr + 8));
     const dv = new DataView(e.memory.buffer);
     const written = Number(dv.getBigUint64(metaPtr, true));
     const spill = dv.getBigUint64(metaPtr + 8, true);
-    if (st === 3) { if (spill !== 0n) e.{{pfx}}_buf_free(spill); throw new Error("Plasma stream spill allocation failed"); }
-    if (st !== 1) { if (spill !== 0n) e.{{pfx}}_buf_free(spill); return { status: st, frame: null }; }
-    if (spill === 0n) return { status: 1, frame: new Uint8Array(e.memory.buffer, outPtr, written).slice() };
+    if (st === 3) { spillHandled = true; if (spill !== 0n) e.{{pfx}}_buf_free(spill); throw new Error("Plasma stream spill allocation failed"); }
+    if (st !== 1) { spillHandled = true; if (spill !== 0n) e.{{pfx}}_buf_free(spill); return { status: st, frame: null }; }
+    if (spill === 0n) { spillHandled = true; return { status: 1, frame: new Uint8Array(e.memory.buffer, outPtr, written).slice() }; }
     let bigPtr = 0;
     try {
       bigPtr = e.blood_alloc(written, 16) >>> 0;
       if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (stream spill)");
+      spillHandled = true;
       e.{{pfx}}_buf_drain(spill, bigPtr, written);
       return { status: 1, frame: new Uint8Array(e.memory.buffer, bigPtr, written).slice() };
-    } catch (err) { if (bigPtr === 0) e.{{pfx}}_buf_free(spill); throw err; }
-    finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+    } catch (err) {
+      if (!spillHandled) { spillHandled = true; e.{{pfx}}_buf_free(spill); }
+      throw err;
+    } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
   } finally {
+    if (metaPtr !== 0 && !spillHandled) {
+      const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+      if (leakedSpill !== 0n) e.{{pfx}}_buf_free(leakedSpill);
+    }
     if (outPtr !== 0) e.blood_free(outPtr, outCap);
     if (metaPtr !== 0) e.blood_free(metaPtr, 16);
   }
@@ -374,6 +627,79 @@ const TS_PACKAGE_JSON_TMPL: str = r#"
 }
 "#
 
+const WEB_PACK_PACKAGE_JSON_TMPL: str = r#"
+{
+  "name": "{{npm_name}}",
+  "version": "{{version}}",
+  "description": "Blood Plasma WebAssembly bindings for {{module_name}} (ABI 0x{{abi_hash_hex}})",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./{{pfx}}.mjs",
+  "module": "./{{pfx}}.mjs",
+  "types": "./{{pfx}}.d.ts",
+  "exports": {
+    ".": {
+      "types": "./{{pfx}}.d.ts",
+      "browser": "./{{pfx}}.mjs",
+      "node": "./{{pfx}}.mjs",
+      "import": "./{{pfx}}.mjs",
+      "default": "./{{pfx}}.mjs"
+    },
+    "./ts": {
+      "types": "./{{pfx}}.d.ts",
+      "default": "./{{pfx}}.ts"
+    },
+    "./wasm": "./{{pfx}}_plasma.wasm",
+{{#if has_component}}
+    "./component": "./{{pfx}}_plasma.component.wasm",
+{{/if}}
+    "./wit": "./wit/{{mod_kebab}}.wit"
+  },
+  "files": [
+    "{{pfx}}.mjs",
+    "{{pfx}}.ts",
+    "{{pfx}}.d.ts",
+    "{{pfx}}_plasma.wasm",
+{{#if has_component}}
+    "{{pfx}}_plasma.component.wasm",
+{{/if}}
+    "wit/{{mod_kebab}}.wit",
+    "README.md"
+  ],
+  "keywords": [
+    "blood",
+    "blood-plasma",
+    "wasm",
+    "webassembly",
+    "{{mod_kebab}}"
+  ]
+}
+"#
+
+const TS_LOAD_DEFAULT_URL_TMPL: str = r#"
+const url = new URL("./{{pfx}}_plasma.wasm", import.meta.url);
+{{#if is_ts}}
+const g = globalThis as Record<string, any>;
+{{else}}
+const g = globalThis;
+{{/if}}
+const proc = g["process"];
+const isNodeRuntime =
+  typeof proc === "object" &&
+  proc !== null &&
+  typeof proc.versions === "object" &&
+  proc.versions !== null &&
+  typeof proc.versions.node === "string" &&
+  typeof g["window"] === "undefined";
+if (url.protocol === "file:" && isNodeRuntime) {
+  const fsSpec = "node:" + "fs/promises";
+  const fs = await import(/* @vite-ignore */ /* webpackIgnore: true */ fsSpec);
+  const bytes = await fs.readFile(url);
+  return {{mod_pascal}}Module.load(bytes{{svc_fwd}}, imports);
+}
+return {{mod_pascal}}Module.loadUrl(url{{svc_fwd}}, imports);
+"#
+
 /// Generates zero-dependency TypeScript / JavaScript WASM bindings (`<module>.ts`):
 /// - Runs on Browser, Node 20+, Bun, and Deno via standard `WebAssembly.Instance`
 /// - Direct `wasm32` linear memory (`DataView` auto-refreshed on `memory.grow`)
@@ -396,6 +722,219 @@ pub fn gen_ts_package_json(c: Contract) -> str {
     w.finish()
 }
 
+/// Generates a publish-ready npm `package.json` for `plasma pack web` with explicit
+/// `exports`, `types` pointing to `<pfx>.d.ts`, `.wasm`, and `.wit` entries.
+pub fn gen_web_package_json(c: Contract, npm_name: str, version: str, has_component: bool) -> str {
+    let m = lower_contract(c)
+    let vars = m.base_vars()
+    vars.insert("npm_name", if npm_name.is_empty() { "@blood/${m.mod_kebab}-plasma" } else { npm_name.clone() })
+    if !version.is_empty() { vars.insert("version", version.clone()) }
+    vars.insert("has_component", if has_component { "true" } else { "" })
+    let w = CodeWriter.new("  ")
+    w.emit_template(WEB_PACK_PACKAGE_JSON_TMPL, vars)
+    w.finish()
+}
+
+/// Generates a standalone TypeScript declaration file (`<module>.d.ts`) paired with
+/// `<module>.mjs` for publish-ready npm packages (`plasma pack web`).
+pub fn gen_ts_dts(c: Contract) -> str {
+    let m = lower_contract(c)
+    let w = CodeWriter.new("  ")
+
+    w.line("// Generated by Blood Plasma v0.1.0 — DO NOT EDIT")
+    w.line("// TypeScript Declarations (WASM32) | ABI Hash: 0x${m.abi_hash_hex}")
+    w.blank()
+    w.line("export declare const PLASMA_ABI_HASH: bigint;")
+    w.line("export declare const PLASMA_WIRE_VERSION: number;")
+    w.blank()
+    w.open("export declare class PlasmaWireWriter {")
+    w.line("constructor(cap?: number);")
+    w.line("writeU8(v: number): void;")
+    w.line("writeI8(v: number): void;")
+    w.line("writeBool(v: boolean): void;")
+    w.line("writeU16(v: number): void;")
+    w.line("writeI16(v: number): void;")
+    w.line("writeU32(v: number): void;")
+    w.line("writeI32(v: number): void;")
+    w.line("writeU64(v: bigint): void;")
+    w.line("writeI64(v: bigint): void;")
+    w.line("writeF32(v: number): void;")
+    w.line("writeF64(v: number): void;")
+    w.line("writeStr(s: string): void;")
+    w.line("writeBytes(b: Uint8Array): void;")
+    w.line("finish(): Uint8Array;")
+    w.close("}")
+    w.blank()
+    w.open("export declare class PlasmaWireReader {")
+    w.line("constructor(data: Uint8Array);")
+    w.line("readU8(): number;")
+    w.line("readI8(): number;")
+    w.line("readBool(): boolean;")
+    w.line("readU16(): number;")
+    w.line("readI16(): number;")
+    w.line("readU32(): number;")
+    w.line("readI32(): number;")
+    w.line("readU64(): bigint;")
+    w.line("readI64(): bigint;")
+    w.line("readF32(): number;")
+    w.line("readF64(): number;")
+    w.line("readStr(): string;")
+    w.line("readBytes(): Uint8Array;")
+    w.close("}")
+    w.blank()
+
+    for lr in m.records {
+        w.open("export interface ${lr.def.name} {")
+        for f in lr.def.fields { w.line("readonly ${to_camel(f.name)}: ${ts_type(f.ty)};") }
+        w.close("}")
+        w.blank()
+    }
+    for e in m.c.enums {
+        if e.is_c_style {
+            w.open("export declare const ${e.name}: {")
+            for v in e.variants { w.line("readonly ${v.name}: ${v.tag};") }
+            w.close("};")
+            w.line("export type ${e.name} = (typeof ${e.name})[keyof typeof ${e.name}];")
+        } else {
+            let parts = std.text.Builder.new()
+            for i in 0..e.variants.len() {
+                if i > 0 { parts.push_str(" | ") }
+                let v = e.variants[i]
+                let fb = std.text.Builder.new()
+                fb.push_str("{ readonly tag: \"${v.name}\"")
+                for f in v.fields { fb.push_str("; readonly ${to_camel(f.name)}: ${ts_type(f.ty)}") }
+                fb.push_str(" }")
+                parts.push_str(fb.finish())
+            }
+            w.line("export type ${e.name} = ${parts.finish()};")
+        }
+        w.blank()
+    }
+    for e in m.c.errors {
+        let union = std.text.Builder.new()
+        for i in 0..e.variants.len() {
+            if i > 0 { union.push_str(" | ") }
+            let v = e.variants[i]
+            let fb = std.text.Builder.new()
+            fb.push_str("{ readonly kind: \"${v.name}\"")
+            for f in v.fields { fb.push_str("; readonly ${to_camel(f.name)}: ${ts_type(f.ty)}") }
+            fb.push_str(" }")
+            union.push_str(fb.finish())
+        }
+        w.line("export type ${e.name}Detail = ${union.finish()};")
+        w.open("export declare class ${e.name} extends Error {")
+        w.line("readonly detail: ${e.name}Detail;")
+        w.line("constructor(detail: ${e.name}Detail);")
+        w.close("}")
+        w.blank()
+    }
+    for ls in m.services {
+        w.open("export interface ${ls.name} {")
+        for op in ls.def.ops { w.line("${to_camel(op.name)}(${ts_param_sig(op.params)}): ${ts_type(op.ret)};") }
+        w.close("}")
+        w.blank()
+    }
+    if m.has_services {
+        w.open("export interface ${m.mod_pascal}Services {")
+        for ls in m.services { w.line("readonly ${ls.camel}?: ${ls.name};") }
+        w.close("}")
+        w.blank()
+    }
+    for lr in m.records {
+        let sn = lr.snake
+        w.line("export declare function enc_${sn}(w: PlasmaWireWriter, v: ${lr.def.name}): void;")
+        w.line("export declare function dec_${sn}(r: PlasmaWireReader): ${lr.def.name};")
+    }
+    for e in m.c.enums {
+        let sn = to_snake(e.name)
+        w.line("export declare function enc_${sn}(w: PlasmaWireWriter, v: ${e.name}): void;")
+        w.line("export declare function dec_${sn}(r: PlasmaWireReader): ${e.name};")
+    }
+    for e in m.c.errors {
+        let sn = to_snake(e.name)
+        w.line("export declare function dec_${sn}(r: PlasmaWireReader): ${e.name};")
+        w.line("export declare function enc_${sn}(w: PlasmaWireWriter, err: ${e.name}): void;")
+    }
+    w.blank()
+    w.emit_template(TS_WASM_EXPORTS_TMPL, m.base_vars())
+    w.blank()
+    w.open("export declare class ${m.mod_pascal}Module {")
+    w.line("readonly exports: ${m.mod_pascal}WasmExports;")
+    if m.has_services {
+        w.line("constructor(instance: WebAssembly.Instance, defaults?: ${m.mod_pascal}Services);")
+        w.line("static load(bytes: BufferSource, services?: ${m.mod_pascal}Services, imports?: WebAssembly.Imports): Promise<${m.mod_pascal}Module>;")
+        w.line("static loadUrl(url: string | URL, services?: ${m.mod_pascal}Services, imports?: WebAssembly.Imports): Promise<${m.mod_pascal}Module>;")
+        w.line("static loadDefault(services?: ${m.mod_pascal}Services, imports?: WebAssembly.Imports): Promise<${m.mod_pascal}Module>;")
+    } else {
+        w.line("constructor(instance: WebAssembly.Instance);")
+        w.line("static load(bytes: BufferSource, imports?: WebAssembly.Imports): Promise<${m.mod_pascal}Module>;")
+        w.line("static loadUrl(url: string | URL, imports?: WebAssembly.Imports): Promise<${m.mod_pascal}Module>;")
+        w.line("static loadDefault(imports?: WebAssembly.Imports): Promise<${m.mod_pascal}Module>;")
+    }
+    w.line("callWire(sym: string, input: Uint8Array, handle?: bigint, vtPtrs?: readonly number[]): Uint8Array;")
+    for lf in m.functions {
+        let f = lf.def
+        let ps = ts_param_sig_with_svcs(m.c, f.params, lf.svcs, false)
+        let sep = if ps.is_empty() { "" } else { ", " }
+        if lf.is_async {
+            let opt = safe_injected_param(f.params, "options", "plasmaOptions")
+            w.line("${to_camel(f.name)}(${ps}${sep}${opt}?: { signal?: AbortSignal }): Promise<${ts_type(f.ret)}>;")
+        } else if lf.uses_stream_sink {
+            let opt = safe_injected_param(f.params, "options", "plasmaOptions")
+            w.line("${to_camel(f.name)}(${ps}${sep}${opt}?: { signal?: AbortSignal; capacity?: number }): AsyncGenerator<${ts_type(f.ret)}, void, void>;")
+        } else {
+            w.line("${to_camel(f.name)}(${ps}): ${ts_type(f.ret)};")
+        }
+    }
+    for lo in m.objects {
+        for lm in lo.methods {
+            let md = lm.def
+            if md.kind != .Constructor { continue }
+            let ctor_fn = if md.name == "new" { "create${lo.name}" } else { "create${lo.name}${to_pascal(md.name)}" }
+            let ps = ts_param_sig_with_svcs(m.c, md.params, lm.svcs, false)
+            let sep = if ps.is_empty() { "" } else { ", " }
+            if lm.is_async {
+                let opt = safe_injected_param(md.params, "options", "plasmaOptions")
+                w.line("${ctor_fn}(${ps}${sep}${opt}?: { signal?: AbortSignal }): Promise<${lo.name}>;")
+            } else {
+                w.line("${ctor_fn}(${ps}): ${lo.name};")
+            }
+        }
+    }
+    w.close("}")
+    w.blank()
+    for lo in m.objects {
+        w.open("export declare class ${lo.name} {")
+        w.line("handle: bigint;")
+        w.line("constructor(mod: ${m.mod_pascal}Module, handle: bigint);")
+        w.line("close(): void;")
+        w.line("[Symbol.dispose](): void;")
+        if lo.has_watch {
+            w.line("watch(): bigint;")
+            w.line("watchTryNext(watchHandle: bigint): bigint;")
+            w.line("unwatch(watchHandle: bigint): void;")
+        }
+        for lm in lo.methods {
+            let md = lm.def
+            if md.kind == .Constructor { continue }
+            let ps = ts_param_sig_with_svcs(m.c, md.params, lm.svcs, false)
+            let sep = if ps.is_empty() { "" } else { ", " }
+            if lm.is_async {
+                let opt = safe_injected_param(md.params, "options", "plasmaOptions")
+                w.line("${to_camel(md.name)}(${ps}${sep}${opt}?: { signal?: AbortSignal }): Promise<${ts_type(md.ret)}>;")
+            } else if lm.uses_stream_sink {
+                let opt = safe_injected_param(md.params, "options", "plasmaOptions")
+                w.line("${to_camel(md.name)}(${ps}${sep}${opt}?: { signal?: AbortSignal; capacity?: number }): AsyncGenerator<${ts_type(md.ret)}, void, void>;")
+            } else {
+                w.line("${to_camel(md.name)}(${ps}): ${ts_type(md.ret)};")
+            }
+        }
+        w.close("}")
+        w.blank()
+    }
+    w.finish()
+}
+
 priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
     let m = lower_contract(c)
     let vars = m.base_vars()
@@ -405,27 +944,58 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
     w.emit_template(TS_WIRE_RUNTIME_TMPL, vars)
     w.blank()
 
-    // TypeScript interfaces (TS only)
-    if is_ts {
-        for lr in m.records {
-            w.open("export interface ${lr.def.name} {")
-            for f in lr.def.fields { w.line("readonly ${to_camel(f.name)}: ${ts_type(f.ty)};") }
+    // Refined wrapper classes (`pub type Port = u16 where self > 0`)
+    for rf in m.c.refined_types {
+        emit_ts_refined_type(mut w, rf, is_ts)
+    }
+
+    // Zero-copy `PlasmaOwnedSlice` class (live TypedArray over WASM memory.buffer)
+    if m.has_owned_slices {
+        emit_ts_owned_slice_class(mut w, m.mod_pascal, is_ts)
+    }
+
+    // TypeScript interfaces + defaulted factory helpers
+    for lr in m.records {
+        let r = lr.def
+        if is_ts {
+            emit_doc_block(mut w, r.doc)
+            w.open("export interface ${r.name} {")
+            for f in r.fields {
+                emit_doc_block(mut w, f.doc)
+                w.line("readonly ${to_camel(f.name)}: ${ts_type(f.ty)};")
+            }
             w.close("}")
             w.blank()
         }
+        let has_defs = for f in r.fields { if has_default(f.default_val) { break true } } else { false }
+        if has_defs {
+            emit_ts_record_factory(mut w, m.c, r, is_ts)
+        }
+    }
+
+    // Zero-copy `@derive(std.SoA)` types (live TypedArray column getters over WASM memory.buffer)
+    for lsoa in m.soa_records {
+        emit_ts_soa_types(mut w, m.c, m.mod_pascal, lsoa, is_ts)
     }
 
     // Enums
     for e in m.c.enums {
+        if e.is_c_style || is_ts { emit_doc_block(mut w, e.doc) }
         if e.is_c_style {
             if is_ts {
                 w.open("export const ${e.name} = {")
-                for v in e.variants { w.line("${v.name}: ${v.tag},") }
+                for v in e.variants {
+                    emit_doc_block(mut w, v.doc)
+                    w.line("${v.name}: ${v.tag},")
+                }
                 w.close("} as const;")
                 w.line("export type ${e.name} = (typeof ${e.name})[keyof typeof ${e.name}];")
             } else {
                 w.open("export const ${e.name} = Object.freeze({")
-                for v in e.variants { w.line("${v.name}: ${v.tag},") }
+                for v in e.variants {
+                    emit_doc_block(mut w, v.doc)
+                    w.line("${v.name}: ${v.tag},")
+                }
                 w.close("});")
             }
             w.blank()
@@ -447,6 +1017,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
 
     // Typed Error Classes
     for e in m.c.errors {
+        emit_doc_block(mut w, e.doc)
         if is_ts {
             let union = std.text.Builder.new()
             for i in 0..e.variants.len() {
@@ -478,8 +1049,12 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
     // Foreign Service Interfaces (TS only)
     if is_ts {
         for ls in m.services {
+            emit_doc_block(mut w, ls.def.doc)
             w.open("export interface ${ls.name} {")
-            for op in ls.def.ops { w.line("${to_camel(op.name)}(${ts_param_sig(op.params)}): ${ts_type(op.ret)};") }
+            for op in ls.def.ops {
+                emit_doc_block(mut w, op.doc)
+                w.line("${to_camel(op.name)}(${ts_param_sig(op.params)}): ${ts_type(op.ret)};")
+            }
             w.close("}")
             w.blank()
         }
@@ -492,9 +1067,10 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
     }
 
     // Codecs (unified across TS and ESM!)
-    for lr in m.records { emit_ts_record_codec(mut w, lr.def, is_ts) }
-    for e in m.c.enums { emit_ts_enum_codec(mut w, e, is_ts) }
-    for e in m.c.errors { emit_ts_error_codec(mut w, e, is_ts) }
+    for rf in m.c.refined_types { emit_ts_refined_codec(mut w, m, rf, is_ts) }
+    for lr in m.records { emit_ts_record_codec(mut w, m, lr.def, is_ts) }
+    for e in m.c.enums { emit_ts_enum_codec(mut w, m, e, is_ts) }
+    for e in m.c.errors { emit_ts_error_codec(mut w, m, e, is_ts) }
 
     if is_ts {
         w.emit_template(TS_WASM_EXPORTS_TMPL, vars)
@@ -508,6 +1084,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         if m.has_services {
             w.line("private nextSvcId: bigint = 1n;")
             w.line("private readonly defaults: ${m.mod_pascal}Services;")
+            w.line("_directCbThrown: boolean = false;")
             for ls in m.services { w.line("readonly _reg_${ls.snake}: Map<bigint, ${ls.name}> = new Map();") }
             w.open("constructor(instance: WebAssembly.Instance, defaults: ${m.mod_pascal}Services = {}) {")
             w.line("this.exports = instance.exports as unknown as ${m.mod_pascal}WasmExports;")
@@ -522,11 +1099,12 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         w.line("this.defaults = defaults;")
         if m.has_services {
             w.line("this.nextSvcId = 1n;")
+            w.line("this._directCbThrown = false;")
             for ls in m.services { w.line("this._reg_${ls.snake} = new Map();") }
         }
     }
     w.line("this.exports.__wasm_call_ctors?.();")
-    w.line("const got = BigInt.asUintN(64, this.exports.${m.sym_abi_hash}());")
+    w.line("const got = BigInt.asUintN(64, this._callWasm(() => this.exports.${m.sym_abi_hash}()));")
     w.open("if (got !== PLASMA_ABI_HASH) {")
     w.line("throw new Error(`Blood Plasma ABI mismatch: expected 0x$${PLASMA_ABI_HASH.toString(16)}, got 0x$${got.toString(16)}`);")
     w.close("}")
@@ -542,7 +1120,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         w.open(load_sig)
         w.line(if is_ts { "const holder: { mod?: ${m.mod_pascal}Module } = {};" } else { "const holder = {};" })
         w.line(if is_ts { "const envImports: Record<string, WebAssembly.ImportValue> = { ...(imports.env ?? {}) };" } else { "const envImports = { ...(imports.env || {}) };" })
-        emit_ts_wasm_cb_imports(mut w, m.pfx, m.services, is_ts)
+        emit_ts_wasm_cb_imports(mut w, m, is_ts)
         w.line("const { instance } = await WebAssembly.instantiate(bytes, { ...imports, env: envImports });")
         w.line("const mod = new ${m.mod_pascal}Module(instance, services);")
         w.line("holder.mod = mod;")
@@ -556,6 +1134,19 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         w.open(url_sig)
         w.line("const resp = await fetch(url);")
         w.line("return ${m.mod_pascal}Module.load(await resp.arrayBuffer(), services, imports);")
+        w.close("}")
+        let def_sig = if is_ts {
+            "static async loadDefault(services: ${m.mod_pascal}Services = {}, imports: WebAssembly.Imports = {}): Promise<${m.mod_pascal}Module> {"
+        } else {
+            "static async loadDefault(services = {}, imports = {}) {"
+        }
+        w.open(def_sig)
+        w.emit_template(TS_LOAD_DEFAULT_URL_TMPL, tmpl_vars([
+            tmpl_kv("pfx", m.pfx),
+            tmpl_kv("mod_pascal", m.mod_pascal),
+            tmpl_kv("svc_fwd", ", services"),
+            tmpl_kv("is_ts", if is_ts { "true" } else { "" }),
+        ]))
         w.close("}")
         w.blank()
         for ls in m.services {
@@ -601,6 +1192,19 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         w.line("const resp = await fetch(url);")
         w.line("return ${m.mod_pascal}Module.load(await resp.arrayBuffer(), imports);")
         w.close("}")
+        let def_sig = if is_ts {
+            "static async loadDefault(imports: WebAssembly.Imports = {}): Promise<${m.mod_pascal}Module> {"
+        } else {
+            "static async loadDefault(imports = {}) {"
+        }
+        w.open(def_sig)
+        w.emit_template(TS_LOAD_DEFAULT_URL_TMPL, tmpl_vars([
+            tmpl_kv("pfx", m.pfx),
+            tmpl_kv("mod_pascal", m.mod_pascal),
+            tmpl_kv("svc_fwd", ""),
+            tmpl_kv("is_ts", if is_ts { "true" } else { "" }),
+        ]))
+        w.close("}")
         w.blank()
     }
 
@@ -610,20 +1214,21 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
     // Standalone functions on Module
     for lf in m.functions {
         let f = lf.def
+        emit_doc_block(mut w, f.doc)
         if lf.is_async {
-            let base_ps = if is_ts { ts_param_sig_with_svcs(f.params, lf.svcs) } else { js_param_names_with_svcs(f.params, lf.svcs) }
+            let base_ps = if is_ts { ts_param_sig_with_svcs(m.c, f.params, lf.svcs, false) } else { js_param_names_with_svcs(m.c, f.params, lf.svcs, false) }
             let sep = if base_ps.is_empty() { "" } else { ", " }
             let opt_name = safe_injected_param(f.params, "options", "plasmaOptions")
             let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal }" } else { opt_name.clone() }
             let rt = if is_ts { ": Promise<${ts_type(f.ret)}>" } else { "" }
             w.open("async ${to_camel(f.name)}(${base_ps}${sep}${opt_p})${rt} {")
-            emit_ts_async_body(mut w, "this", f.c_symbol, f.params, lf.svcs, f.error_type, f.ret, "", opt_name, is_ts)
+            emit_ts_async_body(mut w, m, "this", f.c_symbol, f.params, lf.svcs, f.error_type, f.ret, "", opt_name, is_ts)
             w.close("}")
             w.blank()
             continue
         }
         if lf.uses_stream_sink {
-            let base_ps = if is_ts { ts_param_sig_with_svcs(f.params, lf.svcs) } else { js_param_names_with_svcs(f.params, lf.svcs) }
+            let base_ps = if is_ts { ts_param_sig_with_svcs(m.c, f.params, lf.svcs, false) } else { js_param_names_with_svcs(m.c, f.params, lf.svcs, false) }
             let sep = if base_ps.is_empty() { "" } else { ", " }
             let opt_name = safe_injected_param(f.params, "options", "plasmaOptions")
             let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal; capacity?: number }" } else { opt_name.clone() }
@@ -634,11 +1239,11 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             w.blank()
             continue
         }
-        let ps = if is_ts { ts_param_sig_with_svcs(f.params, lf.svcs) } else { js_param_names_with_svcs(f.params, lf.svcs) }
+        let ps = if is_ts { ts_param_sig_with_svcs(m.c, f.params, lf.svcs, true) } else { js_param_names_with_svcs(m.c, f.params, lf.svcs, true) }
         let rt = if is_ts { ": ${ts_type(f.ret)}" } else { "" }
         w.open("${to_camel(f.name)}(${ps})${rt} {")
         emit_ts_svc_wrap_open(mut w, "this", lf.svcs, !lf.is_void)
-        emit_ts_call_body(mut w, m.c, "this", f.c_symbol, f.pass_mode, f.params, lf.svcs, f.error_type, f.ret, "", is_ts)
+        emit_ts_call_body(mut w, m, "this", f.c_symbol, f.pass_mode, f.params, lf.svcs, f.error_type, f.ret, "", is_ts)
         emit_ts_svc_wrap_close(mut w, lf.svcs)
         w.close("}")
         w.blank()
@@ -649,23 +1254,24 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         for lm in lo.methods {
             let md = lm.def
             if md.kind != .Constructor { continue }
+            emit_doc_block(mut w, md.doc)
             let ctor_fn = if md.name == "new" { "create${lo.name}" } else { "create${lo.name}${to_pascal(md.name)}" }
             if lm.is_async {
-                let base_ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
+                let base_ps = if is_ts { ts_param_sig_with_svcs(m.c, md.params, lm.svcs, false) } else { js_param_names_with_svcs(m.c, md.params, lm.svcs, false) }
                 let sep = if base_ps.is_empty() { "" } else { ", " }
                 let opt_name = safe_injected_param(md.params, "options", "plasmaOptions")
                 let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal }" } else { opt_name.clone() }
                 let rt = if is_ts { ": Promise<${lo.name}>" } else { "" }
                 w.open("async ${ctor_fn}(${base_ps}${sep}${opt_p})${rt} {")
-                emit_ts_async_body(mut w, "this", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, lo.name, opt_name, is_ts)
+                emit_ts_async_body(mut w, m, "this", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, lo.name, opt_name, is_ts)
                 w.close("}")
                 continue
             }
-            let ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
+            let ps = if is_ts { ts_param_sig_with_svcs(m.c, md.params, lm.svcs, true) } else { js_param_names_with_svcs(m.c, md.params, lm.svcs, true) }
             let rt = if is_ts { ": ${lo.name}" } else { "" }
             w.open("${ctor_fn}(${ps})${rt} {")
             emit_ts_svc_wrap_open(mut w, "this", lm.svcs, true)
-            emit_ts_call_body(mut w, m.c, "this", md.c_symbol, md.pass_mode, md.params, lm.svcs, md.error_type, md.ret, lo.name, is_ts)
+            emit_ts_call_body(mut w, m, "this", md.c_symbol, md.pass_mode, md.params, lm.svcs, md.error_type, md.ret, lo.name, is_ts)
             emit_ts_svc_wrap_close(mut w, lm.svcs)
             w.close("}")
         }
@@ -675,45 +1281,47 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
 
     // Object classes with Symbol.dispose
     for lo in m.objects {
+        emit_doc_block(mut w, lo.def.doc)
         w.open("export class ${lo.name} {")
         if is_ts {
             w.line("private readonly mod: ${m.mod_pascal}Module;")
             w.line("handle: bigint;")
             w.line("constructor(mod: ${m.mod_pascal}Module, handle: bigint) { this.mod = mod; this.handle = handle; }")
             w.open("close(): void {")
-            w.line("if (this.handle !== 0n) { (this.mod.exports.${lo.drop_sym} as (h: bigint) => number)(this.handle); this.handle = 0n; }")
+            w.line("if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.mod._callWasm(() => (this.mod.exports.${lo.drop_sym} as (h: bigint) => number)(h)); }")
             w.close("}")
             w.line("[Symbol.dispose](): void { this.close(); }")
             if lo.has_watch {
-                w.line("watch(): bigint { return BigInt.asUintN(64, (this.mod.exports.${lo.watch_sym} as (h: bigint) => bigint)(this.handle)); }")
-                w.line("watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod.exports.${m.sym_watch_try_next}(watchHandle)); }")
-                w.line("unwatch(watchHandle: bigint): void { (this.mod.exports.${lo.unwatch_sym} as (h: bigint, wh: bigint) => number)(this.handle, watchHandle); }")
+                w.line("watch(): bigint { return BigInt.asUintN(64, this.mod._callWasm(() => (this.mod.exports.${lo.watch_sym} as (h: bigint) => bigint)(this.handle))); }")
+                w.line("watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.${m.sym_watch_try_next}(watchHandle))); }")
+                w.line("unwatch(watchHandle: bigint): void { this.mod._callWasm(() => (this.mod.exports.${lo.unwatch_sym} as (h: bigint, wh: bigint) => number)(this.handle, watchHandle)); }")
             }
         } else {
             w.line("constructor(mod, handle) { this.mod = mod; this.handle = handle; }")
-            w.line("close() { if (this.handle !== 0n) { this.mod.exports.${lo.drop_sym}(this.handle); this.handle = 0n; } }")
+            w.line("close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.mod._callWasm(() => this.mod.exports.${lo.drop_sym}(h)); } }")
             if lo.has_watch {
-                w.line("watch() { return BigInt.asUintN(64, this.mod.exports.${lo.watch_sym}(this.handle)); }")
-                w.line("watchTryNext(watchHandle) { return BigInt.asUintN(64, this.mod.exports.${m.sym_watch_try_next}(watchHandle)); }")
-                w.line("unwatch(watchHandle) { this.mod.exports.${lo.unwatch_sym}(this.handle, watchHandle); }")
+                w.line("watch() { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.${lo.watch_sym}(this.handle))); }")
+                w.line("watchTryNext(watchHandle) { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.${m.sym_watch_try_next}(watchHandle))); }")
+                w.line("unwatch(watchHandle) { this.mod._callWasm(() => this.mod.exports.${lo.unwatch_sym}(this.handle, watchHandle)); }")
             }
         }
         for lm in lo.methods {
             let md = lm.def
             if md.kind == .Constructor { continue }
+            emit_doc_block(mut w, md.doc)
             if lm.is_async {
-                let base_ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
+                let base_ps = if is_ts { ts_param_sig_with_svcs(m.c, md.params, lm.svcs, false) } else { js_param_names_with_svcs(m.c, md.params, lm.svcs, false) }
                 let sep = if base_ps.is_empty() { "" } else { ", " }
                 let opt_name = safe_injected_param(md.params, "options", "plasmaOptions")
                 let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal }" } else { opt_name.clone() }
                 let rt = if is_ts { ": Promise<${ts_type(md.ret)}>" } else { "" }
                 w.open("async ${to_camel(md.name)}(${base_ps}${sep}${opt_p})${rt} {")
-                emit_ts_async_body(mut w, "this.mod", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, "", opt_name, is_ts)
+                emit_ts_async_body(mut w, m, "this.mod", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, "", opt_name, is_ts)
                 w.close("}")
                 continue
             }
             if lm.uses_stream_sink {
-                let base_ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
+                let base_ps = if is_ts { ts_param_sig_with_svcs(m.c, md.params, lm.svcs, false) } else { js_param_names_with_svcs(m.c, md.params, lm.svcs, false) }
                 let sep = if base_ps.is_empty() { "" } else { ", " }
                 let opt_name = safe_injected_param(md.params, "options", "plasmaOptions")
                 let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal; capacity?: number }" } else { opt_name.clone() }
@@ -723,12 +1331,30 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
                 w.close("}")
                 continue
             }
-            let ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
+            let ps = if is_ts { ts_param_sig_with_svcs(m.c, md.params, lm.svcs, true) } else { js_param_names_with_svcs(m.c, md.params, lm.svcs, true) }
             let rt = if is_ts { ": ${ts_type(md.ret)}" } else { "" }
             w.open("${to_camel(md.name)}(${ps})${rt} {")
+            if !lm.svcs.is_empty() {
+                w.open("try {")
+            }
             emit_ts_svc_wrap_open(mut w, "this.mod", lm.svcs, !lm.is_void)
-            emit_ts_call_body(mut w, m.c, "this.mod", md.c_symbol, md.pass_mode, md.params, lm.svcs, md.error_type, md.ret, "", is_ts)
+            emit_ts_call_body(mut w, m, "this.mod", md.c_symbol, md.pass_mode, md.params, lm.svcs, md.error_type, md.ret, "", is_ts)
             emit_ts_svc_wrap_close(mut w, lm.svcs)
+            if !lm.svcs.is_empty() {
+                w.dedent()
+                w.open("} catch (err) {")
+                w.open("if (this.mod._directCbThrown) {")
+                w.line("this.mod._directCbThrown = false;")
+                w.line("const _pf = this.mod.exports[\"${lo.drop_sym}_poison\"];")
+                if is_ts {
+                    w.line("if (typeof _pf === \"function\") (_pf as (h: bigint) => void)(this.handle);")
+                } else {
+                    w.line("if (typeof _pf === \"function\") _pf(this.handle);")
+                }
+                w.close("}")
+                w.line("throw err;")
+                w.close("}")
+            }
             w.close("}")
         }
         w.close("}")
@@ -743,6 +1369,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
 
 priv fn emit_ts_async_body(
     mut w: CodeWriter,
+    m: LoweredModule,
     mod_expr: str,
     sym: str,
     params: Vec<ParamDef>,
@@ -766,7 +1393,7 @@ priv fn emit_ts_async_body(
     w.line("await Promise.resolve();")
     w.line("if (${opt_name}?.signal?.aborted) throw plasmaAbortError();")
     w.line("const w = new PlasmaWireWriter();")
-    for p in params { emit_ts_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_ts_write(mut w, m, to_camel(p.name), p.ty, 0) }
     if svcs.is_empty() {
         w.line("const asyncHandle = ${mod_expr}.callAsyncStart(\"${sym}_start\", w.finish()${start_tail});")
     } else {
@@ -784,7 +1411,7 @@ priv fn emit_ts_async_body(
         if !ctor_cls.is_empty() {
             w.line("return new ${ctor_cls}(this, r.readU64());")
         } else if ret.kind != .Unit {
-            w.line("return ${ts_or_js_read_expr(ret, is_ts)};")
+            w.line("return ${ts_or_js_read_expr(m, ret, mod_expr, is_ts)};")
         }
     } else {
         w.line("void out;")
@@ -811,7 +1438,7 @@ priv fn emit_ts_sink_stream_body(
     }
     w.line("if (${opt_name}?.signal?.aborted) throw plasmaAbortError();")
     w.line("const w = new PlasmaWireWriter();")
-    for p in params { emit_ts_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_ts_write(mut w, m, to_camel(p.name), p.ty, 0) }
     w.line("const cap = ${opt_name}?.capacity ?? 64;")
     if svcs.is_empty() {
         w.line("const sub = ${mod_expr}.callStreamSubscribe(\"${sym}_subscribe\", w.finish(), cap${sub_tail});")
@@ -837,7 +1464,7 @@ priv fn emit_ts_sink_stream_body(
         w.line("yield undefined;")
     } else {
         w.line("const r = new PlasmaWireReader(polled.frame);")
-        w.line("yield ${ts_or_js_read_expr(item_ty, is_ts)};")
+        w.line("yield ${ts_or_js_read_expr(m, item_ty, mod_expr, is_ts)};")
     }
     w.close("}")
     w.dedent()
@@ -850,7 +1477,7 @@ priv fn emit_ts_sink_stream_body(
 
 priv fn emit_ts_call_body(
     mut w: CodeWriter,
-    c: Contract,
+    m: LoweredModule,
     mod_expr: str,
     sym: str,
     mode: PassMode,
@@ -861,6 +1488,7 @@ priv fn emit_ts_call_body(
     ctor_cls: str,
     is_ts: bool,
 ) {
+    let c = m.c
     let is_method = mod_expr == "this.mod"
     let vt_list = ts_vt_args_list(svcs)
     if mode == .Direct {
@@ -871,24 +1499,29 @@ priv fn emit_ts_call_body(
         for p in params { if cnt > 0 { args.push_str(", ") }; args.push_str(to_camel(p.name)); cnt += 1 }
         let args_s = args.finish()
         if !ctor_cls.is_empty() {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${args_s})" } else { "${mod_expr}.exports.${sym}(${args_s})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${args_s}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${args_s}))" }
             w.line("return new ${ctor_cls}(this, BigInt.asUintN(64, ${call}));")
         } else if ret.kind == .Object {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${args_s})" } else { "${mod_expr}.exports.${sym}(${args_s})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${args_s}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${args_s}))" }
             w.line("return new ${ret.name}(${mod_expr}, BigInt.asUintN(64, ${call}));")
         } else if ret.kind == .Unit {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${args_s})" } else { "${mod_expr}.exports.${sym}(${args_s})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${args_s}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${args_s}))" }
             w.line("${call};")
         } else if ret.kind == .Record {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_type(ret)})(${args_s})" } else { "${mod_expr}.exports.${sym}(${args_s})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_type(ret)})(${args_s}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${args_s}))" }
             w.line("return ${call};")
         } else {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${args_s})" } else { "${mod_expr}.exports.${sym}(${args_s})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${args_s}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${args_s}))" }
             w.line("return ${ts_wasm_ret_convert(call, ret, is_ts)};")
         }
         return
     }
     if mode == .Blittable {
+        let has_soa_view = for p in params { if p.ty.kind == .SoAView { break true } } else { false }
+        if has_soa_view {
+            emit_ts_blittable_multi(mut w, c, mod_expr, sym, params, svcs, ret, ctor_cls, is_ts)
+            return
+        }
         let single_ret_leaf = wasm_single_scalar_leaf(c, ret)
         let (ret_sz, ret_al) = if ret.kind == .Record { c.c_type_layout(ret) } else { (0u64, 0u64) }
         let has_sret = ret.kind == .Record && ret_sz > 0 && single_ret_leaf.is_none()
@@ -972,13 +1605,13 @@ priv fn emit_ts_call_body(
             }
         }
         if !ctor_cls.is_empty() {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${call_args}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${call_args}))" }
             w.line("return new ${ctor_cls}(this, BigInt.asUintN(64, ${call}));")
         } else if ret.kind == .Object {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${call_args}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${call_args}))" }
             w.line("return new ${ret.name}(${mod_expr}, BigInt.asUintN(64, ${call}));")
         } else if ret.kind == .Unit {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${call_args}))" }
             w.line("${call};")
         } else if has_sret {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
@@ -989,11 +1622,11 @@ priv fn emit_ts_call_body(
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(leaf)})(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
             w.line("return ${ts_wasm_wrap_single_scalar(c, call, ret, is_ts)};")
         } else if ret.kind == .Record {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${call_args}))" }
             w.line("${call};")
             w.line("return {};")
         } else {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${call_args}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${call_args}))" }
             w.line("return ${ts_wasm_ret_convert(call, ret, is_ts)};")
         }
         w.dedent()
@@ -1005,7 +1638,7 @@ priv fn emit_ts_call_body(
         return
     }
     w.line("const w = new PlasmaWireWriter();")
-    for p in params { emit_ts_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_ts_write(mut w, m, to_camel(p.name), p.ty, 0) }
     let wire_tail = if is_method {
         if vt_list.is_empty() { ", this.handle" } else { ", this.handle, [${vt_list}]" }
     } else {
@@ -1017,23 +1650,437 @@ priv fn emit_ts_call_body(
     if !ctor_cls.is_empty() {
         w.line("return new ${ctor_cls}(this, r.readU64());")
     } else if ret.kind != .Unit {
-        w.line("return ${ts_or_js_read_expr(ret, is_ts)};")
+        w.line("return ${ts_or_js_read_expr(m, ret, mod_expr, is_ts)};")
     }
+}
+
+priv fn emit_ts_blittable_multi(
+    mut w: CodeWriter,
+    c: Contract,
+    mod_expr: str,
+    sym: str,
+    params: Vec<ParamDef>,
+    svcs: Vec<str>,
+    ret: TypeRef,
+    ctor_cls: str,
+    is_ts: bool,
+) {
+    let is_method = mod_expr == "this.mod"
+    let vt_list = ts_vt_args_list(svcs)
+    let allocs_decl = if is_ts { "const _allocs: Array<[number, number]> = [];" } else { "const _allocs = [];" }
+    w.line(allocs_decl)
+    w.open("try {")
+    let call_args = std.text.Builder.new()
+    let cnt: u64 = 0
+    if is_method { call_args.push_str("this.handle"); cnt += 1 }
+    if !vt_list.is_empty() {
+        if cnt > 0 { call_args.push_str(", ") }
+        call_args.push_str(vt_list)
+        cnt += 1
+    }
+    for pi in 0..params.len() {
+        let p = params[pi]
+        let pn = to_camel(p.name)
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) {
+                // Validate column buffer types & compute normalized element counts first
+                for f in r.fields {
+                    let fnm = to_camel(f.name)
+                    let (fsz, _) = c.c_type_layout(f.ty)
+                    let ta = ts_typed_array_name(f.ty)
+                    let col_v = "${pn}.${fnm}"
+                    let tag = "p${pi}_${f.name}"
+                    if f.ty.kind == .Record {
+                        w.line("let _cnt_${tag} = 0;")
+                        w.open("if (${col_v} instanceof Uint8Array) {")
+                        w.line("if ((${col_v}.byteLength % ${fsz}) !== 0) throw new RangeError(\"${r.name}SoAView.${fnm} byteLength must be a multiple of ${fsz}\");")
+                        w.line("_cnt_${tag} = ${col_v}.byteLength / ${fsz};")
+                        w.close("} else if (ArrayBuffer.isView(${col_v})) {")
+                        w.indent()
+                        w.line("throw new TypeError(\"Expected Uint8Array or ${f.ty.name}[] for ${r.name}SoAView.${fnm}\");")
+                        w.close("} else {")
+                        w.indent()
+                        w.line("_cnt_${tag} = ${col_v}.length;")
+                        w.close("}")
+                    } else {
+                        w.line("if (ArrayBuffer.isView(${col_v}) && !(${col_v} instanceof ${ta})) throw new TypeError(\"Expected ${ta} or array for ${r.name}SoAView.${fnm}\");")
+                        w.line("const _cnt_${tag} = ${col_v}.length;")
+                    }
+                }
+                if r.fields.len() >= 2 {
+                    let t0 = "p${pi}_${r.fields[0].name}"
+                    let cond = std.text.Builder.new()
+                    for fi in 1..r.fields.len() {
+                        if fi > 1 { cond.push_str(" || ") }
+                        cond.push_str("_cnt_p${pi}_${r.fields[fi].name} !== _cnt_${t0}")
+                    }
+                    w.line("if (${cond.finish()}) throw new RangeError(\"${r.name}SoAView column length mismatch\");")
+                }
+                for f in r.fields {
+                    if cnt > 0 { call_args.push_str(", ") }
+                    let fnm = to_camel(f.name)
+                    let (fsz, fal) = c.c_type_layout(f.ty)
+                    let align = if fal > 8 { fal } else { 16 }
+                    let ta = ts_typed_array_name(f.ty)
+                    let col_v = "${pn}.${fnm}"
+                    let tag = "p${pi}_${f.name}"
+                    w.line("let _ptr_${tag} = 0;")
+                    w.open("if (_cnt_${tag} > 0) {")
+                    if f.ty.kind == .Record {
+                        // Zero-copy fast path for aligned Uint8Array backed by WASM linear memory (e.g. EntitySoA.pos)!
+                        w.open("if (${col_v} instanceof Uint8Array && ${col_v}.buffer === ${mod_expr}.exports.memory.buffer && (${col_v}.byteOffset % ${fal}) === 0) {")
+                        w.line("_ptr_${tag} = ${col_v}.byteOffset >>> 0;")
+                        w.close("} else if (${col_v} instanceof Uint8Array) {")
+                        w.indent()
+                        w.line("const _blen_${tag} = ${col_v}.byteLength;")
+                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_blen_${tag}, ${align}) >>> 0;")
+                        w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+                        w.line("_allocs.push([_ptr_${tag}, _blen_${tag}]);")
+                        w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _blen_${tag}).set(${col_v});")
+                        w.close("} else {")
+                        w.indent()
+                        w.line("const _raw_${tag} = new Uint8Array(_cnt_${tag} * ${fsz});")
+                        w.line("const _dv_${tag} = new DataView(_raw_${tag}.buffer);")
+                        w.open("for (let _i = 0; _i < _cnt_${tag}; _i++) {")
+                        emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "_i * ${fsz}", "${col_v}[_i]", f.ty)
+                        w.close("}")
+                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_raw_${tag}.length, ${align}) >>> 0;")
+                        w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+                        w.line("_allocs.push([_ptr_${tag}, _raw_${tag}.length]);")
+                        w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _raw_${tag}.length).set(_raw_${tag});")
+                        w.close("}")
+                    } else {
+                        // Zero-copy fast path when column is the exact matching TypedArray aligned over WASM linear memory!
+                        w.open("if (${col_v} instanceof ${ta} && ${col_v}.buffer === ${mod_expr}.exports.memory.buffer && (${col_v}.byteOffset % ${fal}) === 0) {")
+                        w.line("_ptr_${tag} = ${col_v}.byteOffset >>> 0;")
+                        w.close("} else if (${col_v} instanceof ${ta}) {")
+                        w.indent()
+                        w.line("const _blen_${tag} = ${col_v}.byteLength;")
+                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_blen_${tag}, ${align}) >>> 0;")
+                        w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+                        w.line("_allocs.push([_ptr_${tag}, _blen_${tag}]);")
+                        w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _blen_${tag}).set(new Uint8Array(${col_v}.buffer, ${col_v}.byteOffset, _blen_${tag}));")
+                        w.close("} else {")
+                        w.indent()
+                        w.line("const _raw_${tag} = new Uint8Array(_cnt_${tag} * ${fsz});")
+                        w.line("const _dv_${tag} = new DataView(_raw_${tag}.buffer);")
+                        w.open("for (let _i = 0; _i < _cnt_${tag}; _i++) {")
+                        emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "_i * ${fsz}", "${col_v}[_i]", f.ty)
+                        w.close("}")
+                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_raw_${tag}.length, ${align}) >>> 0;")
+                        w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+                        w.line("_allocs.push([_ptr_${tag}, _raw_${tag}.length]);")
+                        w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _raw_${tag}.length).set(_raw_${tag});")
+                        w.close("}")
+                    }
+                    w.close("}")
+                    call_args.push_str("_ptr_${tag}, _cnt_${tag}")
+                    cnt += 1
+                }
+            }
+        } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+            if cnt > 0 { call_args.push_str(", ") }
+            let elem = p.ty.args[0]
+            let (esz, _) = c.c_type_layout(elem)
+            let tag = "p${pi}"
+            w.line("const _raw_${tag} = new Uint8Array(${pn}.length * ${esz});")
+            w.line("const _dv_${tag} = new DataView(_raw_${tag}.buffer);")
+            w.open("for (let _i = 0; _i < ${pn}.length; _i++) {")
+            emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "_i * ${esz}", "${pn}[_i]", elem)
+            w.close("}")
+            w.line("const _ptr_${tag} = _raw_${tag}.length > 0 ? (${mod_expr}.exports.blood_alloc(_raw_${tag}.length, 16) >>> 0) : 0;")
+            w.open("if (_raw_${tag}.length > 0) {")
+            w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+            w.line("_allocs.push([_ptr_${tag}, _raw_${tag}.length]);")
+            w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _raw_${tag}.length).set(_raw_${tag});")
+            w.close("}")
+            call_args.push_str("_ptr_${tag}, ${pn}.length")
+            cnt += 1
+        } else if p.ty.kind == .Record {
+            if cnt > 0 { call_args.push_str(", ") }
+            let (rsz, ral) = c.c_type_layout(p.ty)
+            let align = if ral > 8 { ral } else { 16 }
+            let tag = "p${pi}"
+            w.line("const _raw_${tag} = new Uint8Array(${rsz});")
+            w.line("const _dv_${tag} = new DataView(_raw_${tag}.buffer);")
+            emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "0", pn, p.ty)
+            w.line("const _ptr_${tag} = ${mod_expr}.exports.blood_alloc(${rsz}, ${align}) >>> 0;")
+            w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+            w.line("_allocs.push([_ptr_${tag}, ${rsz}]);")
+            w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, ${rsz}).set(_raw_${tag});")
+            call_args.push_str("_ptr_${tag}")
+            cnt += 1
+        } else {
+            if cnt > 0 { call_args.push_str(", ") }
+            call_args.push_str(if p.ty.kind == .Bool { "(${pn} ? 1 : 0)" } else { pn })
+            cnt += 1
+        }
+    }
+    let ca = call_args.finish()
+    if !ctor_cls.is_empty() {
+        let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${ca})" } else { "${mod_expr}.exports.${sym}(${ca})" }
+        w.line("return new ${ctor_cls}(this, BigInt.asUintN(64, ${call}));")
+    } else if ret.kind == .Object {
+        let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${ca})" } else { "${mod_expr}.exports.${sym}(${ca})" }
+        w.line("return new ${ret.name}(${mod_expr}, BigInt.asUintN(64, ${call}));")
+    } else if ret.kind == .Unit {
+        let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${ca})" } else { "${mod_expr}.exports.${sym}(${ca})" }
+        w.line("${call};")
+    } else {
+        let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${ca})" } else { "${mod_expr}.exports.${sym}(${ca})" }
+        w.line("return ${ts_wasm_ret_convert(call, ret, is_ts)};")
+    }
+    w.dedent()
+    w.open("} finally {")
+    w.line("for (const [_p, _sz] of _allocs) ${mod_expr}.exports.blood_free(_p, _sz);")
+    w.close("}")
+}
+
+priv fn ts_typed_array_name(elem: TypeRef) -> str {
+    match elem.kind {
+        .Bool | .U8 => "Uint8Array"
+        .I8 => "Int8Array"
+        .U16 => "Uint16Array"
+        .I16 => "Int16Array"
+        .U32 | .Enum => "Uint32Array"
+        .I32 => "Int32Array"
+        .U64 | .Instant => "BigUint64Array"
+        .I64 | .Duration | .Timestamp => "BigInt64Array"
+        .F32 => "Float32Array"
+        .F64 => "Float64Array"
+        _ => "Uint8Array"
+    }
+}
+
+priv fn emit_ts_refined_type(mut w: CodeWriter, rf: RefinedDef, is_ts: bool) {
+    let bt = ts_type(rf.base)
+    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .Js)
+    emit_doc_block(mut w, append_doc_note(rf.doc, "Refinement invariant: `${rf.predicate}`"))
+    w.open("export class ${rf.name} {")
+    if is_ts {
+        w.line("readonly value: ${bt};")
+        w.open("constructor(value: ${bt}) {")
+        w.line("if (!${rf.name}.check(value)) throw new RangeError(`${rf.name} refinement failed (${escape_js_template_lit(rf.predicate)}): $${value}`);")
+        w.line("this.value = value;")
+        w.close("}")
+        w.line("static check(value: ${bt}): boolean { return ${pred}; }")
+    } else {
+        w.open("constructor(value) {")
+        w.line("if (!${rf.name}.check(value)) throw new RangeError(`${rf.name} refinement failed (${escape_js_template_lit(rf.predicate)}): $${value}`);")
+        w.line("this.value = value;")
+        w.close("}")
+        w.line("static check(value) { return ${pred}; }")
+    }
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_ts_refined_codec(mut w: CodeWriter, m: LoweredModule, rf: RefinedDef, is_ts: bool) {
+    let sn = to_snake(rf.name)
+    let enc_sig = if is_ts { "export function enc_${sn}(w: PlasmaWireWriter, v: ${rf.name}): void {" } else { "export function enc_${sn}(w, v) {" }
+    let dec_sig = if is_ts { "export function dec_${sn}(r: PlasmaWireReader): ${rf.name} {" } else { "export function dec_${sn}(r) {" }
+    w.open(enc_sig)
+    emit_ts_write(mut w, m, "v.value", rf.base, 0)
+    w.close("}")
+    w.open(dec_sig)
+    w.line("return new ${rf.name}(${ts_or_js_read_expr(m, rf.base, "null", is_ts)});")
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_ts_record_factory(mut w: CodeWriter, c: Contract, r: RecordDef, is_ts: bool) {
+    if is_ts {
+        let req = std.text.Builder.new()
+        for f in r.fields {
+            let fnm = to_camel(f.name)
+            let opt = if format_ts_default(c, f.default_val, f.ty).is_some() { "?" } else { "" }
+            req.push_str("${fnm}${opt}: ${ts_type(f.ty)}; ")
+        }
+        w.open("export function create${r.name}(fields: { ${req.finish()}}): ${r.name} {")
+    } else {
+        w.open("export function create${r.name}(fields) {")
+    }
+    w.open("return {")
+    for f in r.fields {
+        let fnm = to_camel(f.name)
+        match format_ts_default(c, f.default_val, f.ty) {
+            .Some(dv) => w.line("${fnm}: fields.${fnm} !== undefined ? fields.${fnm} : ${dv},")
+            .None => w.line("${fnm}: fields.${fnm},")
+        }
+    }
+    w.close("};")
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_ts_owned_slice_class(mut w: CodeWriter, mod_pascal: str, is_ts: bool) {
+    w.line("/** Zero-copy live TypedArray view backed by Blood WASM memory (`plasma_rt.OwnedSlice<T>`). */")
+    if is_ts {
+        w.open("export class PlasmaOwnedSlice<A extends ArrayBufferView> {")
+        w.line("private readonly mod: ${mod_pascal}Module;")
+        w.line("private ptr: number;")
+        w.line("readonly length: number;")
+        w.line("readonly capacity: number;")
+        w.line("private handle: bigint;")
+        w.line("private readonly dropSym: string;")
+        w.line("private readonly makeView: (buf: ArrayBufferLike, byteOffset: number, len: number) => A;")
+        w.open("constructor(mod: ${mod_pascal}Module, ptr: number, length: number, capacity: number, handle: bigint, dropSym: string, makeView: (buf: ArrayBufferLike, byteOffset: number, len: number) => A) {")
+        w.line("this.mod = mod; this.ptr = ptr; this.length = length; this.capacity = capacity; this.handle = handle; this.dropSym = dropSym; this.makeView = makeView;")
+        w.close("}")
+        w.open("view(): A {")
+        w.line("if (this.handle === 0n && this.length > 0) throw new Error(\"PlasmaOwnedSlice has been closed\");")
+        w.line("return this.makeView(this.mod.exports.memory.buffer, this.ptr, this.length);")
+        w.close("}")
+        w.open("copy(): A {")
+        w.line("const v = this.view() as unknown as { slice(): A };")
+        w.line("return v.slice();")
+        w.close("}")
+        w.open("close(): void {")
+        w.line("if (this.handle !== 0n) { (this.mod.exports[this.dropSym] as (h: bigint) => number)(this.handle); this.handle = 0n; this.ptr = 0; }")
+        w.close("}")
+        w.line("[Symbol.dispose](): void { this.close(); }")
+        w.close("}")
+    } else {
+        w.open("export class PlasmaOwnedSlice {")
+        w.open("constructor(mod, ptr, length, capacity, handle, dropSym, makeView) {")
+        w.line("this.mod = mod; this.ptr = ptr; this.length = length; this.capacity = capacity; this.handle = handle; this.dropSym = dropSym; this.makeView = makeView;")
+        w.close("}")
+        w.open("view() {")
+        w.line("if (this.handle === 0n && this.length > 0) throw new Error(\"PlasmaOwnedSlice has been closed\");")
+        w.line("return this.makeView(this.mod.exports.memory.buffer, this.ptr, this.length);")
+        w.close("}")
+        w.open("copy() {")
+        w.line("return this.view().slice();")
+        w.close("}")
+        w.open("close() {")
+        w.line("if (this.handle !== 0n) { this.mod.exports[this.dropSym](this.handle); this.handle = 0n; this.ptr = 0; }")
+        w.close("}")
+        w.close("}")
+        w.line("if (typeof Symbol !== \"undefined\" && Symbol.dispose) { PlasmaOwnedSlice.prototype[Symbol.dispose] = PlasmaOwnedSlice.prototype.close; }")
+    }
+    w.blank()
+}
+
+priv fn emit_ts_soa_types(mut w: CodeWriter, c: Contract, mod_pascal: str, lsoa: LoweredSoA, is_ts: bool) {
+    let r = lsoa.def
+    if is_ts {
+        emit_doc_block(mut w, append_doc_note(r.doc, "Zero-copy column input view for `${r.name}.SoA.View`."))
+        w.open("export interface ${lsoa.name}SoAView {")
+        for f in r.fields {
+            emit_doc_block(mut w, f.doc)
+            w.line("readonly ${to_camel(f.name)}: ${ts_typed_array_name(f.ty)} | readonly ${ts_type(f.ty)}[];")
+        }
+        w.close("}")
+        w.blank()
+    }
+    emit_doc_block(mut w, append_doc_note(r.doc, "Zero-copy live TypedArray Structure-of-Arrays view over Blood WASM memory (`${r.name}.SoA`). Call `copy()` to snapshot before `close()` or `memory.grow()`."))
+    w.open("export class ${lsoa.name}SoA {")
+    if is_ts {
+        w.line("private readonly mod: ${mod_pascal}Module;")
+        w.line("readonly length: number;")
+        w.line("private handle: bigint;")
+        for f in r.fields { w.line("private col_${f.name}: number;") }
+        let cp = std.text.Builder.new()
+        cp.push_str("mod: ${mod_pascal}Module, length: number, handle: bigint")
+        for f in r.fields { cp.push_str(", col_${f.name}: number") }
+        w.open("constructor(${cp.finish()}) {")
+        w.line("this.mod = mod; this.length = length; this.handle = handle;")
+        for f in r.fields { w.line("this.col_${f.name} = col_${f.name};") }
+        w.close("}")
+        for f in r.fields {
+            let ta = ts_typed_array_name(f.ty)
+            let (fsz, _) = c.c_type_layout(f.ty)
+            let len_expr = if f.ty.kind == .Record && fsz > 1 { "this.length * ${fsz}" } else { "this.length" }
+            emit_doc_block(mut w, f.doc)
+            w.open("get ${to_camel(f.name)}(): ${ta} {")
+            w.line("if (this.handle === 0n && this.length > 0) throw new Error(\"${lsoa.name}SoA has been closed\");")
+            w.line("return new ${ta}(this.mod.exports.memory.buffer, this.col_${f.name}, ${len_expr});")
+            w.close("}")
+        }
+        let copy_ret = std.text.Builder.new()
+        for i in 0..r.fields.len() {
+            if i > 0 { copy_ret.push_str("; ") }
+            copy_ret.push_str("readonly ${to_camel(r.fields[i].name)}: ${ts_typed_array_name(r.fields[i].ty)}")
+        }
+        w.open("copy(): { ${copy_ret.finish()} } {")
+        w.open("return {")
+        for f in r.fields { w.line("${to_camel(f.name)}: this.${to_camel(f.name)}.slice(),") }
+        w.close("};")
+        w.close("}")
+        w.open("close(): void {")
+        w.line("if (this.handle !== 0n) { (this.mod.exports.${lsoa.drop_sym} as (h: bigint) => number)(this.handle); this.handle = 0n; }")
+        w.close("}")
+        w.line("[Symbol.dispose](): void { this.close(); }")
+    } else {
+        let cp = std.text.Builder.new()
+        cp.push_str("mod, length, handle")
+        for f in r.fields { cp.push_str(", col_${f.name}") }
+        w.open("constructor(${cp.finish()}) {")
+        w.line("this.mod = mod; this.length = length; this.handle = handle;")
+        for f in r.fields { w.line("this.col_${f.name} = col_${f.name};") }
+        w.close("}")
+        for f in r.fields {
+            let ta = ts_typed_array_name(f.ty)
+            let (fsz, _) = c.c_type_layout(f.ty)
+            let len_expr = if f.ty.kind == .Record && fsz > 1 { "this.length * ${fsz}" } else { "this.length" }
+            emit_doc_block(mut w, f.doc)
+            w.open("get ${to_camel(f.name)}() {")
+            w.line("if (this.handle === 0n && this.length > 0) throw new Error(\"${lsoa.name}SoA has been closed\");")
+            w.line("return new ${ta}(this.mod.exports.memory.buffer, this.col_${f.name}, ${len_expr});")
+            w.close("}")
+        }
+        w.open("copy() {")
+        w.open("return {")
+        for f in r.fields { w.line("${to_camel(f.name)}: this.${to_camel(f.name)}.slice(),") }
+        w.close("};")
+        w.close("}")
+        w.open("close() {")
+        w.line("if (this.handle !== 0n) { this.mod.exports.${lsoa.drop_sym}(this.handle); this.handle = 0n; }")
+        w.close("}")
+    }
+    w.close("}")
+    if !is_ts {
+        w.line("if (typeof Symbol !== \"undefined\" && Symbol.dispose) { ${lsoa.name}SoA.prototype[Symbol.dispose] = ${lsoa.name}SoA.prototype.close; }")
+    }
+    w.blank()
 }
 
 priv fn ts_type(t: TypeRef) -> str {
     match t.kind {
         .Unit => "void"
         .Bool => "boolean"
-        .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .F32 | .F64 => "number"
-        .I64 | .U64 => "bigint"
-        .Str => "string"
+        .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .F32 | .F64 | .Duration => "number"
+        .I64 | .U64 | .Instant => "bigint"
+        .Str | .Uuid => "string"
         .Bytes => "Uint8Array"
-        .Slice => if t.args.len() > 0 { "readonly ${ts_type(t.args[0])}[]" } else { "Uint8Array" }
-        .VecOf => if t.args.len() > 0 { "${ts_type(t.args[0])}[]" } else { "Uint8Array" }
+        .Timestamp => "Date"
+        .Url => "URL"
+        .Slice => if t.args.len() > 0 {
+            let inner = ts_type(t.args[0])
+            if t.args[0].kind == .Opt { "readonly (${inner})[]" } else { "readonly ${inner}[]" }
+        } else { "Uint8Array" }
+        .VecOf => if t.args.len() > 0 {
+            let inner = ts_type(t.args[0])
+            if t.args[0].kind == .Opt { "(${inner})[]" } else { "${inner}[]" }
+        } else { "Uint8Array" }
+        .SetOf => if t.args.len() > 0 { "Set<${ts_type(t.args[0])}>" } else { "Set<string>" }
+        .BoxOf => if t.args.len() > 0 { ts_type(t.args[0]) } else { "number" }
+        .OwnedSlice => if t.args.len() > 0 { "PlasmaOwnedSlice<${ts_typed_array_name(t.args[0])}>" } else { "PlasmaOwnedSlice<Uint8Array>" }
+        .SoA => "${t.name}SoA"
+        .SoAView => "${t.name}SoAView"
         .Opt => if t.args.len() > 0 { "${ts_type(t.args[0])} | null" } else { "number | null" }
         .MapOf => if t.args.len() >= 2 { "Map<${ts_type(t.args[0])}, ${ts_type(t.args[1])}>" } else { "Map<string, string>" }
-        .Record | .Enum | .Object | .Error => t.name.clone()
+        .Tuple => {
+            let b = std.text.Builder.new()
+            b.push_str("[")
+            for i in 0..t.args.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_str(ts_type(t.args[i]))
+            }
+            b.push_str("]")
+            b.finish()
+        }
+        .Record | .Enum | .Object | .Error | .Refined => t.name.clone()
     }
 }
 
@@ -1046,22 +2093,22 @@ priv fn ts_param_sig(params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
-priv fn emit_ts_record_codec(mut w: CodeWriter, r: RecordDef, is_ts: bool) {
+priv fn emit_ts_record_codec(mut w: CodeWriter, m: LoweredModule, r: RecordDef, is_ts: bool) {
     let sn = to_snake(r.name)
     let enc_sig = if is_ts { "export function enc_${sn}(w: PlasmaWireWriter, v: ${r.name}): void {" } else { "export function enc_${sn}(w, v) {" }
     let dec_sig = if is_ts { "export function dec_${sn}(r: PlasmaWireReader): ${r.name} {" } else { "export function dec_${sn}(r) {" }
     w.open(enc_sig)
-    for f in r.fields { emit_ts_write(mut w, "v.${to_camel(f.name)}", f.ty, 0) }
+    for f in r.fields { emit_ts_write(mut w, m, "v.${to_camel(f.name)}", f.ty, 0) }
     w.close("}")
     w.open(dec_sig)
     w.open("return {")
-    for f in r.fields { w.line("${to_camel(f.name)}: ${ts_or_js_read_expr(f.ty, is_ts)},") }
+    for f in r.fields { w.line("${to_camel(f.name)}: ${ts_or_js_read_expr(m, f.ty, "null", is_ts)},") }
     w.close("};")
     w.close("}")
     w.blank()
 }
 
-priv fn emit_ts_enum_codec(mut w: CodeWriter, e: EnumDef, is_ts: bool) {
+priv fn emit_ts_enum_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef, is_ts: bool) {
     let sn = to_snake(e.name)
     if e.is_c_style {
         if is_ts {
@@ -1078,7 +2125,7 @@ priv fn emit_ts_enum_codec(mut w: CodeWriter, e: EnumDef, is_ts: bool) {
     w.open("switch (v.tag) {")
     for v in e.variants {
         w.open("case \"${v.name}\": w.writeU32(${v.tag});")
-        for f in v.fields { emit_ts_write(mut w, "v.${to_camel(f.name)}", f.ty, 0) }
+        for f in v.fields { emit_ts_write(mut w, m, "v.${to_camel(f.name)}", f.ty, 0) }
         w.line("break;")
         w.dedent()
     }
@@ -1089,7 +2136,7 @@ priv fn emit_ts_enum_codec(mut w: CodeWriter, e: EnumDef, is_ts: bool) {
     for v in e.variants {
         let fb = std.text.Builder.new()
         fb.push_str("{ tag: \"${v.name}\"")
-        for f in v.fields { fb.push_str(", ${to_camel(f.name)}: ${ts_or_js_read_expr(f.ty, is_ts)}") }
+        for f in v.fields { fb.push_str(", ${to_camel(f.name)}: ${ts_or_js_read_expr(m, f.ty, "null", is_ts)}") }
         fb.push_str(" }")
         w.line("case ${v.tag}: return ${fb.finish()};")
     }
@@ -1099,14 +2146,14 @@ priv fn emit_ts_enum_codec(mut w: CodeWriter, e: EnumDef, is_ts: bool) {
     w.blank()
 }
 
-priv fn emit_ts_error_codec(mut w: CodeWriter, e: EnumDef, is_ts: bool) {
+priv fn emit_ts_error_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef, is_ts: bool) {
     let sn = to_snake(e.name)
     w.open(if is_ts { "export function dec_${sn}(r: PlasmaWireReader): ${e.name} {" } else { "export function dec_${sn}(r) {" })
     w.open("switch (r.readU32()) {")
     for v in e.variants {
         let fb = std.text.Builder.new()
         fb.push_str("{ kind: \"${v.name}\"")
-        for f in v.fields { fb.push_str(", ${to_camel(f.name)}: ${ts_or_js_read_expr(f.ty, is_ts)}") }
+        for f in v.fields { fb.push_str(", ${to_camel(f.name)}: ${ts_or_js_read_expr(m, f.ty, "null", is_ts)}") }
         fb.push_str(" }")
         w.line("case ${v.tag}: return new ${e.name}(${fb.finish()});")
     }
@@ -1118,7 +2165,7 @@ priv fn emit_ts_error_codec(mut w: CodeWriter, e: EnumDef, is_ts: bool) {
     w.open("switch (d.kind) {")
     for v in e.variants {
         w.open("case \"${v.name}\": w.writeU32(${v.tag});")
-        for f in v.fields { emit_ts_write(mut w, "d.${to_camel(f.name)}", f.ty, 0) }
+        for f in v.fields { emit_ts_write(mut w, m, "d.${to_camel(f.name)}", f.ty, 0) }
         w.line("break;")
         w.dedent()
     }
@@ -1127,18 +2174,55 @@ priv fn emit_ts_error_codec(mut w: CodeWriter, e: EnumDef, is_ts: bool) {
     w.blank()
 }
 
-priv fn ts_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+priv fn ts_first_default_idx(c: Contract, params: Vec<ParamDef>, allow_defaults: bool) -> u64 {
+    if !allow_defaults { return params.len() }
+    let idx = params.len()
+    while idx > 0 {
+        if format_ts_default(c, params[idx - 1].default_val, params[idx - 1].ty).is_some() {
+            idx -= 1
+        } else {
+            break
+        }
+    }
+    idx
+}
+
+priv fn ts_param_sig_with_svcs(c: Contract, params: Vec<ParamDef>, svcs: Vec<str>, allow_defaults: bool = false) -> str {
+    let def_start = ts_first_default_idx(c, params, allow_defaults && svcs.is_empty())
     let b = std.text.Builder.new()
     let cnt: u64 = 0
-    for p in params { if cnt > 0 { b.push_str(", ") }; b.push_str("${to_camel(p.name)}: ${ts_type(p.ty)}"); cnt += 1 }
+    for i in 0..params.len() {
+        let p = params[i]
+        if cnt > 0 { b.push_str(", ") }
+        let ds = if i >= def_start {
+            match format_ts_default(c, p.default_val, p.ty) {
+                .Some(dv) => " = ${dv}"
+                .None => ""
+            }
+        } else { "" }
+        b.push_str("${to_camel(p.name)}: ${ts_type(p.ty)}${ds}")
+        cnt += 1
+    }
     for s in svcs { if cnt > 0 { b.push_str(", ") }; b.push_str("${to_camel(s)}?: ${s}"); cnt += 1 }
     b.finish()
 }
 
-priv fn js_param_names_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+priv fn js_param_names_with_svcs(c: Contract, params: Vec<ParamDef>, svcs: Vec<str>, allow_defaults: bool = false) -> str {
+    let def_start = ts_first_default_idx(c, params, allow_defaults && svcs.is_empty())
     let b = std.text.Builder.new()
     let cnt: u64 = 0
-    for p in params { if cnt > 0 { b.push_str(", ") }; b.push_str(to_camel(p.name)); cnt += 1 }
+    for i in 0..params.len() {
+        let p = params[i]
+        if cnt > 0 { b.push_str(", ") }
+        let ds = if i >= def_start {
+            match format_ts_default(c, p.default_val, p.ty) {
+                .Some(dv) => " = ${dv}"
+                .None => ""
+            }
+        } else { "" }
+        b.push_str("${to_camel(p.name)}${ds}")
+        cnt += 1
+    }
     for s in svcs { if cnt > 0 { b.push_str(", ") }; b.push_str(to_camel(s)); cnt += 1 }
     b.finish()
 }
@@ -1163,7 +2247,9 @@ priv fn emit_ts_svc_wrap_close(mut w: CodeWriter, svcs: Vec<str>) {
     for _i in 0..svcs.len() { w.close("});") }
 }
 
-priv fn emit_ts_wasm_cb_imports(mut w: CodeWriter, pfx: str, services: Vec<LoweredService>, is_ts: bool) {
+priv fn emit_ts_wasm_cb_imports(mut w: CodeWriter, m: LoweredModule, is_ts: bool) {
+    let pfx = m.pfx
+    let services = m.services
     for ls in services {
         let s = ls.def
         let sn = ls.snake
@@ -1186,6 +2272,7 @@ priv fn emit_ts_wasm_cb_imports(mut w: CodeWriter, pfx: str, services: Vec<Lower
                 w.line("if (!mod) throw new Error(\"Module not initialized for ${s.name}\");")
                 w.line("const impl = mod._reg_${sn}.get(BigInt.asUintN(64, ctx));")
                 w.line("if (!impl) throw new Error(\"Invalid service handle for ${s.name}\");")
+                w.open("try {")
                 if op.ret.kind == .Unit {
                     w.line("impl.${fn_name}(${args.finish()});")
                 } else if op.ret.kind == .Bool {
@@ -1193,6 +2280,11 @@ priv fn emit_ts_wasm_cb_imports(mut w: CodeWriter, pfx: str, services: Vec<Lower
                 } else {
                     w.line("return impl.${fn_name}(${args.finish()});")
                 }
+                w.dedent()
+                w.open("} catch (err) {")
+                w.line("mod._directCbThrown = true;")
+                w.line("throw err;")
+                w.close("}")
                 w.close("};")
             } else {
                 let sig = if is_ts {
@@ -1216,7 +2308,7 @@ priv fn emit_ts_wasm_cb_imports(mut w: CodeWriter, pfx: str, services: Vec<Lower
                     w.line("if (uLen > 0 && uPtr === 0) throw new Error(\"null inPtr\");")
                     w.line("const inBytes = uLen > 0 ? new Uint8Array(e.memory.buffer, uPtr, uLen).slice() : new Uint8Array(0);")
                     w.line("const r = new PlasmaWireReader(inBytes);")
-                    for p in op.params { w.line("p_${to_camel(p.name)} = ${ts_or_js_read_expr(p.ty, is_ts)};") }
+                    for p in op.params { w.line("p_${to_camel(p.name)} = ${ts_or_js_read_expr(m, p.ty, "mod", is_ts)};") }
                     w.dedent()
                     w.open("} catch {")
                     w.line("const dv = new DataView(e.memory.buffer);")
@@ -1246,7 +2338,7 @@ priv fn emit_ts_wasm_cb_imports(mut w: CodeWriter, pfx: str, services: Vec<Lower
                     } else {
                         w.line("const res = impl.${fn_name}(${args.finish()});")
                         w.line("w.writeU8(0);")
-                        emit_ts_write(mut w, "res", op.ret, 0)
+                        emit_ts_write(mut w, m, "res", op.ret, 0)
                     }
                     w.dedent()
                     w.open("} catch (err) {")
@@ -1262,7 +2354,7 @@ priv fn emit_ts_wasm_cb_imports(mut w: CodeWriter, pfx: str, services: Vec<Lower
                 } else {
                     w.open("try {")
                     w.line("const res = impl.${fn_name}(${args.finish()});")
-                    emit_ts_write(mut w, "res", op.ret, 0)
+                    emit_ts_write(mut w, m, "res", op.ret, 0)
                     w.close("} catch { return 5; }")
                 }
                 w.emit_template(TS_CB_FINISH_TMPL, tmpl_vars([tmpl_kv("pfx", pfx)]))
@@ -1275,7 +2367,7 @@ priv fn emit_ts_wasm_cb_imports(mut w: CodeWriter, pfx: str, services: Vec<Lower
 priv fn ts_wasm_scalar_ty(t: TypeRef) -> str {
     match t.kind {
         .Unit => "void"
-        .I64 | .U64 => "bigint"
+        .I64 | .U64 | .Instant => "bigint"
         _ => "number"
     }
 }
@@ -1288,13 +2380,13 @@ priv fn ts_wasm_ret_convert(expr: str, t: TypeRef, is_ts: bool) -> str {
         .U8 => "(${expr} & 0xff)"
         .U16 => "(${expr} & 0xffff)"
         .U32 => "(${expr} >>> 0)"
-        .U64 => "BigInt.asUintN(64, ${expr})"
+        .U64 | .Instant => "BigInt.asUintN(64, ${expr})"
         .Enum => if is_ts { "((${expr} >>> 0) as ${t.name})" } else { "(${expr} >>> 0)" }
         _ => expr.clone()
     }
 }
 
-priv fn emit_ts_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
+priv fn emit_ts_write(mut w: CodeWriter, m: LoweredModule, expr: str, t: TypeRef, d: u64) {
     match t.kind {
         .Unit => {}
         .Bool => w.line("w.writeBool(${expr});")
@@ -1305,24 +2397,44 @@ priv fn emit_ts_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .I32 => w.line("w.writeI32(${expr});")
         .U32 => w.line("w.writeU32(${expr});")
         .I64 => w.line("w.writeI64(${expr});")
-        .U64 => w.line("w.writeU64(${expr});")
+        .U64 | .Instant => w.line("w.writeU64(${expr});")
         .F32 => w.line("w.writeF32(${expr});")
         .F64 => w.line("w.writeF64(${expr});")
         .Str => w.line("w.writeStr(${expr});")
         .Bytes => w.line("w.writeBytes(${expr});")
-        .Record | .Enum => w.line("enc_${to_snake(t.name)}(w, ${expr});")
+        .Duration => w.line("w.writeDuration(${expr});")
+        .Timestamp => w.line("w.writeTimestamp(${expr});")
+        .Uuid => w.line("w.writeUuid(${expr});")
+        .Url => w.line("w.writeStr((${expr}).href);")
+        .Record | .Enum | .Error | .Refined => w.line("enc_${to_snake(t.name)}(w, ${expr});")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.line("w.writeU32(${expr}.length);")
                 w.open("for (const it_${d} of ${expr}) {")
-                emit_ts_write(mut w, "it_${d}", t.args[0], d + 1)
+                emit_ts_write(mut w, m, "it_${d}", t.args[0], d + 1)
                 w.close("}")
+            }
+        }
+        .SetOf => {
+            if t.args.len() > 0 {
+                w.line("w.writeU32(${expr}.size);")
+                w.open("for (const it_${d} of ${expr}) {")
+                emit_ts_write(mut w, m, "it_${d}", t.args[0], d + 1)
+                w.close("}")
+            }
+        }
+        .BoxOf => {
+            if t.args.len() > 0 { emit_ts_write(mut w, m, expr, t.args[0], d + 1) }
+        }
+        .Tuple => {
+            for ti in 0..t.args.len() {
+                emit_ts_write(mut w, m, "${expr}[${ti}]", t.args[ti], d + 1)
             }
         }
         .Opt => {
             if t.args.len() > 0 {
                 w.open("if (${expr} !== null) { w.writeU8(1);")
-                emit_ts_write(mut w, expr, t.args[0], d + 1)
+                emit_ts_write(mut w, m, expr, t.args[0], d + 1)
                 w.close("} else { w.writeU8(0); }")
             }
         }
@@ -1330,16 +2442,28 @@ priv fn emit_ts_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
             if t.args.len() >= 2 {
                 w.line("w.writeU32(${expr}.size);")
                 w.open("for (const [k_${d}, v_${d}] of ${expr}) {")
-                emit_ts_write(mut w, "k_${d}", t.args[0], d + 1)
-                emit_ts_write(mut w, "v_${d}", t.args[1], d + 1)
+                emit_ts_write(mut w, m, "k_${d}", t.args[0], d + 1)
+                emit_ts_write(mut w, m, "v_${d}", t.args[1], d + 1)
                 w.close("}")
             }
         }
-        _ => w.line("w.writeU64(${expr}.handle);")
+        .SoAView => {
+            if m.c.find_record(t.name) is .Some(r) {
+                for f in r.fields {
+                    let fnm = to_camel(f.name)
+                    w.line("w.writeU32(${expr}.${fnm}.length);")
+                    w.open("for (const it_${d}_${f.name} of ${expr}.${fnm}) {")
+                    emit_ts_write(mut w, m, "it_${d}_${f.name}", f.ty, d + 1)
+                    w.close("}")
+                }
+            }
+        }
+        .Object => w.line("w.writeU64(${expr}.handle);")
+        .OwnedSlice | .SoA => {}
     }
 }
 
-priv fn ts_or_js_read_expr(t: TypeRef, is_ts: bool) -> str {
+priv fn ts_or_js_read_expr(m: LoweredModule, t: TypeRef, mod_expr: str, is_ts: bool) -> str {
     match t.kind {
         .Unit => "undefined"
         .Bool => "r.readBool()"
@@ -1350,21 +2474,63 @@ priv fn ts_or_js_read_expr(t: TypeRef, is_ts: bool) -> str {
         .I32 => "r.readI32()"
         .U32 => "r.readU32()"
         .I64 => "r.readI64()"
-        .U64 => "r.readU64()"
+        .U64 | .Instant => "r.readU64()"
         .F32 => "r.readF32()"
         .F64 => "r.readF64()"
         .Str => "r.readStr()"
         .Bytes => "r.readBytes()"
-        .Record | .Enum | .Error => "dec_${to_snake(t.name)}(r)"
-        .VecOf | .Slice => if t.args.len() > 0 { "Array.from({ length: r.readU32() }, () => ${ts_or_js_read_expr(t.args[0], is_ts)})" } else { "[]" }
-        .Opt => if t.args.len() > 0 { "(r.readU8() !== 0 ? ${ts_or_js_read_expr(t.args[0], is_ts)} : null)" } else { "null" }
+        .Duration => "(Number(r.readI64()) / 1_000_000)"
+        .Timestamp => "(() => { const _ns = r.readI64(); const _ms = _ns >= 0n ? _ns / 1_000_000n : -((-_ns + 999_999n) / 1_000_000n); return new Date(Number(_ms)); })()"
+        .Uuid => "r.readUuid()"
+        .Url => "new URL(r.readStr())"
+        .Record | .Enum | .Error | .Refined => "dec_${to_snake(t.name)}(r)"
+        .VecOf | .Slice => if t.args.len() > 0 { "(() => { r.enterDepth(); try { return Array.from({ length: r.readU32() }, () => ${ts_or_js_read_expr(m, t.args[0], mod_expr, is_ts)}); } finally { r.leaveDepth(); } })()" } else { "[]" }
+        .SetOf => if t.args.len() > 0 { "(() => { r.enterDepth(); try { return new Set(Array.from({ length: r.readU32() }, () => ${ts_or_js_read_expr(m, t.args[0], mod_expr, is_ts)})); } finally { r.leaveDepth(); } })()" } else { "new Set()" }
+        .BoxOf => if t.args.len() > 0 { "(() => { r.enterDepth(); try { return ${ts_or_js_read_expr(m, t.args[0], mod_expr, is_ts)}; } finally { r.leaveDepth(); } })()" } else { "0" }
+        .Tuple => {
+            let b = std.text.Builder.new()
+            b.push_str("[")
+            for ti in 0..t.args.len() {
+                if ti > 0 { b.push_str(", ") }
+                b.push_str(ts_or_js_read_expr(m, t.args[ti], mod_expr, is_ts))
+            }
+            b.push_str("]")
+            if is_ts { "${b.finish()} as ${ts_type(t)}" } else { b.finish() }
+        }
+        .OwnedSlice => {
+            if t.args.len() > 0 {
+                let elem = t.args[0]
+                let ta = ts_typed_array_name(elem)
+                let (esz, _) = m.c.c_type_layout(elem)
+                let len_expr = if elem.kind == .Record && esz > 1 { "l * ${esz}" } else { "l" }
+                let drop_sym = match m.find_slice_elem(elem) {
+                    .Some(oe) => oe.drop_sym
+                    .None => "${m.pfx}_slice_drop_${elem_type_key(elem)}"
+                }
+                let lam = if is_ts { "(b: ArrayBufferLike, o: number, l: number) => new ${ta}(b, o, ${len_expr})" } else { "(b, o, l) => new ${ta}(b, o, ${len_expr})" }
+                "(() => { const p = Number(r.readU64()) >>> 0; const n = Number(r.readU64()); const c = Number(r.readU64()); const h = r.readU64(); return new PlasmaOwnedSlice(${mod_expr}, p, n, c, h, \"${drop_sym}\", ${lam}); })()"
+            } else { "undefined" }
+        }
+        .SoA => {
+            if m.find_soa(t.name) is .Some(lsoa) {
+                let b = std.text.Builder.new()
+                b.push_str("(() => { const n = Number(r.readU64()); const h = r.readU64(); ")
+                for f in lsoa.def.fields { b.push_str("const c_${f.name} = Number(r.readU64()) >>> 0; ") }
+                b.push_str("return new ${lsoa.name}SoA(${mod_expr}, n, h")
+                for f in lsoa.def.fields { b.push_str(", c_${f.name}") }
+                b.push_str("); })()")
+                b.finish()
+            } else { "undefined" }
+        }
+        .Opt => if t.args.len() > 0 { "(r.readU8() !== 0 ? (() => { r.enterDepth(); try { return ${ts_or_js_read_expr(m, t.args[0], mod_expr, is_ts)}; } finally { r.leaveDepth(); } })() : null)" } else { "null" }
         .MapOf => {
             if t.args.len() >= 2 {
                 let gen = if is_ts { "<${ts_type(t.args[0])}, ${ts_type(t.args[1])}>" } else { "" }
-                "(() => { const n = r.readU32(); const m = new Map${gen}(); for (let i = 0; i < n; i++) m.set(${ts_or_js_read_expr(t.args[0], is_ts)}, ${ts_or_js_read_expr(t.args[1], is_ts)}); return m; })()"
+                "(() => { r.enterDepth(); try { const n = r.readU32(); const m = new Map${gen}(); for (let i = 0; i < n; i++) m.set(${ts_or_js_read_expr(m, t.args[0], mod_expr, is_ts)}, ${ts_or_js_read_expr(m, t.args[1], mod_expr, is_ts)}); return m; } finally { r.leaveDepth(); } })()"
             } else { "new Map()" }
         }
-        _ => "undefined"
+        .Object => "new ${t.name}(${mod_expr}, r.readU64())"
+        .SoAView => "undefined"
     }
 }
 
@@ -1424,24 +2590,24 @@ priv fn ts_wasm_wrap_single_scalar(c: Contract, scalar_expr: str, t: TypeRef, is
     out
 }
 
-priv fn emit_ts_c_store_dv(mut w: CodeWriter, c: Contract, dv_name: str, off_expr: str, val_expr: str, t: TypeRef) {
+priv fn emit_ts_c_store_dv(mut w: CodeWriter, c: Contract, dv: str, off_expr: str, val_expr: str, t: TypeRef) {
     match t.kind {
-        .Bool => w.line("${dv_name}.setUint8(${off_expr}, ${val_expr} ? 1 : 0);")
-        .I8 => w.line("${dv_name}.setInt8(${off_expr}, ${val_expr});")
-        .U8 => w.line("${dv_name}.setUint8(${off_expr}, ${val_expr});")
-        .I16 => w.line("${dv_name}.setInt16(${off_expr}, ${val_expr}, true);")
-        .U16 => w.line("${dv_name}.setUint16(${off_expr}, ${val_expr}, true);")
-        .I32 => w.line("${dv_name}.setInt32(${off_expr}, ${val_expr}, true);")
-        .U32 | .Enum => w.line("${dv_name}.setUint32(${off_expr}, ${val_expr}, true);")
-        .I64 => w.line("${dv_name}.setBigInt64(${off_expr}, ${val_expr}, true);")
-        .U64 => w.line("${dv_name}.setBigUint64(${off_expr}, ${val_expr}, true);")
-        .F32 => w.line("${dv_name}.setFloat32(${off_expr}, ${val_expr}, true);")
-        .F64 => w.line("${dv_name}.setFloat64(${off_expr}, ${val_expr}, true);")
+        .Bool => w.line("${dv}.setUint8(${off_expr}, ${val_expr} ? 1 : 0);")
+        .I8 => w.line("${dv}.setInt8(${off_expr}, ${val_expr});")
+        .U8 => w.line("${dv}.setUint8(${off_expr}, ${val_expr});")
+        .I16 => w.line("${dv}.setInt16(${off_expr}, ${val_expr}, true);")
+        .U16 => w.line("${dv}.setUint16(${off_expr}, ${val_expr}, true);")
+        .I32 => w.line("${dv}.setInt32(${off_expr}, ${val_expr}, true);")
+        .U32 | .Enum => w.line("${dv}.setUint32(${off_expr}, ${val_expr}, true);")
+        .I64 => w.line("${dv}.setBigInt64(${off_expr}, ${val_expr}, true);")
+        .U64 | .Instant => w.line("${dv}.setBigUint64(${off_expr}, ${val_expr}, true);")
+        .F32 => w.line("${dv}.setFloat32(${off_expr}, ${val_expr}, true);")
+        .F64 => w.line("${dv}.setFloat64(${off_expr}, ${val_expr}, true);")
         .Record => {
             if c.find_record(t.name) is .Some(r) {
                 for f in r.fields {
                     let f_off = if off_expr == "0" { "${f.offset}" } else { "(${off_expr}) + ${f.offset}" }
-                    emit_ts_c_store_dv(mut w, c, dv_name, f_off, "${val_expr}.${to_camel(f.name)}", f.ty)
+                    emit_ts_c_store_dv(mut w, c, dv, f_off, "${val_expr}.${to_camel(f.name)}", f.ty)
                 }
             }
         }

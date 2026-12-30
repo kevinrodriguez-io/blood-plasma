@@ -15,6 +15,7 @@ pub struct ObjectAttrs {
         plasma_rt.WireWriter.write_tag_u64,
         plasma_rt.WireCursor.read_tag_u64,
         plasma_rt.WireError,
+        plasma_rt.data_is_repr_c,
         std.mem.size_of,
         std.mem.align_of,
     ]
@@ -75,9 +76,9 @@ pub trait Async {}
 @deriver(plasma_rt.derive_export)
 pub trait Stream {}
 
-priv fn check_wire_fields(fields: Vec<std.meta.Field>) fails { std.meta.Refused } {
+priv fn check_wire_fields(fields: Vec<std.meta.Field>, allow_private: bool) fails { std.meta.Refused } {
     for f in fields {
-        if f.private {
+        if f.private && !allow_private {
             fail std.meta.Refused {
                 field: f.name.clone()
                 reason: "plasma_rt.Data/Error fields cannot be priv (use plasma_rt.Object for opaque handles)"
@@ -143,9 +144,72 @@ priv fn build_read_tag_call(
     std.meta.push_expr(mut b, .Propagate { value: call })
 }
 
-priv fn build_let_chain_decode_fields(
+priv fn build_fail_wire_err(
+    mut b: std.meta.Builder,
+    wire_err_def: std.meta.Def,
+    variant: str,
+) -> std.meta.Expr {
+    let val = std.meta.push_expr(mut b, .EnumInit {
+        ty: wire_err_def
+        type_args: []
+        variant: variant.clone()
+        fields: []
+    })
+    std.meta.push_expr(mut b, .Fail { value: val })
+}
+
+priv fn build_field_encode(
     mut b: std.meta.Builder,
     data_trait: std.meta.Def,
+    f: std.meta.Field,
+    val_expr: std.meta.Expr,
+    w_param: std.meta.Expr,
+) -> std.meta.Expr {
+    match f.refined {
+        .Some(r) => {
+            let raw_name = "_rfe_${f.name}"
+            let raw_loc = std.meta.push_expr(mut b, .Local { name: raw_name.clone() })
+            let enc = build_encode_call(mut b, data_trait, raw_loc, w_param)
+            std.meta.push_expr(mut b, .Let {
+                ty: r.base
+                value: val_expr
+                name: raw_name
+                body: enc
+            })
+        }
+        .None => build_encode_call(mut b, data_trait, val_expr, w_param)
+    }
+}
+
+priv fn build_field_decode(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    data_trait: std.meta.Def,
+    wire_err_def: std.meta.Def,
+    f: std.meta.Field,
+    cur_param: std.meta.Expr,
+    data_param: std.meta.Expr,
+) -> std.meta.Expr {
+    let dec = build_decode_call(mut b, data_trait, cur_param, data_param)
+    match f.refined {
+        .Some(r) => {
+            match std.meta.ty_node(s, f.ty) {
+                .Named { def, .. } => {
+                    let fail_e = build_fail_wire_err(mut b, wire_err_def, "InvalidValue")
+                    std.meta.refine_guard(mut b, "_rfd_${f.name}", def, r, dec, fail_e)
+                }
+                _ => dec
+            }
+        }
+        .None => dec
+    }
+}
+
+priv fn build_let_chain_decode_fields(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    data_trait: std.meta.Def,
+    wire_err_def: std.meta.Def,
     cur_param: std.meta.Expr,
     data_param: std.meta.Expr,
     fields: Vec<std.meta.Field>,
@@ -156,7 +220,7 @@ priv fn build_let_chain_decode_fields(
     while i > 0 {
         i -= 1
         let f = fields[i]
-        let dec = build_decode_call(mut b, data_trait, cur_param, data_param)
+        let dec = build_field_decode(s, mut b, data_trait, wire_err_def, f, cur_param, data_param)
         acc = std.meta.push_expr(mut b, .Let {
             ty: f.ty
             value: dec
@@ -177,16 +241,18 @@ priv fn build_struct_encode(
     let stmts: Vec<std.meta.Expr> = []
     for f in fields {
         let f_expr = std.meta.push_expr(mut b, .Field { field: f.name.clone(), base: x_param })
-        stmts.push(build_encode_call(mut b, data_trait, f_expr, w_param))
+        stmts.push(build_field_encode(mut b, data_trait, f, f_expr, w_param))
     }
     let tail = std.meta.unit(mut b)
     std.meta.push_expr(mut b, .Block { stmts, has_tail: true, tail })
 }
 
 priv fn build_struct_decode(
+    s: std.meta.Schema,
     mut b: std.meta.Builder,
     target: std.meta.Def,
     data_trait: std.meta.Def,
+    wire_err_def: std.meta.Def,
     fields: Vec<std.meta.Field>,
 ) -> std.meta.Expr {
     let cur_param = std.meta.push_expr(mut b, .Param { index: 0 })
@@ -198,7 +264,7 @@ priv fn build_struct_decode(
         inits.push(std.meta.FieldInit { name: f.name.clone(), value: moved })
     }
     let ctor = std.meta.push_expr(mut b, .StructInit { ty: target, type_args: [], fields: inits })
-    build_let_chain_decode_fields(mut b, data_trait, cur_param, data_param, fields, ctor)
+    build_let_chain_decode_fields(s, mut b, data_trait, wire_err_def, cur_param, data_param, fields, ctor)
 }
 
 priv fn build_enum_encode(
@@ -222,7 +288,7 @@ priv fn build_enum_encode(
             let bpat = std.meta.push_pat(mut b, .Bind { name: bname.clone() })
             pat_fields.push(std.meta.PatField { name: f.name.clone(), pat: bpat })
             let loc = std.meta.push_expr(mut b, .Local { name: bname })
-            stmts.push(build_encode_call(mut b, data_trait, loc, w_param))
+            stmts.push(build_field_encode(mut b, data_trait, f, loc, w_param))
         }
         let pat = std.meta.push_pat(mut b, .Variant { ty: target, variant: v.name.clone(), fields: pat_fields })
         let tail = std.meta.unit(mut b)
@@ -233,6 +299,7 @@ priv fn build_enum_encode(
 }
 
 priv fn build_enum_decode(
+    s: std.meta.Schema,
     mut b: std.meta.Builder,
     target: std.meta.Def,
     data_trait: std.meta.Def,
@@ -264,16 +331,10 @@ priv fn build_enum_decode(
                 fields: inits
             })
         }
-        let body = build_let_chain_decode_fields(mut b, data_trait, cur_param, data_param, v.fields, ctor)
+        let body = build_let_chain_decode_fields(s, mut b, data_trait, wire_err_def, cur_param, data_param, v.fields, ctor)
         arms.push(std.meta.MatchArm { pat, has_guard: false, guard: dummy_guard, body })
     }
-    let bad_tag_val = std.meta.push_expr(mut b, .EnumInit {
-        ty: wire_err_def
-        type_args: []
-        variant: "InvalidTag"
-        fields: []
-    })
-    let fail_body = std.meta.push_expr(mut b, .Fail { value: bad_tag_val })
+    let fail_body = build_fail_wire_err(mut b, wire_err_def, "InvalidTag")
     let wild_pat = std.meta.push_pat(mut b, .Wildcard)
     arms.push(std.meta.MatchArm { pat: wild_pat, has_guard: false, guard: dummy_guard, body: fail_body })
     std.meta.push_expr(mut b, .Match { scrutinee: tag_expr, arms })
@@ -312,6 +373,7 @@ pub fn derive_data(s: std.meta.Schema) -> std.meta.DerivePlan {
         let wire_err_def = std.meta.declared_use(s, "plasma_rt.WireError")?
         let size_of_fn = std.meta.declared_use(s, "std.mem.size_of")?
         let align_of_fn = std.meta.declared_use(s, "std.mem.align_of")?
+        let data_is_repr_c_fn = std.meta.declared_use(s, "plasma_rt.data_is_repr_c")?
 
         let b = std.meta.builder(s)
         let name_body = std.meta.str_lit(mut b, info.name)
@@ -326,9 +388,10 @@ pub fn derive_data(s: std.meta.Schema) -> std.meta.DerivePlan {
 
         match info.shape {
             .Struct { linear: false, fields } => {
-                check_wire_fields(fields)?
+                let is_soa = info.name.ends_with(".SoA")
+                check_wire_fields(fields, is_soa)?
                 let enc_body = build_struct_encode(mut b, data_trait, fields)
-                let dec_body = build_struct_decode(mut b, s.target, data_trait, fields)
+                let dec_body = build_struct_decode(s, mut b, s.target, data_trait, wire_err_def, fields)
                 std.meta.emit(b, [
                     std.meta.ImplFn { name: "plasma_type_name", overflow: .Default, body: name_body },
                     std.meta.ImplFn { name: "plasma_layout_info", overflow: .Default, body: layout_body },
@@ -341,9 +404,9 @@ pub fn derive_data(s: std.meta.Schema) -> std.meta.DerivePlan {
                 if variants.is_empty() {
                     fail std.meta.Refused { field: "", reason: "plasma_rt.Data enum must have at least one variant" }
                 }
-                for v in variants { check_wire_fields(v.fields)? }
+                for v in variants { check_wire_fields(v.fields, false)? }
                 let enc_body = build_enum_encode(mut b, s.target, data_trait, write_tag_fn, variants)
-                let dec_body = build_enum_decode(mut b, s.target, data_trait, read_tag_fn, wire_err_def, variants)
+                let dec_body = build_enum_decode(s, mut b, s.target, data_trait, read_tag_fn, wire_err_def, variants)
                 std.meta.emit(b, [
                     std.meta.ImplFn { name: "plasma_type_name", overflow: .Default, body: name_body },
                     std.meta.ImplFn { name: "plasma_layout_info", overflow: .Default, body: layout_body },
@@ -352,7 +415,38 @@ pub fn derive_data(s: std.meta.Schema) -> std.meta.DerivePlan {
                     std.meta.ImplFn { name: "decode_wire", overflow: .Default, body: dec_body },
                 ])
             }
-            _ => .Refuse { field: "", reason: "plasma_rt.Data requires a non-linear struct or enum" }
+            .Refined { refined } => {
+                let x_param = std.meta.push_expr(mut b, .Param { index: 0 })
+                let w_param = std.meta.push_expr(mut b, .Param { index: 1 })
+                let raw_loc = std.meta.push_expr(mut b, .Local { name: "_ref_raw" })
+                let enc_call = build_encode_call(mut b, data_trait, raw_loc, w_param)
+                let enc_body = std.meta.push_expr(mut b, .Let {
+                    ty: refined.base
+                    value: x_param
+                    name: "_ref_raw"
+                    body: enc_call
+                })
+                let cur_param = std.meta.push_expr(mut b, .Param { index: 0 })
+                let data_param = std.meta.push_expr(mut b, .Param { index: 1 })
+                let base_dec = build_decode_call(mut b, data_trait, cur_param, data_param)
+                let fail_e = build_fail_wire_err(mut b, wire_err_def, "InvalidValue")
+                let dec_body = std.meta.refine_guard(mut b, "_ref_dec", s.target, refined, base_dec, fail_e)
+                let repr_body = std.meta.push_expr(mut b, .Call {
+                    callee: data_is_repr_c_fn
+                    type_args: [refined.base]
+                    has_member: false
+                    member: ""
+                    args: []
+                })
+                std.meta.emit(b, [
+                    std.meta.ImplFn { name: "plasma_type_name", overflow: .Default, body: name_body },
+                    std.meta.ImplFn { name: "plasma_layout_info", overflow: .Default, body: layout_body },
+                    std.meta.ImplFn { name: "plasma_is_repr_c", overflow: .Default, body: repr_body },
+                    std.meta.ImplFn { name: "encode_wire", overflow: .Default, body: enc_body },
+                    std.meta.ImplFn { name: "decode_wire", overflow: .Default, body: dec_body },
+                ])
+            }
+            _ => .Refuse { field: "", reason: "plasma_rt.Data requires a non-linear struct, enum, or refined type" }
         }
     } catch {
         std.meta.Refused { field, reason } => .Refuse { field, reason }
@@ -373,11 +467,11 @@ pub fn derive_error(s: std.meta.Schema) -> std.meta.DerivePlan {
                 if variants.is_empty() {
                     fail std.meta.Refused { field: "", reason: "plasma_rt.Error enum must have at least one variant" }
                 }
-                for v in variants { check_wire_fields(v.fields)? }
+                for v in variants { check_wire_fields(v.fields, false)? }
                 let b = std.meta.builder(s)
                 let name_body = std.meta.str_lit(mut b, info.name)
                 let enc_body = build_enum_encode(mut b, s.target, data_trait, write_tag_fn, variants)
-                let dec_body = build_enum_decode(mut b, s.target, data_trait, read_tag_fn, wire_err_def, variants)
+                let dec_body = build_enum_decode(s, mut b, s.target, data_trait, read_tag_fn, wire_err_def, variants)
                 std.meta.emit(b, [
                     std.meta.ImplFn { name: "plasma_error_name", overflow: .Default, body: name_body },
                     std.meta.ImplFn { name: "encode_error_wire", overflow: .Default, body: enc_body },

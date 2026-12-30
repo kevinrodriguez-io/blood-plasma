@@ -347,43 +347,170 @@ pub fn conformance_stress_counter_new(in_buf: [u8], mut out_buf: [u8], mut out_w
 
 @export("conformance_stress_counter_value")
 pub fn conformance_stress_counter_value(handle: u64) -> i64 {
-    let _res_opt = std.hot.try_with_box<StressCounter, i64>(handle, { obj: StressCounter => StressCounter.value(obj) })
-    _res_opt ?? 0
+    let (_read_st, _read_opt) = plasma_rt.shared_obj_read_unpack(plasma_rt.handle_acquire_read<StressCounter>(handle))
+    let .Some(_obj_pair) = move _read_opt else {
+        if _read_st == plasma_rt.STATUS_POISONED { plasma_rt.poisoned_handle_trap() }
+        return 0
+    }
+    let (_obj_arc, _prt) = move _obj_pair
+    let (_rslot, _rguard) = plasma_rt.reader_enter(_prt)
+    let _read_res: i64 = match move _rguard {
+        .Some(_rg) => {
+            let _rv = std.sync.Shared.with_mutex(_rg, { mut _ => std.sync.Shared.with(_obj_arc, { obj => StressCounter.value(obj) }) })
+            plasma_rt.obj_unit_guard_release(move _rg)
+            plasma_rt.reader_leave_stripe(_prt, _rslot)
+            _rv
+        }
+        .None => std.sync.Shared.with(_obj_arc, { obj => StressCounter.value(obj) })
+    }
+    std.sync.Shared.release(move _obj_arc)
+    plasma_rt.reader_finish_read(move _prt)
+    _read_res
 }
 
 @export("conformance_stress_counter_add")
 pub fn conformance_stress_counter_add(handle: u64, delta: i64) -> i64 {
-    let _res_opt = std.hot.try_with_box_mut<StressCounter, i64>(handle, { mut obj: StressCounter => StressCounter.add(mut obj, delta) })
-    _res_opt ?? 0
+    let .Some(_pquad) = plasma_rt.handle_acquire_cell<StressCounter>(handle) else { return 0 }
+    let (_pcell, _pflags, _psvc, _prt) = move _pquad
+    let _fl0 = plasma_rt.obj_flags_load(_pflags)
+    if (_fl0 & plasma_rt.OBJ_FLAG_DROPPED) != 0 {
+        plasma_rt.obj_flags_release(move _pflags)
+        plasma_rt.obj_unit_guard_release(move _psvc)
+        plasma_rt.reader_tracker_release(move _prt)
+        plasma_rt.handle_release_cell<StressCounter>(move _pcell)
+        return 0
+    }
+    if (_fl0 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_cell_is_poisoned<StressCounter>(_pcell) || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) {
+        plasma_rt.obj_flags_release(move _pflags)
+        plasma_rt.obj_unit_guard_release(move _psvc)
+        plasma_rt.reader_tracker_release(move _prt)
+        plasma_rt.handle_release_cell<StressCounter>(move _pcell)
+        plasma_rt.poisoned_handle_trap()
+        return 0
+    }
+    let _call_res: plasma_rt.SharedObjCall<i64> = std.sync.Shared.with_mutex(_pcell, { mut _pst =>
+        let _fl1 = plasma_rt.obj_flags_load(_pflags)
+        if (_fl1 & plasma_rt.OBJ_FLAG_DROPPED) != 0 { return plasma_rt.SharedObjCall<i64>.Invalid }
+        if (_fl1 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) { return plasma_rt.SharedObjCall<i64>.Poisoned }
+        let _taken = std.mem.replace(mut _pst.value, .None)
+        match move _taken {
+            .Some(_arc) => {
+                match plasma_rt.shared_try_unwrap_exclusive<StressCounter>(move _arc, _prt) {
+                    .Ok(obj) => {
+                        let _v = StressCounter.add(mut obj, delta)
+                        plasma_rt.shared_obj_cell_restore<StressCounter>(mut _pst, std.sync.Shared.new(move obj))
+                        plasma_rt.SharedObjCall<i64>.Ok { value: _v }
+                    }
+                    .Err(_still) => {
+                        plasma_rt.shared_obj_cell_restore<StressCounter>(mut _pst, move _still)
+                        plasma_rt.SharedObjCall<i64>.Poisoned
+                    }
+                }
+            }
+            .None => plasma_rt.SharedObjCall<i64>.Busy
+        }
+    })
+    plasma_rt.obj_flags_release(move _pflags)
+    plasma_rt.obj_unit_guard_release(move _psvc)
+    plasma_rt.reader_tracker_release(move _prt)
+    plasma_rt.handle_release_cell<StressCounter>(move _pcell)
+    match _call_res {
+        .Ok { value: _res } => {
+            _res
+        }
+        .Poisoned => {
+            plasma_rt.poisoned_handle_trap()
+            0
+        }
+        _ => 0
+    }
 }
 
-priv fn _body_conformance_stress_counter_checked_add(handle: u64, data: [u8]) -> Option<Vec<u8>> fails { plasma_rt.WireError } {
+priv fn _body_conformance_stress_counter_checked_add(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> fails { plasma_rt.WireError } {
     let cur = plasma_rt.WireCursor.new()
     let p_delta: i64 = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let call_res: Option<Result<i64, ConformanceError>> = std.hot.try_with_box_mut(handle, { mut obj: StressCounter => try StressCounter.checked_add(mut obj, p_delta) })
-    let .Some(res) = call_res else { return .None }
-    let w = plasma_rt.WireWriter.new()
-    match res {
-        .Ok(val) => {
-            w.write_ok()
-            plasma_rt.Data.encode_wire(val, mut w)
+    let .Some(_pquad) = plasma_rt.handle_acquire_cell<StressCounter>(handle) else { return .Invalid }
+    let (_pcell, _pflags, _psvc, _prt) = move _pquad
+    let _fl0 = plasma_rt.obj_flags_load(_pflags)
+    if (_fl0 & plasma_rt.OBJ_FLAG_DROPPED) != 0 {
+        plasma_rt.obj_flags_release(move _pflags)
+        plasma_rt.obj_unit_guard_release(move _psvc)
+        plasma_rt.reader_tracker_release(move _prt)
+        plasma_rt.handle_release_cell<StressCounter>(move _pcell)
+        return .Invalid
+    }
+    if (_fl0 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_cell_is_poisoned<StressCounter>(_pcell) || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) {
+        plasma_rt.obj_flags_release(move _pflags)
+        plasma_rt.obj_unit_guard_release(move _psvc)
+        plasma_rt.reader_tracker_release(move _prt)
+        plasma_rt.handle_release_cell<StressCounter>(move _pcell)
+        return .Poisoned
+    }
+    let call_res: plasma_rt.SharedObjCall<Result<i64, ConformanceError>> = std.sync.Shared.with_mutex(_pcell, { mut _pst =>
+        let _fl1 = plasma_rt.obj_flags_load(_pflags)
+        if (_fl1 & plasma_rt.OBJ_FLAG_DROPPED) != 0 { return plasma_rt.SharedObjCall<Result<i64, ConformanceError>>.Invalid }
+        if (_fl1 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) { return plasma_rt.SharedObjCall<Result<i64, ConformanceError>>.Poisoned }
+        let _taken = std.mem.replace(mut _pst.value, .None)
+        match move _taken {
+            .Some(_arc) => {
+                match plasma_rt.shared_try_unwrap_exclusive<StressCounter>(move _arc, _prt) {
+                    .Ok(obj) => {
+                        let _v = try StressCounter.checked_add(mut obj, p_delta)
+                        plasma_rt.shared_obj_cell_restore<StressCounter>(mut _pst, std.sync.Shared.new(move obj))
+                        plasma_rt.SharedObjCall<Result<i64, ConformanceError>>.Ok { value: move _v }
+                    }
+                    .Err(_still) => {
+                        plasma_rt.shared_obj_cell_restore<StressCounter>(mut _pst, move _still)
+                        plasma_rt.SharedObjCall<Result<i64, ConformanceError>>.Poisoned
+                    }
+                }
+            }
+            .None => plasma_rt.SharedObjCall<Result<i64, ConformanceError>>.Busy
         }
-        .Err(err) => {
-            w.write_err()
-            plasma_rt.Error.encode_error_wire(err, mut w)
+    })
+    plasma_rt.obj_flags_release(move _pflags)
+    plasma_rt.obj_unit_guard_release(move _psvc)
+    plasma_rt.reader_tracker_release(move _prt)
+    plasma_rt.handle_release_cell<StressCounter>(move _pcell)
+    match move call_res {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Poisoned => .Poisoned
+        .Ok { value: res } => {
+            let w = plasma_rt.WireWriter.new()
+            match res {
+                .Ok(val) => {
+                    w.write_ok()
+                    plasma_rt.Data.encode_wire(val, mut w)
+                }
+                .Err(err) => {
+                    w.write_err()
+                    plasma_rt.Error.encode_error_wire(err, mut w)
+                }
+            }
+            .Ok { value: w.into_vec() }
         }
     }
-    .Some(w.into_vec())
 }
 
 @export("conformance_stress_counter_checked_add")
 pub fn conformance_stress_counter_checked_add(handle: u64, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {
     match try _body_conformance_stress_counter_checked_add(handle, in_buf) {
-        .Ok(.Some(bytes)) => {
+        .Ok(.Ok { value: bytes }) => {
             plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
         }
-        .Ok(.None) => {
+        .Ok(.Busy) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_REENTRANT
+        }
+        .Ok(.Poisoned) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_POISONED
+        }
+        .Ok(.Invalid) => {
             out_written = 0
             out_handle = 0
             plasma_rt.STATUS_BAD_HANDLE
@@ -396,12 +523,37 @@ pub fn conformance_stress_counter_checked_add(handle: u64, in_buf: [u8], mut out
     }
 }
 
-priv fn _body_conformance_stress_counter_label(handle: u64, data: [u8]) -> Option<Vec<u8>> {
-    let call_res: Option<str> = std.hot.try_with_box(handle, { obj: StressCounter => StressCounter.label(obj) })
-    let .Some(val) = call_res else { return .None }
-    let w = plasma_rt.WireWriter.new()
-    plasma_rt.Data.encode_wire(val, mut w)
-    .Some(w.into_vec())
+priv fn _body_conformance_stress_counter_label(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> {
+    let (_read_st, _read_opt) = plasma_rt.shared_obj_read_unpack(plasma_rt.handle_acquire_read<StressCounter>(handle))
+    let .Some(_obj_pair) = move _read_opt else {
+        if _read_st == plasma_rt.STATUS_POISONED { return .Poisoned }
+        if _read_st == plasma_rt.STATUS_REENTRANT { return .Busy }
+        return .Invalid
+    }
+    let (_obj_arc, _prt) = move _obj_pair
+    let (_rslot, _rguard) = plasma_rt.reader_enter(_prt)
+    let _read_val: str = match move _rguard {
+        .Some(_rg) => {
+            let _rv = std.sync.Shared.with_mutex(_rg, { mut _ => std.sync.Shared.with(_obj_arc, { obj => StressCounter.label(obj) }) })
+            plasma_rt.obj_unit_guard_release(move _rg)
+            plasma_rt.reader_leave_stripe(_prt, _rslot)
+            move _rv
+        }
+        .None => std.sync.Shared.with(_obj_arc, { obj => StressCounter.label(obj) })
+    }
+    std.sync.Shared.release(move _obj_arc)
+    plasma_rt.reader_finish_read(move _prt)
+    let call_res: plasma_rt.SharedObjCall<str> = .Ok { value: move _read_val }
+    match move call_res {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Poisoned => .Poisoned
+        .Ok { value: val } => {
+            let w = plasma_rt.WireWriter.new()
+            plasma_rt.Data.encode_wire(val, mut w)
+            .Ok { value: w.into_vec() }
+        }
+    }
 }
 
 @export("conformance_stress_counter_label")
@@ -412,10 +564,20 @@ pub fn conformance_stress_counter_label(handle: u64, in_buf: [u8], mut out_buf: 
         return plasma_rt.STATUS_BAD_INPUT
     }
     match _body_conformance_stress_counter_label(handle, in_buf) {
-        .Some(bytes) => {
+        .Ok { value: bytes } => {
             plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
         }
-        .None => {
+        .Busy => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_REENTRANT
+        }
+        .Poisoned => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_POISONED
+        }
+        .Invalid => {
             out_written = 0
             out_handle = 0
             plasma_rt.STATUS_BAD_HANDLE
@@ -423,24 +585,82 @@ pub fn conformance_stress_counter_label(handle: u64, in_buf: [u8], mut out_buf: 
     }
 }
 
-priv fn _body_conformance_stress_counter_append_note(handle: u64, data: [u8]) -> Option<Vec<u8>> fails { plasma_rt.WireError } {
+priv fn _body_conformance_stress_counter_append_note(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> fails { plasma_rt.WireError } {
     let cur = plasma_rt.WireCursor.new()
     let p_note: str = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let call_res: Option<u64> = std.hot.try_with_box_mut(handle, { mut obj: StressCounter => StressCounter.append_note(mut obj, p_note) })
-    let .Some(val) = call_res else { return .None }
-    let w = plasma_rt.WireWriter.new()
-    plasma_rt.Data.encode_wire(val, mut w)
-    .Some(w.into_vec())
+    let .Some(_pquad) = plasma_rt.handle_acquire_cell<StressCounter>(handle) else { return .Invalid }
+    let (_pcell, _pflags, _psvc, _prt) = move _pquad
+    let _fl0 = plasma_rt.obj_flags_load(_pflags)
+    if (_fl0 & plasma_rt.OBJ_FLAG_DROPPED) != 0 {
+        plasma_rt.obj_flags_release(move _pflags)
+        plasma_rt.obj_unit_guard_release(move _psvc)
+        plasma_rt.reader_tracker_release(move _prt)
+        plasma_rt.handle_release_cell<StressCounter>(move _pcell)
+        return .Invalid
+    }
+    if (_fl0 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_cell_is_poisoned<StressCounter>(_pcell) || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) {
+        plasma_rt.obj_flags_release(move _pflags)
+        plasma_rt.obj_unit_guard_release(move _psvc)
+        plasma_rt.reader_tracker_release(move _prt)
+        plasma_rt.handle_release_cell<StressCounter>(move _pcell)
+        return .Poisoned
+    }
+    let call_res: plasma_rt.SharedObjCall<u64> = std.sync.Shared.with_mutex(_pcell, { mut _pst =>
+        let _fl1 = plasma_rt.obj_flags_load(_pflags)
+        if (_fl1 & plasma_rt.OBJ_FLAG_DROPPED) != 0 { return plasma_rt.SharedObjCall<u64>.Invalid }
+        if (_fl1 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) { return plasma_rt.SharedObjCall<u64>.Poisoned }
+        let _taken = std.mem.replace(mut _pst.value, .None)
+        match move _taken {
+            .Some(_arc) => {
+                match plasma_rt.shared_try_unwrap_exclusive<StressCounter>(move _arc, _prt) {
+                    .Ok(obj) => {
+                        let _v = StressCounter.append_note(mut obj, p_note)
+                        plasma_rt.shared_obj_cell_restore<StressCounter>(mut _pst, std.sync.Shared.new(move obj))
+                        plasma_rt.SharedObjCall<u64>.Ok { value: move _v }
+                    }
+                    .Err(_still) => {
+                        plasma_rt.shared_obj_cell_restore<StressCounter>(mut _pst, move _still)
+                        plasma_rt.SharedObjCall<u64>.Poisoned
+                    }
+                }
+            }
+            .None => plasma_rt.SharedObjCall<u64>.Busy
+        }
+    })
+    plasma_rt.obj_flags_release(move _pflags)
+    plasma_rt.obj_unit_guard_release(move _psvc)
+    plasma_rt.reader_tracker_release(move _prt)
+    plasma_rt.handle_release_cell<StressCounter>(move _pcell)
+    match move call_res {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Poisoned => .Poisoned
+        .Ok { value: val } => {
+            let w = plasma_rt.WireWriter.new()
+            plasma_rt.Data.encode_wire(val, mut w)
+            .Ok { value: w.into_vec() }
+        }
+    }
 }
 
 @export("conformance_stress_counter_append_note")
 pub fn conformance_stress_counter_append_note(handle: u64, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {
     match try _body_conformance_stress_counter_append_note(handle, in_buf) {
-        .Ok(.Some(bytes)) => {
+        .Ok(.Ok { value: bytes }) => {
             plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
         }
-        .Ok(.None) => {
+        .Ok(.Busy) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_REENTRANT
+        }
+        .Ok(.Poisoned) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_POISONED
+        }
+        .Ok(.Invalid) => {
             out_written = 0
             out_handle = 0
             plasma_rt.STATUS_BAD_HANDLE
@@ -453,12 +673,37 @@ pub fn conformance_stress_counter_append_note(handle: u64, in_buf: [u8], mut out
     }
 }
 
-priv fn _body_conformance_stress_counter_notes(handle: u64, data: [u8]) -> Option<Vec<u8>> {
-    let call_res: Option<Vec<str>> = std.hot.try_with_box(handle, { obj: StressCounter => StressCounter.notes(obj) })
-    let .Some(val) = call_res else { return .None }
-    let w = plasma_rt.WireWriter.new()
-    plasma_rt.Data.encode_wire(val, mut w)
-    .Some(w.into_vec())
+priv fn _body_conformance_stress_counter_notes(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> {
+    let (_read_st, _read_opt) = plasma_rt.shared_obj_read_unpack(plasma_rt.handle_acquire_read<StressCounter>(handle))
+    let .Some(_obj_pair) = move _read_opt else {
+        if _read_st == plasma_rt.STATUS_POISONED { return .Poisoned }
+        if _read_st == plasma_rt.STATUS_REENTRANT { return .Busy }
+        return .Invalid
+    }
+    let (_obj_arc, _prt) = move _obj_pair
+    let (_rslot, _rguard) = plasma_rt.reader_enter(_prt)
+    let _read_val: Vec<str> = match move _rguard {
+        .Some(_rg) => {
+            let _rv = std.sync.Shared.with_mutex(_rg, { mut _ => std.sync.Shared.with(_obj_arc, { obj => StressCounter.notes(obj) }) })
+            plasma_rt.obj_unit_guard_release(move _rg)
+            plasma_rt.reader_leave_stripe(_prt, _rslot)
+            move _rv
+        }
+        .None => std.sync.Shared.with(_obj_arc, { obj => StressCounter.notes(obj) })
+    }
+    std.sync.Shared.release(move _obj_arc)
+    plasma_rt.reader_finish_read(move _prt)
+    let call_res: plasma_rt.SharedObjCall<Vec<str>> = .Ok { value: move _read_val }
+    match move call_res {
+        .Invalid => .Invalid
+        .Busy => .Busy
+        .Poisoned => .Poisoned
+        .Ok { value: val } => {
+            let w = plasma_rt.WireWriter.new()
+            plasma_rt.Data.encode_wire(val, mut w)
+            .Ok { value: w.into_vec() }
+        }
+    }
 }
 
 @export("conformance_stress_counter_notes")
@@ -469,10 +714,20 @@ pub fn conformance_stress_counter_notes(handle: u64, in_buf: [u8], mut out_buf: 
         return plasma_rt.STATUS_BAD_INPUT
     }
     match _body_conformance_stress_counter_notes(handle, in_buf) {
-        .Some(bytes) => {
+        .Ok { value: bytes } => {
             plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
         }
-        .None => {
+        .Busy => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_REENTRANT
+        }
+        .Poisoned => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_POISONED
+        }
+        .Invalid => {
             out_written = 0
             out_handle = 0
             plasma_rt.STATUS_BAD_HANDLE

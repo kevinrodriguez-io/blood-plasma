@@ -16,8 +16,15 @@ import (
 	{{/if}}
 	"fmt"
 	"math"
+	{{#if has_url}}
+	"net/url"
+	{{/if}}
+	"runtime"
 	{{#if has_services}}
 	"runtime/cgo"
+	{{/if}}
+	{{#if has_zero_copy}}
+	"sync"
 	{{/if}}
 	{{#if has_objects}}
 	"sync/atomic"
@@ -30,6 +37,9 @@ import (
 	{{/if}}
 	{{/if}}
 	{{/if}}
+	{{#if has_time}}
+	"time"
+	{{/if}}
 	"unsafe"
 )
 {{#if has_services}}
@@ -41,15 +51,100 @@ const (
 	PlasmaWireVersion uint32 = 1
 )
 
+type PlasmaTrapError struct {
+	Code    int32
+	Message string
+}
+
+func (e *PlasmaTrapError) Error() string {
+	return fmt.Sprintf("Blood Plasma trap (code %d): %s", e.Code, e.Message)
+}
+
+// RegisterCurrentThread registers the caller's pinned OS thread with Blood's runtime.
+// Pair with runtime.LockOSThread() / runtime.UnlockOSThread() or use EnterThread().
+func RegisterCurrentThread() {
+	C.plasma_go_{{rt_prefix}}_{{pfx}}_ensure_thread()
+}
+
+// UnregisterCurrentThread detaches the current OS thread from Blood's runtime if registered
+// and clears the TLS slot so OS thread exit never double-calls thread_leave().
+func UnregisterCurrentThread() {
+	C.plasma_go_{{rt_prefix}}_{{pfx}}_unregister_thread()
+}
+
+// ThreadGuard pins the calling goroutine to its OS thread and manages nested Blood
+// runtime registration/teardown cleanly (0 -> 1 enters, 1 -> 0 leaves).
+type ThreadGuard struct {
+	active bool
+}
+
+func EnterThread() *ThreadGuard {
+	runtime.LockOSThread()
+	C.plasma_go_{{rt_prefix}}_{{pfx}}_guard_enter()
+	return &ThreadGuard{active: true}
+}
+
+func (g *ThreadGuard) Leave() {
+	if g == nil || !g.active {
+		return
+	}
+	g.active = false
+	C.plasma_go_{{rt_prefix}}_{{pfx}}_guard_leave()
+	runtime.UnlockOSThread()
+}
+
+// LastTrap atomically reads the current OS thread's Blood trap code and message in a
+// single cgo call while pinned to the OS thread (eliminating torn TLS reads).
+// Note: on native targets, Blood TLS trap state persists until the next Blood FFI call
+// on the same OS thread overwrites it.
+func LastTrap() *PlasmaTrapError {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var code C.int32_t
+	raw := C.plasma_go_{{rt_prefix}}_{{pfx}}_last_trap(&code)
+	if code == 0 {
+		return nil
+	}
+	msg := ""
+	if raw != nil {
+		msg = C.GoString(raw)
+	}
+	if msg == "" {
+		msg = "unknown"
+	}
+	return &PlasmaTrapError{Code: int32(code), Message: msg}
+}
+
+func CheckTrap() error {
+	if trap := LastTrap(); trap != nil {
+		return trap
+	}
+	return nil
+}
+
+func formatStatusError(st uint32) error {
+	if st == uint32(C.PLASMA_STATUS_POISONED) {
+		return fmt.Errorf("plasma FFI failed with status 8 (object handle poisoned by earlier Blood trap)")
+	}
+	return fmt.Errorf("plasma FFI failed with status %d", st)
+}
+
 func VerifyABI() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	C.plasma_go_{{rt_prefix}}_{{pfx}}_ensure_thread()
 	got := uint64(C.{{pfx}}_abi_hash())
+	if trap := LastTrap(); trap != nil {
+		return trap
+	}
 	if got != PlasmaABIHash {
 		return fmt.Errorf("blood plasma ABI mismatch: expected 0x%016x, got 0x%016x", PlasmaABIHash, got)
 	}
 	return nil
 }
 
-type wireWriter struct { buf []byte }
+type wireWriter struct { buf []byte; err error }
+func (w *wireWriter) setErr(err error) { if w.err == nil && err != nil { w.err = err } }
 func (w *wireWriter) writeU8(v uint8) { w.buf = append(w.buf, v) }
 func (w *wireWriter) writeI8(v int8) { w.buf = append(w.buf, byte(v)) }
 func (w *wireWriter) writeBool(v bool) { if v { w.buf = append(w.buf, 1) } else { w.buf = append(w.buf, 0) } }
@@ -63,33 +158,89 @@ func (w *wireWriter) writeF32(v float32) { w.writeU32(math.Float32bits(v)) }
 func (w *wireWriter) writeF64(v float64) { w.writeU64(math.Float64bits(v)) }
 func (w *wireWriter) writeStr(s string) { w.writeU32(uint32(len(s))); w.buf = append(w.buf, s...) }
 func (w *wireWriter) writeBytes(b []byte) { w.writeU32(uint32(len(b))); w.buf = append(w.buf, b...) }
+{{#if has_time}}
+func (w *wireWriter) writeTimestamp(t time.Time) {
+	sec := t.Unix()
+	nsec := int64(t.Nanosecond())
+	if sec > 9223372036 || (sec == 9223372036 && nsec > 854775807) ||
+		sec < -9223372037 || (sec == -9223372037 && nsec < 145224192) {
+		w.setErr(fmt.Errorf("plasma timestamp out of int64 nanosecond range: %v", t))
+		w.writeI64(0)
+		return
+	}
+	if sec == -9223372037 {
+		w.writeI64(-9223372036*1_000_000_000 + (nsec - 1_000_000_000))
+		return
+	}
+	w.writeI64(sec*1_000_000_000 + nsec)
+}
+{{/if}}
+{{#if has_uuid}}
+func (w *wireWriter) writeUuid(u [16]byte) { w.buf = append(w.buf, u[:]...) }
+{{/if}}
+{{#if has_url}}
+func (w *wireWriter) writeUrl(u *url.URL) { if u == nil { w.writeStr("") } else { w.writeStr(u.String()) } }
+{{/if}}
 
-type wireReader struct { data []byte; pos int }
-func (r *wireReader) readU8() uint8 { v := r.data[r.pos]; r.pos++; return v }
+type wireReader struct { data []byte; pos int; depth int; err error }
+func (r *wireReader) setErr(err error) { if r.err == nil && err != nil { r.err = err } }
+func (r *wireReader) enterDepth() bool {
+	r.depth++
+	if r.depth > 64 {
+		r.setErr(fmt.Errorf("plasma wire max depth exceeded"))
+		return false
+	}
+	return true
+}
+func (r *wireReader) leaveDepth() { if r.depth > 0 { r.depth-- } }
+func (r *wireReader) need(n int) bool {
+	if r.err != nil { return false }
+	if n < 0 || len(r.data)-r.pos < n {
+		r.setErr(fmt.Errorf("plasma wire truncated"))
+		return false
+	}
+	return true
+}
+func (r *wireReader) readU8() uint8 { if !r.need(1) { return 0 }; v := r.data[r.pos]; r.pos++; return v }
 func (r *wireReader) readI8() int8 { return int8(r.readU8()) }
 func (r *wireReader) readBool() bool { return r.readU8() != 0 }
-func (r *wireReader) readU16() uint16 { v := binary.LittleEndian.Uint16(r.data[r.pos:]); r.pos += 2; return v }
+func (r *wireReader) readU16() uint16 { if !r.need(2) { return 0 }; v := binary.LittleEndian.Uint16(r.data[r.pos:]); r.pos += 2; return v }
 func (r *wireReader) readI16() int16 { return int16(r.readU16()) }
-func (r *wireReader) readU32() uint32 { v := binary.LittleEndian.Uint32(r.data[r.pos:]); r.pos += 4; return v }
+func (r *wireReader) readU32() uint32 { if !r.need(4) { return 0 }; v := binary.LittleEndian.Uint32(r.data[r.pos:]); r.pos += 4; return v }
 func (r *wireReader) readI32() int32 { return int32(r.readU32()) }
-func (r *wireReader) readU64() uint64 { v := binary.LittleEndian.Uint64(r.data[r.pos:]); r.pos += 8; return v }
+func (r *wireReader) readU64() uint64 { if !r.need(8) { return 0 }; v := binary.LittleEndian.Uint64(r.data[r.pos:]); r.pos += 8; return v }
 func (r *wireReader) readI64() int64 { return int64(r.readU64()) }
 func (r *wireReader) readF32() float32 { return math.Float32frombits(r.readU32()) }
 func (r *wireReader) readF64() float64 { return math.Float64frombits(r.readU64()) }
-func (r *wireReader) readStr() string { n := int(r.readU32()); s := string(r.data[r.pos : r.pos+n]); r.pos += n; return s }
-func (r *wireReader) readBytes() []byte { n := int(r.readU32()); b := append([]byte(nil), r.data[r.pos:r.pos+n]...); r.pos += n; return b }
+func (r *wireReader) readStr() string { n := int(r.readU32()); if !r.need(n) { return "" }; s := string(r.data[r.pos : r.pos+n]); r.pos += n; return s }
+func (r *wireReader) readBytes() []byte { n := int(r.readU32()); if !r.need(n) { return nil }; b := append([]byte(nil), r.data[r.pos:r.pos+n]...); r.pos += n; return b }
+{{#if has_uuid}}
+func (r *wireReader) readUuid() [16]byte { var u [16]byte; if !r.need(16) { return u }; copy(u[:], r.data[r.pos:r.pos+16]); r.pos += 16; return u }
+{{/if}}
+{{#if has_url}}
+func (r *wireReader) readUrl() *url.URL {
+	s := r.readStr()
+	if r.err != nil { return nil }
+	u, err := url.Parse(s)
+	if err != nil { r.setErr(fmt.Errorf("plasma invalid URL %q: %w", s, err)); return nil }
+	return u
+}
+{{/if}}
 
 func callWire(fn func(outPtr *C.uint8_t, outCap C.size_t, written *C.uint64_t, spill *C.uint64_t) C.uint32_t) ([]byte, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	C.plasma_go_{{rt_prefix}}_{{pfx}}_ensure_thread()
 	var scratch [4096]byte
 	var written, spill C.uint64_t
 	st := fn((*C.uint8_t)(unsafe.Pointer(&scratch[0])), C.size_t(len(scratch)), &written, &spill)
+	if trap := LastTrap(); trap != nil {
+		if spill != 0 { C.{{pfx}}_buf_free(spill) }
+		return nil, trap
+	}
 	if st != 0 {
 		if spill != 0 { C.{{pfx}}_buf_free(spill) }
-		return nil, fmt.Errorf("plasma FFI failed with status %d", uint32(st))
-	}
-	if C.blood_last_trap_code() != 0 {
-		if spill != 0 { C.{{pfx}}_buf_free(spill) }
-		return nil, fmt.Errorf("plasma Blood trap: %s", C.GoString(C.blood_last_trap_msg()))
+		return nil, formatStatusError(uint32(st))
 	}
 	if spill == 0 { return append([]byte(nil), scratch[:int(written)]...), nil }
 	out := make([]byte, int(written))
@@ -113,15 +264,23 @@ func awaitAsync(ctx context.Context, handle C.uint64_t) ([]byte, error) {
 	stop := context.AfterFunc(ctx, func() {
 		defer close(cancelDone)
 		if h := active.Swap(0); h != 0 {
+			C.plasma_go_{{rt_prefix}}_{{pfx}}_ensure_thread()
 			C.{{pfx}}_async_cancel(C.uint64_t(h))
 		}
 	})
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	C.plasma_go_{{rt_prefix}}_{{pfx}}_ensure_thread()
 	var scratch [4096]byte
 	var written, spill C.uint64_t
 	st := C.{{pfx}}_async_await(handle, (*C.uint8_t)(unsafe.Pointer(&scratch[0])), C.size_t(len(scratch)), &written, &spill)
 	active.Store(0)
 	if !stop() {
 		<-cancelDone
+	}
+	if trap := LastTrap(); trap != nil {
+		if spill != 0 { C.{{pfx}}_buf_free(spill) }
+		return nil, trap
 	}
 	if st == C.PLASMA_STATUS_CANCELLED {
 		if spill != 0 { C.{{pfx}}_buf_free(spill) }
@@ -130,7 +289,7 @@ func awaitAsync(ctx context.Context, handle C.uint64_t) ([]byte, error) {
 	}
 	if st != 0 {
 		if spill != 0 { C.{{pfx}}_buf_free(spill) }
-		return nil, fmt.Errorf("plasma async FFI failed with status %d", uint32(st))
+		return nil, formatStatusError(uint32(st))
 	}
 	if spill == 0 { return append([]byte(nil), scratch[:int(written)]...), nil }
 	out := make([]byte, int(written))
@@ -140,18 +299,109 @@ func awaitAsync(ctx context.Context, handle C.uint64_t) ([]byte, error) {
 {{/if}}
 {{#if has_sink_streams}}
 
-func streamNextFrame(sub C.uint64_t) ([]byte, uint32) {
+// PlasmaStreamEvent wraps a streamed value or a mid-stream Blood trap / runtime error
+// delivered by trap-safe `Try*` stream APIs.
+type PlasmaStreamEvent[T any] struct {
+	Value T
+	Err   error
+}
+
+func streamNextFrame(sub C.uint64_t) ([]byte, uint32, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	C.plasma_go_{{rt_prefix}}_{{pfx}}_ensure_thread()
 	var scratch [4096]byte
 	var written, spill C.uint64_t
 	st := C.{{pfx}}_stream_next(sub, (*C.uint8_t)(unsafe.Pointer(&scratch[0])), C.size_t(len(scratch)), &written, &spill)
+	if trap := LastTrap(); trap != nil {
+		if spill != 0 { C.{{pfx}}_buf_free(spill) }
+		return nil, uint32(st), trap
+	}
 	if st != C.PLASMA_STREAM_POLL_ITEM {
 		if spill != 0 { C.{{pfx}}_buf_free(spill) }
-		return nil, uint32(st)
+		return nil, uint32(st), nil
 	}
-	if spill == 0 { return append([]byte(nil), scratch[:int(written)]...), uint32(st) }
+	if spill == 0 { return append([]byte(nil), scratch[:int(written)]...), uint32(st), nil }
 	out := make([]byte, int(written))
 	C.{{pfx}}_buf_drain(spill, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
-	return out, uint32(st)
+	return out, uint32(st), nil
+}
+{{/if}}
+{{#if has_owned_slices}}
+
+// OwnedSlice provides a thread-safe zero-copy Go slice view backed by Blood memory.
+// Prefer WithSlice for race-free scoped access or Copy for an owned snapshot; do not mutate
+// the returned slice or retain it past Close().
+type OwnedSlice[T any] struct {
+	mu     sync.RWMutex
+	ptr    unsafe.Pointer
+	length int
+	cap    int
+	handle uint64
+	dropFn func(uint64)
+}
+
+// UnsafeSlice returns an unlocked raw view into Blood memory.
+// Deprecated: Do not mutate or retain past Close(), and do not race with Close(); prefer WithSlice or Copy.
+func (s *OwnedSlice[T]) UnsafeSlice() []T {
+	if s == nil { return nil }
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.length == 0 || s.ptr == nil || s.handle == 0 {
+		return nil
+	}
+	return unsafe.Slice((*T)(s.ptr), s.length)
+}
+
+func (s *OwnedSlice[T]) WithSlice(fn func([]T)) {
+	if s == nil { fn(nil); return }
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.length == 0 || s.ptr == nil || s.handle == 0 {
+		fn(nil)
+		return
+	}
+	fn(unsafe.Slice((*T)(s.ptr), s.length))
+}
+
+func (s *OwnedSlice[T]) Copy() []T {
+	if s == nil { return nil }
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.length == 0 || s.ptr == nil || s.handle == 0 {
+		return nil
+	}
+	out := make([]T, s.length)
+	copy(out, unsafe.Slice((*T)(s.ptr), s.length))
+	return out
+}
+
+func (s *OwnedSlice[T]) Len() int {
+	if s == nil { return 0 }
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.length
+}
+func (s *OwnedSlice[T]) Cap() int {
+	if s == nil { return 0 }
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cap
+}
+
+func (s *OwnedSlice[T]) Close() error {
+	if s == nil { return nil }
+	s.mu.Lock()
+	h := s.handle
+	s.handle = 0
+	s.ptr = nil
+	s.length = 0
+	dropFn := s.dropFn
+	s.mu.Unlock()
+	if h != 0 && dropFn != nil {
+		dropFn(h)
+	}
+	return nil
 }
 {{/if}}
 "#
@@ -178,16 +428,144 @@ return C.PLASMA_STATUS_OK
 /// - Compact `encoding/binary.LittleEndian` PWF v1 codec + `[4096]byte` stack scratch
 /// - Idiomatic `(T, error)` returns mapped from Blood `fails { E }` + `io.Closer` handles
 pub fn gen_go(c: Contract) -> str {
+    gen_go_with_cgo(c, "")
+}
+
+/// Generates idiomatic Go bindings (`<module>.go`) with optional extra `#cgo` directives
+/// (e.g. `#cgo LDFLAGS: -L${SRCDIR}/native -l<pfx>_plasma` for `plasma pack go`).
+pub fn gen_go_with_cgo(c: Contract, cgo_directives: str) -> str {
     let m = lower_contract(c)
     let vars = m.base_vars()
     let w = CodeWriter.new("\t")
 
     w.line("// Generated by Blood Plasma v0.1.0 — DO NOT EDIT")
-    w.line("// Go Idiomatic Bindings | ABI Hash: 0x${m.abi_hash_hex}")
+    w.line("// Go Idiomatic Bindings | ABI Hash: 0x${m.abi_hash_hex} | RT Prefix: ${m.rt_prefix}")
     w.line("package ${m.pfx}")
     w.blank()
     w.line("/*")
+    if !cgo_directives.is_empty() {
+        w.emit_lines(cgo_directives)
+    }
     w.line("#include \"${m.pfx}.h\"")
+    if m.has_owned_slices || m.has_soa {
+        w.line("static inline void *plasma_u64_to_ptr(uint64_t p) { return (void *)(uintptr_t)p; }")
+    }
+    w.line("#include <stdlib.h>")
+    let tls_pfx = "plasma_go_${m.rt_prefix}_${m.pfx}"
+    w.line("typedef struct { int registered; uint32_t guard_depth; } ${tls_pfx}_tls_state;")
+    w.line("#ifndef _WIN32")
+    w.line("#include <pthread.h>")
+    w.line("static pthread_key_t ${tls_pfx}_tls_key;")
+    w.line("static pthread_once_t ${tls_pfx}_tls_once = PTHREAD_ONCE_INIT;")
+    w.line("static int ${tls_pfx}_tls_ready = 0;")
+    w.line("static void ${tls_pfx}_tls_dtor(void *val) {")
+    w.line("    ${tls_pfx}_tls_state *st = (${tls_pfx}_tls_state *)val;")
+    w.line("    if (st) {")
+    w.line("        if (st->registered) { st->registered = 0; ${m.sym_rt_thread_leave}(); }")
+    w.line("        free(st);")
+    w.line("    }")
+    w.line("}")
+    w.line("static void ${tls_pfx}_tls_init(void) { if (pthread_key_create(&${tls_pfx}_tls_key, ${tls_pfx}_tls_dtor) == 0) ${tls_pfx}_tls_ready = 1; }")
+    w.line("#if defined(__GNUC__) || defined(__clang__)")
+    w.line("static void __attribute__((destructor)) ${tls_pfx}_tls_fini(void) {")
+    w.line("    if (${tls_pfx}_tls_ready) { ${tls_pfx}_tls_ready = 0; pthread_key_delete(${tls_pfx}_tls_key); }")
+    w.line("}")
+    w.line("#endif")
+    w.line("static inline ${tls_pfx}_tls_state *${tls_pfx}_get_state(int create) {")
+    w.line("    pthread_once(&${tls_pfx}_tls_once, ${tls_pfx}_tls_init);")
+    w.line("    if (!${tls_pfx}_tls_ready) return NULL;")
+    w.line("    ${tls_pfx}_tls_state *st = (${tls_pfx}_tls_state *)pthread_getspecific(${tls_pfx}_tls_key);")
+    w.line("    if (!st && create) {")
+    w.line("        st = (${tls_pfx}_tls_state *)calloc(1, sizeof(${tls_pfx}_tls_state));")
+    w.line("        if (st) pthread_setspecific(${tls_pfx}_tls_key, st);")
+    w.line("    }")
+    w.line("    return st;")
+    w.line("}")
+    w.line("static inline void ${tls_pfx}_clear_state(void) {")
+    w.line("    if (!${tls_pfx}_tls_ready) return;")
+    w.line("    ${tls_pfx}_tls_state *st = (${tls_pfx}_tls_state *)pthread_getspecific(${tls_pfx}_tls_key);")
+    w.line("    if (st) {")
+    w.line("        pthread_setspecific(${tls_pfx}_tls_key, NULL);")
+    w.line("        if (st->registered) { st->registered = 0; ${m.sym_rt_thread_leave}(); }")
+    w.line("        free(st);")
+    w.line("    }")
+    w.line("}")
+    w.line("#else")
+    w.line("#include <windows.h>")
+    w.line("static DWORD ${tls_pfx}_fls_idx = FLS_OUT_OF_INDEXES;")
+    w.line("static INIT_ONCE ${tls_pfx}_fls_once = INIT_ONCE_STATIC_INIT;")
+    w.line("static VOID WINAPI ${tls_pfx}_fls_dtor(PVOID val) {")
+    w.line("    ${tls_pfx}_tls_state *st = (${tls_pfx}_tls_state *)val;")
+    w.line("    if (st) {")
+    w.line("        if (st->registered) { st->registered = 0; ${m.sym_rt_thread_leave}(); }")
+    w.line("        free(st);")
+    w.line("    }")
+    w.line("}")
+    w.line("static void ${tls_pfx}_fls_fini(void) {")
+    w.line("    if (${tls_pfx}_fls_idx != FLS_OUT_OF_INDEXES) { DWORD idx = ${tls_pfx}_fls_idx; ${tls_pfx}_fls_idx = FLS_OUT_OF_INDEXES; FlsFree(idx); }")
+    w.line("}")
+    w.line("#if defined(__GNUC__) || defined(__clang__)")
+    w.line("static void __attribute__((destructor)) ${tls_pfx}_fls_dtor_fini(void) { ${tls_pfx}_fls_fini(); }")
+    w.line("#endif")
+    w.line("static BOOL CALLBACK ${tls_pfx}_fls_init(PINIT_ONCE o, PVOID p, PVOID *ctx) {")
+    w.line("    (void)o; (void)p; (void)ctx;")
+    w.line("    ${tls_pfx}_fls_idx = FlsAlloc(${tls_pfx}_fls_dtor);")
+    w.line("#if !defined(__GNUC__) && !defined(__clang__)")
+    w.line("    if (${tls_pfx}_fls_idx != FLS_OUT_OF_INDEXES) atexit(${tls_pfx}_fls_fini);")
+    w.line("#endif")
+    w.line("    return TRUE;")
+    w.line("}")
+    w.line("static inline ${tls_pfx}_tls_state *${tls_pfx}_get_state(int create) {")
+    w.line("    InitOnceExecuteOnce(&${tls_pfx}_fls_once, ${tls_pfx}_fls_init, NULL, NULL);")
+    w.line("    if (${tls_pfx}_fls_idx == FLS_OUT_OF_INDEXES) return NULL;")
+    w.line("    ${tls_pfx}_tls_state *st = (${tls_pfx}_tls_state *)FlsGetValue(${tls_pfx}_fls_idx);")
+    w.line("    if (!st && create) {")
+    w.line("        st = (${tls_pfx}_tls_state *)calloc(1, sizeof(${tls_pfx}_tls_state));")
+    w.line("        if (st) FlsSetValue(${tls_pfx}_fls_idx, st);")
+    w.line("    }")
+    w.line("    return st;")
+    w.line("}")
+    w.line("static inline void ${tls_pfx}_clear_state(void) {")
+    w.line("    if (${tls_pfx}_fls_idx == FLS_OUT_OF_INDEXES) return;")
+    w.line("    ${tls_pfx}_tls_state *st = (${tls_pfx}_tls_state *)FlsGetValue(${tls_pfx}_fls_idx);")
+    w.line("    if (st) {")
+    w.line("        FlsSetValue(${tls_pfx}_fls_idx, NULL);")
+    w.line("        if (st->registered) { st->registered = 0; ${m.sym_rt_thread_leave}(); }")
+    w.line("        free(st);")
+    w.line("    }")
+    w.line("}")
+    w.line("#endif")
+    w.line("static inline void ${tls_pfx}_ensure_thread(void) {")
+    w.line("    ${tls_pfx}_tls_state *st = ${tls_pfx}_get_state(1);")
+    w.line("    if (!st) { ${m.sym_rt_thread_enter}(); return; }")
+    w.line("    if (!st->registered) { ${m.sym_rt_thread_enter}(); st->registered = 1; }")
+    w.line("}")
+    w.line("static inline void ${tls_pfx}_guard_enter(void) {")
+    w.line("    ${tls_pfx}_tls_state *st = ${tls_pfx}_get_state(1);")
+    w.line("    if (!st) { ${m.sym_rt_thread_enter}(); return; }")
+    w.line("    if (!st->registered) { ${m.sym_rt_thread_enter}(); st->registered = 1; }")
+    w.line("    st->guard_depth += 1;")
+    w.line("}")
+    w.line("static inline void ${tls_pfx}_guard_leave(void) {")
+    w.line("    ${tls_pfx}_tls_state *st = ${tls_pfx}_get_state(0);")
+    w.line("    if (!st) return;")
+    w.line("    if (st->guard_depth > 0) {")
+    w.line("        st->guard_depth -= 1;")
+    w.line("        if (st->guard_depth == 0 && st->registered) {")
+    w.line("            st->registered = 0;")
+    w.line("            ${m.sym_rt_thread_leave}();")
+    w.line("        }")
+    w.line("    }")
+    w.line("}")
+    w.line("static inline void ${tls_pfx}_unregister_thread(void) {")
+    w.line("    ${tls_pfx}_clear_state();")
+    w.line("}")
+    w.line("static inline const char *${tls_pfx}_last_trap(int32_t *out_code) {")
+    w.line("    int32_t code = ${m.sym_rt_last_trap_code}();")
+    w.line("    if (out_code) *out_code = code;")
+    w.line("    if (code == 0) return NULL;")
+    w.line("    return ${m.sym_rt_last_trap_msg}();")
+    w.line("}")
     if m.has_services {
         w.line("#include <string.h>")
         for ls in m.services {
@@ -230,11 +608,32 @@ pub fn gen_go(c: Contract) -> str {
     w.emit_template(GO_IMPORTS_AND_RUNTIME_TMPL, vars)
     w.blank()
 
+    // Generic tuple types (only emitted when tuples appear in the contract)
+    if m.max_tuple_arity >= 2 {
+        w.line("type PlasmaTuple2[T0, T1 any] struct { F0 T0; F1 T1 }")
+    }
+    if m.max_tuple_arity >= 3 {
+        w.line("type PlasmaTuple3[T0, T1, T2 any] struct { F0 T0; F1 T1; F2 T2 }")
+    }
+    if m.max_tuple_arity >= 4 {
+        w.line("type PlasmaTuple4[T0, T1, T2, T3 any] struct { F0 T0; F1 T1; F2 T2; F3 T3 }")
+    }
+    if m.max_tuple_arity >= 2 { w.blank() }
+
+    // Refined wrapper types (`pub type Port = u16 where self > 0`)
+    for rf in m.c.refined_types {
+        emit_go_refined_type(mut w, rf)
+    }
+
     // Records (+ compile-time layout proofs for Tier-1 blittable structs)
     for lr in m.records {
         let r = lr.def
+        emit_doc_slash2(mut w, r.doc)
         w.open("type ${r.name} struct {")
-        for f in r.fields { w.line("${to_pascal(f.name)} ${go_type(f.ty)}") }
+        for f in r.fields {
+            emit_doc_slash2(mut w, f.doc)
+            w.line("${to_pascal(f.name)} ${go_type(f.ty)}")
+        }
         w.close("}")
         if r.blittable && r.c_size > 0 {
             if lr.is_overaligned {
@@ -291,18 +690,30 @@ pub fn gen_go(c: Contract) -> str {
         w.blank()
     }
 
+    // Zero-copy `@derive(std.SoA)` types
+    for lsoa in m.soa_records {
+        emit_go_soa_types(mut w, m, lsoa)
+    }
+
     // Enums & Error structs
     for e in m.c.enums {
+        emit_doc_slash2(mut w, e.doc)
         if e.is_c_style {
             w.line("type ${e.name} uint32")
             w.open("const (")
-            for v in e.variants { w.line("${e.name}${v.name} ${e.name} = ${v.tag}") }
+            for v in e.variants {
+                emit_doc_slash2(mut w, v.doc)
+                w.line("${e.name}${v.name} ${e.name} = ${v.tag}")
+            }
             w.close(")")
         } else {
             w.open("type ${e.name} struct {")
             w.line("Tag uint32")
             for v in e.variants {
-                for f in v.fields { w.line("${v.name}${to_pascal(f.name)} ${go_type(f.ty)}") }
+                for f in v.fields {
+                    emit_doc_slash2(mut w, f.doc)
+                    w.line("${v.name}${to_pascal(f.name)} ${go_type(f.ty)}")
+                }
             }
             w.close("}")
         }
@@ -310,21 +721,26 @@ pub fn gen_go(c: Contract) -> str {
     }
 
     for e in m.c.errors {
+        emit_doc_slash2(mut w, e.doc)
         w.open("type ${e.name} struct {")
         w.line("Tag uint32")
         w.line("Kind string")
         for v in e.variants {
-            for f in v.fields { w.line("${v.name}${to_pascal(f.name)} ${go_type(f.ty)}") }
+            for f in v.fields {
+                emit_doc_slash2(mut w, f.doc)
+                w.line("${v.name}${to_pascal(f.name)} ${go_type(f.ty)}")
+            }
         }
         w.close("}")
         w.line("func (e *${e.name}) Error() string { return fmt.Sprintf(\"${e.name}.%s\", e.Kind) }")
         w.blank()
     }
 
-    for lr in m.records { emit_go_record_codec(mut w, lr.def) }
-    for e in m.c.enums { emit_go_enum_codec(mut w, e) }
-    for e in m.c.errors { emit_go_error_codec(mut w, e) }
-    for ls in m.services { emit_go_service(mut w, m.pfx, ls) }
+    for rf in m.c.refined_types { emit_go_refined_codec(mut w, m, rf) }
+    for lr in m.records { emit_go_record_codec(mut w, m, lr.def) }
+    for e in m.c.enums { emit_go_enum_codec(mut w, m, e) }
+    for e in m.c.errors { emit_go_error_codec(mut w, m, e) }
+    for ls in m.services { emit_go_service(mut w, m, ls) }
     for lf in m.functions { emit_go_fn(mut w, m, lf) }
     for lo in m.objects { emit_go_object(mut w, m, lo) }
 
@@ -342,17 +758,162 @@ priv fn go_type(t: TypeRef) -> str {
         .I32 => "int32"
         .U32 => "uint32"
         .I64 => "int64"
-        .U64 => "uint64"
+        .U64 | .Instant => "uint64"
         .F32 => "float32"
         .F64 => "float64"
         .Str => "string"
         .Bytes => "[]byte"
+        .Duration => "time.Duration"
+        .Timestamp => "time.Time"
+        .Uuid => "[16]byte"
+        .Url => "*url.URL"
         .Slice | .VecOf => if t.args.len() > 0 { "[]${go_type(t.args[0])}" } else { "[]byte" }
+        .SetOf => if t.args.len() > 0 { "map[${go_type(t.args[0])}]struct{}" } else { "map[string]struct{}" }
+        .BoxOf => if t.args.len() > 0 { "*${go_type(t.args[0])}" } else { "*uint8" }
+        .OwnedSlice => if t.args.len() > 0 { "*OwnedSlice[${go_type(t.args[0])}]" } else { "*OwnedSlice[byte]" }
+        .SoA => "*${t.name}SoA"
+        .SoAView => "${t.name}SoAView"
         .Opt => if t.args.len() > 0 { "*${go_type(t.args[0])}" } else { "*uint8" }
         .MapOf => if t.args.len() >= 2 { "map[${go_type(t.args[0])}]${go_type(t.args[1])}" } else { "map[string]string" }
-        .Record | .Enum => t.name.clone()
+        .Tuple => {
+            let b = std.text.Builder.new()
+            b.push_str("PlasmaTuple${t.args.len()}[")
+            for i in 0..t.args.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_str(go_type(t.args[i]))
+            }
+            b.push_str("]")
+            b.finish()
+        }
+        .Record | .Enum | .Refined => t.name.clone()
         .Object | .Error => "*${t.name}"
     }
+}
+
+priv fn emit_go_refined_type(mut w: CodeWriter, rf: RefinedDef) {
+    let bt = go_type(rf.base)
+    let len_e = if rf.base.kind is .Str | .Bytes | .VecOf | .SetOf | .MapOf { "len(v)" } else { "" }
+    let pred = translate_refinement_pred(rf.predicate, "v", rf.base, .CLike, "", "", len_e)
+    emit_doc_slash2(mut w, append_doc_note(rf.doc, "Refinement invariant: ${rf.predicate}"))
+    w.line("type ${rf.name} struct { value ${bt} }")
+    w.line("func Check${rf.name}(v ${bt}) bool { return ${pred} }")
+    w.open("func New${rf.name}(v ${bt}) (${rf.name}, error) {")
+    w.line("if !Check${rf.name}(v) { return ${rf.name}{}, fmt.Errorf(\"${rf.name} refinement failed (${escape_string_lit(rf.predicate)}): %v\", v) }")
+    w.line("return ${rf.name}{value: v}, nil")
+    w.close("}")
+    w.line("func (r ${rf.name}) Value() ${bt} { return r.value }")
+    w.blank()
+}
+
+priv fn emit_go_refined_codec(mut w: CodeWriter, m: LoweredModule, rf: RefinedDef) {
+    let sn = to_snake(rf.name)
+    let bt = go_type(rf.base)
+    w.open("func enc_${sn}(w *wireWriter, v ${rf.name}) {")
+    emit_go_write(mut w, m, "v.Value()", rf.base, 0)
+    w.close("}")
+    w.open("func dec_${sn}(r *wireReader) ${rf.name} {")
+    w.line("var raw ${bt}")
+    emit_go_read_assign(mut w, m, "raw", rf.base, 0)
+    w.line("if r.err != nil { return ${rf.name}{} }")
+    w.line("if !Check${rf.name}(raw) { r.setErr(fmt.Errorf(\"${rf.name} refinement failed (${escape_string_lit(rf.predicate)}): %v\", raw)); return ${rf.name}{} }")
+    w.line("return ${rf.name}{value: raw}")
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_go_soa_types(mut w: CodeWriter, m: LoweredModule, lsoa: LoweredSoA) {
+    let r = lsoa.def
+    emit_doc_slash2(mut w, append_doc_note(r.doc, "Zero-copy borrowed column view for ${r.name}.SoA.View."))
+    w.open("type ${lsoa.name}SoAView struct {")
+    for f in r.fields {
+        emit_doc_slash2(mut w, f.doc)
+        w.line("${to_pascal(f.name)} []${go_type(f.ty)}")
+    }
+    w.close("}")
+    w.blank()
+
+    emit_doc_slash2(mut w, append_doc_note(r.doc, "Thread-safe zero-copy owned Structure-of-Arrays container for ${r.name}.SoA. Prefer WithView for race-free scoped access; do not mutate slices or retain them past Close()."))
+    w.open("type ${lsoa.name}SoA struct {")
+    w.line("mu     sync.RWMutex")
+    w.line("length int")
+    w.line("handle uint64")
+    for f in r.fields { w.line("col_${f.name} unsafe.Pointer") }
+    w.close("}")
+    w.open("func (s *${lsoa.name}SoA) Len() int {")
+    w.line("if s == nil { return 0 }")
+    w.line("s.mu.RLock(); defer s.mu.RUnlock()")
+    w.line("return s.length")
+    w.close("}")
+    for f in r.fields {
+        let gt = go_type(f.ty)
+        emit_doc_slash2(mut w, append_doc_note(f.doc, "Deprecated: unlocked raw view; prefer WithView or CopyView to avoid races with Close()."))
+        w.open("func (s *${lsoa.name}SoA) Unsafe${to_pascal(f.name)}() []${gt} {")
+        w.line("if s == nil { return nil }")
+        w.line("s.mu.RLock(); defer s.mu.RUnlock()")
+        w.line("if s.length == 0 || s.col_${f.name} == nil || s.handle == 0 { return nil }")
+        if f.ty.kind == .Record && go_is_overaligned(m, f.ty.name) {
+            w.line("raw := unsafe.Slice((*C.${m.pfx}_${f.ty.name})(s.col_${f.name}), s.length)")
+            w.line("out := make([]${gt}, s.length)")
+            w.line("for i := range raw { out[i] = fromC_${to_snake(f.ty.name)}(raw[i]) }")
+            w.line("return out")
+        } else {
+            w.line("return unsafe.Slice((*${gt})(s.col_${f.name}), s.length)")
+        }
+        w.close("}")
+    }
+    w.open("func (s *${lsoa.name}SoA) viewLocked() ${lsoa.name}SoAView {")
+    w.line("if s.length == 0 || s.handle == 0 { return ${lsoa.name}SoAView{} }")
+    let vf = std.text.Builder.new()
+    for i in 0..r.fields.len() {
+        let fl = r.fields[i]
+        let gf = to_pascal(fl.name)
+        if fl.ty.kind == .Record && go_is_overaligned(m, fl.ty.name) {
+            w.line("raw_${fl.name} := unsafe.Slice((*C.${m.pfx}_${fl.ty.name})(s.col_${fl.name}), s.length)")
+            w.line("col_${fl.name} := make([]${go_type(fl.ty)}, s.length)")
+            w.line("for i := range raw_${fl.name} { col_${fl.name}[i] = fromC_${to_snake(fl.ty.name)}(raw_${fl.name}[i]) }")
+            if i > 0 { vf.push_str(", ") }
+            vf.push_str("${gf}: col_${fl.name}")
+        } else {
+            if i > 0 { vf.push_str(", ") }
+            vf.push_str("${gf}: unsafe.Slice((*${go_type(fl.ty)})(s.col_${fl.name}), s.length)")
+        }
+    }
+    w.line("return ${lsoa.name}SoAView{${vf.finish()}}")
+    w.close("}")
+    w.line("// UnsafeView returns an unlocked raw SoAView. Deprecated: prefer WithView or CopyView.")
+    w.open("func (s *${lsoa.name}SoA) UnsafeView() ${lsoa.name}SoAView {")
+    w.line("if s == nil { return ${lsoa.name}SoAView{} }")
+    w.line("s.mu.RLock(); defer s.mu.RUnlock()")
+    w.line("return s.viewLocked()")
+    w.close("}")
+    w.open("func (s *${lsoa.name}SoA) WithView(fn func(${lsoa.name}SoAView)) {")
+    w.line("if s == nil { fn(${lsoa.name}SoAView{}); return }")
+    w.line("s.mu.RLock(); defer s.mu.RUnlock()")
+    w.line("fn(s.viewLocked())")
+    w.close("}")
+    w.open("func (s *${lsoa.name}SoA) CopyView() ${lsoa.name}SoAView {")
+    w.line("if s == nil { return ${lsoa.name}SoAView{} }")
+    w.line("s.mu.RLock(); defer s.mu.RUnlock()")
+    w.line("v := s.viewLocked()")
+    let cv = std.text.Builder.new()
+    for i in 0..r.fields.len() {
+        let fl = r.fields[i]
+        let gf = to_pascal(fl.name)
+        if i > 0 { cv.push_str(", ") }
+        cv.push_str("${gf}: append([]${go_type(fl.ty)}(nil), v.${gf}...)")
+    }
+    w.line("return ${lsoa.name}SoAView{${cv.finish()}}")
+    w.close("}")
+    w.open("func (s *${lsoa.name}SoA) Close() error {")
+    w.line("if s == nil { return nil }")
+    w.line("s.mu.Lock()")
+    w.line("h := s.handle; s.handle = 0; s.length = 0")
+    for f in r.fields { w.line("s.col_${f.name} = nil") }
+    w.line("s.mu.Unlock()")
+    w.line("if h != 0 { C.${lsoa.drop_sym}(C.uint64_t(h)) }")
+    w.line("return nil")
+    w.close("}")
+    w.blank()
 }
 
 priv fn go_cgo_type(t: TypeRef) -> str {
@@ -383,20 +944,20 @@ priv fn go_param_sig(params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
-priv fn emit_go_record_codec(mut w: CodeWriter, r: RecordDef) {
+priv fn emit_go_record_codec(mut w: CodeWriter, m: LoweredModule, r: RecordDef) {
     let sn = to_snake(r.name)
     w.open("func enc_${sn}(w *wireWriter, v ${r.name}) {")
-    for f in r.fields { emit_go_write(mut w, "v.${to_pascal(f.name)}", f.ty, 0) }
+    for f in r.fields { emit_go_write(mut w, m, "v.${to_pascal(f.name)}", f.ty, 0) }
     w.close("}")
     w.open("func dec_${sn}(r *wireReader) ${r.name} {")
     w.line("var out ${r.name}")
-    for f in r.fields { emit_go_read_assign(mut w, "out.${to_pascal(f.name)}", f.ty, 0) }
+    for f in r.fields { emit_go_read_assign(mut w, m, "out.${to_pascal(f.name)}", f.ty, 0) }
     w.line("return out")
     w.close("}")
     w.blank()
 }
 
-priv fn emit_go_enum_codec(mut w: CodeWriter, e: EnumDef) {
+priv fn emit_go_enum_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef) {
     let sn = to_snake(e.name)
     if e.is_c_style {
         w.line("func enc_${sn}(w *wireWriter, v ${e.name}) { w.writeU32(uint32(v)) }")
@@ -408,7 +969,7 @@ priv fn emit_go_enum_codec(mut w: CodeWriter, e: EnumDef) {
     w.line("switch v.Tag {")
     for v in e.variants {
         w.open("case ${v.tag}:")
-        for f in v.fields { emit_go_write(mut w, "v.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        for f in v.fields { emit_go_write(mut w, m, "v.${v.name}${to_pascal(f.name)}", f.ty, 0) }
         w.dedent()
     }
     w.line("}")
@@ -419,7 +980,7 @@ priv fn emit_go_enum_codec(mut w: CodeWriter, e: EnumDef) {
     w.line("switch out.Tag {")
     for v in e.variants {
         w.open("case ${v.tag}:")
-        for f in v.fields { emit_go_read_assign(mut w, "out.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        for f in v.fields { emit_go_read_assign(mut w, m, "out.${v.name}${to_pascal(f.name)}", f.ty, 0) }
         w.dedent()
     }
     w.line("}")
@@ -428,7 +989,7 @@ priv fn emit_go_enum_codec(mut w: CodeWriter, e: EnumDef) {
     w.blank()
 }
 
-priv fn emit_go_error_codec(mut w: CodeWriter, e: EnumDef) {
+priv fn emit_go_error_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef) {
     let sn = to_snake(e.name)
     w.open("func dec_${sn}(r *wireReader) *${e.name} {")
     w.line("out := &${e.name}{Tag: r.readU32()}")
@@ -436,7 +997,7 @@ priv fn emit_go_error_codec(mut w: CodeWriter, e: EnumDef) {
     for v in e.variants {
         w.open("case ${v.tag}:")
         w.line("out.Kind = \"${v.name}\"")
-        for f in v.fields { emit_go_read_assign(mut w, "out.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        for f in v.fields { emit_go_read_assign(mut w, m, "out.${v.name}${to_pascal(f.name)}", f.ty, 0) }
         w.dedent()
     }
     w.open("default:")
@@ -450,7 +1011,7 @@ priv fn emit_go_error_codec(mut w: CodeWriter, e: EnumDef) {
     w.line("switch e.Tag {")
     for v in e.variants {
         w.open("case ${v.tag}:")
-        for f in v.fields { emit_go_write(mut w, "e.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        for f in v.fields { emit_go_write(mut w, m, "e.${v.name}${to_pascal(f.name)}", f.ty, 0) }
         w.dedent()
     }
     w.line("}")
@@ -490,11 +1051,14 @@ priv fn go_vt_prefix(svcs: Vec<str>, handle_expr: str) -> str {
     b.finish()
 }
 
-priv fn emit_go_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
+priv fn emit_go_service(mut w: CodeWriter, m: LoweredModule, ls: LoweredService) {
+    let pfx = m.pfx
     let s = ls.def
     let sn = ls.snake
+    emit_doc_slash2(mut w, s.doc)
     w.open("type ${s.name} interface {")
     for op in s.ops {
+        emit_doc_slash2(mut w, op.doc)
         let rt = go_type(op.ret)
         let ret_s = if !op.error_type.is_empty() {
             if rt.is_empty() { " error" } else { " (${rt}, error)" }
@@ -553,7 +1117,7 @@ priv fn emit_go_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
                 for p in op.params {
                     let pn = to_camel(p.name)
                     w.line("var p_${pn} ${go_type(p.ty)}")
-                    emit_go_read_assign(mut w, "p_${pn}", p.ty, 0)
+                    emit_go_read_assign(mut w, m, "p_${pn}", p.ty, 0)
                 }
             }
             let args = std.text.Builder.new()
@@ -577,13 +1141,13 @@ priv fn emit_go_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
                 w.dedent()
                 w.open("} else {")
                 w.line("w.writeU8(0)")
-                if op.ret.kind != .Unit { emit_go_write(mut w, "val", op.ret, 0) }
+                if op.ret.kind != .Unit { emit_go_write(mut w, m, "val", op.ret, 0) }
                 w.close("}")
             } else if op.ret.kind == .Unit {
                 w.line("svc.${mname}(${args.finish()})")
             } else {
                 w.line("val := svc.${mname}(${args.finish()})")
-                emit_go_write(mut w, "val", op.ret, 0)
+                emit_go_write(mut w, m, "val", op.ret, 0)
             }
             w.emit_template(GO_CB_FINISH_TMPL, tmpl_vars([tmpl_kv("pfx", pfx)]))
             w.close("}")
@@ -592,7 +1156,7 @@ priv fn emit_go_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
     }
 }
 
-priv fn emit_go_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
+priv fn emit_go_write(mut w: CodeWriter, m: LoweredModule, expr: str, t: TypeRef, d: u64) {
     match t.kind {
         .Unit => {}
         .Bool => w.line("w.writeBool(${expr})")
@@ -603,24 +1167,47 @@ priv fn emit_go_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .I32 => w.line("w.writeI32(${expr})")
         .U32 => w.line("w.writeU32(${expr})")
         .I64 => w.line("w.writeI64(${expr})")
-        .U64 => w.line("w.writeU64(${expr})")
+        .U64 | .Instant => w.line("w.writeU64(${expr})")
         .F32 => w.line("w.writeF32(${expr})")
         .F64 => w.line("w.writeF64(${expr})")
         .Str => w.line("w.writeStr(${expr})")
         .Bytes => w.line("w.writeBytes(${expr})")
-        .Record | .Enum => w.line("enc_${to_snake(t.name)}(w, ${expr})")
+        .Duration => w.line("w.writeI64(int64(${expr}))")
+        .Timestamp => w.line("w.writeTimestamp(${expr})")
+        .Uuid => w.line("w.writeUuid(${expr})")
+        .Url => w.line("w.writeUrl(${expr})")
+        .Record | .Enum | .Error | .Refined => w.line("enc_${to_snake(t.name)}(w, ${expr})")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.line("w.writeU32(uint32(len(${expr})))")
                 w.open("for _, it_${d} := range ${expr} {")
-                emit_go_write(mut w, "it_${d}", t.args[0], d + 1)
+                emit_go_write(mut w, m, "it_${d}", t.args[0], d + 1)
                 w.close("}")
+            }
+        }
+        .SetOf => {
+            if t.args.len() > 0 {
+                w.line("w.writeU32(uint32(len(${expr})))")
+                w.open("for it_${d} := range ${expr} {")
+                emit_go_write(mut w, m, "it_${d}", t.args[0], d + 1)
+                w.close("}")
+            }
+        }
+        .BoxOf => {
+            if t.args.len() > 0 {
+                w.line("if ${expr} == nil { panic(\"nil Box<T> pointer\") }")
+                emit_go_write(mut w, m, "*${expr}", t.args[0], d + 1)
+            }
+        }
+        .Tuple => {
+            for ti in 0..t.args.len() {
+                emit_go_write(mut w, m, "${expr}.F${ti}", t.args[ti], d + 1)
             }
         }
         .Opt => {
             if t.args.len() > 0 {
                 w.open("if ${expr} != nil { w.writeU8(1)")
-                emit_go_write(mut w, "(*${expr})", t.args[0], d + 1)
+                emit_go_write(mut w, m, "(*${expr})", t.args[0], d + 1)
                 w.close("} else { w.writeU8(0) }")
             }
         }
@@ -628,17 +1215,28 @@ priv fn emit_go_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
             if t.args.len() >= 2 {
                 w.line("w.writeU32(uint32(len(${expr})))")
                 w.open("for k_${d}, v_${d} := range ${expr} {")
-                emit_go_write(mut w, "k_${d}", t.args[0], d + 1)
-                emit_go_write(mut w, "v_${d}", t.args[1], d + 1)
+                emit_go_write(mut w, m, "k_${d}", t.args[0], d + 1)
+                emit_go_write(mut w, m, "v_${d}", t.args[1], d + 1)
                 w.close("}")
             }
         }
+        .SoAView => {
+            if m.c.find_record(t.name) is .Some(r) {
+                for f in r.fields {
+                    let gf = to_pascal(f.name)
+                    w.line("w.writeU32(uint32(len(${expr}.${gf})))")
+                    w.open("for _, it_${d}_${f.name} := range ${expr}.${gf} {")
+                    emit_go_write(mut w, m, "it_${d}_${f.name}", f.ty, d + 1)
+                    w.close("}")
+                }
+            }
+        }
         .Object => w.line("w.writeU64(${expr}.handle.Load())")
-        _ => {}
+        .OwnedSlice | .SoA => {}
     }
 }
 
-priv fn emit_go_read_assign(mut w: CodeWriter, target: str, t: TypeRef, d: u64) {
+priv fn emit_go_read_assign(mut w: CodeWriter, m: LoweredModule, target: str, t: TypeRef, d: u64) {
     match t.kind {
         .Unit => {}
         .Bool => w.line("${target} = r.readBool()")
@@ -649,46 +1247,107 @@ priv fn emit_go_read_assign(mut w: CodeWriter, target: str, t: TypeRef, d: u64) 
         .I32 => w.line("${target} = r.readI32()")
         .U32 => w.line("${target} = r.readU32()")
         .I64 => w.line("${target} = r.readI64()")
-        .U64 => w.line("${target} = r.readU64()")
+        .U64 | .Instant => w.line("${target} = r.readU64()")
         .F32 => w.line("${target} = r.readF32()")
         .F64 => w.line("${target} = r.readF64()")
         .Str => w.line("${target} = r.readStr()")
         .Bytes => w.line("${target} = r.readBytes()")
-        .Record | .Enum => w.line("${target} = dec_${to_snake(t.name)}(r)")
+        .Duration => w.line("${target} = time.Duration(r.readI64())")
+        .Timestamp => w.line("${target} = time.Unix(0, r.readI64()).UTC()")
+        .Uuid => w.line("${target} = r.readUuid()")
+        .Url => w.line("${target} = r.readUrl()")
+        .Record | .Enum | .Error | .Refined => w.line("${target} = dec_${to_snake(t.name)}(r)")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
-                w.open("{")
-                w.line("n_${d} := int(r.readU32()); s_${d} := make([]${go_type(t.args[0])}, n_${d})")
-                w.open("for i_${d} := 0; i_${d} < n_${d}; i_${d}++ {")
-                emit_go_read_assign(mut w, "s_${d}[i_${d}]", t.args[0], d + 1)
+                w.open("if r.enterDepth() {")
+                w.line("n_${d} := uint64(r.readU32()); if r.err == nil { cap_${d} := int(n_${d}); if cap_${d} > 4096 { cap_${d} = 4096 }; s_${d} := make([]${go_type(t.args[0])}, 0, cap_${d})")
+                w.open("for i_${d} := uint64(0); i_${d} < n_${d} && r.err == nil; i_${d}++ { var el_${d} ${go_type(t.args[0])}")
+                emit_go_read_assign(mut w, m, "el_${d}", t.args[0], d + 1)
+                w.line("if r.err == nil { s_${d} = append(s_${d}, el_${d}) }")
                 w.close("}")
-                w.line("${target} = s_${d}")
+                w.line("${target} = s_${d} }")
+                w.line("r.leaveDepth()")
+                w.close("}")
+            }
+        }
+        .SetOf => {
+            if t.args.len() > 0 {
+                w.open("if r.enterDepth() {")
+                w.line("n_${d} := uint64(r.readU32()); if r.err == nil { cap_${d} := int(n_${d}); if cap_${d} > 4096 { cap_${d} = 4096 }; s_${d} := make(map[${go_type(t.args[0])}]struct{}, cap_${d})")
+                w.open("for i_${d} := uint64(0); i_${d} < n_${d} && r.err == nil; i_${d}++ { var el_${d} ${go_type(t.args[0])}")
+                emit_go_read_assign(mut w, m, "el_${d}", t.args[0], d + 1)
+                w.line("if r.err == nil { s_${d}[el_${d}] = struct{}{} }")
+                w.close("}")
+                w.line("${target} = s_${d} }")
+                w.line("r.leaveDepth()")
+                w.close("}")
+            }
+        }
+        .BoxOf => {
+            if t.args.len() > 0 {
+                w.open("if r.enterDepth() {")
+                w.line("var bx_${d} ${go_type(t.args[0])}")
+                emit_go_read_assign(mut w, m, "bx_${d}", t.args[0], d + 1)
+                w.line("${target} = &bx_${d}")
+                w.line("r.leaveDepth()")
+                w.close("}")
+            }
+        }
+        .Tuple => {
+            for ti in 0..t.args.len() {
+                emit_go_read_assign(mut w, m, "${target}.F${ti}", t.args[ti], d + 1)
+            }
+        }
+        .OwnedSlice => {
+            if t.args.len() > 0 {
+                let drop_sym = match m.find_slice_elem(t.args[0]) {
+                    .Some(oe) => oe.drop_sym
+                    .None => "${m.pfx}_slice_drop_${elem_type_key(t.args[0])}"
+                }
+                w.open("{")
+                w.line("osPtr_${d} := r.readU64(); osLen_${d} := int(r.readU64()); osCap_${d} := int(r.readU64()); osH_${d} := r.readU64()")
+                w.line("os_${d} := &OwnedSlice[${go_type(t.args[0])}]{ptr: C.plasma_u64_to_ptr(C.uint64_t(osPtr_${d})), length: osLen_${d}, cap: osCap_${d}, handle: osH_${d}, dropFn: func(h uint64) { C.${drop_sym}(C.uint64_t(h)) }}")
+                w.line("${target} = os_${d}")
+                w.close("}")
+            }
+        }
+        .SoA => {
+            if m.find_soa(t.name) is .Some(lsoa) {
+                w.open("{")
+                w.line("soaLen_${d} := int(r.readU64()); soaH_${d} := r.readU64()")
+                w.line("soa_${d} := &${lsoa.name}SoA{length: soaLen_${d}, handle: soaH_${d}}")
+                for f in lsoa.def.fields {
+                    w.line("soa_${d}.col_${f.name} = C.plasma_u64_to_ptr(C.uint64_t(r.readU64()))")
+                }
+                w.line("${target} = soa_${d}")
                 w.close("}")
             }
         }
         .Object => w.line("${target} = new${t.name}Handle(r.readU64())")
         .Opt => {
             if t.args.len() > 0 {
-                w.open("if r.readU8() != 0 { var ov_${d} ${go_type(t.args[0])}")
-                emit_go_read_assign(mut w, "ov_${d}", t.args[0], d + 1)
+                w.open("if r.readU8() != 0 && r.enterDepth() { var ov_${d} ${go_type(t.args[0])}")
+                emit_go_read_assign(mut w, m, "ov_${d}", t.args[0], d + 1)
                 w.line("${target} = &ov_${d}")
+                w.line("r.leaveDepth()")
                 w.close("}")
             }
         }
         .MapOf => {
             if t.args.len() >= 2 {
-                w.open("{")
-                w.line("n_${d} := int(r.readU32()); m_${d} := make(map[${go_type(t.args[0])}]${go_type(t.args[1])}, n_${d})")
-                w.open("for i_${d} := 0; i_${d} < n_${d}; i_${d}++ { var mk_${d} ${go_type(t.args[0])}; var mv_${d} ${go_type(t.args[1])}")
-                emit_go_read_assign(mut w, "mk_${d}", t.args[0], d + 1)
-                emit_go_read_assign(mut w, "mv_${d}", t.args[1], d + 1)
-                w.line("m_${d}[mk_${d}] = mv_${d}")
+                w.open("if r.enterDepth() {")
+                w.line("n_${d} := uint64(r.readU32()); if r.err == nil { cap_${d} := int(n_${d}); if cap_${d} > 4096 { cap_${d} = 4096 }; m_${d} := make(map[${go_type(t.args[0])}]${go_type(t.args[1])}, cap_${d})")
+                w.open("for i_${d} := uint64(0); i_${d} < n_${d} && r.err == nil; i_${d}++ { var mk_${d} ${go_type(t.args[0])}; var mv_${d} ${go_type(t.args[1])}")
+                emit_go_read_assign(mut w, m, "mk_${d}", t.args[0], d + 1)
+                emit_go_read_assign(mut w, m, "mv_${d}", t.args[1], d + 1)
+                w.line("if r.err == nil { m_${d}[mk_${d}] = mv_${d} }")
                 w.close("}")
-                w.line("${target} = m_${d}")
+                w.line("${target} = m_${d} }")
+                w.line("r.leaveDepth()")
                 w.close("}")
             }
         }
-        _ => {}
+        .SoAView => {}
     }
 }
 
@@ -711,7 +1370,44 @@ priv fn go_marshal_args(mut w: CodeWriter, m: LoweredModule, params: Vec<ParamDe
     for p in params {
         if cnt > 0 { args.push_str(", ") }
         let pn = to_camel(p.name)
-        if p.ty.kind == .Slice && p.ty.args.len() > 0 && p.ty.args[0].kind == .Record {
+        if p.ty.kind == .SoAView {
+            if m.c.find_record(p.ty.name) is .Some(r) {
+                if r.fields.len() >= 2 {
+                    let f0 = to_pascal(r.fields[0].name)
+                    let cond = std.text.Builder.new()
+                    for fi in 1..r.fields.len() {
+                        if fi > 1 { cond.push_str(" || ") }
+                        cond.push_str("len(${pn}.${to_pascal(r.fields[fi].name)}) != len(${pn}.${f0})")
+                    }
+                    w.line("if ${cond.finish()} { panic(\"${r.name}SoAView column length mismatch\") }")
+                }
+                for fi in 0..r.fields.len() {
+                    let f = r.fields[fi]
+                    if fi > 0 { args.push_str(", ") }
+                    let gf = to_pascal(f.name)
+                    let col_expr = "${pn}.${gf}"
+                    if f.ty.kind == .Record {
+                        let rec = f.ty.name
+                        if go_is_overaligned(m, rec) {
+                            w.line("carr_${pn}_${f.name} := make([]C.${m.pfx}_${rec}, len(${col_expr}))")
+                            w.line("for i := range ${col_expr} { carr_${pn}_${f.name}[i] = toC_${to_snake(rec)}(${col_expr}[i]) }")
+                            w.line("var p_${pn}_${f.name} *C.${m.pfx}_${rec}")
+                            w.line("if len(carr_${pn}_${f.name}) > 0 { p_${pn}_${f.name} = &carr_${pn}_${f.name}[0] }")
+                            args.push_str("p_${pn}_${f.name}, C.size_t(len(carr_${pn}_${f.name}))")
+                        } else {
+                            w.line("var p_${pn}_${f.name} *C.${m.pfx}_${rec}")
+                            w.line("if len(${col_expr}) > 0 { p_${pn}_${f.name} = (*C.${m.pfx}_${rec})(unsafe.Pointer(&${col_expr}[0])) }")
+                            args.push_str("p_${pn}_${f.name}, C.size_t(len(${col_expr}))")
+                        }
+                    } else {
+                        let ct = go_cgo_type(f.ty)
+                        w.line("var p_${pn}_${f.name} *${ct}")
+                        w.line("if len(${col_expr}) > 0 { p_${pn}_${f.name} = (*${ct})(unsafe.Pointer(&${col_expr}[0])) }")
+                        args.push_str("p_${pn}_${f.name}, C.size_t(len(${col_expr}))")
+                    }
+                }
+            }
+        } else if p.ty.kind == .Slice && p.ty.args.len() > 0 && p.ty.args[0].kind == .Record {
             let rec = p.ty.args[0].name
             if go_is_overaligned(m, rec) {
                 w.line("carr_${pn} := make([]C.${m.pfx}_${rec}, len(${pn}))")
@@ -746,11 +1442,19 @@ priv fn go_marshal_args(mut w: CodeWriter, m: LoweredModule, params: Vec<ParamDe
     args.finish()
 }
 
-priv fn emit_go_wire_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
-    w.line("w := &wireWriter{}")
-    for p in params { emit_go_write(mut w, to_camel(p.name), p.ty, 0) }
-    w.line("inPtr, inLen := bytesPtr(w.buf)")
+priv fn emit_go_wire_body(mut w: CodeWriter, m: LoweredModule, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
     let rt = go_type(ret)
+    w.line("w := &wireWriter{}")
+    for p in params { emit_go_write(mut w, m, to_camel(p.name), p.ty, 0) }
+    if !ctor_cls.is_empty() {
+        w.line("if w.err != nil { return nil, w.err }")
+    } else if rt.is_empty() {
+        w.line("if w.err != nil { return w.err }")
+    } else {
+        w.line("var zero ${rt}")
+        w.line("if w.err != nil { return zero, w.err }")
+    }
+    w.line("inPtr, inLen := bytesPtr(w.buf)")
     let needs_reader = !ctor_cls.is_empty() || !error_type.is_empty() || !rt.is_empty()
     let bytes_lhs = if needs_reader { "bytes" } else { "_" }
     w.open("${bytes_lhs}, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {")
@@ -759,14 +1463,14 @@ priv fn emit_go_wire_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, 
     if !ctor_cls.is_empty() {
         w.line("if err != nil { return nil, err }")
         w.line("r := &wireReader{data: bytes}")
-        if !error_type.is_empty() { w.line("if r.readU8() != 0 { return nil, dec_${to_snake(error_type)}(r) }") }
-        w.line("return new${ctor_cls}Handle(r.readU64()), nil")
+        if !error_type.is_empty() { w.line("if r.readU8() != 0 { e := dec_${to_snake(error_type)}(r); if r.err != nil { return nil, r.err }; return nil, e }") }
+        w.line("h := r.readU64(); if r.err != nil { return nil, r.err }")
+        w.line("return new${ctor_cls}Handle(h), nil")
         return
     }
     if rt.is_empty() {
         w.line("if err != nil { return err }")
     } else {
-        w.line("var zero ${rt}")
         w.line("if err != nil { return zero, err }")
     }
     if !needs_reader {
@@ -775,14 +1479,18 @@ priv fn emit_go_wire_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, 
     }
     w.line("r := &wireReader{data: bytes}")
     if !error_type.is_empty() {
-        let err_ret = if rt.is_empty() { "dec_${to_snake(error_type)}(r)" } else { "zero, dec_${to_snake(error_type)}(r)" }
-        w.line("if r.readU8() != 0 { return ${err_ret} }")
+        if rt.is_empty() {
+            w.line("if r.readU8() != 0 { e := dec_${to_snake(error_type)}(r); if r.err != nil { return r.err }; return e }")
+        } else {
+            w.line("if r.readU8() != 0 { e := dec_${to_snake(error_type)}(r); if r.err != nil { return zero, r.err }; return zero, e }")
+        }
     }
     if rt.is_empty() {
-        w.line("return nil")
+        w.line("return r.err")
     } else {
         w.line("var res ${rt}")
-        emit_go_read_assign(mut w, "res", ret, 0)
+        emit_go_read_assign(mut w, m, "res", ret, 0)
+        w.line("if r.err != nil { return zero, r.err }")
         w.line("return res, nil")
     }
 }
@@ -792,7 +1500,7 @@ priv fn go_stream_elem_type(t: TypeRef) -> str {
     go_type(t)
 }
 
-priv fn emit_go_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str, ctx_param: str) {
+priv fn emit_go_async_body(mut w: CodeWriter, m: LoweredModule, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str, ctx_param: str) {
     let rt = go_type(ret)
     if !ctor_cls.is_empty() {
         w.line("if err := ${ctx_param}.Err(); err != nil { return nil, err }")
@@ -803,9 +1511,24 @@ priv fn emit_go_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>,
         w.line("if err := ${ctx_param}.Err(); err != nil { return zero, err }")
     }
     w.line("w := &wireWriter{}")
-    for p in params { emit_go_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_go_write(mut w, m, to_camel(p.name), p.ty, 0) }
     w.line("inPtr, inLen := bytesPtr(w.buf)")
+    w.line("runtime.LockOSThread()")
+    w.line("C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
     w.line("h := C.${c_sym}_start(${go_vt_prefix(svcs, handle_expr)}inPtr, inLen)")
+    w.line("startTrap := LastTrap()")
+    w.open("if startTrap != nil {")
+    w.line("if h != 0 { C.${m.pfx}_async_free(h) }")
+    w.line("runtime.UnlockOSThread()")
+    if !ctor_cls.is_empty() {
+        w.line("return nil, startTrap")
+    } else if rt.is_empty() {
+        w.line("return startTrap")
+    } else {
+        w.line("return zero, startTrap")
+    }
+    w.close("}")
+    w.line("runtime.UnlockOSThread()")
     let needs_reader = !ctor_cls.is_empty() || !error_type.is_empty() || !rt.is_empty()
     let bytes_lhs = if needs_reader { "bytes" } else { "_" }
     w.line("${bytes_lhs}, err := awaitAsync(${ctx_param}, h)")
@@ -834,50 +1557,83 @@ priv fn emit_go_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>,
         w.line("return nil")
     } else {
         w.line("var res ${rt}")
-        emit_go_read_assign(mut w, "res", ret, 0)
+        emit_go_read_assign(mut w, m, "res", ret, 0)
         w.line("return res, nil")
     }
 }
 
-priv fn emit_go_sink_stream_body(mut w: CodeWriter, m: LoweredModule, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef, ctx_param: str, cap_param: str) {
+priv fn emit_go_sink_stream_body(mut w: CodeWriter, m: LoweredModule, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef, ctx_param: str, cap_param: str, wrap_events: bool) {
     let it = go_stream_elem_type(item_ty)
+    let chan_ty = if wrap_events { "PlasmaStreamEvent[${it}]" } else { it.clone() }
     w.line("if err := ${ctx_param}.Err(); err != nil { return nil, err }")
     w.line("if ${cap_param} == 0 { ${cap_param} = 64 }")
     w.line("w := &wireWriter{}")
-    for p in params { emit_go_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_go_write(mut w, m, to_camel(p.name), p.ty, 0) }
     w.line("inPtr, inLen := bytesPtr(w.buf)")
+    w.line("runtime.LockOSThread()")
+    w.line("C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
     w.line("sub := C.${c_sym}_subscribe(${go_vt_prefix(svcs, handle_expr)}inPtr, inLen, C.uint32_t(${cap_param}))")
+    w.line("startTrap := LastTrap()")
+    w.open("if startTrap != nil {")
+    w.line("if sub != 0 { C.${m.sym_stream_close}(sub); C.${m.sym_stream_free}(sub) }")
+    w.line("runtime.UnlockOSThread()")
+    w.line("return nil, startTrap")
+    w.close("}")
+    w.line("runtime.UnlockOSThread()")
     w.line("if sub == 0 { return nil, fmt.Errorf(\"plasma stream subscribe failed\") }")
-    w.line("out := make(chan ${it}, 1)")
+    w.line("out := make(chan ${chan_ty}, 1)")
     w.open("go func() {")
     w.line("defer close(out)")
     w.line("var closed atomic.Bool")
     w.line("cancelDone := make(chan struct{})")
     w.open("stop := context.AfterFunc(${ctx_param}, func() {")
     w.line("defer close(cancelDone)")
-    w.line("if !closed.Load() { C.${m.sym_stream_close}(sub) }")
+    w.line("if !closed.Load() { C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread(); C.${m.sym_stream_close}(sub) }")
     w.close("})")
     w.open("defer func() {")
     w.line("closed.Store(true)")
     w.line("if !stop() { <-cancelDone }")
+    w.line("C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
     w.line("C.${m.sym_stream_close}(sub)")
     w.line("C.${m.sym_stream_free}(sub)")
     w.close("}()")
     w.open("for {")
     if item_ty.kind == .Unit {
-        w.line("_, st := streamNextFrame(sub)")
+        w.line("_, st, err := streamNextFrame(sub)")
+    } else {
+        w.line("frame, st, err := streamNextFrame(sub)")
+    }
+    if wrap_events {
+        w.open("if err != nil {")
+        w.open("select {")
+        w.line("case out <- PlasmaStreamEvent[${it}]{Err: err}:")
+        w.line("case <-${ctx_param}.Done():")
+        w.close("}")
+        w.line("return")
+        w.close("}")
+        w.open("if st == C.PLASMA_STREAM_POLL_ERROR {")
+        w.open("select {")
+        w.line("case out <- PlasmaStreamEvent[${it}]{Err: fmt.Errorf(\"plasma stream error (status %d)\", st)}:")
+        w.line("case <-${ctx_param}.Done():")
+        w.close("}")
+        w.line("return")
+        w.close("}")
         w.line("if st != C.PLASMA_STREAM_POLL_ITEM { return }")
+    } else {
+        w.line("if err != nil || st != C.PLASMA_STREAM_POLL_ITEM { return }")
+    }
+    if item_ty.kind == .Unit {
         w.line("var item struct{}")
     } else {
-        w.line("frame, st := streamNextFrame(sub)")
-        w.line("if st != C.PLASMA_STREAM_POLL_ITEM { return }")
         w.line("r := &wireReader{data: frame}")
         w.line("var item ${it}")
-        emit_go_read_assign(mut w, "item", item_ty, 0)
+        emit_go_read_assign(mut w, m, "item", item_ty, 0)
     }
+    let send_expr = if wrap_events { "PlasmaStreamEvent[${it}]{Value: item}" } else { "item" }
     w.open("select {")
-    w.line("case out <- item:")
+    w.line("case out <- ${send_expr}:")
     w.line("case <-${ctx_param}.Done():")
+    w.line("\tC.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
     w.line("\tC.${m.sym_stream_close}(sub)")
     w.line("\treturn")
     w.close("}")
@@ -888,6 +1644,7 @@ priv fn emit_go_sink_stream_body(mut w: CodeWriter, m: LoweredModule, c_sym: str
 
 priv fn emit_go_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let f = lf.def
+    emit_doc_slash2(mut w, f.doc)
     let fname = to_pascal(f.name)
     let ps = go_param_sig_with_svcs(f.params, lf.svcs)
     let rt = go_type(f.ret)
@@ -897,7 +1654,7 @@ priv fn emit_go_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
         let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
         w.open("func ${fname}(${ctx_p} context.Context${sep}${ps}) ${ret_sig} {")
         emit_go_svc_setup(mut w, lf.svcs)
-        emit_go_async_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "", ctx_p)
+        emit_go_async_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "", ctx_p)
         w.close("}")
         w.blank()
         return
@@ -907,15 +1664,24 @@ priv fn emit_go_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
         let ctx_p = safe_injected_param(f.params, "ctx", "plasmaCtx")
         let cap_p = safe_injected_param(f.params, "capacity", "streamCapacity")
         let elem_t = go_stream_elem_type(f.ret)
+        w.line("// ${fname} subscribes to a push stream; use Try${fname} to observe mid-stream Blood traps.")
         w.open("func ${fname}(${ctx_p} context.Context${sep}${ps}, ${cap_p} uint32) (<-chan ${elem_t}, error) {")
         emit_go_svc_setup(mut w, lf.svcs)
-        emit_go_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret, ctx_p, cap_p)
+        emit_go_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret, ctx_p, cap_p, false)
+        w.close("}")
+        w.blank()
+        w.line("// Try${fname} subscribes to a push stream and surfaces mid-stream Blood traps via PlasmaStreamEvent.Err.")
+        w.open("func Try${fname}(${ctx_p} context.Context${sep}${ps}, ${cap_p} uint32) (<-chan PlasmaStreamEvent[${elem_t}], error) {")
+        emit_go_svc_setup(mut w, lf.svcs)
+        emit_go_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret, ctx_p, cap_p, true)
         w.close("}")
         w.blank()
         return
     }
     if f.pass_mode != .Wire {
+        w.line("// ${fname} invokes Blood directly without LockOSThread; use Try${fname} for trap-safe error reporting.")
         w.open("func ${fname}(${ps}) ${rt} {")
+        w.line("C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
         emit_go_svc_setup(mut w, lf.svcs)
         let call_args = go_marshal_args(mut w, m, f.params, lf.svcs, "")
         if rt.is_empty() {
@@ -931,27 +1697,53 @@ priv fn emit_go_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
             w.line("return ${rt}(C.${f.c_symbol}(${call_args}))")
         }
         w.close("}")
+        let try_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
+        w.open("func Try${fname}(${ps}) ${try_sig} {")
+        w.line("runtime.LockOSThread()")
+        w.line("defer runtime.UnlockOSThread()")
+        w.line("C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
+        emit_go_svc_setup(mut w, lf.svcs)
+        let try_args = go_marshal_args(mut w, m, f.params, lf.svcs, "")
+        if rt.is_empty() {
+            w.line("C.${f.c_symbol}(${try_args})")
+            w.line("return CheckTrap()")
+        } else if f.ret.kind == .Record {
+            w.line("raw := C.${f.c_symbol}(${try_args})")
+            w.line("if trap := LastTrap(); trap != nil { var zero ${rt}; return zero, trap }")
+            if go_is_overaligned(m, f.ret.name) {
+                w.line("return fromC_${to_snake(f.ret.name)}(raw), nil")
+            } else {
+                w.line("return *(*${rt})(unsafe.Pointer(&raw)), nil")
+            }
+        } else {
+            w.line("res := ${rt}(C.${f.c_symbol}(${try_args}))")
+            w.line("if trap := LastTrap(); trap != nil { var zero ${rt}; return zero, trap }")
+            w.line("return res, nil")
+        }
+        w.close("}")
         w.blank()
         return
     }
     let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
     w.open("func ${fname}(${ps}) ${ret_sig} {")
     emit_go_svc_setup(mut w, lf.svcs)
-    emit_go_wire_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
+    emit_go_wire_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
     w.close("}")
     w.blank()
 }
 
 priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
+    emit_doc_slash2(mut w, lo.def.doc)
     w.line("type ${lo.name} struct { handle atomic.Uint64 }")
     w.line("func new${lo.name}Handle(h uint64) *${lo.name} { o := &${lo.name}{}; o.handle.Store(h); return o }")
     w.open("func (o *${lo.name}) Close() error {")
-    w.line("if h := o.handle.Swap(0); h != 0 { C.${lo.drop_sym}(C.uint64_t(h)) }")
+    w.line("if h := o.handle.Swap(0); h != 0 { C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread(); C.${lo.drop_sym}(C.uint64_t(h)) }")
     w.line("return nil")
     w.close("}")
     w.blank()
     for lm in lo.methods {
         let md = lm.def
+        emit_doc_slash2(mut w, md.doc)
         let ps = go_param_sig_with_svcs(md.params, lm.svcs)
         if md.kind == .Constructor {
             let ctor_fn = if md.name == "new" { "New${lo.name}" } else { "New${lo.name}${to_pascal(md.name)}" }
@@ -960,21 +1752,32 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 let ctx_p = safe_injected_param(md.params, "ctx", "plasmaCtx")
                 w.open("func ${ctor_fn}(${ctx_p} context.Context${sep}${ps}) (*${lo.name}, error) {")
                 emit_go_svc_setup(mut w, lm.svcs)
-                emit_go_async_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name, ctx_p)
+                emit_go_async_body(mut w, m, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name, ctx_p)
                 w.close("}")
                 w.blank()
                 continue
             }
             if md.pass_mode != .Wire {
                 w.open("func ${ctor_fn}(${ps}) *${lo.name} {")
+                w.line("C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
                 emit_go_svc_setup(mut w, lm.svcs)
                 let call_args = go_marshal_args(mut w, m, md.params, lm.svcs, "")
                 w.line("return new${lo.name}Handle(uint64(C.${md.c_symbol}(${call_args})))")
                 w.close("}")
+                w.open("func Try${ctor_fn}(${ps}) (*${lo.name}, error) {")
+                w.line("runtime.LockOSThread()")
+                w.line("defer runtime.UnlockOSThread()")
+                w.line("C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
+                emit_go_svc_setup(mut w, lm.svcs)
+                let try_args = go_marshal_args(mut w, m, md.params, lm.svcs, "")
+                w.line("h := uint64(C.${md.c_symbol}(${try_args}))")
+                w.line("if trap := LastTrap(); trap != nil { return nil, trap }")
+                w.line("return new${lo.name}Handle(h), nil")
+                w.close("}")
             } else {
                 w.open("func ${ctor_fn}(${ps}) (*${lo.name}, error) {")
                 emit_go_svc_setup(mut w, lm.svcs)
-                emit_go_wire_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
+                emit_go_wire_body(mut w, m, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
                 w.close("}")
             }
             w.blank()
@@ -985,7 +1788,7 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
             let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
             w.open("func (o *${lo.name}) ${to_pascal(md.name)}(${ctx_p} context.Context${sep}${ps}) ${ret_sig} {")
             emit_go_svc_setup(mut w, lm.svcs)
-            emit_go_async_body(mut w, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle.Load())", md.error_type, md.ret, "", ctx_p)
+            emit_go_async_body(mut w, m, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle.Load())", md.error_type, md.ret, "", ctx_p)
             w.close("}")
             w.blank()
         } else if lm.uses_stream_sink {
@@ -995,13 +1798,19 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
             let cap_p = safe_injected_param(md.params, "capacity", "streamCapacity")
             w.open("func (o *${lo.name}) ${to_pascal(md.name)}(${ctx_p} context.Context${sep}${ps}, ${cap_p} uint32) (<-chan ${elem_t}, error) {")
             emit_go_svc_setup(mut w, lm.svcs)
-            emit_go_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle.Load())", md.ret, ctx_p, cap_p)
+            emit_go_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle.Load())", md.ret, ctx_p, cap_p, false)
+            w.close("}")
+            w.blank()
+            w.open("func (o *${lo.name}) Try${to_pascal(md.name)}(${ctx_p} context.Context${sep}${ps}, ${cap_p} uint32) (<-chan PlasmaStreamEvent[${elem_t}], error) {")
+            emit_go_svc_setup(mut w, lm.svcs)
+            emit_go_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle.Load())", md.ret, ctx_p, cap_p, true)
             w.close("}")
             w.blank()
         } else {
             let rt = go_type(md.ret)
             if md.pass_mode != .Wire {
                 w.open("func (o *${lo.name}) ${to_pascal(md.name)}(${ps}) ${rt} {")
+                w.line("C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
                 emit_go_svc_setup(mut w, lm.svcs)
                 let call_args = go_marshal_args(mut w, m, md.params, lm.svcs, "C.uint64_t(o.handle.Load())")
                 if rt.is_empty() {
@@ -1017,11 +1826,35 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                     w.line("return ${rt}(C.${md.c_symbol}(${call_args}))")
                 }
                 w.close("}")
+                let try_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
+                w.open("func (o *${lo.name}) Try${to_pascal(md.name)}(${ps}) ${try_sig} {")
+                w.line("runtime.LockOSThread()")
+                w.line("defer runtime.UnlockOSThread()")
+                w.line("C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
+                emit_go_svc_setup(mut w, lm.svcs)
+                let try_args = go_marshal_args(mut w, m, md.params, lm.svcs, "C.uint64_t(o.handle.Load())")
+                if rt.is_empty() {
+                    w.line("C.${md.c_symbol}(${try_args})")
+                    w.line("return CheckTrap()")
+                } else if md.ret.kind == .Record {
+                    w.line("raw := C.${md.c_symbol}(${try_args})")
+                    w.line("if trap := LastTrap(); trap != nil { var zero ${rt}; return zero, trap }")
+                    if go_is_overaligned(m, md.ret.name) {
+                        w.line("return fromC_${to_snake(md.ret.name)}(raw), nil")
+                    } else {
+                        w.line("return *(*${rt})(unsafe.Pointer(&raw)), nil")
+                    }
+                } else {
+                    w.line("res := ${rt}(C.${md.c_symbol}(${try_args}))")
+                    w.line("if trap := LastTrap(); trap != nil { var zero ${rt}; return zero, trap }")
+                    w.line("return res, nil")
+                }
+                w.close("}")
             } else {
                 let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
                 w.open("func (o *${lo.name}) ${to_pascal(md.name)}(${ps}) ${ret_sig} {")
                 emit_go_svc_setup(mut w, lm.svcs)
-                emit_go_wire_body(mut w, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle.Load())", md.error_type, md.ret, "")
+                emit_go_wire_body(mut w, m, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle.Load())", md.error_type, md.ret, "")
                 w.close("}")
             }
             w.blank()
@@ -1037,6 +1870,7 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 w.open("func (o *${lo.name}) Watch${to_pascal(md.name)}(${ctx_p} context.Context${sep}${ps}) <-chan ${elem_t} {")
                 w.line("out := make(chan ${elem_t}, 1)")
                 w.line("if ${ctx_p}.Err() != nil { close(out); return out }")
+                w.line("C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
                 w.line("objH := C.uint64_t(o.handle.Load())")
                 w.line("wh := C.${lo.watch_sym}(objH)")
                 w.line("if wh == 0 { close(out); return out }")
@@ -1044,7 +1878,7 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 w.line("defer close(out)")
                 w.line("var whAtom atomic.Uint64")
                 w.line("whAtom.Store(uint64(wh))")
-                w.line("unwatch := func() { if cur := whAtom.Swap(0); cur != 0 { C.${lo.unwatch_sym}(objH, C.uint64_t(cur)) } }")
+                w.line("unwatch := func() { if cur := whAtom.Swap(0); cur != 0 { C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread(); C.${lo.unwatch_sym}(objH, C.uint64_t(cur)) } }")
                 w.line("cancelDone := make(chan struct{})")
                 w.open("stop := context.AfterFunc(${ctx_p}, func() {")
                 w.line("defer close(cancelDone)")
@@ -1071,7 +1905,9 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 }
                 w.open("for {")
                 w.line("curWh := whAtom.Load()")
-                w.line("if curWh == 0 || C.${m.sym_watch_next}(C.uint64_t(curWh)) == 0 { return }")
+                w.line("if curWh == 0 { return }")
+                w.line("C.plasma_go_${m.rt_prefix}_${m.pfx}_ensure_thread()")
+                w.line("if C.${m.sym_watch_next}(C.uint64_t(curWh)) == 0 { return }")
                 if md.ret.kind == .Unit {
                     w.line("if err := o.${to_pascal(md.name)}(${ca}); err != nil { return }")
                     w.open("select {")

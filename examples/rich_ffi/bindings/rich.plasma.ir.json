@@ -1,0 +1,1301 @@
+{
+  "schema_version": 1,
+  "module_name": "rich",
+  "blood_namespace": "rich",
+  "version": "0.1.0",
+  "rt_prefix": "blood",
+  "abi_hash": 11845505793656505099,
+  "abi_hash_hex": "a463b0c257ba430b",
+  "aliases": [],
+  "refined_types": [
+    {
+      "name": "Port",
+      "base": {
+        "kind": "U16",
+        "name": "",
+        "args": []
+      },
+      "predicate": "self > 0 && self <= 65535",
+      "has_derive_data": false,
+      "doc": "TCP/UDP network port in the valid range 1..=65535."
+    },
+    {
+      "name": "Ratio",
+      "base": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "predicate": "self >= 0.0 && self <= 1.0",
+      "has_derive_data": false,
+      "doc": "Normalized floating-point ratio in [0.0, 1.0]."
+    }
+  ],
+  "records": [
+    {
+      "name": "Particle",
+      "fields": [
+        {
+          "name": "x",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "X coordinate in meters."
+        },
+        {
+          "name": "y",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "offset": 8,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Y coordinate in meters."
+        },
+        {
+          "name": "mass",
+          "ty": {
+            "kind": "F32",
+            "name": "",
+            "args": []
+          },
+          "offset": 16,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Particle mass in kilograms."
+        }
+      ],
+      "repr_c": true,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": true,
+      "is_recursive": false,
+      "blittable": true,
+      "c_size": 24,
+      "c_align": 8,
+      "doc": "2D physical particle stored in zero-copy Structure-of-Arrays column layout."
+    },
+    {
+      "name": "Vec2",
+      "fields": [
+        {
+          "name": "x",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "X component."
+        },
+        {
+          "name": "y",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "offset": 8,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Y component."
+        }
+      ],
+      "repr_c": true,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
+      "blittable": true,
+      "c_size": 16,
+      "c_align": 8,
+      "doc": "2D vector POD struct used to test non-scalar `OwnedSlice<Vec2>`, `Entity.SoA`, and multi-param WASM packing."
+    },
+    {
+      "name": "Entity",
+      "fields": [
+        {
+          "name": "pos",
+          "ty": {
+            "kind": "Record",
+            "name": "Vec2",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Entity position vector."
+        },
+        {
+          "name": "severity",
+          "ty": {
+            "kind": "Enum",
+            "name": "Severity",
+            "args": []
+          },
+          "offset": 16,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Entity severity tag."
+        },
+        {
+          "name": "id",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "offset": 20,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Entity numeric identifier."
+        }
+      ],
+      "repr_c": true,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": true,
+      "is_recursive": false,
+      "blittable": true,
+      "c_size": 24,
+      "c_align": 8,
+      "doc": "Non-scalar Structure-of-Arrays struct combining nested `@repr(C)` struct and `@repr(u32)` enum columns."
+    },
+    {
+      "name": "EventRecord",
+      "fields": [
+        {
+          "name": "id",
+          "ty": {
+            "kind": "Uuid",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Unique RFC 4122 correlation UUID."
+        },
+        {
+          "name": "endpoint",
+          "ty": {
+            "kind": "Url",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Target service endpoint URL."
+        },
+        {
+          "name": "latency",
+          "ty": {
+            "kind": "Duration",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Measured operation duration."
+        },
+        {
+          "name": "recorded_at",
+          "ty": {
+            "kind": "Timestamp",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "UTC wall-clock timestamp."
+        },
+        {
+          "name": "monotonic",
+          "ty": {
+            "kind": "Instant",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Monotonic clock reading in nanoseconds."
+        },
+        {
+          "name": "coord",
+          "ty": {
+            "kind": "Tuple",
+            "name": "",
+            "args": [
+              {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Coordinate (id, label) tuple."
+        },
+        {
+          "name": "nested",
+          "ty": {
+            "kind": "MapOf",
+            "name": "",
+            "args": [
+              {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              {
+                "kind": "VecOf",
+                "name": "",
+                "args": [
+                  {
+                    "kind": "Opt",
+                    "name": "",
+                    "args": [
+                      {
+                        "kind": "I64",
+                        "name": "",
+                        "args": []
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": "Nested generic container: map of keys to optional integer lists."
+        },
+        {
+          "name": "tags",
+          "ty": {
+            "kind": "SetOf",
+            "name": "",
+            "args": [
+              {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "EmptySet",
+            "raw": ""
+          },
+          "doc": "Unique event tags."
+        },
+        {
+          "name": "port",
+          "ty": {
+            "kind": "Refined",
+            "name": "Port",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "Int",
+            "raw": "8080"
+          },
+          "doc": "Network port number."
+        },
+        {
+          "name": "ratio",
+          "ty": {
+            "kind": "Refined",
+            "name": "Ratio",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "Float",
+            "raw": "0.5"
+          },
+          "doc": "Normalized confidence score."
+        },
+        {
+          "name": "severity",
+          "ty": {
+            "kind": "Enum",
+            "name": "Severity",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "EnumVariant",
+            "raw": "Info"
+          },
+          "doc": "Diagnostic severity level."
+        },
+        {
+          "name": "note",
+          "ty": {
+            "kind": "Opt",
+            "name": "",
+            "args": [
+              {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "OptNone",
+            "raw": ""
+          },
+          "doc": "Optional operator note."
+        },
+        {
+          "name": "enabled",
+          "ty": {
+            "kind": "Bool",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "Bool",
+            "raw": "true"
+          },
+          "doc": "Whether telemetry emission is enabled."
+        }
+      ],
+      "repr_c": false,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
+      "blittable": false,
+      "c_size": 0,
+      "c_align": 0,
+      "doc": "Telemetry record exercising every BoltFFI standard type and portable defaults."
+    }
+  ],
+  "enums": [
+    {
+      "name": "Severity",
+      "variants": [
+        {
+          "name": "Info",
+          "tag": 0,
+          "fields": [],
+          "is_tuple": false,
+          "doc": "Routine informational event."
+        },
+        {
+          "name": "Warn",
+          "tag": 1,
+          "fields": [],
+          "is_tuple": false,
+          "doc": "Recoverable warning event."
+        },
+        {
+          "name": "Fatal",
+          "tag": 2,
+          "fields": [],
+          "is_tuple": false,
+          "doc": "Unrecoverable fatal error."
+        }
+      ],
+      "is_c_style": true,
+      "repr_u32": true,
+      "is_error": false,
+      "is_recursive": false,
+      "is_synthetic_union": false,
+      "union_members": [],
+      "doc": "Diagnostic log severity level."
+    },
+    {
+      "name": "Expr",
+      "variants": [
+        {
+          "name": "Lit",
+          "tag": 0,
+          "fields": [
+            {
+              "name": "v0",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            }
+          ],
+          "is_tuple": true,
+          "doc": "Signed 64-bit integer literal."
+        },
+        {
+          "name": "Neg",
+          "tag": 1,
+          "fields": [
+            {
+              "name": "inner",
+              "ty": {
+                "kind": "BoxOf",
+                "name": "",
+                "args": [
+                  {
+                    "kind": "Enum",
+                    "name": "Expr",
+                    "args": []
+                  }
+                ]
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            }
+          ],
+          "is_tuple": false,
+          "doc": "Arithmetic negation."
+        },
+        {
+          "name": "Add",
+          "tag": 2,
+          "fields": [
+            {
+              "name": "left",
+              "ty": {
+                "kind": "BoxOf",
+                "name": "",
+                "args": [
+                  {
+                    "kind": "Enum",
+                    "name": "Expr",
+                    "args": []
+                  }
+                ]
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            },
+            {
+              "name": "right",
+              "ty": {
+                "kind": "BoxOf",
+                "name": "",
+                "args": [
+                  {
+                    "kind": "Enum",
+                    "name": "Expr",
+                    "args": []
+                  }
+                ]
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            }
+          ],
+          "is_tuple": false,
+          "doc": "Binary addition of two sub-expressions."
+        }
+      ],
+      "is_c_style": false,
+      "repr_u32": false,
+      "is_error": false,
+      "is_recursive": true,
+      "is_synthetic_union": false,
+      "union_members": [],
+      "doc": "Recursive arithmetic expression tree using `Box<Expr>`."
+    }
+  ],
+  "errors": [
+    {
+      "name": "IoErr",
+      "variants": [
+        {
+          "name": "Invalid",
+          "tag": 0,
+          "fields": [
+            {
+              "name": "detail",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            }
+          ],
+          "is_tuple": false,
+          "doc": "Malformed transport frame (intentionally collides with ParseErr.Invalid)."
+        },
+        {
+          "name": "Closed",
+          "tag": 1,
+          "fields": [],
+          "is_tuple": false,
+          "doc": "Peer closed the connection."
+        }
+      ],
+      "is_c_style": false,
+      "repr_u32": false,
+      "is_error": true,
+      "is_recursive": false,
+      "is_synthetic_union": false,
+      "union_members": [],
+      "doc": "Transport-layer I/O failure."
+    },
+    {
+      "name": "ParseErr",
+      "variants": [
+        {
+          "name": "Invalid",
+          "tag": 0,
+          "fields": [
+            {
+              "name": "line",
+              "ty": {
+                "kind": "U32",
+                "name": "",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            }
+          ],
+          "is_tuple": false,
+          "doc": "Syntax error on a specific line (intentionally collides with IoErr.Invalid)."
+        },
+        {
+          "name": "Empty",
+          "tag": 1,
+          "fields": [],
+          "is_tuple": false,
+          "doc": "Empty input payload."
+        }
+      ],
+      "is_c_style": false,
+      "repr_u32": false,
+      "is_error": true,
+      "is_recursive": false,
+      "is_synthetic_union": false,
+      "union_members": [],
+      "doc": "Input parsing failure."
+    },
+    {
+      "name": "IoErrOrParseErr",
+      "variants": [
+        {
+          "name": "IoErr",
+          "tag": 0,
+          "fields": [
+            {
+              "name": "error",
+              "ty": {
+                "kind": "Error",
+                "name": "IoErr",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": "Underlying `IoErr` failure."
+            }
+          ],
+          "is_tuple": true,
+          "doc": "Failure originating from `IoErr`."
+        },
+        {
+          "name": "ParseErr",
+          "tag": 1,
+          "fields": [
+            {
+              "name": "error",
+              "ty": {
+                "kind": "Error",
+                "name": "ParseErr",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": "Underlying `ParseErr` failure."
+            }
+          ],
+          "is_tuple": true,
+          "doc": "Failure originating from `ParseErr`."
+        }
+      ],
+      "is_c_style": false,
+      "repr_u32": false,
+      "is_error": true,
+      "is_recursive": false,
+      "is_synthetic_union": true,
+      "union_members": [
+        "IoErr",
+        "ParseErr"
+      ],
+      "doc": "Synthesized union error for Blood multi-error row `fails { IoErr, ParseErr }`."
+    }
+  ],
+  "objects": [],
+  "services": [],
+  "functions": [
+    {
+      "name": "roundtrip_event",
+      "c_symbol": "rich_roundtrip_event",
+      "params": [
+        {
+          "name": "ev",
+          "ty": {
+            "kind": "Record",
+            "name": "EventRecord",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        },
+        {
+          "name": "delta_ms",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "Int",
+            "raw": "50"
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Record",
+        "name": "EventRecord",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Round-trips an `EventRecord`, adding `delta_ms` milliseconds to its latency."
+    },
+    {
+      "name": "eval_expr",
+      "c_symbol": "rich_eval_expr",
+      "params": [
+        {
+          "name": "expr",
+          "ty": {
+            "kind": "Enum",
+            "name": "Expr",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        },
+        {
+          "name": "scale",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "Int",
+            "raw": "1"
+          }
+        }
+      ],
+      "ret": {
+        "kind": "I64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Evaluates a recursive `Expr` tree and multiplies the result by `scale`."
+    },
+    {
+      "name": "negate_expr",
+      "c_symbol": "rich_negate_expr",
+      "params": [
+        {
+          "name": "expr",
+          "ty": {
+            "kind": "Enum",
+            "name": "Expr",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Enum",
+        "name": "Expr",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Wraps a recursive `Expr` tree in `Expr.Neg` and returns it across FFI."
+    },
+    {
+      "name": "parse_and_connect",
+      "c_symbol": "rich_parse_and_connect",
+      "params": [
+        {
+          "name": "input",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        },
+        {
+          "name": "port",
+          "ty": {
+            "kind": "Refined",
+            "name": "Port",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "Int",
+            "raw": "443"
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Str",
+        "name": "",
+        "args": []
+      },
+      "error_type": "IoErrOrParseErr",
+      "error_types": [
+        "IoErr",
+        "ParseErr"
+      ],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Demonstrates Blood multi-error rows (`fails { ParseErr, IoErr }`) and refinement defaults."
+    },
+    {
+      "name": "echo_port",
+      "c_symbol": "rich_echo_port",
+      "params": [
+        {
+          "name": "port",
+          "ty": {
+            "kind": "Refined",
+            "name": "Port",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "U16",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Verifies a refined `Port` value at FFI entry and returns its raw `u16`."
+    },
+    {
+      "name": "make_f64_ramp",
+      "c_symbol": "rich_make_f64_ramp",
+      "params": [
+        {
+          "name": "n",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "Int",
+            "raw": "4"
+          }
+        }
+      ],
+      "ret": {
+        "kind": "OwnedSlice",
+        "name": "",
+        "args": [
+          {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          }
+        ]
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Returns a zero-copy Blood-owned `f64` ramp `[0.0, 1.5, 3.0, ...]`."
+    },
+    {
+      "name": "make_u8_pattern",
+      "c_symbol": "rich_make_u8_pattern",
+      "params": [
+        {
+          "name": "n",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "Int",
+            "raw": "8"
+          }
+        }
+      ],
+      "ret": {
+        "kind": "OwnedSlice",
+        "name": "",
+        "args": [
+          {
+            "kind": "U8",
+            "name": "",
+            "args": []
+          }
+        ]
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Returns a zero-copy Blood-owned `u8` pattern `[0, 3, 6, ...]`."
+    },
+    {
+      "name": "make_particles",
+      "c_symbol": "rich_make_particles",
+      "params": [
+        {
+          "name": "count",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "Int",
+            "raw": "4"
+          }
+        }
+      ],
+      "ret": {
+        "kind": "SoA",
+        "name": "Particle",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Builds a zero-copy `Particle.SoA` column batch on the Blood heap."
+    },
+    {
+      "name": "weighted_x_sum",
+      "c_symbol": "rich_weighted_x_sum",
+      "params": [
+        {
+          "name": "particles",
+          "ty": {
+            "kind": "SoAView",
+            "name": "Particle",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Blittable",
+      "doc": "Computes weighted X sum `sum(x_i * mass_i)` directly from a zero-copy `Particle.SoA.View`."
+    },
+    {
+      "name": "make_vec2_slice",
+      "c_symbol": "rich_make_vec2_slice",
+      "params": [
+        {
+          "name": "n",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "Int",
+            "raw": "3"
+          }
+        }
+      ],
+      "ret": {
+        "kind": "OwnedSlice",
+        "name": "",
+        "args": [
+          {
+            "kind": "Record",
+            "name": "Vec2",
+            "args": []
+          }
+        ]
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Returns a zero-copy Blood-owned slice of `@repr(C)` `Vec2` structs."
+    },
+    {
+      "name": "make_entities",
+      "c_symbol": "rich_make_entities",
+      "params": [
+        {
+          "name": "count",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "Int",
+            "raw": "3"
+          }
+        }
+      ],
+      "ret": {
+        "kind": "SoA",
+        "name": "Entity",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Builds a non-scalar `Entity.SoA` with nested `Vec2` and `@repr(u32)` `Severity` columns."
+    },
+    {
+      "name": "sum_active_entity_x",
+      "c_symbol": "rich_sum_active_entity_x",
+      "params": [
+        {
+          "name": "entities",
+          "ty": {
+            "kind": "SoAView",
+            "name": "Entity",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Blittable",
+      "doc": "Sums `pos.x` for entities whose `severity` is not `Fatal`, testing non-scalar `Entity.SoA.View`."
+    },
+    {
+      "name": "scale_vec2_and_sum",
+      "c_symbol": "rich_scale_vec2_and_sum",
+      "params": [
+        {
+          "name": "origin",
+          "ty": {
+            "kind": "Record",
+            "name": "Vec2",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        },
+        {
+          "name": "xs",
+          "ty": {
+            "kind": "Slice",
+            "name": "",
+            "args": [
+              {
+                "kind": "F64",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Blittable",
+      "doc": "Multi-parameter blittable export combining a `@repr(C)` `Vec2` record and an `[f64]` slice."
+    }
+  ]
+}

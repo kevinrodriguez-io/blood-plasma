@@ -10,6 +10,19 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
+class PlasmaTrapError(val code: Int, val trapMessage: String) :
+    IllegalStateException("Blood Plasma trap (code $code): $trapMessage")
+
+class PlasmaThreadGuard : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+    init { ConformanceNative.guardEnter() }
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            ConformanceNative.guardLeave()
+        }
+    }
+}
+
 object ConformancePlasma {
     const val EXPECTED_ABI_HASH: ULong = 0x1dc386160bed317fuL
     const val WIRE_VERSION: Int = 1
@@ -17,11 +30,37 @@ object ConformancePlasma {
     @Volatile private var loaded = false
     fun loadLibrary(name: String = "conformance_jni") {
         if (!loaded) {
-            System.loadLibrary(name)
-            verifyAbi()
-            loaded = true
+            synchronized(this) {
+                if (!loaded) {
+                    if (name == "conformance_jni") {
+                        try {
+                            System.loadLibrary("conformance_plasma")
+                        } catch (_: UnsatisfiedLinkError) {
+                            // Desktop JVM setups may link libconformance_plasma via rpath/LD_LIBRARY_PATH
+                        }
+                    }
+                    System.loadLibrary(name)
+                    verifyAbi()
+                    loaded = true
+                }
+            }
         }
     }
+
+    fun registerCurrentThread() {
+        ConformanceNative.registerCurrentThread()
+    }
+
+    fun unregisterCurrentThread() {
+        ConformanceNative.unregisterCurrentThread()
+    }
+
+    /**
+     * Atomically reads the current carrier OS thread's Blood trap code and UTF-8 message
+     * in a single JNI transition (safe on Java 21+ virtual threads). On native targets,
+     * Blood TLS trap state persists until the next Blood FFI call overwrites it.
+     */
+    fun lastTrap(): PlasmaTrapError? = ConformanceNative.lastTrap()
 
     fun verifyAbi() {
         val actual = ConformanceNative.abiHash().toULong()
@@ -32,6 +71,13 @@ object ConformancePlasma {
 }
 
 internal object ConformanceNative {
+    @JvmStatic external fun registerCurrentThread()
+    @JvmStatic external fun unregisterCurrentThread()
+    @JvmStatic external fun guardEnter()
+    @JvmStatic external fun guardLeave()
+    @JvmStatic external fun lastTrap(): PlasmaTrapError?
+    @JvmStatic external fun lastTrapCode(): Int
+    @JvmStatic external fun lastTrapMsg(): String?
     @JvmStatic external fun abiHash(): Long
     @JvmStatic external fun wireVersion(): Int
     @JvmStatic external fun conformance_echo_bool(v: Boolean): Boolean
@@ -82,23 +128,32 @@ internal class PlasmaWireWriter(initialCap: Int = 256) {
     fun writeF64(v: Double) = writeI64(java.lang.Double.doubleToRawLongBits(v))
     fun writeStr(s: String) { val b = s.toByteArray(StandardCharsets.UTF_8); writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
     fun writeBytes(b: ByteArray) { writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
+    fun writeI64BE(v: Long) { ensure(8); ByteBuffer.wrap(buf, pos, 8).order(ByteOrder.BIG_ENDIAN).putLong(v); pos += 8 }
     fun toByteArray(): ByteArray = buf.copyOf(pos)
 }
 
 internal class PlasmaWireReader(data: ByteArray) {
     private val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    private var depth = 0
+    fun enterDepth() { if (++depth > 64) throw IllegalStateException("plasma wire max depth exceeded") }
+    fun leaveDepth() { if (depth > 0) depth-- }
     fun readU8(): Int = bb.get().toInt() and 0xFF
     fun readI8(): Byte = bb.get()
     fun readBool(): Boolean = readU8() != 0
     fun readI16(): Short = bb.short
     fun readI32(): Int = bb.int
     fun readI64(): Long = bb.long
+    fun readI64BE(): Long { val v = bb.order(ByteOrder.BIG_ENDIAN).long; bb.order(ByteOrder.LITTLE_ENDIAN); return v }
     fun readF32(): Float = java.lang.Float.intBitsToFloat(bb.int)
     fun readF64(): Double = java.lang.Double.longBitsToDouble(bb.long)
     fun readStr(): String { val n = bb.int; require(n >= 0 && n <= bb.remaining()) { "plasma wire truncated" }; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
     fun readBytes(): ByteArray { val n = bb.int; require(n >= 0 && n <= bb.remaining()) { "plasma wire truncated" }; val b = ByteArray(n); bb.get(b); return b }
 }
 
+/**
+ * All numeric primitives + C-style enum in a Tier-1 `@repr(C)` Blittable struct
+ * (exercises every integer width, signed/unsigned extremes, IEEE-754 floats, and C11 padding).
+ */
 data class NumericExtremes(
     val vI8: Byte,
     val vU8: UByte,
@@ -113,28 +168,36 @@ data class NumericExtremes(
     val priority: Priority
 )
 
+/** Overaligned `@repr(C) @align(16)` struct verifying cross-language alignment proofs. */
 data class Aligned16(
     val id: ULong,
     val weight: Double
 )
 
+/**
+ * Nested `@repr(C)` struct containing an overaligned `@align(16)` inner struct
+ * (32 bytes, align 16, inner at offset 16).
+ */
 data class OuterPadded(
     val tag: UByte,
     val inner: Aligned16
 )
 
+/** Rich Tier-2 Wire leaf record containing Unicode strings, f64, and NUL-bearing byte slices. */
 data class InnerLeaf(
     val label: String,
     val weight: Double,
     val raw: ByteArray
 )
 
+/** Deeply nested Wire structure exercising `Option<Vec<Map<str, PayloadEnum>>>`. */
 data class NestedEnvelope(
     val data: List<Map<String, PayloadEnum>>?,
     val memo: String?,
     val flag: Boolean
 )
 
+/** C-style `@repr(u32)` enum passed directly in registers & Blittable structs. */
 enum class Priority(val tag: Int) {
     LOW(0),
     NORMAL(1),
@@ -143,6 +206,7 @@ enum class Priority(val tag: Int) {
     companion object { fun fromTag(t: Int): Priority = entries.first { it.tag == t } }
 }
 
+/** Tagged payload enum with unit, numeric, IEEE-754 float, Unicode/bytes, and nested record variants. */
 sealed interface PayloadEnum {
     data object Empty : PayloadEnum
     data class IntPair(val lo: Long, val hi: ULong) : PayloadEnum
@@ -151,6 +215,7 @@ sealed interface PayloadEnum {
     data class Nested(val leaf: InnerLeaf, val priority: Priority) : PayloadEnum
 }
 
+/** Typed Blood error enum with both unit and payload variants. */
 sealed class ConformanceError(message: String) : Exception(message) {
     data class NegativeInput(val value: Long) : ConformanceError("ConformanceError.NegativeInput")
     data object EmptyKey : ConformanceError("ConformanceError.EmptyKey")
@@ -279,8 +344,8 @@ internal fun enc_nested_envelope(w: PlasmaWireWriter, v: NestedEnvelope) {
     w.writeBool(v.flag)
 }
 internal fun dec_nested_envelope(r: PlasmaWireReader): NestedEnvelope = NestedEnvelope(
-    data = if (r.readU8() != 0) List(r.readI32()) { buildMap { repeat(r.readI32()) { put(r.readStr(), dec_payload_enum(r)) } } } else null,
-    memo = if (r.readU8() != 0) r.readStr() else null,
+    data = if (r.readU8() != 0) run { r.enterDepth(); try { run { r.enterDepth(); try { List(r.readI32()) { run { r.enterDepth(); try { buildMap { repeat(r.readI32()) { put(r.readStr(), dec_payload_enum(r)) } } } finally { r.leaveDepth() } } } } finally { r.leaveDepth() } } } finally { r.leaveDepth() } } else null,
+    memo = if (r.readU8() != 0) run { r.enterDepth(); try { r.readStr() } finally { r.leaveDepth() } } else null,
     flag = r.readBool()
 )
 
@@ -397,10 +462,12 @@ fun echoPriority(p: Priority): Priority {
     return Priority.fromTag(ConformanceNative.conformance_echo_priority(p.tag))
 }
 
+/** Exposes exact IEEE-754 bit pattern of an `f32` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals). */
 fun f32Bits(v: Float): UInt {
     return (ConformanceNative.conformance_f32_bits(v)).toUInt()
 }
 
+/** Exposes exact IEEE-754 bit pattern of an `f64` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals). */
 fun f64Bits(v: Double): ULong {
     return (ConformanceNative.conformance_f64_bits(v)).toULong()
 }
@@ -441,6 +508,7 @@ fun echoBytes(data: ByteArray): ByteArray {
     return r.readBytes()
 }
 
+/** Generates a large ASCII payload (`>= 65536` bytes) exercising the `std.hot` spill path. */
 fun makeSpillStr(byteLen: UInt, fillAscii: UByte): String {
     val w = PlasmaWireWriter()
     w.writeI32(byteLen.toInt())
@@ -468,10 +536,15 @@ fun validateKey(key: String, value: Long): String {
     return r.readStr()
 }
 
+/**
+ * `kind == 0` succeeds returning 42; `kind == 1` triggers `assert false`;
+ * `kind == 2` triggers checked signed integer overflow.
+ */
 fun triggerTrapDirect(kind: UInt): Long {
     return ConformanceNative.conformance_trigger_trap_direct(kind.toInt())
 }
 
+/** Wire-mode trap probe: `kind == 0` succeeds returning `"ok:<tag>"`; `kind != 0` traps. */
 fun triggerTrapWire(kind: UInt, tag: String): String {
     val w = PlasmaWireWriter()
     w.writeI32(kind.toInt())
@@ -481,6 +554,10 @@ fun triggerTrapWire(kind: UInt, tag: String): String {
     return r.readStr()
 }
 
+/**
+ * Stateful cross-thread Blood object for double-close, use-after-close,
+ * concurrent multi-threaded access, and leak-check conformance tests.
+ */
 class StressCounter internal constructor(internal val rawHandle: Long) : AutoCloseable {
     private val closed = AtomicBoolean(false)
     internal fun isClosed(): Boolean = closed.get()
@@ -544,7 +621,7 @@ class StressCounter internal constructor(internal val rawHandle: Long) : AutoClo
         val w = PlasmaWireWriter()
         val outBytes = ConformanceNative.conformance_stress_counter_notes(rawHandle, w.toByteArray())
         val r = PlasmaWireReader(outBytes)
-        return List(r.readI32()) { r.readStr() }
+        return run { r.enterDepth(); try { List(r.readI32()) { r.readStr() } } finally { r.leaveDepth() } }
     }
 
 }

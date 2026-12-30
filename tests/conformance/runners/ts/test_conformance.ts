@@ -6,6 +6,7 @@ import {
   ConformanceError,
   ConformanceModule,
   PLASMA_ABI_HASH,
+  PlasmaTrapError,
   Priority,
   type NestedEnvelope,
   type PayloadEnum,
@@ -201,9 +202,13 @@ for (let i = 0; i < 500; i++) {
   tmp.close();
 }
 
-// 5. WASM trap propagation (WebAssembly.RuntimeError)
+// 5. WASM trap propagation (Blood Plasma trap firewall -> PlasmaTrapError)
 assert.equal(mod.triggerTrapWire(0, "ok"), "ok:ok");
-assert.throws(() => mod.triggerTrapWire(1, "boom"), WebAssembly.RuntimeError);
+assert.throws(
+  () => mod.triggerTrapWire(1, "boom"),
+  (err: unknown) => err instanceof PlasmaTrapError && err.code !== 0,
+);
+assert.equal(mod.triggerTrapWire(0, "recovered"), "ok:recovered");
 
 // 6. Browser ESM (`conformance.mjs`) smoke verification on live WASM32
 const esmMod = await ConformanceModuleEsm.load(wasmBytes);

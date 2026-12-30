@@ -68,11 +68,7 @@ pub fn bench_tier2_pwf_small_str(mut b: std.perf.Bencher) -> u64 {
         let bytes = w.into_vec()
         let cur = plasma_rt.WireCursor.new()
         let s = cur.read_str(bytes) catch {
-            plasma_rt.WireError.Truncated
-                | plasma_rt.WireError.InvalidBool
-                | plasma_rt.WireError.InvalidUtf8
-                | plasma_rt.WireError.InvalidTag
-                | plasma_rt.WireError.TrailingBytes => {
+            _ => {
                 assert false
                 ""
             }
@@ -91,11 +87,7 @@ pub fn bench_tier2_pwf_snapshot(mut b: std.perf.Bencher) -> u64 {
         let bytes = w.into_vec()
         let cur = plasma_rt.WireCursor.new()
         let dec = plasma_rt.Data.decode_wire<BenchSnapshot>(mut cur, bytes) catch {
-            plasma_rt.WireError.Truncated
-                | plasma_rt.WireError.InvalidBool
-                | plasma_rt.WireError.InvalidUtf8
-                | plasma_rt.WireError.InvalidTag
-                | plasma_rt.WireError.TrailingBytes => {
+            _ => {
                 assert false
                 BenchSnapshot { id: 0, owner: "", balance_cents: 0, tags: [], last_note: .None }
             }

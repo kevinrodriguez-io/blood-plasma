@@ -3,6 +3,7 @@ Workspace {
         "pkg/plasma_rt"
         "pkg/plasma"
         "examples/ledger"
+        "examples/rich_ffi"
         "apps/pulse/core"
         "fixtures/conformance"
         "benches/core"
