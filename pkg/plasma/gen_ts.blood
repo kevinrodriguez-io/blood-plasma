@@ -387,6 +387,8 @@ const WEB_PACK_PACKAGE_JSON_TMPL: str = r#"
   "exports": {
     ".": {
       "types": "./{{pfx}}.d.ts",
+      "browser": "./{{pfx}}.mjs",
+      "node": "./{{pfx}}.mjs",
       "import": "./{{pfx}}.mjs",
       "default": "./{{pfx}}.mjs"
     },
@@ -423,8 +425,22 @@ const WEB_PACK_PACKAGE_JSON_TMPL: str = r#"
 
 const TS_LOAD_DEFAULT_URL_TMPL: str = r#"
 const url = new URL("./{{pfx}}_plasma.wasm", import.meta.url);
-if (url.protocol === "file:") {
-  const fs = await import("node:fs/promises");
+{{#if is_ts}}
+const g = globalThis as Record<string, any>;
+{{else}}
+const g = globalThis;
+{{/if}}
+const proc = g["process"];
+const isNodeRuntime =
+  typeof proc === "object" &&
+  proc !== null &&
+  typeof proc.versions === "object" &&
+  proc.versions !== null &&
+  typeof proc.versions.node === "string" &&
+  typeof g["window"] === "undefined";
+if (url.protocol === "file:" && isNodeRuntime) {
+  const fsSpec = "node:" + "fs/promises";
+  const fs = await import(/* @vite-ignore */ /* webpackIgnore: true */ fsSpec);
   const bytes = await fs.readFile(url);
   return {{mod_pascal}}Module.load(bytes{{svc_fwd}}, imports);
 }
@@ -837,6 +853,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             tmpl_kv("pfx", m.pfx),
             tmpl_kv("mod_pascal", m.mod_pascal),
             tmpl_kv("svc_fwd", ", services"),
+            tmpl_kv("is_ts", if is_ts { "true" } else { "" }),
         ]))
         w.close("}")
         w.blank()
@@ -893,6 +910,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             tmpl_kv("pfx", m.pfx),
             tmpl_kv("mod_pascal", m.mod_pascal),
             tmpl_kv("svc_fwd", ""),
+            tmpl_kv("is_ts", if is_ts { "true" } else { "" }),
         ]))
         w.close("}")
         w.blank()

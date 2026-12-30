@@ -6,33 +6,55 @@ const PY_ABI3_C_PREAMBLE_TMPL: str = r#"
 #define PY_SSIZE_T_CLEAN
 #define Py_LIMITED_API 0x030B0000
 #include <Python.h>
+#include <limits.h>
+#include <stdalign.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "{{pfx}}.h"
 
-static PyObject *plasma_py_finish_wire(uint32_t st, const uint8_t *scratch, uint64_t written, uint64_t spill) {
+#if defined(__GNUC__) || defined(__clang__)
+#define PLASMA_MAYBE_UNUSED __attribute__((unused))
+#else
+#define PLASMA_MAYBE_UNUSED
+#endif
+
+static PLASMA_MAYBE_UNUSED PyObject *plasma_py_finish_wire(uint32_t st, const uint8_t *scratch, uint64_t written, uint64_t spill) {
     if (st != PLASMA_STATUS_OK) {
         if (spill != 0) {{pfx}}_buf_free(spill);
         PyErr_Format(PyExc_RuntimeError, "Plasma FFI call failed with status %u", (unsigned)st);
         return NULL;
     }
-    if (blood_last_trap_code() != 0) {
+    if ({{trap_pfx}}_last_trap_code() != 0) {
         if (spill != 0) {{pfx}}_buf_free(spill);
-        const char *msg = blood_last_trap_msg();
+        const char *msg = {{trap_pfx}}_last_trap_msg();
         PyErr_Format(PyExc_RuntimeError, "Plasma Blood trap: %s", msg ? msg : "unknown");
         return NULL;
     }
     if (spill == 0) {
+        if (written > 4096) {
+            PyErr_Format(PyExc_RuntimeError, "Plasma inline wire length %llu exceeds scratch capacity", (unsigned long long)written);
+            return NULL;
+        }
         return PyBytes_FromStringAndSize((const char *)scratch, (Py_ssize_t)written);
+    }
+    if (written == 0) {
+        {{pfx}}_buf_free(spill);
+        return PyBytes_FromStringAndSize("", 0);
+    }
+    if (written > (uint64_t)PY_SSIZE_T_MAX) {
+        {{pfx}}_buf_free(spill);
+        PyErr_SetString(PyExc_OverflowError, "Plasma wire payload exceeds Py_ssize_t limit");
+        return NULL;
     }
     uint8_t *tmp = (uint8_t *)malloc((size_t)written);
     if (!tmp) {
         {{pfx}}_buf_free(spill);
         return PyErr_NoMemory();
     }
-    {{pfx}}_buf_drain(spill, tmp, (size_t)written);
-    PyObject *out = PyBytes_FromStringAndSize((const char *)tmp, (Py_ssize_t)written);
+    uint64_t drained = {{pfx}}_buf_drain(spill, tmp, (size_t)written);
+    uint64_t actual = drained <= written ? drained : written;
+    PyObject *out = PyBytes_FromStringAndSize((const char *)tmp, (Py_ssize_t)actual);
     free(tmp);
     return out;
 }
@@ -176,6 +198,7 @@ import sys
 from setuptools import Extension, setup
 
 ext_modules = []
+setup_options = {}
 {{#if use_abi3}}
 lib_dir = os.path.abspath("{{pfx}}")
 extra_link_args = []
@@ -196,17 +219,26 @@ ext_modules = [
         define_macros=[("Py_LIMITED_API", "0x030B0000")],
     )
 ]
+setup_options = {"bdist_wheel": {"py_limited_api": "cp311"}}
 {{/if}}
 
-setup(ext_modules=ext_modules)
+setup(ext_modules=ext_modules, options=setup_options)
 "#
 
 /// Generates a CPython Stable ABI (`Py_LIMITED_API 0x030B0000` / `abi3`) native C-extension
 /// (`_<module>_native.c`) providing 10x–50x faster calls than `ctypes` with GIL release
-/// (`Py_BEGIN_ALLOW_THREADS`) on hot loops, zero-copy buffer protocol slices, and stack-scratch wire calls.
+/// (`Py_BEGIN_ALLOW_THREADS`) on hot loops, aligned zero-copy buffer protocol slices, and stack-scratch wire calls.
 pub fn gen_python_abi3_c(c: Contract) -> str {
+    gen_python_abi3_c_with_rt_prefix(c, "")
+}
+
+/// Generates a CPython `abi3` native C-extension with an optional Blood runtime symbol
+/// prefix (`rt_prefix`) for `--rt-prefix` isolated libraries.
+pub fn gen_python_abi3_c_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     let m = lower_contract(c)
     let vars = m.base_vars()
+    let trap_pfx = if rt_prefix.is_empty() { "blood" } else { rt_prefix.clone() }
+    vars.insert("trap_pfx", trap_pfx)
     let w = CodeWriter.new("    ")
 
     w.emit_template(PY_ABI3_C_PREAMBLE_TMPL, vars)
@@ -382,7 +414,6 @@ priv fn emit_py_abi3_callable(mut w: CodeWriter, c: Contract, pfx: str, sym: str
     let fmt = std.text.Builder.new()
     let parse_addrs = std.text.Builder.new()
     let call_args = std.text.Builder.new()
-    let buf_vars: Vec<str> = []
     let cnt: u64 = 0
 
     if include_handle {
@@ -400,10 +431,11 @@ priv fn emit_py_abi3_callable(mut w: CodeWriter, c: Contract, pfx: str, sym: str
             let ect = abi3_c_type(pfx, elem)
             w.line("PyObject *po_${i} = NULL;")
             w.line("Py_buffer pb_${i};")
+            w.line("void *al_${i} = NULL;")
+            w.line("const ${ect} *sp_${i} = NULL;")
             fmt.push_str("O")
             parse_addrs.push_str(", &po_${i}")
-            buf_vars.push("${i}")
-            call_args.push_str("(const ${ect} *)pb_${i}.buf, (size_t)((size_t)pb_${i}.len / sizeof(${ect}))")
+            call_args.push_str("sp_${i}, (size_t)((size_t)pb_${i}.len / sizeof(${ect}))")
         } else if p.ty.kind == .Record {
             w.line("const char *pr_${i} = NULL;")
             w.line("Py_ssize_t pl_${i} = 0;")
@@ -427,7 +459,17 @@ priv fn emit_py_abi3_callable(mut w: CodeWriter, c: Contract, pfx: str, sym: str
         w.line("(void)args;")
     }
 
-    // Validate record sizes and acquire Py_buffers for slices
+    // Explicit signed 8-bit bounds checks (since CPython 'b' parses unsigned char 0..255)
+    for i in 0..params.len() {
+        if params[i].ty.kind == .I8 {
+            w.open("if (p_${i} < INT8_MIN || p_${i} > INT8_MAX) {")
+            w.line("PyErr_SetString(PyExc_OverflowError, \"signed 8-bit integer out of range (-128..127)\");")
+            w.line("return NULL;")
+            w.close("}")
+        }
+    }
+
+    // Validate record sizes and acquire Py_buffers for slices (with alignment guard against UB)
     for i in 0..params.len() {
         let p = params[i]
         if p.ty.kind == .Record {
@@ -446,14 +488,37 @@ priv fn emit_py_abi3_callable(mut w: CodeWriter, c: Contract, pfx: str, sym: str
         if p.ty.kind == .Slice && p.ty.args.len() > 0 {
             let ect = abi3_c_type(pfx, p.ty.args[0])
             w.open("if (PyObject_GetBuffer(po_${i}, &pb_${i}, PyBUF_SIMPLE) != 0) {")
-            for prev in acquired { w.line("PyBuffer_Release(&pb_${prev});") }
+            for prev in acquired {
+                w.line("free(al_${prev});")
+                w.line("PyBuffer_Release(&pb_${prev});")
+            }
             w.line("return NULL;")
             w.close("}")
             acquired.push("${i}")
             w.open("if (((size_t)pb_${i}.len % sizeof(${ect})) != 0) {")
-            for prev in acquired { w.line("PyBuffer_Release(&pb_${prev});") }
+            for prev in acquired {
+                w.line("free(al_${prev});")
+                w.line("PyBuffer_Release(&pb_${prev});")
+            }
             w.line("PyErr_Format(PyExc_ValueError, \"buffer byte length %zd is not a multiple of %zu\", pb_${i}.len, sizeof(${ect}));")
             w.line("return NULL;")
+            w.close("}")
+            w.open("if (pb_${i}.len > 0) {")
+            w.open("if ((((uintptr_t)pb_${i}.buf) % alignof(${ect})) != 0) {")
+            w.line("al_${i} = malloc((size_t)pb_${i}.len);")
+            w.open("if (!al_${i}) {")
+            for prev in acquired {
+                w.line("free(al_${prev});")
+                w.line("PyBuffer_Release(&pb_${prev});")
+            }
+            w.line("return PyErr_NoMemory();")
+            w.close("}")
+            w.line("memcpy(al_${i}, pb_${i}.buf, (size_t)pb_${i}.len);")
+            w.line("sp_${i} = (const ${ect} *)al_${i};")
+            w.dedent()
+            w.open("} else {")
+            w.line("sp_${i} = (const ${ect} *)pb_${i}.buf;")
+            w.close("}")
             w.close("}")
         }
     }
@@ -463,7 +528,10 @@ priv fn emit_py_abi3_callable(mut w: CodeWriter, c: Contract, pfx: str, sym: str
         w.line("Py_BEGIN_ALLOW_THREADS")
         w.line("${sym}(${cargs});")
         w.line("Py_END_ALLOW_THREADS")
-        for b in acquired { w.line("PyBuffer_Release(&pb_${b});") }
+        for b in acquired {
+            w.line("free(al_${b});")
+            w.line("PyBuffer_Release(&pb_${b});")
+        }
         w.line("Py_RETURN_NONE;")
     } else {
         let rct = abi3_c_type(pfx, ret)
@@ -471,7 +539,10 @@ priv fn emit_py_abi3_callable(mut w: CodeWriter, c: Contract, pfx: str, sym: str
         w.line("Py_BEGIN_ALLOW_THREADS")
         w.line("res = ${sym}(${cargs});")
         w.line("Py_END_ALLOW_THREADS")
-        for b in acquired { w.line("PyBuffer_Release(&pb_${b});") }
+        for b in acquired {
+            w.line("free(al_${b});")
+            w.line("PyBuffer_Release(&pb_${b});")
+        }
         if ret.kind == .Record {
             let _ = c
             w.line("return PyBytes_FromStringAndSize((const char *)&res, (Py_ssize_t)sizeof(res));")
@@ -504,7 +575,7 @@ priv fn abi3_c_type(pfx: str, t: TypeRef) -> str {
 priv fn abi3_scalar_parse(t: TypeRef, vn: str) -> (str, str, str) {
     match t.kind {
         .Bool => ("int ${vn} = 0;", "p", "${vn} != 0")
-        .I8 => ("signed char ${vn} = 0;", "b", "(int8_t)${vn}")
+        .I8 => ("int ${vn} = 0;", "i", "(int8_t)${vn}")
         .U8 => ("unsigned char ${vn} = 0;", "B", "(uint8_t)${vn}")
         .I16 => ("short ${vn} = 0;", "h", "(int16_t)${vn}")
         .U16 => ("unsigned short ${vn} = 0;", "H", "(uint16_t)${vn}")
@@ -531,7 +602,8 @@ priv fn abi3_ret_to_py(t: TypeRef, vn: str) -> str {
 }
 
 /// Generates a Python package `__init__.py` that automatically accelerates hot paths via
-/// the compiled CPython `abi3` native extension (`_<module>_native`) and transparently
+/// the compiled CPython `abi3` native extension (`_<module>_native`) — including sync direct,
+/// blittable record/slice, wire, async, stream, watch, and object methods — and transparently
 /// falls back to the bundled `ctypes` implementation (e.g. for foreign Python service callbacks).
 pub fn gen_python_abi3_init(c: Contract) -> str {
     let m = lower_contract(c)
@@ -593,48 +665,102 @@ pub fn gen_python_abi3_init(c: Contract) -> str {
     w.dedent()
     w.blank()
 
-    // Helper for packing blittable POD records / slices into raw bytes for CPython abi3
+    w.open("def _pack_scalar_slice(ctype: Any, items: Any) -> Any:")
+    w.line("if isinstance(items, (bytes, bytearray, memoryview)): return items")
+    w.line("return bytes((ctype * len(items))(*items))")
+    w.dedent()
+    w.blank()
+
+    // Recursive helpers for packing/unpacking blittable POD records & slices for CPython abi3
     for lr in m.records {
         let r = lr.def
         if r.blittable {
-            w.open("def _pack_${lr.snake}_bytes(v: ${r.name}) -> bytes:")
-            w.line("return bytes(v._to_c())")
-            w.dedent()
-            w.open("def _pack_${lr.snake}_slice_bytes(items: Sequence[${r.name}]) -> bytes:")
-            w.line("if isinstance(items, (bytes, bytearray, memoryview)): return bytes(items)")
-            w.line("arr = (_C_${r.name} * len(items))(*(it._to_c() for it in items))")
-            w.line("return bytes(arr)")
-            w.dedent()
-            w.open("def _unpack_${lr.snake}_bytes(raw: bytes) -> ${r.name}:")
-            w.line("c_val = _C_${r.name}.from_buffer_copy(raw)")
+            w.open("def _from_c_${lr.snake}(c_val: _C_${r.name}) -> ${r.name}:")
             let args = std.text.Builder.new()
             for i in 0..r.fields.len() {
                 if i > 0 { args.push_str(", ") }
                 let fld = r.fields[i]
                 if fld.ty.kind == .Enum {
                     args.push_str("${fld.ty.name}(c_val.${fld.name})")
+                } else if fld.ty.kind == .Record {
+                    args.push_str("_from_c_${to_snake(fld.ty.name)}(c_val.${fld.name})")
                 } else {
                     args.push_str("c_val.${fld.name}")
                 }
             }
             w.line("return ${r.name}(${args.finish()})")
             w.dedent()
+            w.open("def _pack_${lr.snake}_bytes(v: ${r.name}) -> bytes:")
+            w.line("return bytes(v._to_c())")
+            w.dedent()
+            w.open("def _pack_${lr.snake}_slice_bytes(items: Sequence[${r.name}]) -> Any:")
+            w.line("if isinstance(items, (bytes, bytearray, memoryview)): return items")
+            w.line("arr = (_C_${r.name} * len(items))(*(it._to_c() for it in items))")
+            w.line("return bytes(arr)")
+            w.dedent()
+            w.open("def _unpack_${lr.snake}_bytes(raw: bytes) -> ${r.name}:")
+            w.line("return _from_c_${lr.snake}(_C_${r.name}.from_buffer_copy(raw))")
+            w.dedent()
             w.blank()
         }
     }
 
+    // Subclasses for objects so non-service blittable/direct object methods run directly on _native
+    for lo in m.objects {
+        w.open("class ${lo.name}(_Ctypes${lo.name}):")
+        w.line("__slots__ = ()")
+        let emitted_any = false
+        for lm in lo.methods {
+            let md = lm.def
+            if md.kind == .Constructor || lm.has_services || lm.is_async || lm.uses_stream_sink || md.pass_mode == .Wire {
+                continue
+            }
+            emitted_any = true
+            let ps = std.text.Builder.new()
+            let fwd = std.text.Builder.new()
+            let nat_args = std.text.Builder.new()
+            nat_args.push_str("self._handle")
+            for i in 0..md.params.len() {
+                let p = md.params[i]
+                ps.push_str(", ${p.name}: Any")
+                if i > 0 { fwd.push_str(", ") }
+                fwd.push_str(p.name)
+                nat_args.push_str(", ${py_abi3_arg_expr(p)}")
+            }
+            w.open("def ${md.name}(self${ps.finish()}) -> Any:")
+            w.open("if self._lib._native is not None:")
+            emit_py_abi3_return(mut w, "self._lib", "self._lib._native.${md.c_symbol}(${nat_args.finish()})", md.ret)
+            w.dedent()
+            w.line("return super().${md.name}(${fwd.finish()})")
+            w.dedent()
+        }
+        if !emitted_any {
+            w.line("pass")
+        }
+        w.dedent()
+        w.blank()
+    }
+
     w.open("class _Abi3DirectProxy:")
-    w.line("\"\"\"Routes Tier-0 direct C-ABI symbols to the compiled abi3 C-extension, falling back to ctypes.\"\"\"")
-    w.line("__slots__ = (\"_cdll\", \"_native\", \"_direct_syms\")")
-    w.open("def __init__(self, cdll: Any, native: Any, direct_syms: frozenset[str]) -> None:")
+    w.line("\"\"\"Routes Tier-0 direct, watch, stream-lifecycle, and async-lifecycle C-ABI symbols to the compiled abi3 C-extension.\"\"\"")
+    w.line("__slots__ = (\"_cdll\", \"_native\", \"_direct_syms\", \"_aliases\")")
+    w.open("def __init__(self, cdll: Any, native: Any, direct_syms: frozenset[str], aliases: dict[str, str]) -> None:")
     w.line("self._cdll = cdll")
     w.line("self._native = native")
     w.line("self._direct_syms = direct_syms")
+    w.line("self._aliases = aliases")
     w.dedent()
     w.open("def __getattr__(self, name: str) -> Any:")
-    w.open("if self._native is not None and name in self._direct_syms:")
+    w.open("if self._native is not None:")
+    w.line("alias = self._aliases.get(name)")
+    w.open("if alias is not None:")
+    w.line("fn = getattr(self._native, alias, None)")
+    w.line("if fn is not None: return fn")
+    w.dedent()
+    w.open("if name in self._direct_syms:")
     w.line("fn = getattr(self._native, name, None)")
     w.line("if fn is not None: return fn")
+    w.dedent()
     w.dedent()
     w.line("return getattr(self._cdll, name)")
     w.dedent()
@@ -663,6 +789,19 @@ pub fn gen_python_abi3_init(c: Contract) -> str {
     w.open("_ABI3_DIRECT_SYMS: frozenset[str] = frozenset({")
     for s in direct_syms { w.line("\"${s}\",") }
     w.close("})")
+    w.open("_ABI3_DIRECT_ALIASES: dict[str, str] = {")
+    if m.has_async {
+        w.line("\"${m.sym_async_cancel}\": \"async_cancel\",")
+        w.line("\"${m.sym_async_free}\": \"async_free\",")
+    }
+    if m.has_sink_streams {
+        w.line("\"${m.sym_stream_close}\": \"stream_close\",")
+        w.line("\"${m.sym_stream_free}\": \"stream_free\",")
+    }
+    if m.has_watch_objects {
+        w.line("\"${m.sym_watch_next}\": \"watch_next\",")
+    }
+    w.close("}")
     w.blank()
 
     w.open("class ${m.mod_pascal}Library(_CtypesLibrary):")
@@ -676,7 +815,7 @@ pub fn gen_python_abi3_init(c: Contract) -> str {
     w.open("if got != PLASMA_ABI_HASH:")
     w.line("raise RuntimeError(f\"Blood Plasma abi3 ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}\")")
     w.dedent()
-    w.line("self._lib = _Abi3DirectProxy(self._lib, self._native, _ABI3_DIRECT_SYMS)")
+    w.line("self._lib = _Abi3DirectProxy(self._lib, self._native, _ABI3_DIRECT_SYMS, _ABI3_DIRECT_ALIASES)")
     w.dedent()
     w.dedent()
     w.blank()
@@ -694,7 +833,91 @@ pub fn gen_python_abi3_init(c: Contract) -> str {
     w.dedent()
     w.blank()
 
-    // Override non-service Tier 0 & Tier 1 standalone functions for zero-ctypes native abi3 execution!
+    if m.has_async {
+        w.open("def _start_async(self, sym: str, payload: bytes, handle: int | None = None, vt_ptrs: tuple[Any, ...] = ()) -> int:")
+        w.open("if self._native is not None and not vt_ptrs:")
+        w.line("fn = getattr(self._native, sym, None)")
+        w.open("if fn is not None:")
+        w.line("return int(fn(payload) if handle is None else fn(handle, payload))")
+        w.dedent()
+        w.dedent()
+        w.line("return super()._start_async(sym, payload, handle, vt_ptrs)")
+        w.dedent()
+        w.blank()
+        w.open("async def _await_async(self, async_handle: int, drop_ctor_fn: Any = None, ctor_has_error: bool = False) -> bytes:")
+        w.open("if self._native is None:")
+        w.line("return await super()._await_async(async_handle, drop_ctor_fn, ctor_has_error)")
+        w.dedent()
+        w.open("if async_handle == 0:")
+        w.line("raise RuntimeError(\"Plasma async start failed\")")
+        w.dedent()
+        w.line("native = self._native")
+        w.line("fut: Any = None")
+        w.open("try:")
+        w.line("loop = asyncio.get_running_loop()")
+        w.line("fut = loop.run_in_executor(None, native.async_await, async_handle)")
+        w.dedent()
+        w.open("except BaseException:")
+        w.line("native.async_free(async_handle)")
+        w.line("raise")
+        w.dedent()
+        w.open("try:")
+        w.line("st, data = await asyncio.shield(fut)")
+        w.dedent()
+        w.open("except asyncio.CancelledError:")
+        w.line("native.async_cancel(async_handle)")
+        w.open("while not fut.done():")
+        w.open("try:")
+        w.line("await asyncio.shield(fut)")
+        w.dedent()
+        w.open("except asyncio.CancelledError:")
+        w.line("pass")
+        w.dedent()
+        w.dedent()
+        w.open("if drop_ctor_fn is not None and not fut.cancelled() and fut.exception() is None:")
+        w.line("done_st, done_data = fut.result()")
+        w.open("if done_st == 0 and done_data:")
+        w.line("pr = PlasmaWireReader(done_data)")
+        w.open("if not ctor_has_error or pr.read_u8() == 0:")
+        w.line("leaked_h = pr.read_u64()")
+        w.line("if leaked_h != 0: drop_ctor_fn(leaked_h)")
+        w.dedent()
+        w.dedent()
+        w.dedent()
+        w.line("raise")
+        w.dedent()
+        w.open("if st == 6:")
+        w.line("raise asyncio.CancelledError(\"Blood Plasma async operation cancelled\")")
+        w.dedent()
+        w.open("if st != 0:")
+        w.line("raise RuntimeError(f\"Plasma async FFI failed with status {st}\")")
+        w.dedent()
+        w.line("return data")
+        w.dedent()
+        w.blank()
+    }
+
+    if m.has_sink_streams {
+        w.open("def _subscribe_stream(self, sym: str, payload: bytes, capacity: int, handle: int | None = None, vt_ptrs: tuple[Any, ...] = ()) -> int:")
+        w.open("if self._native is not None and not vt_ptrs:")
+        w.line("fn = getattr(self._native, sym, None)")
+        w.open("if fn is not None:")
+        w.line("return int(fn(payload, int(capacity)) if handle is None else fn(handle, payload, int(capacity)))")
+        w.dedent()
+        w.dedent()
+        w.line("return super()._subscribe_stream(sym, payload, capacity, handle, vt_ptrs)")
+        w.dedent()
+        w.blank()
+        w.open("def _stream_next_blocking(self, sub_handle: int) -> bytes | None:")
+        w.open("if self._native is not None:")
+        w.line("return self._native.stream_next(sub_handle)")
+        w.dedent()
+        w.line("return super()._stream_next_blocking(sub_handle)")
+        w.dedent()
+        w.blank()
+    }
+
+    // Override non-service Tier 0 & Tier 1 standalone functions for zero-ctypes native abi3 execution
     for lf in m.functions {
         if lf.has_services || lf.is_async || lf.uses_stream_sink || lf.def.pass_mode == .Wire { continue }
         let f = lf.def
@@ -706,37 +929,105 @@ pub fn gen_python_abi3_init(c: Contract) -> str {
             ps.push_str(", ${p.name}: Any")
             if i > 0 { fwd.push_str(", "); nat_args.push_str(", ") }
             fwd.push_str(p.name)
-            if p.ty.kind == .Record {
-                nat_args.push_str("_pack_${to_snake(p.ty.name)}_bytes(${p.name})")
-            } else if p.ty.kind == .Slice && p.ty.args.len() > 0 && p.ty.args[0].kind == .Record {
-                nat_args.push_str("_pack_${to_snake(p.ty.args[0].name)}_slice_bytes(${p.name})")
-            } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
-                nat_args.push_str("bytes((${py_abi3_ctype_name(p.ty.args[0])} * len(${p.name}))(*${p.name}))")
-            } else if p.ty.kind == .Enum {
-                nat_args.push_str("int(${p.name})")
-            } else {
-                nat_args.push_str(p.name)
-            }
+            nat_args.push_str(py_abi3_arg_expr(p))
         }
         w.open("def ${f.name}(self${ps.finish()}) -> Any:")
         w.open("if self._native is not None:")
-        if f.ret.kind == .Record {
-            w.line("return _unpack_${to_snake(f.ret.name)}_bytes(self._native.${f.c_symbol}(${nat_args.finish()}))")
-        } else if f.ret.kind == .Enum {
-            w.line("return ${f.ret.name}(self._native.${f.c_symbol}(${nat_args.finish()}))")
-        } else {
-            w.line("return self._native.${f.c_symbol}(${nat_args.finish()})")
-        }
+        emit_py_abi3_return(mut w, "self", "self._native.${f.c_symbol}(${nat_args.finish()})", f.ret)
         w.dedent()
         w.line("return super().${f.name}(${fwd.finish()})")
         w.dedent()
         w.blank()
+    }
+
+    // Override object constructors so instances use our abi3-accelerated object subclasses
+    for lo in m.objects {
+        for lm in lo.methods {
+            let md = lm.def
+            if md.kind != .Constructor { continue }
+            let ctor_fn = if md.name == "new" { "create_${lo.snake}" } else { "create_${lo.snake}_${to_snake(md.name)}" }
+            let ps = std.text.Builder.new()
+            let fwd = std.text.Builder.new()
+            let nat_args = std.text.Builder.new()
+            let cnt: u64 = 0
+            for p in md.params {
+                ps.push_str(", ${p.name}: Any")
+                if cnt > 0 { fwd.push_str(", "); nat_args.push_str(", ") }
+                fwd.push_str(p.name)
+                nat_args.push_str(py_abi3_arg_expr(p))
+                cnt += 1
+            }
+            for s in lm.svcs {
+                let sn = to_snake(s)
+                ps.push_str(", ${sn}: Any")
+                if cnt > 0 { fwd.push_str(", ") }
+                fwd.push_str(sn)
+                cnt += 1
+            }
+            if lm.is_async {
+                w.open("async def ${ctor_fn}(self${ps.finish()}) -> ${lo.name}:")
+                w.line("obj = await super().${ctor_fn}(${fwd.finish()})")
+                w.line("obj.__class__ = ${lo.name}")
+                w.line("return obj  # type: ignore[return-value]")
+                w.dedent()
+                w.blank()
+            } else if !lm.has_services && md.pass_mode != .Wire {
+                w.open("def ${ctor_fn}(self${ps.finish()}) -> ${lo.name}:")
+                w.open("if self._native is not None:")
+                w.line("return ${lo.name}(self, int(self._native.${md.c_symbol}(${nat_args.finish()})))")
+                w.dedent()
+                w.line("obj = super().${ctor_fn}(${fwd.finish()})")
+                w.line("obj.__class__ = ${lo.name}")
+                w.line("return obj  # type: ignore[return-value]")
+                w.dedent()
+                w.blank()
+            } else {
+                w.open("def ${ctor_fn}(self${ps.finish()}) -> ${lo.name}:")
+                w.line("obj = super().${ctor_fn}(${fwd.finish()})")
+                w.line("obj.__class__ = ${lo.name}")
+                w.line("return obj  # type: ignore[return-value]")
+                w.dedent()
+                w.blank()
+            }
+        }
     }
     w.dedent()
 
     w.line("def load(lib_path: str | Path | None = None, *, use_abi3: bool = True) -> ${m.mod_pascal}Library:")
     w.line("    return ${m.mod_pascal}Library(lib_path, use_abi3=use_abi3)")
     w.finish()
+}
+
+priv fn py_abi3_arg_expr(p: ParamDef) -> str {
+    if p.ty.kind == .Record {
+        return "_pack_${to_snake(p.ty.name)}_bytes(${p.name})"
+    }
+    if p.ty.kind == .Slice && p.ty.args.len() > 0 && p.ty.args[0].kind == .Record {
+        return "_pack_${to_snake(p.ty.args[0].name)}_slice_bytes(${p.name})"
+    }
+    if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+        return "_pack_scalar_slice(${py_abi3_ctype_name(p.ty.args[0])}, ${p.name})"
+    }
+    if p.ty.kind == .Enum {
+        return "int(${p.name})"
+    }
+    if p.ty.kind == .Object {
+        return "${p.name}._handle"
+    }
+    p.name.clone()
+}
+
+priv fn emit_py_abi3_return(mut w: CodeWriter, lib_expr: str, call_expr: str, ret: TypeRef) {
+    match ret.kind {
+        .Unit => {
+            w.line(call_expr)
+            w.line("return None")
+        }
+        .Record => w.line("return _unpack_${to_snake(ret.name)}_bytes(${call_expr})")
+        .Enum => w.line("return ${ret.name}(${call_expr})")
+        .Object => w.line("return ${ret.name}(${lib_expr}, int(${call_expr}))")
+        _ => w.line("return ${call_expr}")
+    }
 }
 
 priv fn py_abi3_ctype_name(t: TypeRef) -> str {
@@ -768,7 +1059,7 @@ pub fn gen_python_pyi(c: Contract) -> str {
     w.line("from dataclasses import dataclass")
     w.line("from enum import IntEnum")
     w.line("from pathlib import Path")
-    w.line("from typing import AsyncIterator, Protocol, Sequence")
+    w.line("from typing import AsyncIterator, Protocol, Sequence, TypeAlias")
     w.blank()
     w.line("PLASMA_ABI_HASH: int")
     w.line("PLASMA_WIRE_VERSION: int")
@@ -793,13 +1084,20 @@ pub fn gen_python_pyi(c: Contract) -> str {
             for v in e.variants { w.line("${to_screaming(v.name)} = ${v.tag}") }
             w.dedent()
         } else {
-            for v in e.variants {
+            let union_b = std.text.Builder.new()
+            for i in 0..e.variants.len() {
+                let v = e.variants[i]
                 w.line("@dataclass(frozen=True, slots=True)")
                 w.open("class ${e.name}_${v.name}:")
                 if v.fields.is_empty() { w.line("...") } else {
                     for f in v.fields { w.line("${f.name}: ${pyi_type(f.ty)}") }
                 }
                 w.dedent()
+                if i > 0 { union_b.push_str(" | ") }
+                union_b.push_str("${e.name}_${v.name}")
+            }
+            if !e.variants.is_empty() {
+                w.line("${e.name}: TypeAlias = ${union_b.finish()}")
             }
         }
         w.blank()

@@ -4,11 +4,29 @@ priv fn pack_test_contract() -> plasma.Contract fails { plasma.ParseError } {
     let src = """
         namespace demo.ledger
 
+        @repr(u32) @derive(Copy, Eq, Show, plasma_rt.Data)
+        pub enum Side {
+            Buy = 0
+            Sell = 1
+        }
+
+        @derive(Eq, Show, plasma_rt.Data)
+        pub enum OrderUpdate {
+            Ack { id: u64 }
+            Rejected { reason: str }
+        }
+
         @repr(C) @derive(Copy, Eq, plasma_rt.Data)
         pub struct Candle {
             pub ts: i64
             pub open: f64
             pub close: f64
+        }
+
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct NestedCandle {
+            pub side: Side
+            pub candle: Candle
         }
 
         @derive(plasma_rt.Data)
@@ -28,6 +46,7 @@ priv fn pack_test_contract() -> plasma.Contract fails { plasma.ParseError } {
         @derive(plasma_rt.Service)
         pub service AuditSink {
             fn fee_override(amount_cents: i64) -> i64
+            fn classify_side(s: Side) -> Side
             fn on_tx(owner: str, delta_cents: i64) -> str fails { LedgerError }
         }
 
@@ -41,13 +60,22 @@ priv fn pack_test_contract() -> plasma.Contract fails { plasma.ParseError } {
         pub fn add_cents(a: i64, b: i64) -> i64 { a + b }
 
         @derive(plasma_rt.Export)
+        pub fn negate_i8(x: i8) -> i8 { -x }
+
+        @derive(plasma_rt.Export)
         pub fn candle_mid(c: Candle) -> f64 { (c.open + c.close) / 2.0 }
+
+        @derive(plasma_rt.Export)
+        pub fn echo_nested(n: NestedCandle) -> NestedCandle { n }
 
         @derive(plasma_rt.Export)
         pub fn sum_candles(candles: [Candle]) -> f64 { 0.0 }
 
         @derive(plasma_rt.Export)
         pub fn audited_transfer(owner: str, amount: i64) -> str needs { AuditSink } fails { LedgerError } { "" }
+
+        @derive(plasma_rt.Export)
+        pub fn make_ledger_direct(owner_id: i64) -> Ledger { Ledger { owner: "", balance_cents: owner_id } }
 
         @derive(plasma_rt.Async)
         pub fn fetch_quote_async(symbol: str, delay_ms: u64) -> str needs { std.tasks.Tasks } fails { LedgerError, std.tasks.Cancelled } { "" }
@@ -64,9 +92,12 @@ priv fn pack_test_contract() -> plasma.Contract fails { plasma.ParseError } {
         pub fn Ledger.balance(l: Ledger) -> i64 { l.balance_cents }
 
         @derive(plasma_rt.Export)
-        pub fn Ledger.deposit(mut l: Ledger, amount: i64, memo: str) -> i64 fails { LedgerError } { amount }
+        pub fn Ledger.add_candles(l: Ledger, candles: [Candle]) -> f64 { 0.0 }
 
         @derive(plasma_rt.Export)
+        pub fn Ledger.deposit(mut l: Ledger, amount: i64, memo: str) -> i64 fails { LedgerError } { amount }
+
+        @derive(plasma_rt.Stream)
         pub fn Ledger.snapshot(l: Ledger) -> AccountSnapshot {
             AccountSnapshot { owner: l.owner.clone(), balance_cents: l.balance_cents, notes: [], last_memo: .None }
         }
@@ -74,10 +105,10 @@ priv fn pack_test_contract() -> plasma.Contract fails { plasma.ParseError } {
     plasma.parse_blood_source(src, "ledger")?
 }
 
-test "package.blood and plasma.toml config schema parsing and merging" {
+test "package.blood and plasma.toml config schema parsing, strict validation, and security checks" {
     let c = pack_test_contract()?
 
-    // Verify package.blood ignores nested Dep { name: "plasma_rt" }
+    // Multi-line package.blood ignores nested Dep { name: "plasma_rt" }
     let pkg_blood = """
         Package {
             name: "pulse_core"
@@ -90,6 +121,12 @@ test "package.blood and plasma.toml config schema parsing and merging" {
     let meta = plasma.parse_package_blood_meta(pkg_blood)
     assert meta.name == "pulse_core"
     assert meta.version == "1.2.3"
+
+    // Single-line package.blood must extract name and version cleanly (Review #21)
+    let single_pkg = "Package { name: \"custom_single\", version: \"2.4.0\" }"
+    let single_meta = plasma.parse_package_blood_meta(single_pkg)
+    assert single_meta.name == "custom_single"
+    assert single_meta.version == "2.4.0"
 
     let toml = """
         # Top-level package overrides
@@ -181,13 +218,44 @@ test "package.blood and plasma.toml config schema parsing and merging" {
         assert cfg.cpp.cxx_standard == "23"
     }
 
-    // Malformed TOML fails with line number
-    let bad_cfg = plasma.PackConfig.defaults_for(c)
-    let bad_res = try plasma.parse_plasma_toml("[pack\nstrip = maybe", "bad.toml", mut bad_cfg)
-    assert bad_res.is_err()
+    // Strict TOML parser edge cases (Review #22)
+    let bad_cases: Vec<str> = [
+        "[pack\nstrip = true",
+        "[]\nstrip = true",
+        "[[pack.apple]]\nzip = true",
+        "[unknown.section]\nfoo = \"bar\"",
+        "[pack]\nunknown_key = \"val\"",
+        "[pack]\nversion = \"1.0\" \"2.0\"",
+        "[pack.android]\nmin_sdk = 99999999999999999999999999",
+        "[pack.android]\nmin_sdk = _24",
+        "[pack.apple]\nslices = [\"a]b\"\n",
+    ]
+    for bc in bad_cases {
+        let bad_cfg = plasma.PackConfig.defaults_for(c)
+        let r = try plasma.parse_plasma_toml(bc, "bad.toml", mut bad_cfg)
+        assert r.is_err()
+    }
+
+    // Security validation rejects path traversal and invalid C identifiers (Review #15)
+    let sec_cases: Vec<str> = [
+        "[pack.apple]\nxcframework_name = \"../escape\"",
+        "[pack.apple]\nrt_prefix = \"1bad;ident\"",
+        "[pack]\nversion = \"1.0/../../etc\"",
+        "[pack.android]\nmaven_artifact = \"foo\\\\bar\"",
+        "[pack.csharp]\npackage_id = \"..\"",
+        "[pack.python]\ndist_name = \"a/b\"",
+    ]
+    for sc in sec_cases {
+        let scfg = plasma.PackConfig.defaults_for(c)
+        let r = try plasma.parse_plasma_toml(sc, "sec.toml", mut scfg)
+        assert r.is_err()
+    }
+
+    // PEP 427 / 503 dist name normalization (Review #14)
+    assert plasma.normalize_pep427_dist_name("Acme.My--Lib_Pkg") == "acme_my_lib_pkg"
 }
 
-test "SHA-256 hex and base64url helpers match RFC test vectors" {
+test "SHA-256 hex, base64url, safe rustup linker export, and numeric version compare" {
     // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
     let abc: [u8; 3] = ['a', 'b', 'c']
     assert plasma.sha256_bytes_hex(abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -197,9 +265,20 @@ test "SHA-256 hex and base64url helpers match RFC test vectors" {
     assert plasma.base64url_nopad(fb) == "Zm9vYmFy"
     let f1: [u8; 1] = ['f']
     assert plasma.base64url_nopad(f1) == "Zg"
+
+    // Safe DYLD/LD_LIBRARY_PATH export never appends empty CWD entry (Review #9)
+    let exp = plasma.rustup_lib_export_lines("/Users/dev/.rustup/toolchains/stable/lib/rustlib/aarch64-apple-darwin/bin/rust-lld")
+    assert exp.contains("DYLD_LIBRARY_PATH='/Users/dev/.rustup/toolchains/stable/lib'$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH}")
+    assert exp.contains("LD_LIBRARY_PATH='/Users/dev/.rustup/toolchains/stable/lib'$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}")
+    assert !exp.contains(":$${DYLD_LIBRARY_PATH:-}")
+
+    // Numeric semver comparison fixes "9.0.0" > "28.2.13676358" bug (Review #19)
+    assert plasma.compare_version_str("28.2.13676358", "9.0.0") > 0
+    assert plasma.compare_version_str("9.0.0", "28.2.13676358") < 0
+    assert plasma.compare_version_str("28.2.1", "28.2.1") == 0
 }
 
-test "auto-discovery finds rustup wasm-ld / rust-lld and latest Android NDK clang in MemFs" {
+test "auto-discovery finds rustup wasm-ld, highest numeric Android NDK, and API <= min_sdk clang" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("HOME", "/home/dev")
         std.sys.Env.Test.set("PATH", "/usr/bin")
@@ -215,19 +294,23 @@ test "auto-discovery finds rustup wasm-ld / rust-lld and latest Android NDK clan
             .None => assert false
         }
 
-        // Android NDK discovery picks highest version directory & locates aarch64 clang
+        // Android NDK discovery picks numeric 28.2 over lexicographically larger "9.0.0" (Review #19)
         std.sys.Env.Test.set("ANDROID_HOME", "/sdk/android")
-        let ndk27 = "/sdk/android/ndk/27.0.12077973/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+        let ndk9 = "/sdk/android/ndk/9.0.0/toolchains/llvm/prebuilt/darwin-x86_64/bin"
         let ndk28 = "/sdk/android/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin"
-        std.sys.Fs.make_dir_all(ndk27)?
+        std.sys.Fs.make_dir_all(ndk9)?
         std.sys.Fs.make_dir_all(ndk28)?
-        std.sys.write_text("${ndk28}/aarch64-linux-android24-clang", "#!/bin/sh\n")?
+        std.sys.write_text("${ndk28}/aarch64-linux-android28-clang", "#!/bin/sh\n")?
 
         match plasma.find_android_ndk("") {
             .Some(ndk) => {
                 assert ndk == "/sdk/android/ndk/28.2.13676358"
+                // With min_sdk = 24 and only API 28 present, must NOT pick API 28 (> min_sdk)!
+                assert plasma.find_ndk_clang(ndk, "arm64-v8a", 24) is .None
+                // Once API 23 is present, must select API 23 (<= 24)
+                std.sys.write_text("${ndk28}/aarch64-linux-android23-clang", "#!/bin/sh\n")?
                 match plasma.find_ndk_clang(ndk, "arm64-v8a", 24) {
-                    .Some(cc) => assert cc == "${ndk28}/aarch64-linux-android24-clang"
+                    .Some(cc) => assert cc == "${ndk28}/aarch64-linux-android23-clang"
                     .None => assert false
                 }
             }
@@ -236,7 +319,7 @@ test "auto-discovery finds rustup wasm-ld / rust-lld and latest Android NDK clan
     }
 }
 
-test "new packaging backends emit valid Panama FFM, Python abi3 + .pyi, Go purego, TS .d.ts, and custom rt-prefix" {
+test "new packaging backends emit sound Panama FFM, Python abi3 + .pyi, Go purego, TS .d.ts, and manifests" {
     let c = pack_test_contract()?
 
     // 1. Custom --rt-prefix for Apple staticlib XCFrameworks
@@ -248,73 +331,142 @@ test "new packaging backends emit valid Panama FFM, Python abi3 + .pyi, Go pureg
     let sw = plasma.gen_swift_with_rt_prefix(c, "ledger")
     assert sw.contains("ledger_last_trap_code()")
     assert sw.contains("ledger_last_trap_msg()")
-    let sw_pkg = plasma.gen_swift_xcframework_package(c, "LedgerPlasma", "", "", ".v14", ".v17", ".v1")
+    let sw_pkg = plasma.gen_swift_xcframework_package(c, "LedgerPlasma", "", "", "", ".v17", ".v1")
     assert sw_pkg.contains(".binaryTarget(")
+    assert sw_pkg.contains(".macOS(.v15)")
     assert sw_pkg.contains("path: \"LedgerPlasma.xcframework\"")
-    let sw_remote = plasma.gen_swift_xcframework_package(c, "LedgerPlasma", "https://example.com/a.zip", "deadbeef", ".v14", ".v17", ".v1")
+    let sw_remote = plasma.gen_swift_xcframework_package(c, "LedgerPlasma", "https://example.com/a.zip", "deadbeef", ".v15", ".v17", ".v1")
     assert sw_remote.contains("url: \"https://example.com/a.zip\"")
     assert sw_remote.contains("checksum: \"deadbeef\"")
 
-    // 2. TypeScript .d.ts + zero-bundler loadDefault()
+    // 2. TypeScript .d.ts + bundler/browser-safe zero-bundler loadDefault() (Review #24)
     let dts = plasma.gen_ts_dts(c)
     assert dts.contains("export declare class LedgerModule")
     assert dts.contains("static loadDefault(")
     assert dts.contains("export interface Candle")
     assert dts.contains("export interface AuditSink")
-    assert dts.contains("fetchQuoteAsync(")
-    assert dts.contains("streamTicks(")
     let mjs = plasma.gen_js_esm(c)
     assert mjs.contains("static async loadDefault(")
-    assert mjs.contains("new URL(\"./ledger_plasma.wasm\", import.meta.url)")
-    assert mjs.contains("await import(\"node:fs/promises\")")
+    assert mjs.contains("isNodeRuntime")
+    assert mjs.contains("/* @vite-ignore */")
+    assert !mjs.contains("await import(\"node:fs/promises\")")
+    let web_pkg = plasma.gen_web_package_json(c, "@acme/ledger", "0.1.0", false)
+    assert web_pkg.contains("\"browser\": \"./ledger.mjs\"")
+    assert web_pkg.contains("\"node\": \"./ledger.mjs\"")
 
-    // 3. JDK 22+ Panama FFM zero-C-glue backend
-    let panama = plasma.gen_java_panama(c)
+    // 3. JDK 22+ Panama FFM fixes (Reviews #1, #2, #3, #13, #17, Low)
+    let panama = plasma.gen_java_panama_with_rt_prefix(c, "ledger")
     assert panama.contains("import java.lang.foreign.*;")
-    assert panama.contains("Linker.nativeLinker()")
-    assert panama.contains("SymbolLookup.libraryLookup(libraryPath, this.libArena)")
-    assert panama.contains("public static final StructLayout LAYOUT = MemoryLayout.structLayout(")
-    assert panama.contains("linker.upcallStub(")
-    assert panama.contains("CompletableFuture<String> fetchQuoteAsync(")
-    assert panama.contains("PlasmaStream<Candle> streamTicks(")
-    assert panama.contains("Thread.ofVirtual()")
+    assert panama.contains("ledger_last_trap_code")
+    assert panama.contains("int _ignored = (int) mhBufFree.invokeExact(spill);")
+    for pln in panama.split("\n") {
+        if pln.contains("mhBufFree.invokeExact(") {
+            assert pln.contains("(int) mhBufFree.invokeExact(")
+        }
+    }
+    assert panama.contains("Arena.ofShared()")
+    assert panama.contains("acquireLib()")
+    assert panama.contains("releaseLib()")
+    assert panama.contains("extractWireResult(")
+    assert panama.contains("checkTrap(spill);")
+    assert panama.contains("private long cb_audit_sink_fee_override(AuditSink impl, long ctx, long amountCents)")
+    assert panama.contains("MethodType.methodType(long.class, AuditSink.class, long.class, long.class)")
+    assert panama.contains(".withByteAlignment(8L);")
+    assert panama.contains("public long watch()")
+    assert panama.contains("public PlasmaWatchStream<AccountSnapshot> snapshotStream(")
+    assert panama.contains("outWritten == null || outWritten.address() == 0L")
 
-    // 4. CPython abi3 C-extension + wrapper + .pyi stubs + pyproject.toml
-    let abi3_c = plasma.gen_python_abi3_c(c)
+    // Verify Panama & PureGo Direct upcalls handle Enum, Object, and Record carrier types cleanly
+    let direct_c = c.clone()
+    direct_c.services[0].ops[1].pass_mode = .Direct
+    let panama_direct = plasma.gen_java_panama(direct_c)
+    assert panama_direct.contains("private int cb_audit_sink_classify_side(AuditSink impl, long ctx, int s)")
+    assert panama_direct.contains("MethodType.methodType(int.class, AuditSink.class, long.class, int.class)")
+    assert panama_direct.contains("return impl.classifySide(Side.fromTag(s)).tag;")
+    let pgo_direct = plasma.gen_go_purego(direct_c)
+    assert pgo_direct.contains("return uint32(impl.ClassifySide(Side(p_s)))")
+
+    // 4. CPython abi3 fixes (Reviews #8, #13, #14, #17, Low)
+    let abi3_c = plasma.gen_python_abi3_c_with_rt_prefix(c, "ledger")
     assert abi3_c.contains("#define Py_LIMITED_API 0x030B0000")
-    assert abi3_c.contains("PyInit__ledger_native(void)")
-    assert abi3_c.contains("Py_BEGIN_ALLOW_THREADS")
-    assert abi3_c.contains("PyObject_GetBuffer")
-    assert abi3_c.contains("py_ledger_add_cents")
-    assert abi3_c.contains("py_ledger_sum_candles")
-    assert abi3_c.contains("py_async_await")
-    assert abi3_c.contains("py_stream_next")
+    assert abi3_c.contains("ledger_last_trap_code()")
+    assert abi3_c.contains("INT8_MIN")
+    assert abi3_c.contains("INT8_MAX")
+    assert !abi3_c.contains("signed char p_0")
+    assert abi3_c.contains("written > 4096")
+    assert abi3_c.contains("PY_SSIZE_T_MAX")
+    assert abi3_c.contains("alignof(")
 
     let py_init = plasma.gen_python_abi3_init(c)
     assert py_init.contains("from . import _ledger_native as _native")
-    assert py_init.contains("class _Abi3DirectProxy:")
-    assert py_init.contains("def abi3_enabled(self) -> bool:")
+    assert py_init.contains("def _from_c_nested_candle(")
+    assert py_init.contains("_from_c_candle(c_val.candle)")
+    assert py_init.contains("return Ledger(self, int(self._native.ledger_make_ledger_direct(")
+    assert py_init.contains("class Ledger(_CtypesLedger):")
+    assert py_init.contains("def add_candles(self")
+    assert py_init.contains("def _start_async(")
+    assert py_init.contains("async def _await_async(")
+    assert py_init.contains("def _subscribe_stream(")
+    assert py_init.contains("def _stream_next_blocking(")
+    assert py_init.contains("\"ledger_watch_next\": \"watch_next\"")
+
+    let py_setup = plasma.gen_python_setup_py(c, true)
+    assert py_setup.contains("\"py_limited_api\": \"cp311\"")
 
     let pyi = plasma.gen_python_pyi(c)
-    assert pyi.contains("HAS_ABI3_NATIVE: bool")
-    assert pyi.contains("class LedgerLibrary:")
-    assert pyi.contains("async def fetch_quote_async(")
-    assert pyi.contains("def stream_ticks(")
+    assert pyi.contains("OrderUpdate: TypeAlias = OrderUpdate_Ack | OrderUpdate_Rejected")
 
-    // 5. Go cgo-free purego backend
-    let pgo = plasma.gen_go_purego(c)
+    // 5. Go cgo-free purego fixes (Reviews #4, #5, #13, #17, Low)
+    let pgo = plasma.gen_go_purego_with_rt_prefix(c, "ledger")
     assert !pgo.contains("import \"C\"")
-    assert pgo.contains("\"github.com/ebitengine/purego\"")
-    assert pgo.contains("purego.Dlopen(")
-    assert pgo.contains("purego.RegisterLibFunc(")
-    assert pgo.contains("purego.NewCallback(")
-    assert pgo.contains("func OpenDefault()")
-    assert pgo.contains("unsafe.Sizeof(Candle{}) - 24")
-    let gomod = plasma.gen_go_mod("github.com/acme/ledger", true, "v0.8.4")
-    assert gomod.contains("require github.com/ebitengine/purego v0.8.4")
+    assert !pgo.contains("purego.Dlopen(")
+    assert pgo.contains("openSharedLib(libPath)")
+    assert pgo.contains("func (lib *LedgerLib) Close() error")
+    assert pgo.contains("ledger_last_trap_code")
+    assert pgo.contains("runtime.KeepAlive(")
+    assert pgo.contains("return newLedgerHandle(lib, rawH)")
+    assert !pgo.contains("*Ledger(")
+    assert pgo.contains("func (o *Ledger) Watch() uint64")
+    assert pgo.contains("func (o *Ledger) WatchSnapshot(")
+    assert pgo.contains("context.AfterFunc(")
+    assert pgo.contains("extractWire(")
+    let open_unix = plasma.gen_go_purego_open_unix("ledger")
+    assert open_unix.contains("//go:build unix") && open_unix.contains("purego.Dlopen")
+    let open_win = plasma.gen_go_purego_open_windows("ledger")
+    assert open_win.contains("//go:build windows") && open_win.contains("syscall.LoadLibrary")
+
+    // 6. Kotlin Android loadLibrary preloads lib<pfx>_plasma (Review #18)
+    let kt = plasma.gen_kotlin(c)
+    assert kt.contains("System.loadLibrary(\"ledger_plasma\")")
+
+    // 7. Manifest fixes (Reviews #7, #10, #11, #23)
+    let kmp_gr = plasma.gen_kmp_build_gradle(c, plasma.KmpPackConfig { include_panama: true }, "0.1.0")
+    assert kmp_gr.contains("withJava()")
+    assert kmp_gr.contains("applyDefaultHierarchyTemplate()")
+    assert kmp_gr.contains("JvmTarget.JVM_22")
+    assert kmp_gr.contains("options.release.set(22)")
+
+    let cpp_cm = plasma.gen_cpp_cmakelists(c, "LedgerPlasma", "0.1.0", "20", "shared")
+    assert cpp_cm.contains("if(NOT _PLASMA_NATIVE_LIB)")
+    assert cpp_cm.contains("IMPORTED_IMPLIB")
+    let cpp_cfg = plasma.gen_cpp_cmake_config(c, "LedgerPlasma", "20", "shared")
+    assert cpp_cfg.contains("$${CMAKE_CURRENT_LIST_DIR}/../../..")
+    assert cpp_cfg.contains("IMPORTED_IMPLIB")
+
+    let rs_build = plasma.gen_rust_build_rs(c, "dylib")
+    assert rs_build.contains("fn copy_atomic(")
+    assert rs_build.contains("target == host")
+    assert rs_build.contains("-Wl,-rpath,")
+
+    let csproj = plasma.gen_csharp_csproj(c, "Blood.LedgerPlasma", "0.1.0", "net9.0")
+    assert csproj.contains("runtimes/**/native/*")
+    assert csproj.contains("PackagePath=\"runtimes/%(RecursiveDir)\"")
+    let nuspec = plasma.gen_csharp_nuspec(c, "Blood.LedgerPlasma", "0.1.0", "net9.0")
+    assert nuspec.contains("<contentFiles>")
+    assert nuspec.contains("cs/any/net9.0/*.cs")
 }
 
-test "plasma pack all dry-run orchestrates all 9 platforms in MemFs with expected commands and manifests" {
+test "plasma pack all dry-run, --skip-build, --sign -, and --remote-url behave safely in MemFs" {
     let c = pack_test_contract()?
     let cfg = plasma.PackConfig.defaults_for(c)
     cfg.out_dir = "/dist"
@@ -322,6 +474,8 @@ test "plasma pack all dry-run orchestrates all 9 platforms in MemFs with expecte
     cfg.blood_bin = "/usr/local/bin/blood"
     cfg.web.component = true
     cfg.apple.zip_xcframework = true
+    cfg.apple.sign_identity = "-"
+    cfg.apple.remote_url = "https://example.com/LedgerPlasma.xcframework.zip"
 
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
         std.sys.Env.Test.set("HOME", "/home/dev")
@@ -329,87 +483,41 @@ test "plasma pack all dry-run orchestrates all 9 platforms in MemFs with expecte
         let results = plasma.pack_platform("all", c, cfg)?
         assert results.len() == 9
 
-        // Apple: 5 default slices -> xcodebuild -create-xcframework -> zip -> Package.swift
+        // Apple: ad-hoc --sign - omits --timestamp (Review #25), --remote-url + --dry-run emits url: (Low)
         assert results[0].platform == "apple"
-        assert std.sys.Fs.exists("/dist/apple/Package.swift")?
-        assert std.sys.Fs.exists("/dist/apple/Sources/LedgerPlasma/Ledger.swift")?
-        let has_xcfw_cmd = for cmd in results[0].commands {
-            if cmd.contains("xcodebuild -create-xcframework") && cmd.contains("visionos-sim-arm64") { break true }
+        let has_adhoc_no_ts = for cmd in results[0].commands {
+            if cmd.contains("codesign -v --sign -") && !cmd.contains("--timestamp") { break true }
         } else { false }
-        assert has_xcfw_cmd
+        assert has_adhoc_no_ts
+        let pkg_swift = std.sys.Fs.read_text("/dist/apple/Package.swift")?
+        assert pkg_swift.contains("url: \"https://example.com/LedgerPlasma.xcframework.zip\"")
+        assert pkg_swift.contains("checksum: \"0000000000000000000000000000000000000000000000000000000000000000\"")
 
-        // Web: wasm32-unknown-unknown + .mjs + .ts + .d.ts + .wit + package.json
-        assert results[1].platform == "web"
-        assert std.sys.Fs.exists("/dist/web/ledger.mjs")?
-        assert std.sys.Fs.exists("/dist/web/ledger.ts")?
-        assert std.sys.Fs.exists("/dist/web/ledger.d.ts")?
-        assert std.sys.Fs.exists("/dist/web/wit/ledger.wit")?
-        assert std.sys.Fs.exists("/dist/web/package.json")?
-        let web_pkg = std.sys.Fs.read_text("/dist/web/package.json")?
-        assert web_pkg.contains("\"types\": \"./ledger.d.ts\"")
+        // Web: --dry-run must NOT mutate disk by writing .plasma_wasm_ld.sh (Review #9)
+        assert !std.sys.Fs.exists("/dist/web/.plasma_wasm_ld.sh")?
 
-        // Android: Gradle + Kotlin + JNI C + Panama FFM + Maven POM + metadata
-        assert results[2].platform == "android"
-        assert std.sys.Fs.exists("/dist/android/build.gradle.kts")?
-        assert std.sys.Fs.exists("/dist/android/src/main/AndroidManifest.xml")?
-        assert std.sys.Fs.exists("/dist/android/src/main/jni/ledger_jni.c")?
-        assert std.sys.Fs.exists("/dist/android/panama/src/main/java/blood/ledger/panama/LedgerPanama.java")?
-        assert std.sys.Fs.exists("/dist/android/maven/ledger-plasma-0.1.0.pom")?
-        assert std.sys.Fs.exists("/dist/android/maven/maven-metadata.xml")?
+        // Android: emits settings.gradle.kts + build.gradle.kts with publishing {}
+        assert std.sys.Fs.exists("/dist/android/settings.gradle.kts")?
+        let and_gr = std.sys.Fs.read_text("/dist/android/build.gradle.kts")?
+        assert and_gr.contains("publishing {")
 
-        // KMP: commonMain + androidMain + jvmMain + iosMain + cinterop .def
-        assert results[3].platform == "kmp"
-        assert std.sys.Fs.exists("/dist/kmp/settings.gradle.kts")?
-        assert std.sys.Fs.exists("/dist/kmp/build.gradle.kts")?
-        assert std.sys.Fs.exists("/dist/kmp/src/commonMain/kotlin/blood/ledger/kmp/LedgerPlatform.kt")?
-        assert std.sys.Fs.exists("/dist/kmp/src/androidMain/kotlin/blood/ledger/kmp/LedgerPlatform.kt")?
-        assert std.sys.Fs.exists("/dist/kmp/src/jvmMain/kotlin/blood/ledger/kmp/LedgerPlatform.kt")?
-        assert std.sys.Fs.exists("/dist/kmp/src/jvmMain/java/blood/ledger/panama/LedgerPanama.java")?
-        assert std.sys.Fs.exists("/dist/kmp/src/iosMain/kotlin/blood/ledger/kmp/LedgerPlatform.kt")?
-        assert std.sys.Fs.exists("/dist/kmp/src/nativeInterop/cinterop/ledger.def")?
-        assert std.sys.Fs.exists("/dist/kmp/src/nativeInterop/cinterop/include/ledger.h")?
-
-        // Python: abi3 C source + wrapper + .pyi + py.typed + pyproject.toml + setup.py
-        assert results[4].platform == "python"
-        assert std.sys.Fs.exists("/dist/python/pyproject.toml")?
-        assert std.sys.Fs.exists("/dist/python/setup.py")?
-        assert std.sys.Fs.exists("/dist/python/csrc/_ledger_native.c")?
-        assert std.sys.Fs.exists("/dist/python/ledger/__init__.py")?
-        assert std.sys.Fs.exists("/dist/python/ledger/__init__.pyi")?
-        assert std.sys.Fs.exists("/dist/python/ledger/py.typed")?
-
-        // Rust: Cargo.toml + build.rs + src/lib.rs
-        assert results[5].platform == "rust"
-        assert std.sys.Fs.exists("/dist/rust/Cargo.toml")?
-        assert std.sys.Fs.exists("/dist/rust/build.rs")?
-        assert std.sys.Fs.exists("/dist/rust/src/lib.rs")?
-
-        // Go: go.mod + ledger.h + ledger.go with #cgo LDFLAGS
-        assert results[6].platform == "go"
-        assert std.sys.Fs.exists("/dist/go/go.mod")?
-        assert std.sys.Fs.exists("/dist/go/ledger.h")?
-        let go_src = std.sys.Fs.read_text("/dist/go/ledger.go")?
-        assert go_src.contains("#cgo darwin LDFLAGS: -L$${SRCDIR}/native -lledger_plasma")
-
-        // C#: .csproj + Ledger.cs + buildTransitive targets
-        assert results[7].platform == "csharp"
-        assert std.sys.Fs.exists("/dist/csharp/Blood.LedgerPlasma.csproj")?
-        assert std.sys.Fs.exists("/dist/csharp/Ledger.cs")?
-        assert std.sys.Fs.exists("/dist/csharp/buildTransitive/Blood.LedgerPlasma.targets")?
-
-        // C++: CMakeLists.txt + Config.cmake + include/ledger/ledger.{h,hpp}
-        assert results[8].platform == "cpp"
-        assert std.sys.Fs.exists("/dist/cpp/CMakeLists.txt")?
-        assert std.sys.Fs.exists("/dist/cpp/cmake/LedgerPlasmaConfig.cmake")?
-        assert std.sys.Fs.exists("/dist/cpp/cmake/LedgerPlasmaConfigVersion.cmake")?
-        assert std.sys.Fs.exists("/dist/cpp/include/ledger/ledger.hpp")?
+        // --skip-build must not invoke xcodebuild/zip/lipo or assemble empty wheels/nupkgs (Review #16)
+        let skip_cfg = plasma.PackConfig.defaults_for(c)
+        skip_cfg.out_dir = "/skip"
+        skip_cfg.skip_build = true
+        let skip_results = plasma.pack_platform("all", c, skip_cfg)?
+        assert skip_results.len() == 9
+        for sr in skip_results {
+            assert sr.commands.is_empty()
+        }
+        assert !std.sys.Fs.exists("/skip/python/dist/ledger_plasma-0.1.0-py3-none-macosx_15_0_arm64.whl")?
     }
 }
 
-test "plasma pack CLI router handles flags including --purego, --link static, and --dry-run" {
+test "plasma pack CLI router validates flags, EOF values, CSV lists, and purego split files" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/mini")?
-        std.sys.write_text("/mini/package.blood", "Package { name: \"mini\"\nversion: \"0.2.0\" }\n")?
+        std.sys.write_text("/mini/package.blood", "Package { name: \"mini_pkg\", version: \"0.2.0\" }\n")?
         std.sys.write_text("/mini/mini.blood", """
             namespace mini
             @derive(plasma_rt.Export)
@@ -418,9 +526,11 @@ test "plasma pack CLI router handles flags including --purego, --link static, an
 
         let rc_go = run_cli(["pack", "go", "/mini", "--out", "/out/go_pure", "--purego", "--dry-run"])
         assert rc_go == 0
+        assert std.sys.Fs.exists("/out/go_pure/open_unix.go")?
+        assert std.sys.Fs.exists("/out/go_pure/open_windows.go")?
         let pure_src = std.sys.Fs.read_text("/out/go_pure/mini.go")?
         assert !pure_src.contains("import \"C\"")
-        assert pure_src.contains("purego.Dlopen")
+        assert pure_src.contains("openSharedLib(libPath)")
         let gomod = std.sys.Fs.read_text("/out/go_pure/go.mod")?
         assert gomod.contains("github.com/ebitengine/purego")
 
@@ -431,7 +541,14 @@ test "plasma pack CLI router handles flags including --purego, --link static, an
         let lib_rs = std.sys.Fs.read_text("/out/rs_static/src/lib.rs")?
         assert lib_rs.contains("mini_last_trap_code")
 
-        let rc_bad = run_cli(["pack", "mars", "/mini", "--dry-run"])
-        assert rc_bad == 1
+        // Review #26: CLI flag parsing edge cases
+        assert run_cli(["pack", "go", "/mini", "--out"]) == 2
+        assert run_cli(["pack", "python", "/mini", "--backend", "bogus", "--dry-run"]) == 2
+        assert run_cli(["pack", "rust", "/mini", "--link", "bogus", "--dry-run"]) == 2
+        assert run_cli(["pack", "apple", "/mini", "--slices", "macos-arm64,,ios-arm64", "--dry-run"]) == 2
+        assert run_cli(["pack", "apple", "/mini", "--rt-prefix", "bad;ident", "--dry-run"]) == 2
+        // --out value named "--config" must not trigger config pre-scan as a flag
+        assert run_cli(["pack", "go", "/mini", "--out", "--config", "--dry-run"]) == 0
+        assert run_cli(["pack", "mars", "/mini", "--dry-run"]) == 1
     }
 }

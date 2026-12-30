@@ -457,6 +457,26 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     2
 }
 
+priv fn is_pack_value_flag(flag: str) -> bool {
+    flag == "--out" || flag == "--config" || flag == "--package" || flag == "--blood" ||
+    flag == "--opt" || flag == "--slices" || flag == "--rt-prefix" || flag == "--sign" ||
+    flag == "--remote-url" || flag == "--wasm-ld" || flag == "--npm-name" || flag == "--abis" ||
+    flag == "--ndk" || flag == "--backend" || flag == "--go-module" || flag == "--link" ||
+    flag == "--rid" || flag == "--java-home"
+}
+
+priv fn parse_csv_items(raw: str) -> Option<Vec<str>> {
+    let parts = raw.split(",")
+    let out: Vec<str> = []
+    for p in parts {
+        let t = p.trim().clone()
+        if t.is_empty() { return .None }
+        out.push(t)
+    }
+    if out.is_empty() { return .None }
+    .Some(out)
+}
+
 priv fn run_pack_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     if args.len() < 2 || args[1] == "-h" || args[1] == "--help" {
         let _ = try std.sys.Stdio.write_out(usage_text())
@@ -470,12 +490,23 @@ priv fn run_pack_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         i += 1
     }
 
-    // Pre-scan --config so plasma.toml loads before CLI flag overrides
+    // Pre-scan --config while properly skipping values of all other value-taking flags
     let config_path = ""
     let scan = i
     while scan < args.len() {
-        if args[scan] == "--config" && scan + 1 < args.len() {
+        let f = args[scan]
+        if f == "--config" {
+            if scan + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: missing value for '--config'")
+                return 2
+            }
             config_path = args[scan + 1].clone()
+            scan += 2
+        } else if is_pack_value_flag(f) {
+            if scan + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: missing value for '${f}'")
+                return 2
+            }
             scan += 2
         } else {
             scan += 1
@@ -496,7 +527,8 @@ priv fn run_pack_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
 
     let cfg = plasma.load_pack_config(source_path, config_path, c) catch {
         plasma.PackConfigError { path, line, message } => {
-            std.sys.Stdio.eprintln("config error at ${path}:${line}: ${message}")
+            let loc = if line > 0 { "${path}:${line}" } else { path }
+            std.sys.Stdio.eprintln("config error at ${loc}: ${message}")
             return 1
         }
         _ => {
@@ -508,48 +540,87 @@ priv fn run_pack_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     // Apply CLI flag overrides on top of package.blood + plasma.toml
     while i < args.len() {
         let flag = args[i]
-        if flag == "--out" && i + 1 < args.len() { cfg.out_dir = args[i + 1].clone(); i += 2 }
-        else if flag == "--config" && i + 1 < args.len() { i += 2 }
-        else if flag == "--package" && i + 1 < args.len() { cfg.blood_package = args[i + 1].clone(); i += 2 }
-        else if flag == "--blood" && i + 1 < args.len() { cfg.blood_bin = args[i + 1].clone(); i += 2 }
-        else if flag == "--opt" && i + 1 < args.len() { cfg.opt_level = args[i + 1].clone(); i += 2 }
+        if is_pack_value_flag(flag) && i + 1 >= args.len() {
+            std.sys.Stdio.eprintln("error: missing value for '${flag}'")
+            return 2
+        }
+        if flag == "--out" { cfg.out_dir = args[i + 1].clone(); i += 2 }
+        else if flag == "--config" { i += 2 }
+        else if flag == "--package" { cfg.blood_package = args[i + 1].clone(); i += 2 }
+        else if flag == "--blood" { cfg.blood_bin = args[i + 1].clone(); i += 2 }
+        else if flag == "--opt" { cfg.opt_level = args[i + 1].clone(); i += 2 }
         else if flag == "--release" { cfg.release = true; i += 1 }
         else if flag == "--dev" { cfg.release = false; i += 1 }
         else if flag == "--strip" { cfg.strip = true; i += 1 }
         else if flag == "--no-strip" { cfg.strip = false; i += 1 }
         else if flag == "--dry-run" { cfg.dry_run = true; i += 1 }
         else if flag == "--skip-build" || flag == "--skip-native" { cfg.skip_build = true; i += 1 }
-        else if flag == "--slices" && i + 1 < args.len() { cfg.apple.slices = args[i + 1].split(","); i += 2 }
-        else if flag == "--rt-prefix" && i + 1 < args.len() { cfg.apple.rt_prefix = args[i + 1].clone(); i += 2 }
-        else if flag == "--sign" && i + 1 < args.len() { cfg.apple.sign_identity = args[i + 1].clone(); i += 2 }
+        else if flag == "--slices" {
+            let .Some(xs) = parse_csv_items(args[i + 1]) else {
+                std.sys.Stdio.eprintln("error: invalid empty entry in --slices '${args[i + 1]}'")
+                return 2
+            }
+            cfg.apple.slices = xs
+            i += 2
+        }
+        else if flag == "--rt-prefix" { cfg.apple.rt_prefix = args[i + 1].clone(); i += 2 }
+        else if flag == "--sign" { cfg.apple.sign_identity = args[i + 1].clone(); i += 2 }
         else if flag == "--zip" { cfg.apple.zip_xcframework = true; i += 1 }
-        else if flag == "--remote-url" && i + 1 < args.len() { cfg.apple.remote_url = args[i + 1].clone(); i += 2 }
+        else if flag == "--remote-url" { cfg.apple.remote_url = args[i + 1].clone(); i += 2 }
         else if flag == "--wasm-opt" { cfg.web.wasm_opt = true; i += 1 }
         else if flag == "--no-wasm-opt" { cfg.web.wasm_opt = false; i += 1 }
-        else if flag == "--wasm-ld" && i + 1 < args.len() { cfg.web.wasm_ld = args[i + 1].clone(); i += 2 }
+        else if flag == "--wasm-ld" { cfg.web.wasm_ld = args[i + 1].clone(); i += 2 }
         else if flag == "--component" { cfg.web.component = true; i += 1 }
-        else if flag == "--npm-name" && i + 1 < args.len() { cfg.web.npm_name = args[i + 1].clone(); i += 2 }
-        else if flag == "--abis" && i + 1 < args.len() { cfg.android.abis = args[i + 1].split(","); cfg.kmp.android_abis = cfg.android.abis.clone(); i += 2 }
-        else if flag == "--ndk" && i + 1 < args.len() { cfg.android.ndk_path = args[i + 1].clone(); i += 2 }
+        else if flag == "--npm-name" { cfg.web.npm_name = args[i + 1].clone(); i += 2 }
+        else if flag == "--abis" {
+            let .Some(xs) = parse_csv_items(args[i + 1]) else {
+                std.sys.Stdio.eprintln("error: invalid empty entry in --abis '${args[i + 1]}'")
+                return 2
+            }
+            cfg.android.abis = xs.clone()
+            cfg.kmp.android_abis = xs
+            i += 2
+        }
+        else if flag == "--ndk" { cfg.android.ndk_path = args[i + 1].clone(); i += 2 }
+        else if flag == "--java-home" { cfg.android.java_home = args[i + 1].clone(); i += 2 }
         else if flag == "--panama" { cfg.android.include_panama = true; cfg.kmp.include_panama = true; i += 1 }
         else if flag == "--no-panama" { cfg.android.include_panama = false; cfg.kmp.include_panama = false; i += 1 }
         else if flag == "--jvm-host" { cfg.android.include_jvm_host = true; i += 1 }
-        else if flag == "--backend" && i + 1 < args.len() { cfg.python.backend = args[i + 1].clone(); i += 2 }
+        else if flag == "--backend" {
+            let bk = args[i + 1].clone()
+            if bk != "abi3" && bk != "ctypes" {
+                std.sys.Stdio.eprintln("error: invalid --backend '${bk}' (expected 'abi3' or 'ctypes')")
+                return 2
+            }
+            cfg.python.backend = bk
+            i += 2
+        }
         else if flag == "--abi3" { cfg.python.backend = "abi3"; i += 1 }
         else if flag == "--ctypes" { cfg.python.backend = "ctypes"; i += 1 }
         else if flag == "--no-wheel" { cfg.python.build_wheel = false; i += 1 }
         else if flag == "--purego" { cfg.go.purego = true; i += 1 }
-        else if flag == "--go-module" && i + 1 < args.len() { cfg.go.module_path = args[i + 1].clone(); i += 2 }
-        else if flag == "--link" && i + 1 < args.len() {
+        else if flag == "--go-module" { cfg.go.module_path = args[i + 1].clone(); i += 2 }
+        else if flag == "--link" {
             let lk = args[i + 1].clone()
-            cfg.rust.link_kind = lk.clone()
+            if lk != "shared" && lk != "dylib" && lk != "static" {
+                std.sys.Stdio.eprintln("error: invalid --link '${lk}' (expected 'shared', 'dylib', or 'static')")
+                return 2
+            }
+            cfg.rust.link_kind = if lk == "static" { "static" } else { "dylib" }
             cfg.cpp.link_kind = if lk == "static" { "static" } else { "shared" }
             i += 2
         }
-        else if flag == "--rid" && i + 1 < args.len() { cfg.csharp.rid = args[i + 1].clone(); i += 2 }
+        else if flag == "--rid" { cfg.csharp.rid = args[i + 1].clone(); i += 2 }
         else if flag == "--no-nupkg" { cfg.csharp.pack_nupkg = false; i += 1 }
         else {
             std.sys.Stdio.eprintln("error: unknown pack option '${flag}'")
+            return 2
+        }
+    }
+
+    plasma.validate_pack_config(cfg, "cli") catch {
+        plasma.PackConfigError { message, .. } => {
+            std.sys.Stdio.eprintln("invalid pack configuration: ${message}")
             return 2
         }
     }

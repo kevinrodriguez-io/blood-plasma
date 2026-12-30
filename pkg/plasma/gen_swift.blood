@@ -411,7 +411,7 @@ pub fn gen_swift_xcframework_package(
     vars.insert("remote_url", remote_url.clone())
     vars.insert("checksum", checksum.clone())
     vars.insert("has_remote_url", if !remote_url.is_empty() && !checksum.is_empty() { "true" } else { "" })
-    vars.insert("min_macos", if min_macos.is_empty() { ".v14" } else { min_macos.clone() })
+    vars.insert("min_macos", if min_macos.is_empty() { ".v15" } else { min_macos.clone() })
     vars.insert("min_ios", if min_ios.is_empty() { ".v17" } else { min_ios.clone() })
     vars.insert("min_visionos", if min_visionos.is_empty() { ".v1" } else { min_visionos.clone() })
     let w = CodeWriter.new("    ")

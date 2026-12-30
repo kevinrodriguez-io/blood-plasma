@@ -24,6 +24,8 @@ import java.util.concurrent.*;
 import java.util.concurrent.*;
 {{/if}}
 {{/if}}
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 "#
 
@@ -68,12 +70,75 @@ const PANAMA_WIRE_RUNTIME_TMPL: str = r#"
 "#
 
 const PANAMA_TRANSPORT_TMPL: str = r#"
+    private void acquireLib() {
+        while (true) {
+            int cur = activeOps.get();
+            if (cur <= 0) {
+                throw new IllegalStateException("Blood Plasma library is closed");
+            }
+            if (activeOps.compareAndSet(cur, cur + 1)) {
+                return;
+            }
+        }
+    }
+
+    private void releaseLib() {
+        if (activeOps.decrementAndGet() == 0) {
+            libArena.close();
+        }
+    }
+
+    private void checkTrap(long spill) throws Throwable {
+        int trap = (int) mhTrapCode.invokeExact();
+        if (trap != 0) {
+            if (spill != 0L) {
+                int _ignored = (int) mhBufFree.invokeExact(spill);
+            }
+            MemorySegment msgPtr = (MemorySegment) mhTrapMsg.invokeExact();
+            String msg = (msgPtr != null && msgPtr.address() != 0L) ? msgPtr.reinterpret(4096).getString(0) : "unknown";
+            throw new IllegalStateException("Blood Plasma trap (code " + trap + "): " + msg);
+        }
+    }
+
+    private byte[] extractWireResult(Arena arena, MemorySegment scratch, long written, long spill) throws Throwable {
+        if (written < 0L) {
+            if (spill != 0L) {
+                int _ignored = (int) mhBufFree.invokeExact(spill);
+            }
+            throw new IllegalStateException("Blood Plasma returned negative wire length: " + written);
+        }
+        if (spill == 0L) {
+            if (written > 4096L) {
+                throw new IllegalStateException("Blood Plasma inline wire length exceeds scratch capacity: " + written);
+            }
+            if (written == 0L) {
+                return new byte[0];
+            }
+            return scratch.asSlice(0, written).toArray(ValueLayout.JAVA_BYTE);
+        }
+        if (written == 0L) {
+            int _ignored = (int) mhBufFree.invokeExact(spill);
+            return new byte[0];
+        }
+        if (written > Integer.MAX_VALUE) {
+            int _ignored = (int) mhBufFree.invokeExact(spill);
+            throw new IllegalStateException("Blood Plasma wire payload exceeds Java array limit: " + written);
+        }
+        MemorySegment big = arena.allocate(written, 16);
+        long drained = (long) mhBufDrain.invokeExact(spill, big, written);
+        if (drained < 0L || drained > written) {
+            throw new IllegalStateException("Blood Plasma drain returned invalid length: " + drained + " (expected <= " + written + ")");
+        }
+        return big.asSlice(0, drained).toArray(ValueLayout.JAVA_BYTE);
+    }
+
     @FunctionalInterface
     private interface WireInvoker {
         int invoke(MemorySegment inPtr, long inLen, MemorySegment outPtr, long outCap, MemorySegment outWritten, MemorySegment outSpill) throws Throwable;
     }
 
     private byte[] callWire(byte[] payload, WireInvoker invoker) {
+        acquireLib();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment inSeg = payload.length > 0
                 ? arena.allocateFrom(ValueLayout.JAVA_BYTE, payload)
@@ -85,26 +150,19 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
             long written = writtenSeg.get(ValueLayout.JAVA_LONG, 0);
             long spill = spillSeg.get(ValueLayout.JAVA_LONG, 0);
             if (st != 0) {
-                if (spill != 0L) mhBufFree.invokeExact(spill);
+                if (spill != 0L) {
+                    int _ignored = (int) mhBufFree.invokeExact(spill);
+                }
                 throw new IllegalStateException("Blood Plasma FFI failed with status " + st);
             }
-            int trap = (int) mhTrapCode.invokeExact();
-            if (trap != 0) {
-                if (spill != 0L) mhBufFree.invokeExact(spill);
-                MemorySegment msgPtr = (MemorySegment) mhTrapMsg.invokeExact();
-                String msg = msgPtr.address() != 0L ? msgPtr.reinterpret(4096).getString(0) : "unknown";
-                throw new IllegalStateException("Blood Plasma trap (code " + trap + "): " + msg);
-            }
-            if (spill == 0L) {
-                return scratch.asSlice(0, written).toArray(ValueLayout.JAVA_BYTE);
-            }
-            MemorySegment big = arena.allocate(written, 16);
-            long _drained = (long) mhBufDrain.invokeExact(spill, big, written);
-            return big.toArray(ValueLayout.JAVA_BYTE);
+            checkTrap(spill);
+            return extractWireResult(arena, scratch, written, spill);
         } catch (RuntimeException e) {
             throw e;
         } catch (Throwable t) {
             throw new RuntimeException("Blood Plasma Panama FFM call failed", t);
+        } finally {
+            releaseLib();
         }
     }
 {{#if has_async}}
@@ -118,17 +176,19 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
             long written = writtenSeg.get(ValueLayout.JAVA_LONG, 0);
             long spill = spillSeg.get(ValueLayout.JAVA_LONG, 0);
             if (st == 6) {
-                if (spill != 0L) mhBufFree.invokeExact(spill);
+                if (spill != 0L) {
+                    int _ignored = (int) mhBufFree.invokeExact(spill);
+                }
                 throw new CancellationException("Blood Plasma async operation cancelled");
             }
             if (st != 0) {
-                if (spill != 0L) mhBufFree.invokeExact(spill);
+                if (spill != 0L) {
+                    int _ignored = (int) mhBufFree.invokeExact(spill);
+                }
                 throw new IllegalStateException("Blood Plasma async FFI failed with status " + st);
             }
-            if (spill == 0L) return scratch.asSlice(0, written).toArray(ValueLayout.JAVA_BYTE);
-            MemorySegment big = arena.allocate(written, 16);
-            long _drained = (long) mhBufDrain.invokeExact(spill, big, written);
-            return big.toArray(ValueLayout.JAVA_BYTE);
+            checkTrap(spill);
+            return extractWireResult(arena, scratch, written, spill);
         } catch (RuntimeException e) {
             throw e;
         } catch (Throwable t) {
@@ -136,31 +196,69 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
         }
     }
 
-    private <T> CompletableFuture<T> runAsyncTask(long asyncHandle, java.util.function.Function<byte[], T> decoder) {
+    private <T> CompletableFuture<T> runAsyncTask(long asyncHandle, Arena svcArena, java.util.function.Function<byte[], T> decoder) {
         if (asyncHandle == 0L) {
+            if (svcArena != null) svcArena.close();
+            releaseLib();
             return CompletableFuture.failedFuture(new IllegalStateException("Blood Plasma async start failed"));
         }
-        AtomicLong active = new AtomicLong(asyncHandle);
+        final Object stateLock = new Object();
+        final boolean[] state = new boolean[] { false, false, false }; // [0]=awaitDone, [1]=cancelled, [2]=cancelling
         CompletableFuture<T> fut = new CompletableFuture<>() {
             @Override
             public boolean cancel(boolean mayInterruptIfRunning) {
-                long h = active.getAndSet(0L);
-                if (h != 0L) {
-                    try { int _r = (int) mhAsyncCancel.invokeExact(h); } catch (Throwable ignored) {}
+                boolean doCancel = false;
+                synchronized (stateLock) {
+                    if (!state[0] && !state[1]) {
+                        state[1] = true;
+                        state[2] = true;
+                        doCancel = true;
+                    }
+                }
+                if (doCancel) {
+                    try {
+                        int _r = (int) mhAsyncCancel.invokeExact(asyncHandle);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        synchronized (stateLock) {
+                            state[2] = false;
+                            stateLock.notifyAll();
+                        }
+                    }
                 }
                 return super.cancel(mayInterruptIfRunning);
             }
         };
-        Thread.ofVirtual().name("plasma-{{pfx}}-async").start(() -> {
-            try {
-                byte[] out = awaitAsyncBlocking(asyncHandle);
-                active.set(0L);
-                fut.complete(decoder.apply(out));
-            } catch (Throwable t) {
-                active.set(0L);
-                fut.completeExceptionally(t);
-            }
-        });
+        try {
+            Thread.ofVirtual().name("plasma-{{pfx}}-async").start(() -> {
+                try {
+                    byte[] out = awaitAsyncBlocking(asyncHandle);
+                    synchronized (stateLock) {
+                        state[0] = true;
+                        while (state[2]) {
+                            try { stateLock.wait(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                        }
+                    }
+                    fut.complete(decoder.apply(out));
+                } catch (Throwable t) {
+                    synchronized (stateLock) {
+                        state[0] = true;
+                        while (state[2]) {
+                            try { stateLock.wait(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                        }
+                    }
+                    fut.completeExceptionally(t);
+                } finally {
+                    if (svcArena != null) svcArena.close();
+                    releaseLib();
+                }
+            });
+        } catch (Throwable t) {
+            try { int _f = (int) mhAsyncFree.invokeExact(asyncHandle); } catch (Throwable ignored) {}
+            if (svcArena != null) svcArena.close();
+            releaseLib();
+            fut.completeExceptionally(t);
+        }
         return fut;
     }
 {{/if}}
@@ -175,17 +273,18 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
             long written = writtenSeg.get(ValueLayout.JAVA_LONG, 0);
             long spill = spillSeg.get(ValueLayout.JAVA_LONG, 0);
             if (st == 3) {
-                if (spill != 0L) mhBufFree.invokeExact(spill);
+                if (spill != 0L) {
+                    int _ignored = (int) mhBufFree.invokeExact(spill);
+                }
                 throw new IllegalStateException("Blood Plasma stream spill allocation failed");
             }
             if (st != 1) {
-                if (spill != 0L) mhBufFree.invokeExact(spill);
+                if (spill != 0L) {
+                    int _ignored = (int) mhBufFree.invokeExact(spill);
+                }
                 return null;
             }
-            if (spill == 0L) return scratch.asSlice(0, written).toArray(ValueLayout.JAVA_BYTE);
-            MemorySegment big = arena.allocate(written, 16);
-            long _drained = (long) mhBufDrain.invokeExact(spill, big, written);
-            return big.toArray(ValueLayout.JAVA_BYTE);
+            return extractWireResult(arena, scratch, written, spill);
         } catch (RuntimeException e) {
             throw e;
         } catch (Throwable t) {
@@ -194,23 +293,69 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
     }
 
     public final class PlasmaStream<T> implements AutoCloseable, Iterator<T> {
-        private final AtomicLong subHandle;
+        private final Object lock = new Object();
+        private long subHandle;
+        private final Arena svcArena;
         private final java.util.function.Function<byte[], T> decoder;
+        private boolean closing = false;
+        private boolean inNext = false;
+        private boolean freed = false;
         private T prefetched;
         private boolean hasPrefetched = false;
         private boolean exhausted = false;
 
-        PlasmaStream(long subHandle, java.util.function.Function<byte[], T> decoder) {
-            this.subHandle = new AtomicLong(subHandle);
+        PlasmaStream(long subHandle, Arena svcArena, java.util.function.Function<byte[], T> decoder) {
+            if (subHandle == 0L) {
+                if (svcArena != null) svcArena.close();
+                releaseLib();
+                throw new IllegalStateException("Blood Plasma stream subscribe failed");
+            }
+            this.subHandle = subHandle;
+            this.svcArena = svcArena;
             this.decoder = decoder;
+        }
+
+        private void finishFreeLocked() {
+            if (freed) return;
+            long h = subHandle;
+            subHandle = 0L;
+            freed = true;
+            if (h != 0L) {
+                try {
+                    int _c = (int) mhStreamClose.invokeExact(h);
+                    int _f = (int) mhStreamFree.invokeExact(h);
+                } catch (Throwable ignored) {}
+            }
+            if (svcArena != null) svcArena.close();
+            releaseLib();
         }
 
         private void advance() {
             if (exhausted || hasPrefetched) return;
-            long h = subHandle.get();
-            if (h == 0L) { exhausted = true; return; }
-            byte[] frame = streamNextBlocking(h);
-            if (frame == null) { exhausted = true; return; }
+            long h;
+            synchronized (lock) {
+                if (closing || freed || subHandle == 0L) {
+                    exhausted = true;
+                    return;
+                }
+                inNext = true;
+                h = subHandle;
+            }
+            byte[] frame = null;
+            try {
+                frame = streamNextBlocking(h);
+            } finally {
+                synchronized (lock) {
+                    inNext = false;
+                    if (closing && !freed) {
+                        finishFreeLocked();
+                    }
+                }
+            }
+            if (frame == null) {
+                exhausted = true;
+                return;
+            }
             prefetched = decoder.apply(frame);
             hasPrefetched = true;
         }
@@ -223,12 +368,115 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
         }
 
         @Override public void close() {
-            long h = subHandle.getAndSet(0L);
-            if (h != 0L) {
-                try {
-                    int _c = (int) mhStreamClose.invokeExact(h);
-                    int _f = (int) mhStreamFree.invokeExact(h);
-                } catch (Throwable ignored) {}
+            long hToClose = 0L;
+            boolean freeNow = false;
+            synchronized (lock) {
+                if (closing) return;
+                closing = true;
+                hToClose = subHandle;
+                if (!inNext && !freed) {
+                    freeNow = true;
+                }
+            }
+            if (hToClose != 0L) {
+                try { int _c = (int) mhStreamClose.invokeExact(hToClose); } catch (Throwable ignored) {}
+            }
+            if (freeNow) {
+                synchronized (lock) {
+                    if (!inNext && !freed) {
+                        finishFreeLocked();
+                    }
+                }
+            }
+        }
+    }
+{{/if}}
+{{#if has_watch_objects}}
+
+    public final class PlasmaWatchStream<T> implements AutoCloseable, Iterator<T> {
+        private final Object lock = new Object();
+        private long watchHandle;
+        private final java.util.function.LongConsumer unwatchFn;
+        private final java.util.function.Supplier<T> snapshotFn;
+        private boolean firstEmit = true;
+        private boolean closing = false;
+        private boolean inWait = false;
+        private boolean unwatched = false;
+        private T prefetched;
+        private boolean hasPrefetched = false;
+        private boolean exhausted = false;
+
+        PlasmaWatchStream(long watchHandle, java.util.function.LongConsumer unwatchFn, java.util.function.Supplier<T> snapshotFn) {
+            this.watchHandle = watchHandle;
+            this.unwatchFn = unwatchFn;
+            this.snapshotFn = snapshotFn;
+        }
+
+        private void advance() {
+            if (exhausted || hasPrefetched) return;
+            if (firstEmit) {
+                firstEmit = false;
+                synchronized (lock) {
+                    if (closing || watchHandle == 0L) { exhausted = true; return; }
+                }
+                prefetched = snapshotFn.get();
+                hasPrefetched = true;
+                return;
+            }
+            long wh;
+            synchronized (lock) {
+                if (closing || unwatched || watchHandle == 0L) { exhausted = true; return; }
+                inWait = true;
+                wh = watchHandle;
+            }
+            long rev = 0L;
+            try {
+                rev = (long) mhWatchNext.invokeExact(wh);
+            } catch (Throwable t) {
+                rev = 0L;
+            } finally {
+                synchronized (lock) {
+                    inWait = false;
+                    if (closing && !unwatched) {
+                        unwatched = true;
+                        watchHandle = 0L;
+                        releaseLib();
+                    }
+                }
+            }
+            if (rev == 0L) {
+                exhausted = true;
+                return;
+            }
+            prefetched = snapshotFn.get();
+            hasPrefetched = true;
+        }
+
+        @Override public boolean hasNext() { advance(); return hasPrefetched; }
+        @Override public T next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            hasPrefetched = false;
+            return prefetched;
+        }
+
+        @Override public void close() {
+            long wh = 0L;
+            boolean releaseNow = false;
+            synchronized (lock) {
+                if (closing) return;
+                closing = true;
+                wh = watchHandle;
+                if (!inWait && !unwatched) {
+                    unwatched = true;
+                    watchHandle = 0L;
+                    releaseNow = true;
+                }
+            }
+            if (wh != 0L) {
+                try { unwatchFn.accept(wh); } catch (Throwable ignored) {}
+            }
+            if (releaseNow) {
+                releaseLib();
             }
         }
     }
@@ -240,8 +488,15 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
 /// exact C11 `StructLayout` PODs, `Arena.ofConfined()` scratch buffers, virtual-thread
 /// `CompletableFuture` async, and `Linker.upcallStub` foreign service vtables.
 pub fn gen_java_panama(c: Contract) -> str {
+    gen_java_panama_with_rt_prefix(c, "")
+}
+
+/// Generates a JDK 22+ Panama FFM binding class with an optional Blood runtime symbol
+/// prefix (`rt_prefix`) for `--rt-prefix` isolated libraries.
+pub fn gen_java_panama_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     let m = lower_contract(c)
     let vars = m.base_vars()
+    let trap_pfx = if rt_prefix.is_empty() { "blood" } else { rt_prefix }
     let w = CodeWriter.new("    ")
 
     w.emit_template(PANAMA_PREAMBLE_TMPL, vars)
@@ -267,6 +522,8 @@ pub fn gen_java_panama(c: Contract) -> str {
 
     // Native symbol fields & MethodHandles
     w.line("private final Arena libArena;")
+    w.line("private final AtomicInteger activeOps = new AtomicInteger(1);")
+    w.line("private final AtomicBoolean closed = new AtomicBoolean(false);")
     w.line("private final Linker linker;")
     w.line("private final SymbolLookup lookup;")
     w.line("private final MethodHandle mhAbiHash;")
@@ -309,12 +566,13 @@ pub fn gen_java_panama(c: Contract) -> str {
     // Constructor: loads native shared lib with zero C glue & verifies ABI hash
     w.open("public ${m.mod_pascal}Panama(Path libraryPath) {")
     w.line("this.libArena = Arena.ofShared();")
+    w.open("try {")
     w.line("this.linker = Linker.nativeLinker();")
     w.line("this.lookup = SymbolLookup.libraryLookup(libraryPath, this.libArena);")
     w.line("this.mhAbiHash = downcall(\"${m.sym_abi_hash}\", FunctionDescriptor.of(ValueLayout.JAVA_LONG));")
     w.line("this.mhWireVersion = downcall(\"${m.sym_wire_version}\", FunctionDescriptor.of(ValueLayout.JAVA_INT));")
-    w.line("this.mhTrapCode = downcall(\"blood_last_trap_code\", FunctionDescriptor.of(ValueLayout.JAVA_INT));")
-    w.line("this.mhTrapMsg = downcall(\"blood_last_trap_msg\", FunctionDescriptor.of(ValueLayout.ADDRESS));")
+    w.line("this.mhTrapCode = downcall(\"${trap_pfx}_last_trap_code\", FunctionDescriptor.of(ValueLayout.JAVA_INT));")
+    w.line("this.mhTrapMsg = downcall(\"${trap_pfx}_last_trap_msg\", FunctionDescriptor.of(ValueLayout.ADDRESS));")
     w.line("this.mhBufDrain = downcall(\"${m.sym_buf_drain}\", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));")
     w.line("this.mhBufFree = downcall(\"${m.sym_buf_free}\", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));")
     w.line("this.mhBufCreate = downcall(\"${m.sym_buf_create}\", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));")
@@ -348,6 +606,11 @@ pub fn gen_java_panama(c: Contract) -> str {
         }
     }
     w.line("verifyAbi();")
+    w.dedent()
+    w.open("} catch (Throwable t) {")
+    w.line("this.libArena.close();")
+    w.line("throw t;")
+    w.close("}")
     w.close("}")
     w.blank()
 
@@ -358,6 +621,7 @@ pub fn gen_java_panama(c: Contract) -> str {
     w.blank()
 
     w.open("public void verifyAbi() {")
+    w.line("acquireLib();")
     w.open("try {")
     w.line("long actual = (long) mhAbiHash.invokeExact();")
     w.open("if (actual != EXPECTED_ABI_HASH) {")
@@ -366,10 +630,13 @@ pub fn gen_java_panama(c: Contract) -> str {
     w.dedent()
     w.line("} catch (RuntimeException e) { throw e; }")
     w.line("catch (Throwable t) { throw new RuntimeException(t); }")
+    w.line("finally { releaseLib(); }")
     w.close("}")
     w.blank()
 
-    w.line("@Override public void close() { libArena.close(); }")
+    w.open("@Override public void close() {")
+    w.line("if (closed.compareAndSet(false, true)) { releaseLib(); }")
+    w.close("}")
     w.blank()
 
     w.emit_template(PANAMA_TRANSPORT_TMPL, vars)
@@ -457,6 +724,26 @@ priv fn panama_boxed_type(t: TypeRef) -> str {
     }
 }
 
+/// Exact JVM carrier type matching `FunctionDescriptor` for Panama `Linker.upcallStub`.
+priv fn panama_carrier_type(t: TypeRef) -> str {
+    match t.kind {
+        .Unit => "void"
+        .Bool => "boolean"
+        .I8 | .U8 => "byte"
+        .I16 | .U16 => "short"
+        .I32 | .U32 | .Enum => "int"
+        .I64 | .U64 | .Object => "long"
+        .F32 => "float"
+        .F64 => "double"
+        .Record => "MemorySegment"
+        _ => "MemorySegment"
+    }
+}
+
+priv fn panama_carrier_class(t: TypeRef) -> str {
+    "${panama_carrier_type(t)}.class"
+}
+
 priv fn panama_value_layout(t: TypeRef) -> str {
     match t.kind {
         .Bool => "ValueLayout.JAVA_BOOLEAN"
@@ -471,6 +758,20 @@ priv fn panama_value_layout(t: TypeRef) -> str {
     }
 }
 
+priv fn panama_unaligned_value_layout(t: TypeRef) -> str {
+    match t.kind {
+        .Bool => "ValueLayout.JAVA_BOOLEAN"
+        .I8 | .U8 => "ValueLayout.JAVA_BYTE"
+        .I16 | .U16 => "ValueLayout.JAVA_SHORT_UNALIGNED"
+        .I32 | .U32 | .Enum => "ValueLayout.JAVA_INT_UNALIGNED"
+        .I64 | .U64 | .Object => "ValueLayout.JAVA_LONG_UNALIGNED"
+        .F32 => "ValueLayout.JAVA_FLOAT_UNALIGNED"
+        .F64 => "ValueLayout.JAVA_DOUBLE_UNALIGNED"
+        .Record => "${t.name}.LAYOUT.withByteAlignment(1L)"
+        _ => "ValueLayout.ADDRESS_UNALIGNED"
+    }
+}
+
 priv fn emit_panama_record(mut w: CodeWriter, c: Contract, r: RecordDef) {
     let ps = std.text.Builder.new()
     for i in 0..r.fields.len() {
@@ -479,7 +780,7 @@ priv fn emit_panama_record(mut w: CodeWriter, c: Contract, r: RecordDef) {
     }
     w.open("public record ${r.name}(${ps.finish()}) {")
     if r.blittable && r.c_size > 0 {
-        // Emit exact C11 StructLayout with explicit padding between fields & trailing padding
+        // Emit exact C11 StructLayout with explicit padding and alignment constraints
         w.open("public static final StructLayout LAYOUT = MemoryLayout.structLayout(")
         let cur_off: u64 = 0
         let first_item = true
@@ -491,7 +792,8 @@ priv fn emit_panama_record(mut w: CodeWriter, c: Contract, r: RecordDef) {
                 first_item = false
             }
             if !first_item { w.line(",") }
-            w.line("${panama_value_layout(f.ty)}.withName(\"${f.name}\")")
+            let fl = if r.repr_packed { panama_unaligned_value_layout(f.ty) } else { panama_value_layout(f.ty) }
+            w.line("${fl}.withName(\"${f.name}\")")
             first_item = false
             let (fsz, _) = c.c_type_layout(f.ty)
             cur_off = f.offset + fsz
@@ -501,18 +803,24 @@ priv fn emit_panama_record(mut w: CodeWriter, c: Contract, r: RecordDef) {
             if !first_item { w.line(",") }
             w.line("MemoryLayout.paddingLayout(${tail_pad})")
         }
-        w.close(");")
+        if r.repr_packed {
+            w.close(").withByteAlignment(1L);")
+        } else if r.c_align > 0 {
+            w.close(").withByteAlignment(${r.c_align}L);")
+        } else {
+            w.close(");")
+        }
         w.open("void packInto(MemorySegment seg, long base) {")
         for f in r.fields {
             let fnm = to_camel(f.name)
-            emit_panama_seg_store(mut w, "seg", "base + ${f.offset}L", fnm, f.ty)
+            emit_panama_seg_store(mut w, "seg", "base + ${f.offset}L", fnm, f.ty, r.repr_packed)
         }
         w.close("}")
         w.open("static ${r.name} unpackFrom(MemorySegment seg, long base) {")
         let uargs = std.text.Builder.new()
         for i in 0..r.fields.len() {
             if i > 0 { uargs.push_str(", ") }
-            uargs.push_str(panama_seg_load("seg", "base + ${r.fields[i].offset}L", r.fields[i].ty))
+            uargs.push_str(panama_seg_load("seg", "base + ${r.fields[i].offset}L", r.fields[i].ty, r.repr_packed))
         }
         w.line("return new ${r.name}(${uargs.finish()});")
         w.close("}")
@@ -521,31 +829,25 @@ priv fn emit_panama_record(mut w: CodeWriter, c: Contract, r: RecordDef) {
     w.blank()
 }
 
-priv fn emit_panama_seg_store(mut w: CodeWriter, seg: str, off: str, val: str, t: TypeRef) {
+priv fn emit_panama_seg_store(mut w: CodeWriter, seg: str, off: str, val: str, t: TypeRef, unaligned: bool) {
+    let vl = if unaligned { panama_unaligned_value_layout(t) } else { panama_value_layout(t) }
     match t.kind {
-        .Bool => w.line("${seg}.set(ValueLayout.JAVA_BOOLEAN, ${off}, ${val});")
-        .I8 | .U8 => w.line("${seg}.set(ValueLayout.JAVA_BYTE, ${off}, ${val});")
-        .I16 | .U16 => w.line("${seg}.set(ValueLayout.JAVA_SHORT, ${off}, ${val});")
-        .I32 | .U32 => w.line("${seg}.set(ValueLayout.JAVA_INT, ${off}, ${val});")
-        .Enum => w.line("${seg}.set(ValueLayout.JAVA_INT, ${off}, ${val}.tag);")
-        .I64 | .U64 => w.line("${seg}.set(ValueLayout.JAVA_LONG, ${off}, ${val});")
-        .F32 => w.line("${seg}.set(ValueLayout.JAVA_FLOAT, ${off}, ${val});")
-        .F64 => w.line("${seg}.set(ValueLayout.JAVA_DOUBLE, ${off}, ${val});")
+        .Bool | .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .I64 | .U64 | .F32 | .F64 => {
+            w.line("${seg}.set(${vl}, ${off}, ${val});")
+        }
+        .Enum => w.line("${seg}.set(${vl}, ${off}, ${val}.tag);")
         .Record => w.line("${val}.packInto(${seg}, ${off});")
         _ => {}
     }
 }
 
-priv fn panama_seg_load(seg: str, off: str, t: TypeRef) -> str {
+priv fn panama_seg_load(seg: str, off: str, t: TypeRef, unaligned: bool) -> str {
+    let vl = if unaligned { panama_unaligned_value_layout(t) } else { panama_value_layout(t) }
     match t.kind {
-        .Bool => "${seg}.get(ValueLayout.JAVA_BOOLEAN, ${off})"
-        .I8 | .U8 => "${seg}.get(ValueLayout.JAVA_BYTE, ${off})"
-        .I16 | .U16 => "${seg}.get(ValueLayout.JAVA_SHORT, ${off})"
-        .I32 | .U32 => "${seg}.get(ValueLayout.JAVA_INT, ${off})"
-        .Enum => "${t.name}.fromTag(${seg}.get(ValueLayout.JAVA_INT, ${off}))"
-        .I64 | .U64 => "${seg}.get(ValueLayout.JAVA_LONG, ${off})"
-        .F32 => "${seg}.get(ValueLayout.JAVA_FLOAT, ${off})"
-        .F64 => "${seg}.get(ValueLayout.JAVA_DOUBLE, ${off})"
+        .Bool | .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .I64 | .U64 | .F32 | .F64 => {
+            "${seg}.get(${vl}, ${off})"
+        }
+        .Enum => "${t.name}.fromTag(${seg}.get(${vl}, ${off}))"
         .Record => "${t.name}.unpackFrom(${seg}, ${off})"
         _ => "0"
     }
@@ -880,10 +1182,10 @@ priv fn emit_panama_service_vtable(mut w: CodeWriter, ls: LoweredService) {
         if op.pass_mode == .Direct {
             let mt_args = std.text.Builder.new()
             let fd_args = std.text.Builder.new()
-            mt_args.push_str("${panama_java_type(op.ret)}.class, ${s.name}.class, long.class")
+            mt_args.push_str("${panama_carrier_class(op.ret)}, ${s.name}.class, long.class")
             fd_args.push_str("ValueLayout.JAVA_LONG")
             for p in op.params {
-                mt_args.push_str(", ${panama_java_type(p.ty)}.class")
+                mt_args.push_str(", ${panama_carrier_class(p.ty)}")
                 fd_args.push_str(", ${panama_value_layout(p.ty)}")
             }
             let fd_expr = if op.ret.kind == .Unit {
@@ -891,7 +1193,7 @@ priv fn emit_panama_service_vtable(mut w: CodeWriter, ls: LoweredService) {
             } else {
                 "FunctionDescriptor.of(${panama_value_layout(op.ret)}, ${fd_args.finish()})"
             }
-            w.line("MethodHandle mh_${op.name} = lkp.findStatic(${s.name}_Upcalls.class, \"cb_${op.name}\", MethodType.methodType(${mt_args.finish()})).bindTo(impl);")
+            w.line("MethodHandle mh_${op.name} = lkp.findVirtual(getClass(), \"cb_${sn}_${op.name}\", MethodType.methodType(${mt_args.finish()})).bindTo(this).bindTo(impl);")
             w.line("vt.set(ValueLayout.ADDRESS, ${slot_off}L, linker.upcallStub(mh_${op.name}, ${fd_expr}, arena));")
         } else {
             w.line("MethodHandle mh_${op.name} = lkp.findVirtual(getClass(), \"upcall_${sn}_${op.name}\", MethodType.methodType(int.class, ${s.name}.class, long.class, MemorySegment.class, long.class, MemorySegment.class, long.class, MemorySegment.class, MemorySegment.class)).bindTo(this).bindTo(impl);")
@@ -904,29 +1206,37 @@ priv fn emit_panama_service_vtable(mut w: CodeWriter, ls: LoweredService) {
     w.close("}")
     w.blank()
 
-    // Direct upcall static shims
-    let has_direct = for op in s.ops { if op.pass_mode == .Direct { break true } } else { false }
-    if has_direct {
-        w.open("private static final class ${s.name}_Upcalls {")
-        for op in s.ops {
-            if op.pass_mode != .Direct { continue }
-            let ps = std.text.Builder.new()
-            let args = std.text.Builder.new()
-            ps.push_str("${s.name} impl, long ctx")
-            for i in 0..op.params.len() {
-                let p = op.params[i]
-                let pn = to_camel(p.name)
-                ps.push_str(", ${panama_java_type(p.ty)} ${pn}")
-                if i > 0 { args.push_str(", ") }
-                args.push_str(pn)
+    // Direct upcall instance shims with exact FunctionDescriptor carrier types
+    for op in s.ops {
+        if op.pass_mode != .Direct { continue }
+        let ps = std.text.Builder.new()
+        let args = std.text.Builder.new()
+        ps.push_str("${s.name} impl, long ctx")
+        for i in 0..op.params.len() {
+            let p = op.params[i]
+            let pn = to_camel(p.name)
+            ps.push_str(", ${panama_carrier_type(p.ty)} ${pn}")
+            if i > 0 { args.push_str(", ") }
+            match p.ty.kind {
+                .Enum => args.push_str("${p.ty.name}.fromTag(${pn})")
+                .Object => args.push_str("new ${p.ty.name}(${pn})")
+                .Record => args.push_str("${p.ty.name}.unpackFrom(${pn}, 0L)")
+                _ => args.push_str(pn)
             }
-            w.open("static ${panama_java_type(op.ret)} cb_${op.name}(${ps.finish()}) {")
-            if op.ret.kind == .Unit {
-                w.line("impl.${to_camel(op.name)}(${args.finish()});")
-            } else {
-                w.line("return impl.${to_camel(op.name)}(${args.finish()});")
+        }
+        w.open("private ${panama_carrier_type(op.ret)} cb_${sn}_${op.name}(${ps.finish()}) {")
+        let call_expr = "impl.${to_camel(op.name)}(${args.finish()})"
+        match op.ret.kind {
+            .Unit => w.line("${call_expr};")
+            .Enum => w.line("return ${call_expr}.tag;")
+            .Object => w.line("return ${call_expr}.rawHandle();")
+            .Record => {
+                w.line("${op.ret.name} res = ${call_expr};")
+                w.line("MemorySegment outSeg = Arena.ofAuto().allocate(${op.ret.name}.LAYOUT);")
+                w.line("res.packInto(outSeg, 0L);")
+                w.line("return outSeg;")
             }
-            w.close("}")
+            _ => w.line("return ${call_expr};")
         }
         w.close("}")
         w.blank()
@@ -936,13 +1246,16 @@ priv fn emit_panama_service_vtable(mut w: CodeWriter, ls: LoweredService) {
     for op in s.ops {
         if op.pass_mode == .Direct { continue }
         w.open("private int upcall_${sn}_${op.name}(${s.name} impl, long ctx, MemorySegment inPtr, long inLen, MemorySegment outPtr, long outCap, MemorySegment outWritten, MemorySegment outHandle) {")
+        w.line("if (outWritten == null || outWritten.address() == 0L || outHandle == null || outHandle.address() == 0L) return 5;")
         w.line("MemorySegment wrSeg = outWritten.reinterpret(8);")
         w.line("MemorySegment spSeg = outHandle.reinterpret(8);")
         w.line("wrSeg.set(ValueLayout.JAVA_LONG, 0L, 0L);")
         w.line("spSeg.set(ValueLayout.JAVA_LONG, 0L, 0L);")
+        w.line("if (inLen < 0L || outCap < 0L) return 1;")
         w.open("try {")
         if !op.params.is_empty() {
-            w.line("byte[] inBytes = (inLen > 0 && inPtr.address() != 0L) ? inPtr.reinterpret(inLen).toArray(ValueLayout.JAVA_BYTE) : new byte[0];")
+            w.line("if (inLen > 0L && (inPtr == null || inPtr.address() == 0L)) return 1;")
+            w.line("byte[] inBytes = inLen > 0L ? inPtr.reinterpret(inLen).toArray(ValueLayout.JAVA_BYTE) : new byte[0];")
             w.line("WireReader r = new WireReader(inBytes);")
             for p in op.params { emit_panama_read_decl(mut w, "p_${to_camel(p.name)}", p.ty, 0) }
         }
@@ -975,7 +1288,10 @@ priv fn emit_panama_service_vtable(mut w: CodeWriter, ls: LoweredService) {
         }
         w.line("byte[] resp = w.toByteArray();")
         w.open("if (resp.length <= outCap) {")
-        w.line("if (resp.length > 0) MemorySegment.copy(resp, 0, outPtr.reinterpret(outCap), ValueLayout.JAVA_BYTE, 0, resp.length);")
+        w.open("if (resp.length > 0) {")
+        w.line("if (outPtr == null || outPtr.address() == 0L) return 5;")
+        w.line("MemorySegment.copy(resp, 0, outPtr.reinterpret(outCap), ValueLayout.JAVA_BYTE, 0, resp.length);")
+        w.close("}")
         w.line("wrSeg.set(ValueLayout.JAVA_LONG, 0L, resp.length);")
         w.line("spSeg.set(ValueLayout.JAVA_LONG, 0L, 0L);")
         w.dedent()
@@ -1050,9 +1366,46 @@ priv fn emit_panama_object(mut w: CodeWriter, c: Contract, lo: LoweredObject) {
     w.line("public long rawHandle() { return handle.get(); }")
     w.open("@Override public void close() {")
     w.line("long h = handle.getAndSet(0L);")
-    w.line("if (h != 0L) { try { int _r = (int) mh_${lo.drop_sym}.invokeExact(h); } catch (Throwable ignored) {} }")
+    w.open("if (h != 0L) {")
+    w.line("acquireLib();")
+    w.line("try { int _r = (int) mh_${lo.drop_sym}.invokeExact(h); } catch (Throwable ignored) {} finally { releaseLib(); }")
+    w.close("}")
     w.close("}")
     w.blank()
+    if lo.has_watch {
+        w.open("public long watch() {")
+        w.line("acquireLib();")
+        w.open("try {")
+        w.line("return (long) mh_${lo.watch_sym}.invokeExact(rawHandle());")
+        w.dedent()
+        w.line("} catch (RuntimeException e) { throw e; }")
+        w.line("catch (Throwable t) { throw new RuntimeException(t); }")
+        w.line("finally { releaseLib(); }")
+        w.close("}")
+        w.blank()
+        w.open("public void unwatch(long watchHandle) {")
+        w.line("if (watchHandle == 0L) return;")
+        w.line("acquireLib();")
+        w.open("try {")
+        w.line("int _r = (int) mh_${lo.unwatch_sym}.invokeExact(rawHandle(), watchHandle);")
+        w.dedent()
+        w.line("} catch (RuntimeException e) { throw e; }")
+        w.line("catch (Throwable t) { throw new RuntimeException(t); }")
+        w.line("finally { releaseLib(); }")
+        w.close("}")
+        w.blank()
+        w.open("public long watchNext(long watchHandle) {")
+        w.line("if (watchHandle == 0L) return 0L;")
+        w.line("acquireLib();")
+        w.open("try {")
+        w.line("return (long) mhWatchNext.invokeExact(watchHandle);")
+        w.dedent()
+        w.line("} catch (RuntimeException e) { throw e; }")
+        w.line("catch (Throwable t) { throw new RuntimeException(t); }")
+        w.line("finally { releaseLib(); }")
+        w.close("}")
+        w.blank()
+    }
     for lm in lo.methods {
         let md = lm.def
         if md.kind == .Constructor { continue }
@@ -1074,6 +1427,28 @@ priv fn emit_panama_object(mut w: CodeWriter, c: Contract, lo: LoweredObject) {
             w.open("public ${panama_java_type(md.ret)} ${mname}(${ps}) {")
             emit_panama_sync_body(mut w, c, md.c_symbol, md.pass_mode, md.params, lm.svcs, "rawHandle()", md.error_type, md.ret, "")
             w.close("}")
+            if md.kind == .Stream && lo.has_watch {
+                w.blank()
+                let rt = panama_boxed_type(md.ret)
+                let call_args = std.text.Builder.new()
+                let ci: u64 = 0
+                for p in md.params { if ci > 0 { call_args.push_str(", ") }; call_args.push_str(to_camel(p.name)); ci += 1 }
+                for s in lm.svcs { if ci > 0 { call_args.push_str(", ") }; call_args.push_str(to_camel(s)); ci += 1 }
+                let ca = call_args.finish()
+                w.open("public PlasmaWatchStream<${rt}> ${mname}Stream(${ps}) {")
+                w.line("acquireLib();")
+                w.line("long wh = watch();")
+                w.open("if (wh == 0L) {")
+                w.line("releaseLib();")
+                w.line("throw new IllegalStateException(\"Blood Plasma watch failed\");")
+                w.close("}")
+                if md.ret.kind == .Unit {
+                    w.line("return new PlasmaWatchStream<>(wh, this::unwatch, () -> { ${mname}(${ca}); return null; });")
+                } else {
+                    w.line("return new PlasmaWatchStream<>(wh, this::unwatch, () -> ${mname}(${ca}));")
+                }
+                w.close("}")
+            }
         }
         w.blank()
     }
@@ -1087,7 +1462,14 @@ priv fn emit_panama_sync_body(mut w: CodeWriter, c: Contract, c_sym: str, mode: 
         for p in params {
             if p.ty.kind == .Slice || p.ty.kind == .Record { needs_arena = true }
         }
-        if needs_arena { w.open("try (Arena arena = Arena.ofConfined()) {") } else { w.open("try {") }
+        w.line("acquireLib();")
+        if !svcs.is_empty() {
+            w.open("try (Arena arena = Arena.ofShared()) {")
+        } else if needs_arena {
+            w.open("try (Arena arena = Arena.ofConfined()) {")
+        } else {
+            w.open("try {")
+        }
         let args = std.text.Builder.new()
         let cnt: u64 = 0
         if ret.kind == .Record {
@@ -1114,7 +1496,7 @@ priv fn emit_panama_sync_body(mut w: CodeWriter, c: Contract, c_sym: str, mode: 
                 let (esz, eal) = c.c_type_layout(elem)
                 w.line("MemorySegment seg_${pn} = ${pn}.isEmpty() ? MemorySegment.NULL : arena.allocate((long) ${pn}.size() * ${esz}L, ${eal}L);")
                 w.open("for (int i_${pn} = 0; i_${pn} < ${pn}.size(); i_${pn}++) {")
-                emit_panama_seg_store(mut w, "seg_${pn}", "(long) i_${pn} * ${esz}L", "${pn}.get(i_${pn})", elem)
+                emit_panama_seg_store(mut w, "seg_${pn}", "(long) i_${pn} * ${esz}L", "${pn}.get(i_${pn})", elem, false)
                 w.close("}")
                 args.push_str("seg_${pn}, (long) ${pn}.size()")
             } else if p.ty.kind == .Record {
@@ -1148,6 +1530,7 @@ priv fn emit_panama_sync_body(mut w: CodeWriter, c: Contract, c_sym: str, mode: 
         w.dedent()
         w.line("} catch (RuntimeException e) { throw e; }")
         w.line("catch (Throwable t) { throw new RuntimeException(t); }")
+        w.line("finally { releaseLib(); }")
         return
     }
 
@@ -1160,7 +1543,7 @@ priv fn emit_panama_sync_body(mut w: CodeWriter, c: Contract, c_sym: str, mode: 
         w.line("byte[] out = callWire(w.toByteArray(), (ip, il, op, oc, wr, sp) -> (int) mh_${c_sym}.invokeExact(${pfx_args.finish()}ip, il, op, oc, wr, sp));")
     } else {
         w.line("byte[] out;")
-        w.open("try (Arena svcArena = Arena.ofConfined()) {")
+        w.open("try (Arena svcArena = Arena.ofShared()) {")
         for s in svcs { w.line("MemorySegment vt_${to_snake(s)} = makeVTable_${to_snake(s)}(svcArena, ${to_camel(s)});") }
         w.line("out = callWire(w.toByteArray(), (ip, il, op, oc, wr, sp) -> (int) mh_${c_sym}.invokeExact(${pfx_args.finish()}ip, il, op, oc, wr, sp));")
         w.close("}")
@@ -1178,20 +1561,31 @@ priv fn emit_panama_sync_body(mut w: CodeWriter, c: Contract, c_sym: str, mode: 
 }
 
 priv fn emit_panama_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
+    w.line("acquireLib();")
     w.line("WireWriter w = new WireWriter();")
     for p in params { emit_panama_write(mut w, to_camel(p.name), p.ty, 0) }
     w.line("byte[] payload = w.toByteArray();")
+    let has_svcs = !svcs.is_empty()
+    if has_svcs {
+        w.line("Arena svcArena = Arena.ofShared();")
+    } else {
+        w.line("Arena svcArena = null;")
+    }
     w.line("long asyncHandle;")
-    w.open("try (Arena arena = Arena.ofConfined()) {")
-    for s in svcs { w.line("MemorySegment vt_${to_snake(s)} = makeVTable_${to_snake(s)}(arena, ${to_camel(s)});") }
-    w.line("MemorySegment inSeg = payload.length > 0 ? arena.allocateFrom(ValueLayout.JAVA_BYTE, payload) : MemorySegment.NULL;")
+    w.open("try (Arena inArena = Arena.ofConfined()) {")
+    for s in svcs { w.line("MemorySegment vt_${to_snake(s)} = makeVTable_${to_snake(s)}(svcArena, ${to_camel(s)});") }
+    w.line("MemorySegment inSeg = payload.length > 0 ? inArena.allocateFrom(ValueLayout.JAVA_BYTE, payload) : MemorySegment.NULL;")
     let pfx_args = std.text.Builder.new()
     if !handle_expr.is_empty() { pfx_args.push_str("${handle_expr}, ") }
     for s in svcs { pfx_args.push_str("vt_${to_snake(s)}, ") }
     w.line("asyncHandle = (long) mh_${c_sym}_start.invokeExact(${pfx_args.finish()}inSeg, (long) payload.length);")
     w.dedent()
-    w.line("} catch (Throwable t) { return CompletableFuture.failedFuture(t); }")
-    w.open("return runAsyncTask(asyncHandle, out -> {")
+    w.open("} catch (Throwable t) {")
+    w.line("if (svcArena != null) svcArena.close();")
+    w.line("releaseLib();")
+    w.line("return CompletableFuture.failedFuture(t);")
+    w.close("}")
+    w.open("return runAsyncTask(asyncHandle, svcArena, out -> {")
     if !ctor_cls.is_empty() || !error_type.is_empty() || ret.kind != .Unit {
         w.line("WireReader r = new WireReader(out);")
         if !error_type.is_empty() { w.line("if (r.readU8() != 0) throw dec_${to_snake(error_type)}(r);") }
@@ -1210,20 +1604,31 @@ priv fn emit_panama_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamD
 }
 
 priv fn emit_panama_stream_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef, cap_param: str) {
+    w.line("acquireLib();")
     w.line("WireWriter w = new WireWriter();")
     for p in params { emit_panama_write(mut w, to_camel(p.name), p.ty, 0) }
     w.line("byte[] payload = w.toByteArray();")
+    let has_svcs = !svcs.is_empty()
+    if has_svcs {
+        w.line("Arena svcArena = Arena.ofShared();")
+    } else {
+        w.line("Arena svcArena = null;")
+    }
     w.line("long subHandle;")
-    w.open("try (Arena arena = Arena.ofConfined()) {")
-    for s in svcs { w.line("MemorySegment vt_${to_snake(s)} = makeVTable_${to_snake(s)}(arena, ${to_camel(s)});") }
-    w.line("MemorySegment inSeg = payload.length > 0 ? arena.allocateFrom(ValueLayout.JAVA_BYTE, payload) : MemorySegment.NULL;")
+    w.open("try (Arena inArena = Arena.ofConfined()) {")
+    for s in svcs { w.line("MemorySegment vt_${to_snake(s)} = makeVTable_${to_snake(s)}(svcArena, ${to_camel(s)});") }
+    w.line("MemorySegment inSeg = payload.length > 0 ? inArena.allocateFrom(ValueLayout.JAVA_BYTE, payload) : MemorySegment.NULL;")
     let pfx_args = std.text.Builder.new()
     if !handle_expr.is_empty() { pfx_args.push_str("${handle_expr}, ") }
     for s in svcs { pfx_args.push_str("vt_${to_snake(s)}, ") }
     w.line("subHandle = (long) mh_${c_sym}_subscribe.invokeExact(${pfx_args.finish()}inSeg, (long) payload.length, ${cap_param});")
     w.dedent()
-    w.line("} catch (Throwable t) { throw new RuntimeException(t); }")
-    w.open("return new PlasmaStream<>(subHandle, frame -> {")
+    w.open("} catch (Throwable t) {")
+    w.line("if (svcArena != null) svcArena.close();")
+    w.line("releaseLib();")
+    w.line("throw new RuntimeException(t);")
+    w.close("}")
+    w.open("return new PlasmaStream<>(subHandle, svcArena, frame -> {")
     if item_ty.kind == .Unit {
         w.line("return null;")
     } else {
