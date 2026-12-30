@@ -748,3 +748,94 @@ pub fn shared_obj_unwatch<T: std.Storable + std.Portable>(obj_handle: u64, watch
     release_rev(move latest_rev)
     true
 }
+
+// ---------------------------------------------------------------------------
+// OS-parked cross-thread object box for plain non-service, non-async objects.
+// Uses a 1-slot `std.sync.Channel<T>` so concurrent callers park natively in
+// the OS kernel (0% CPU spin) instead of busy-waiting, holding the `std.hot`
+// lease only for an atomic `Shared.share` (~20 ns), with safe deferred drop.
+// ---------------------------------------------------------------------------
+
+/// Exclusive lease for a borrowed `SyncObjectBox<T>` value.
+pub linear struct SyncObjLease<T> {
+    pub ch: std.sync.Shared<std.sync.Channel<T>>
+    pub value: T
+}
+
+/// Box stored in `std.hot` for plain cross-thread exported objects.
+pub linear struct SyncObjectBox<T> {
+    priv ch: std.sync.Shared<std.sync.Channel<T>>
+    priv sink: std.sync.Sink<T>
+}
+
+priv fn release_sync_ch<T: std.Storable + std.Portable>(move ch: std.sync.Shared<std.sync.Channel<T>>) {
+    std.sync.Shared.release_with(move ch, { move c => std.sync.Channel.release(move c) })
+}
+
+pub fn handle_new_sync_obj<T: std.Storable + std.Portable>(move value: T) -> u64 {
+    let raw_ch = std.sync.Channel.new<T>(1)
+    let sink = raw_ch.sink()
+    let _ = sink.try_send(move value)
+    let ch = std.sync.Shared.new(move raw_ch)
+    let boxed = SyncObjectBox<T> { ch: move ch, sink: move sink }
+    match std.hot.try_box_new_shared<SyncObjectBox<T>>(move boxed) {
+        .Ok(h) => h
+        .Err(returned) => {
+            let SyncObjectBox { ch, sink } = move returned
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Shared.with(ch, { c =>
+                std.sync.Channel.close(c)
+                let _ = c.try_recv()
+            })
+            release_sync_ch<T>(move ch)
+            0
+        }
+    }
+}
+
+pub fn handle_drop_sync_obj<T: std.Storable + std.Portable>(handle: u64) -> bool {
+    if handle == 0 { return false }
+    let .Some(boxed) = hot_take_shared<SyncObjectBox<T>>(handle) else { return false }
+    let SyncObjectBox { ch, sink } = move boxed
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.with(ch, { c =>
+        std.sync.Channel.close(c)
+        let _ = c.try_recv()
+    })
+    release_sync_ch<T>(move ch)
+    true
+}
+
+/// Acquires exclusive ownership of a `SyncObjectBox<T>` value, parking in the OS
+/// kernel while another thread holds it and returning `.None` immediately if dropped.
+pub fn sync_obj_take<T: std.Storable + std.Portable>(handle: u64) -> Option<SyncObjLease<T>> {
+    if handle == 0 { return .None }
+    let ch_opt = hot_with_shared<SyncObjectBox<T>, std.sync.Shared<std.sync.Channel<T>>>(
+        handle,
+        { b => std.sync.Shared.share(b.ch) },
+    )
+    let .Some(ch) = move ch_opt else { return .None }
+    let val_opt: Option<T> = std.sync.Shared.with(ch, { c =>
+        let r: Option<T> = try c.recv()
+        move r
+    })
+    match move val_opt {
+        .Some(v) => .Some(SyncObjLease<T> { ch: move ch, value: move v })
+        .None => {
+            release_sync_ch<T>(move ch)
+            .None
+        }
+    }
+}
+
+/// Returns a borrowed `SyncObjLease<T>` back to the box (or drops `value` cleanly
+/// if the handle was concurrently dropped while leased).
+pub fn sync_obj_put<T: std.Storable + std.Portable>(move lease: SyncObjLease<T>) {
+    let SyncObjLease { ch, value } = move lease
+    let s = std.sync.Shared.with(ch, { c => c.sink() })
+    let _ = s.try_send(move value)
+    std.sync.Sink.release(move s)
+    release_sync_ch<T>(move ch)
+}

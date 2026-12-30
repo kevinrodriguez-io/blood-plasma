@@ -184,9 +184,13 @@ export class PlasmaBenchModule {
       dv_0.setFloat64((_bi * 24) + 8, candles[_bi].open, true);
       dv_0.setFloat64((_bi * 24) + 16, candles[_bi].close, true);
     }
-    const ptr_0 = raw_0.length > 0 ? (this.exports.blood_alloc(raw_0.length, 16) >>> 0) : 0;
-    if (ptr_0 !== 0) new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+    let ptr_0 = 0;
     try {
+      if (raw_0.length > 0) {
+        ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
+        if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
+        new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+      }
       return (this.exports.plasma_bench_sum_candles as (...a: unknown[]) => number)(ptr_0, candles.length);
     } finally {
       if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
@@ -199,16 +203,24 @@ export class PlasmaBenchModule {
     for (let _bi = 0; _bi < open.length; _bi++) {
       dv_0.setFloat64(_bi * 8, open[_bi], true);
     }
-    const ptr_0 = raw_0.length > 0 ? (this.exports.blood_alloc(raw_0.length, 16) >>> 0) : 0;
-    if (ptr_0 !== 0) new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+    let ptr_0 = 0;
     const raw_1 = new Uint8Array(close.length * 8);
     const dv_1 = new DataView(raw_1.buffer);
     for (let _bi = 0; _bi < close.length; _bi++) {
       dv_1.setFloat64(_bi * 8, close[_bi], true);
     }
-    const ptr_1 = raw_1.length > 0 ? (this.exports.blood_alloc(raw_1.length, 16) >>> 0) : 0;
-    if (ptr_1 !== 0) new Uint8Array(this.exports.memory.buffer, ptr_1, raw_1.length).set(raw_1);
+    let ptr_1 = 0;
     try {
+      if (raw_0.length > 0) {
+        ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
+        if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
+        new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+      }
+      if (raw_1.length > 0) {
+        ptr_1 = this.exports.blood_alloc(raw_1.length, 16) >>> 0;
+        if (ptr_1 === 0) throw new Error("Plasma WASM allocation failed");
+        new Uint8Array(this.exports.memory.buffer, ptr_1, raw_1.length).set(raw_1);
+      }
       return (this.exports.plasma_bench_sum_soa_columns as (...a: unknown[]) => number)(ptr_0, open.length, ptr_1, close.length);
     } finally {
       if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);

@@ -19,7 +19,7 @@ def run_bench(name: str, iters: int, fn) -> None:
     for _ in range(warm):
         fn()
     samples = []
-    for _ in range(7):
+    for _ in range(21):
         t0 = time.perf_counter_ns()
         for _ in range(iters):
             fn()
@@ -40,14 +40,19 @@ open1k = open10k[:1_000]
 close1k = close10k[:1_000]
 book10k = lib.create_soa_candle_book(10_000)
 
-run_bench("tier0_add_cents", 50_000, lambda: lib.add_cents(100, 7))
-run_bench("tier1_pod_1k", 200, lambda: lib.sum_candles(c1k))
-run_bench("tier1_pod_10k", 30, lambda: lib.sum_candles(c10k))
-run_bench("tier1_soa_1k", 500, lambda: lib.sum_soa_columns(open1k, close1k))
-run_bench("tier1_soa_10k", 80, lambda: lib.sum_soa_columns(open10k, close10k))
-run_bench("tier1_soa_book_10k", 2_000, lambda: book10k.sum_spread())
-run_bench("tier2_small_str", 5_000, lambda: lib.echo_small_str("blood-plasma-ffi"))
-run_bench("tier2_snapshot", 2_000, lambda: lib.build_snapshot(42))
-run_bench("tier2_spill_64k", 400, lambda: lib.build_spill_payload(65_536))
+acc_box = [0]
+def _step_add() -> int:
+    acc_box[0] = lib.add_cents(acc_box[0], 7)
+    return acc_box[0]
+
+run_bench("tier0_add_cents", 20_000, _step_add)
+run_bench("tier1_pod_1k", 80, lambda: lib.sum_candles(c1k))
+run_bench("tier1_pod_10k", 12, lambda: lib.sum_candles(c10k))
+run_bench("tier1_soa_1k", 200, lambda: lib.sum_soa_columns(open1k, close1k))
+run_bench("tier1_soa_10k", 30, lambda: lib.sum_soa_columns(open10k, close10k))
+run_bench("tier1_soa_book_10k", 1_000, lambda: book10k.sum_spread())
+run_bench("tier2_small_str", 2_000, lambda: lib.echo_small_str("blood-plasma-ffi"))
+run_bench("tier2_snapshot", 800, lambda: lib.build_snapshot(42))
+run_bench("tier2_spill_64k", 200, lambda: lib.build_spill_payload(65_536))
 
 book10k.close()

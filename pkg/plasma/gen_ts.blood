@@ -889,20 +889,19 @@ priv fn emit_ts_call_body(
         return
     }
     if mode == .Blittable {
-        let has_sret = ret.kind == .Record
-        let (ret_sz, ret_al) = if has_sret { c.c_type_layout(ret) } else { (0u64, 0u64) }
+        let single_ret_leaf = wasm_single_scalar_leaf(c, ret)
+        let (ret_sz, ret_al) = if ret.kind == .Record { c.c_type_layout(ret) } else { (0u64, 0u64) }
+        let has_sret = ret.kind == .Record && ret_sz > 0 && single_ret_leaf.is_none()
         let alloc_ptrs: Vec<str> = []
         let alloc_lens: Vec<str> = []
-        if has_sret && ret_sz > 0 {
-            let ra = if ret_al > 16 { ret_al } else { 16 }
-            w.line("const _retPtr = ${mod_expr}.exports.blood_alloc(${ret_sz}, ${ra}) >>> 0;")
-            w.line("if (_retPtr === 0) throw new Error(\"Plasma WASM allocation failed (sret)\");")
+        if has_sret {
+            w.line("let _retPtr = 0;")
             alloc_ptrs.push("_retPtr")
             alloc_lens.push("${ret_sz}")
         }
         let call_parts = std.text.Builder.new()
         let pcnt: u64 = 0
-        if has_sret && ret_sz > 0 { call_parts.push_str("_retPtr"); pcnt += 1 }
+        if has_sret { call_parts.push_str("_retPtr"); pcnt += 1 }
         if is_method { if pcnt > 0 { call_parts.push_str(", ") }; call_parts.push_str("this.handle"); pcnt += 1 }
         for s in svcs { if pcnt > 0 { call_parts.push_str(", ") }; call_parts.push_str("vt_${to_snake(s)}"); pcnt += 1 }
         for idx in 0..params.len() {
@@ -911,29 +910,32 @@ priv fn emit_ts_call_body(
             if pcnt > 0 { call_parts.push_str(", ") }
             if p.ty.kind == .Slice && p.ty.args.len() > 0 {
                 let elem = p.ty.args[0]
-                let (esz, eal) = c.c_type_layout(elem)
-                let al = if eal > 16 { eal } else { 16 }
+                let (esz, _) = c.c_type_layout(elem)
                 w.line("const raw_${idx} = new Uint8Array(${pn}.length * ${esz});")
                 w.line("const dv_${idx} = new DataView(raw_${idx}.buffer);")
                 w.open("for (let _bi = 0; _bi < ${pn}.length; _bi++) {")
                 emit_ts_c_store_dv(mut w, c, "dv_${idx}", "_bi * ${esz}", "${pn}[_bi]", elem)
                 w.close("}")
-                w.line("const ptr_${idx} = raw_${idx}.length > 0 ? (${mod_expr}.exports.blood_alloc(raw_${idx}.length, ${al}) >>> 0) : 0;")
-                w.line("if (ptr_${idx} !== 0) new Uint8Array(${mod_expr}.exports.memory.buffer, ptr_${idx}, raw_${idx}.length).set(raw_${idx});")
+                w.line("let ptr_${idx} = 0;")
                 alloc_ptrs.push("ptr_${idx}")
                 alloc_lens.push("raw_${idx}.length")
                 call_parts.push_str("ptr_${idx}, ${pn}.length")
             } else if p.ty.kind == .Record {
-                let (rsz, ral) = c.c_type_layout(p.ty)
-                let al = if ral > 16 { ral } else { 16 }
-                w.line("const raw_${idx} = new Uint8Array(${rsz});")
-                w.line("const dv_${idx} = new DataView(raw_${idx}.buffer);")
-                emit_ts_c_store_dv(mut w, c, "dv_${idx}", "0", pn, p.ty)
-                w.line("const ptr_${idx} = raw_${idx}.length > 0 ? (${mod_expr}.exports.blood_alloc(raw_${idx}.length, ${al}) >>> 0) : 0;")
-                w.line("if (ptr_${idx} !== 0) new Uint8Array(${mod_expr}.exports.memory.buffer, ptr_${idx}, raw_${idx}.length).set(raw_${idx});")
-                alloc_ptrs.push("ptr_${idx}")
-                alloc_lens.push("raw_${idx}.length")
-                call_parts.push_str("ptr_${idx}")
+                let p_single = wasm_single_scalar_leaf(c, p.ty)
+                let (rsz, _) = c.c_type_layout(p.ty)
+                if p_single.is_some() {
+                    call_parts.push_str(ts_wasm_unwrap_single_scalar(c, pn, p.ty))
+                } else if rsz > 0 {
+                    w.line("const raw_${idx} = new Uint8Array(${rsz});")
+                    w.line("const dv_${idx} = new DataView(raw_${idx}.buffer);")
+                    emit_ts_c_store_dv(mut w, c, "dv_${idx}", "0", pn, p.ty)
+                    w.line("let ptr_${idx} = 0;")
+                    alloc_ptrs.push("ptr_${idx}")
+                    alloc_lens.push("raw_${idx}.length")
+                    call_parts.push_str("ptr_${idx}")
+                } else {
+                    call_parts.push_str("0")
+                }
             } else if p.ty.kind == .Bool {
                 call_parts.push_str("(${pn} ? 1 : 0)")
             } else {
@@ -943,6 +945,32 @@ priv fn emit_ts_call_body(
         }
         let call_args = call_parts.finish()
         w.open("try {")
+        if has_sret {
+            let ra = if ret_al > 16 { ret_al } else { 16 }
+            w.line("_retPtr = ${mod_expr}.exports.blood_alloc(${ret_sz}, ${ra}) >>> 0;")
+            w.line("if (_retPtr === 0) throw new Error(\"Plasma WASM allocation failed (sret)\");")
+        }
+        for idx in 0..params.len() {
+            let p = params[idx]
+            if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+                let (_, eal) = c.c_type_layout(p.ty.args[0])
+                let al = if eal > 16 { eal } else { 16 }
+                w.open("if (raw_${idx}.length > 0) {")
+                w.line("ptr_${idx} = ${mod_expr}.exports.blood_alloc(raw_${idx}.length, ${al}) >>> 0;")
+                w.line("if (ptr_${idx} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+                w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, ptr_${idx}, raw_${idx}.length).set(raw_${idx});")
+                w.close("}")
+            } else if p.ty.kind == .Record {
+                let p_single = wasm_single_scalar_leaf(c, p.ty)
+                let (rsz, ral) = c.c_type_layout(p.ty)
+                if p_single.is_none() && rsz > 0 {
+                    let al = if ral > 16 { ral } else { 16 }
+                    w.line("ptr_${idx} = ${mod_expr}.exports.blood_alloc(raw_${idx}.length, ${al}) >>> 0;")
+                    w.line("if (ptr_${idx} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+                    w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, ptr_${idx}, raw_${idx}.length).set(raw_${idx});")
+                }
+            }
+        }
         if !ctor_cls.is_empty() {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
             w.line("return new ${ctor_cls}(this, BigInt.asUintN(64, ${call}));")
@@ -952,11 +980,18 @@ priv fn emit_ts_call_body(
         } else if ret.kind == .Unit {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
             w.line("${call};")
-        } else if has_sret && ret_sz > 0 {
+        } else if has_sret {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
             w.line("${call};")
             w.line("const _rdv = new DataView(${mod_expr}.exports.memory.buffer);")
             w.line("return ${ts_c_load_expr(c, "_rdv", "_retPtr", ret, is_ts)};")
+        } else if single_ret_leaf is .Some(leaf) {
+            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(leaf)})(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            w.line("return ${ts_wasm_wrap_single_scalar(c, call, ret, is_ts)};")
+        } else if ret.kind == .Record {
+            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            w.line("${call};")
+            w.line("return {};")
         } else {
             let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
             w.line("return ${ts_wasm_ret_convert(call, ret, is_ts)};")
@@ -1331,6 +1366,56 @@ priv fn ts_or_js_read_expr(t: TypeRef, is_ts: bool) -> str {
         }
         _ => "undefined"
     }
+}
+
+priv fn wasm_single_scalar_leaf(c: Contract, t: TypeRef) -> Option<TypeRef> {
+    if t.kind != .Record { return .None }
+    let cur = t.clone()
+    let depth: u64 = 0
+    while cur.kind == .Record && depth < 16 {
+        let .Some(r) = c.find_record(cur.name) else { return .None }
+        if r.fields.len() != 1 { return .None }
+        cur = r.fields[0].ty.clone()
+        depth += 1
+    }
+    if cur.is_scalar_value() || cur.kind == .Enum { return .Some(move cur) }
+    .None
+}
+
+priv fn ts_wasm_unwrap_single_scalar(c: Contract, expr: str, t: TypeRef) -> str {
+    let path = expr.clone()
+    let cur = t.clone()
+    let depth: u64 = 0
+    while cur.kind == .Record && depth < 16 {
+        let .Some(r) = c.find_record(cur.name) else { return path }
+        if r.fields.len() != 1 { return path }
+        let f = r.fields[0]
+        path = "${path}.${to_camel(f.name)}"
+        cur = f.ty.clone()
+        depth += 1
+    }
+    if cur.kind == .Bool { return "(${path} ? 1 : 0)" }
+    path
+}
+
+priv fn ts_wasm_wrap_single_scalar(c: Contract, scalar_expr: str, t: TypeRef, is_ts: bool) -> str {
+    let names: Vec<str> = []
+    let cur = t.clone()
+    let depth: u64 = 0
+    while cur.kind == .Record && depth < 16 {
+        let .Some(r) = c.find_record(cur.name) else { break }
+        if r.fields.len() != 1 { break }
+        names.push(to_camel(r.fields[0].name))
+        cur = r.fields[0].ty.clone()
+        depth += 1
+    }
+    let out = ts_wasm_ret_convert(scalar_expr, cur, is_ts)
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        out = "{ ${names[i]}: ${out} }"
+    }
+    out
 }
 
 priv fn emit_ts_c_store_dv(mut w: CodeWriter, c: Contract, dv_name: str, off_expr: str, val_expr: str, t: TypeRef) {

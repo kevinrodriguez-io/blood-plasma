@@ -22,7 +22,7 @@ const html = `<!doctype html>
 <head><meta charset="utf-8"><title>Blood Plasma Browser WASM Conformance</title></head>
 <body>
 <script type="module">
-import { ConformanceModule, ConformanceError, Priority } from "/conformance.mjs";
+import { ConformanceModule, ConformanceError, PLASMA_ABI_HASH, Priority } from "/conformance.mjs";
 
 function f32FromBits(u) {
   const dv = new DataView(new ArrayBuffer(4));
@@ -42,15 +42,24 @@ function f64ToBits(d) {
 
 async function run() {
   const mod = await ConformanceModule.loadUrl("/conformance_plasma.wasm");
+  if (BigInt.asUintN(64, mod.exports.conformance_abi_hash()) !== PLASMA_ABI_HASH) {
+    throw new Error("ABI hash mismatch");
+  }
   const I64_MIN = -(1n << 63n);
   const U64_MAX = (1n << 64n) - 1n;
   const neg0F32 = f32FromBits(0x80000000);
   const neg0F64 = f64FromBits(0x8000000000000000n);
   const subF64 = f64FromBits(1n);
 
-  if (mod.echoI8(-128) !== -128) throw new Error("i8 min");
-  if (mod.echoI64(I64_MIN) !== I64_MIN) throw new Error("i64 min");
-  if (mod.echoU64(U64_MAX) !== U64_MAX) throw new Error("u64 max");
+  if (mod.echoBool(true) !== true || mod.echoBool(false) !== false) throw new Error("bool");
+  if (mod.echoI8(-128) !== -128 || mod.echoU8(255) !== 255) throw new Error("i8/u8");
+  if (mod.echoI16(-32768) !== -32768 || mod.echoU16(65535) !== 65535) throw new Error("i16/u16");
+  if (mod.echoI32(-2147483648) !== -2147483648 || mod.echoU32(4294967295) !== 4294967295) throw new Error("i32/u32");
+  if (mod.echoI64(I64_MIN) !== I64_MIN || mod.echoU64(U64_MAX) !== U64_MAX) throw new Error("i64/u64");
+  if (mod.echoPriority(Priority.Critical) !== Priority.Critical) throw new Error("priority");
+  if (!Number.isNaN(mod.echoF32(Number.NaN)) || mod.echoF32(Number.POSITIVE_INFINITY) !== Number.POSITIVE_INFINITY || mod.echoF32(Number.NEGATIVE_INFINITY) !== Number.NEGATIVE_INFINITY) {
+    throw new Error("f32 specials");
+  }
   if (!Number.isNaN(mod.echoF64(Number.NaN))) throw new Error("f64 NaN");
   if (mod.f32Bits(neg0F32) !== 0x80000000) throw new Error("f32 -0.0");
   if (mod.f64Bits(neg0F64) !== 0x8000000000000000n) throw new Error("f64 -0.0");
@@ -64,12 +73,18 @@ async function run() {
   if (ex2.vI64 !== I64_MIN || ex2.vU64 !== U64_MAX || f64ToBits(ex2.vF64) !== 1n) {
     throw new Error("echoExtremes mismatch");
   }
+  const paddedSum = mod.sumOuterPadded([
+    { tag: 3, inner: { id: 1n, weight: 10.5 } },
+    { tag: 7, inner: { id: 2n, weight: 20.25 } },
+  ]);
+  if (Math.abs(paddedSum - 40.75) > 1e-12) throw new Error("sumOuterPadded mismatch");
   if (Math.abs(mod.dotF64Slices([1, 2, 3], [4, 5, 6]) - 32.0) > 1e-12) {
     throw new Error("dotF64Slices mismatch");
   }
 
   const uni = "مرحبا שלום 👨‍👩‍👧‍👦 👩🏽‍🔬 🏳️‍🌈 e\\u0301 血液プラズマ";
   if (mod.echoStr(uni) !== uni) throw new Error("unicode mismatch");
+  if (mod.strByteLen(uni) !== BigInt(new TextEncoder().encode(uni).length)) throw new Error("strByteLen mismatch");
   const nul = new Uint8Array([0, 65, 0, 255, 0]);
   const echoed = mod.echoBytes(nul);
   if (echoed.length !== 5 || echoed[0] !== 0 || echoed[3] !== 255) throw new Error("bytes mismatch");
@@ -80,9 +95,11 @@ async function run() {
     ["empty", { tag: "Empty" }],
     ["pair", { tag: "IntPair", lo: I64_MIN, hi: U64_MAX }],
     ["blob", { tag: "TextBlob", text: uni, bytes: nul }],
+    ["nested", { tag: "Nested", leaf: { label: "browser:" + uni, weight: -3.5, raw: nul }, priority: Priority.Critical }],
   ]);
   const envOut = mod.echoEnvelope({ data: [m], memo: uni, flag: true });
-  if (!envOut.flag || envOut.memo !== uni || envOut.data[0].get("pair").hi !== U64_MAX) {
+  const nested = envOut.data[0].get("nested");
+  if (!envOut.flag || envOut.memo !== uni || envOut.data[0].get("pair").hi !== U64_MAX || nested.priority !== Priority.Critical || nested.leaf.label !== "browser:" + uni) {
     throw new Error("nested envelope mismatch");
   }
 
@@ -94,11 +111,21 @@ async function run() {
 
   const ctr = mod.createStressCounter("browser", 10n);
   if (ctr.add(5n) !== 15n || ctr.label() !== "browser:15") throw new Error("counter mismatch");
+  if (ctr.appendNote(uni) !== 1n) throw new Error("appendNote mismatch");
+  const notes = ctr.notes();
+  if (notes.length !== 1 || notes[0] !== uni) throw new Error("notes mismatch");
   ctr.close();
   ctr.close();
   let sawUac = false;
   try { ctr.label(); } catch { sawUac = true; }
   if (!sawUac) throw new Error("use-after-close mismatch");
+
+  if (mod.triggerTrapWire(0, "ok") !== "ok:ok") throw new Error("triggerTrapWire ok mismatch");
+  let sawWasmTrap = false;
+  try { mod.triggerTrapWire(1, "boom"); } catch (e) {
+    sawWasmTrap = e instanceof WebAssembly.RuntimeError;
+  }
+  if (!sawWasmTrap) throw new Error("expected WebAssembly.RuntimeError on Blood trap");
 
   window.__PLASMA_RESULT = { ok: true, spillLen: spill.length };
 }
@@ -134,11 +161,16 @@ try {
   browser = await chromium.launch({ headless: true });
   const page = await browser.newPage();
   const pageErrors = [];
+  const consoleErrors = [];
   page.on("pageerror", (err) => pageErrors.push(String(err)));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
   await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "load" });
   await page.waitForFunction(() => Boolean(window.__PLASMA_RESULT), { timeout: 15000 });
   const result = await page.evaluate(() => window.__PLASMA_RESULT);
   assert.deepEqual(pageErrors, [], `Browser page errors: ${pageErrors.join("; ")}`);
+  assert.deepEqual(consoleErrors, [], `Browser console errors: ${consoleErrors.join("; ")}`);
   assert.equal(result.ok, true, `Browser WASM conformance failed: ${result.error}`);
   assert.equal(result.spillLen, 70000);
   console.log("PASS: Playwright Headless Chromium Browser WASM32 conformance suite!");

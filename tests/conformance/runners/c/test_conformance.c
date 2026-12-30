@@ -73,9 +73,10 @@ static void *concurrent_add_worker(void *arg) {
 }
 
 int main(void) {
-    /* 1. ABI hash & wire version */
-    assert(conformance_abi_hash() == CONFORMANCE_PLASMA_ABI_HASH);
-    assert(conformance_abi_hash() != (CONFORMANCE_PLASMA_ABI_HASH ^ 1ull));
+    /* 1. ABI hash & wire version + mismatch rejection */
+    uint64_t actual_hash = conformance_abi_hash();
+    assert(actual_hash == CONFORMANCE_PLASMA_ABI_HASH);
+    assert(actual_hash != (CONFORMANCE_PLASMA_ABI_HASH ^ 1ull));
     assert(conformance_wire_version() == CONFORMANCE_PLASMA_WIRE_VERSION);
 
     /* 2. All numeric extremes (Direct) */
@@ -159,6 +160,29 @@ int main(void) {
     assert(spill == 0 && written == 4 + uni_len && read_u32_le(scratch) == uni_len);
     assert(memcmp(scratch + 4, uni, uni_len) == 0);
 
+    /* str_byte_len */
+    assert(conformance_str_byte_len(in_str, 4 + uni_len, scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && written == 8 && read_u64_le(scratch) == (uint64_t)uni_len);
+
+    /* echo_bytes with embedded NUL bytes */
+    uint8_t nul_in[11] = { 7, 0, 0, 0, 0, 65, 0, 255, 0, 127, 0 };
+    assert(conformance_echo_bytes(nul_in, sizeof(nul_in), scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && written == sizeof(nul_in) && memcmp(scratch, nul_in, sizeof(nul_in)) == 0);
+
+    /* echo_envelope (empty Option<Vec<Map<str, PayloadEnum>>>) */
+    uint8_t env_empty[3] = { 0, 0, 1 };
+    assert(conformance_echo_envelope(env_empty, sizeof(env_empty), scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && written == 3 && memcmp(scratch, env_empty, 3) == 0);
+
+    /* validate_key: Ok & typed ConformanceError.NegativeInput */
+    uint8_t vk_ok[14];
+    write_u32_le(vk_ok, 2); vk_ok[4] = 'c'; vk_ok[5] = '1'; write_i64_le(vk_ok + 6, 7);
+    assert(conformance_validate_key(vk_ok, sizeof(vk_ok), scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && scratch[0] == 0 && read_u32_le(scratch + 1) == 4 && memcmp(scratch + 5, "c1=7", 4) == 0);
+    write_i64_le(vk_ok + 6, -5);
+    assert(conformance_validate_key(vk_ok, sizeof(vk_ok), scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && scratch[0] == 1 && read_u32_le(scratch + 1) == CONFORMANCE_CONFORMANCE_ERROR_NEGATIVE_INPUT);
+
     /* 70,000-byte spill string (> 64 KiB) */
     uint8_t spill_in[5];
     write_u32_le(spill_in, 70000u);
@@ -194,6 +218,19 @@ int main(void) {
     for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
     assert(conformance_stress_counter_value(h) == 1100);
 
+    /* checked_add (ok + negative error) & append_note / notes */
+    uint8_t cad[8];
+    write_i64_le(cad, 5);
+    assert(conformance_stress_counter_checked_add(h, cad, sizeof(cad), scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && scratch[0] == 0 && (int64_t)read_u64_le(scratch + 1) == 1105);
+    write_i64_le(cad, -1);
+    assert(conformance_stress_counter_checked_add(h, cad, sizeof(cad), scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && scratch[0] == 1 && read_u32_le(scratch + 1) == CONFORMANCE_CONFORMANCE_ERROR_NEGATIVE_INPUT);
+    assert(conformance_stress_counter_append_note(h, in_str, 4 + uni_len, scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && read_u64_le(scratch) == 1ull);
+    assert(conformance_stress_counter_notes(h, NULL, 0, scratch, sizeof(scratch), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && read_u32_le(scratch) == 1u && read_u32_le(scratch + 4) == uni_len);
+
     /* Double-close & use-after-close */
     assert(conformance_stress_counter_drop(h) == 1u);
     assert(conformance_stress_counter_drop(h) == 0u);
@@ -217,6 +254,10 @@ int main(void) {
     assert(blood_last_trap_msg() != NULL);
 
     (void)conformance_trigger_trap_direct(2u);
+    assert(blood_last_trap_code() != 0);
+
+    /* Invalid direct enum discriminant traps cleanly instead of silently fabricating Low */
+    (void)conformance_echo_priority(999u);
     assert(blood_last_trap_code() != 0);
 
     /* Clean recovery on subsequent calls */

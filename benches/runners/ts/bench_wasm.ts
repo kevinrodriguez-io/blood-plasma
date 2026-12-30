@@ -17,7 +17,7 @@ function runBench(name: string, iters: number, fn: () => unknown): void {
   const warm = Math.max(Math.floor(iters / 4), 1);
   for (let i = 0; i < warm; i++) sink = fn();
   const samples: number[] = [];
-  for (let s = 0; s < 9; s++) {
+  for (let s = 0; s < 21; s++) {
     const t0 = process.hrtime.bigint();
     for (let i = 0; i < iters; i++) sink = fn();
     const dt = Number(process.hrtime.bigint() - t0);
@@ -54,18 +54,18 @@ const close1k = close10k.slice(0, 1_000);
 const book10k = mod.createSoaCandleBook(10_000);
 
 let acc = 0n;
-runBench("tier0_add_cents", 200_000, () => {
+runBench("tier0_add_cents", 100_000, () => {
   acc = mod.addCents(acc, 7n);
   return acc;
 });
-runBench("tier1_pod_1k", 1_000, () => mod.sumCandles(c1k));
-runBench("tier1_pod_10k", 150, () => mod.sumCandles(c10k));
-runBench("tier1_soa_1k", 2_000, () => mod.sumSoaColumns(open1k, close1k));
-runBench("tier1_soa_10k", 300, () => mod.sumSoaColumns(open10k, close10k));
-runBench("tier1_soa_book_10k", 2_000, () => book10k.sumSpread());
-runBench("tier2_small_str", 20_000, () => mod.echoSmallStr("blood-plasma-ffi"));
-runBench("tier2_snapshot", 10_000, () => mod.buildSnapshot(42n));
-runBench("tier2_spill_64k", 1_000, () => mod.buildSpillPayload(65_536));
+runBench("tier1_pod_1k", 500, () => mod.sumCandles(c1k));
+runBench("tier1_pod_10k", 80, () => mod.sumCandles(c10k));
+runBench("tier1_soa_1k", 1_000, () => mod.sumSoaColumns(open1k, close1k));
+runBench("tier1_soa_10k", 150, () => mod.sumSoaColumns(open10k, close10k));
+runBench("tier1_soa_book_10k", 1_000, () => book10k.sumSpread());
+runBench("tier2_small_str", 10_000, () => mod.echoSmallStr("blood-plasma-ffi"));
+runBench("tier2_snapshot", 5_000, () => mod.buildSnapshot(42n));
+runBench("tier2_spill_64k", 500, () => mod.buildSpillPayload(65_536));
 
 book10k.close();
 

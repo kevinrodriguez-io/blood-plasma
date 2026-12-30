@@ -1,5 +1,5 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env bash
+set -euo pipefail
 
 ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)"
 TARGET="$ROOT/target"
@@ -17,14 +17,14 @@ OS_NAME="$(uname -s)"
 if [ "$OS_NAME" = "Darwin" ]; then
     LIB_EXT="dylib"
     JNI_OS_INC="darwin"
-    RPATH_FLAG="-Wl,-rpath,$TARGET"
-    SWIFT_RPATH_ARGS="-Xlinker -rpath -Xlinker $TARGET"
+    SWIFT_SANDBOX_FLAG="-disable-sandbox"
 else
     LIB_EXT="so"
     JNI_OS_INC="linux"
-    RPATH_FLAG="-Wl,-rpath,$TARGET"
-    SWIFT_RPATH_ARGS="-Xlinker -rpath -Xlinker $TARGET"
+    SWIFT_SANDBOX_FLAG=""
 fi
+RPATH_FLAG="-Wl,-rpath,$TARGET"
+SWIFT_RPATH_ARGS="-Xlinker -rpath -Xlinker $TARGET"
 
 CONFORMANCE_LIB="$TARGET/libconformance_plasma.$LIB_EXT"
 CONFORMANCE_WASM="$TARGET/conformance_plasma.wasm"
@@ -34,7 +34,7 @@ mkdir -p "$TARGET"
 if [ ! -f "$CONFORMANCE_LIB" ] || [ ! -f "$CONFORMANCE_WASM" ]; then
     echo "==> Building conformance native + wasm32 libraries..."
     blood build conformance --emit cdylib -o "$CONFORMANCE_LIB"
-    BLOOD_WASM_LD="$ROOT/scripts/blood_wasm_ld.sh" blood build conformance --target wasm32-unknown-unknown --emit cdylib -o "$CONFORMANCE_WASM"
+    bash "$ROOT/scripts/build_wasm.sh" conformance "$CONFORMANCE_WASM"
 fi
 
 echo "================================================================"
@@ -65,25 +65,20 @@ clang++ -std=c++23 -Wall -Wextra -Werror -pthread -I"$BINDINGS/cpp" \
 "$TARGET/test_conformance_cpp"
 
 echo ""
-echo "==> [3/10] Rust (rustc --edition 2021)"
-rustc --edition 2021 --crate-type lib --crate-name conformance_plasma "$BINDINGS/rust/lib.rs" \
+echo "==> [3/10] Rust (rustc --edition 2021 -D warnings)"
+rustc --edition 2021 -D warnings --crate-type lib --crate-name conformance_plasma "$BINDINGS/rust/lib.rs" \
     -L native="$TARGET" -l dylib=conformance_plasma -o "$TARGET/libconformance_plasma.rlib"
-rustc --edition 2021 "$RUNNERS/rust/test_conformance.rs" \
+rustc --edition 2021 -D warnings "$RUNNERS/rust/test_conformance.rs" \
     --extern conformance_plasma="$TARGET/libconformance_plasma.rlib" \
     -L native="$TARGET" -C link-arg="$RPATH_FLAG" \
     -o "$TARGET/test_conformance_rust"
 "$TARGET/test_conformance_rust"
 
 echo ""
-echo "==> [4/10] Swift 6 (swiftc -swift-version 6)"
+echo "==> [4/10] Swift 6 (swiftc -swift-version 6 -warnings-as-errors)"
 mkdir -p /tmp/swift-module-cache
-if [ "$OS_NAME" = "Darwin" ]; then
-    SWIFT_SANDBOX_FLAG="-disable-sandbox"
-else
-    SWIFT_SANDBOX_FLAG=""
-fi
 # shellcheck disable=SC2086
-swiftc -swift-version 6 $SWIFT_SANDBOX_FLAG -module-cache-path /tmp/swift-module-cache \
+swiftc -swift-version 6 -warnings-as-errors $SWIFT_SANDBOX_FLAG -module-cache-path /tmp/swift-module-cache \
     -I "$BINDINGS/swift/Sources/CConformancePlasma" \
     "$BINDINGS/swift/Sources/ConformancePlasma/Conformance.swift" \
     "$RUNNERS/swift/test_conformance.swift" \
@@ -96,11 +91,11 @@ echo "==> [5/10] Python 3 (ctypes)"
 CONFORMANCE_LIB="$CONFORMANCE_LIB" python3 "$RUNNERS/python/test_conformance.py"
 
 echo ""
-echo "==> [6/10] Go (cgo -race)"
-(cd "$BINDINGS/go" && CGO_LDFLAGS="-L$TARGET -lconformance_plasma $RPATH_FLAG" go test -race -count=1 -v .)
+echo "==> [6/10] Go (go vet + cgo -race)"
+(cd "$BINDINGS/go" && CGO_LDFLAGS="-L$TARGET -lconformance_plasma $RPATH_FLAG" go vet . && CGO_LDFLAGS="-L$TARGET -lconformance_plasma $RPATH_FLAG" go test -race -count=1 -v .)
 
 echo ""
-echo "==> [7/10] C# (.NET 9+/10 [LibraryImport])"
+echo "==> [7/10] C# (.NET 10 [LibraryImport], TreatWarningsAsErrors)"
 if command -v dotnet >/dev/null 2>&1; then
     dotnet run --project "$RUNNERS/csharp/ConformanceRunner.csproj" -c Release -- "$CONFORMANCE_LIB"
 elif [ "$STRICT" -eq 1 ]; then
@@ -111,7 +106,7 @@ else
 fi
 
 echo ""
-echo "==> [8/10] Kotlin + JNI Native Bridge"
+echo "==> [8/10] Kotlin + JNI Native Bridge (-Werror)"
 if [ -n "${JAVA_HOME:-}" ] && [ -d "$JAVA_HOME/include" ]; then
     JAVA_HOME_DIR="$JAVA_HOME"
 elif [ -d "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home" ]; then
@@ -131,7 +126,7 @@ clang -shared -fPIC -Wall -Wextra -Werror \
 
 if command -v kotlinc >/dev/null 2>&1; then
     KOTLIN_JAR="$TARGET/conformance_kotlin.jar"
-    kotlinc "$BINDINGS/kotlin/src/main/kotlin/blood/conformance/Conformance.kt" \
+    kotlinc -Werror "$BINDINGS/kotlin/src/main/kotlin/blood/conformance/Conformance.kt" \
         "$RUNNERS/kotlin/TestConformance.kt" \
         -include-runtime -d "$KOTLIN_JAR"
     "$JAVA_HOME_DIR/bin/java" -jar "$KOTLIN_JAR" "$JNI_LIB"
@@ -146,12 +141,60 @@ else
 fi
 
 echo ""
-echo "==> [9/10] TypeScript + Browser ESM (Node.js WASM32)"
+echo "==> [9/10] TypeScript + Browser ESM (Node.js WASM32 + tsc --strict + wasmtime)"
+if command -v tsc >/dev/null 2>&1 || [ -x "$ROOT/node_modules/.bin/tsc" ]; then
+    TSC_BIN="$(command -v tsc 2>/dev/null || echo "$ROOT/node_modules/.bin/tsc")"
+    "$TSC_BIN" --noEmit --strict --target ES2023 --module NodeNext --moduleResolution NodeNext \
+        --allowImportingTsExtensions --lib ES2023,DOM,ESNext.Disposable \
+        "$BINDINGS/ts/conformance.ts"
+    echo "  PASS: tsc --noEmit --strict validated conformance.ts"
+elif [ "$STRICT" -eq 1 ]; then
+    echo "FAIL: tsc (TypeScript compiler) not found in --strict mode" >&2
+    exit 1
+fi
+
 node "$RUNNERS/ts/test_conformance.ts"
+
+assert_wasmtime_u64() {
+    local wasm_file="$1"
+    local fn_name="$2"
+    local expected_hex="$3"
+    shift 3
+    local raw_out
+    raw_out="$(wasmtime --invoke "$fn_name" -- "$wasm_file" "$@" 2>/dev/null | tr -d '[:space:]')"
+    python3 - "$raw_out" "$expected_hex" "$fn_name" "$wasm_file" <<'PY'
+import sys
+raw_out, expected_hex, fn_name, wasm_file = sys.argv[1:5]
+if not raw_out:
+    raise SystemExit(f"FAIL: wasmtime --invoke {fn_name} on {wasm_file} returned empty output")
+got = int(raw_out) & 0xFFFFFFFFFFFFFFFF
+want = int(expected_hex, 16) & 0xFFFFFFFFFFFFFFFF
+if got != want:
+    raise SystemExit(f"FAIL: wasmtime {fn_name} ({wasm_file}) = 0x{got:016x}, want 0x{want:016x}")
+PY
+}
+
 if command -v wasmtime >/dev/null 2>&1; then
-    echo "  -> Validating WASM32 module with wasmtime..."
-    wasmtime --invoke conformance_abi_hash "$CONFORMANCE_WASM" >/dev/null
-    echo "  PASS: wasmtime validated conformance_plasma.wasm"
+    echo "  -> Validating WASM32 modules & ABI hashes with wasmtime..."
+    assert_wasmtime_u64 "$CONFORMANCE_WASM" "conformance_abi_hash" "0x1dc386160bed317f"
+    assert_wasmtime_u64 "$CONFORMANCE_WASM" "conformance_wire_version" "0x1"
+    assert_wasmtime_u64 "$CONFORMANCE_WASM" "conformance_echo_i64" "0x8000000000000000" -9223372036854775808
+    assert_wasmtime_u64 "$CONFORMANCE_WASM" "conformance_echo_u64" "0xffffffffffffffff" -1
+    if [ -f "$TARGET/pulse_plasma.wasm" ]; then
+        assert_wasmtime_u64 "$TARGET/pulse_plasma.wasm" "pulse_abi_hash" "0xee946bd187c30abb"
+        assert_wasmtime_u64 "$TARGET/pulse_plasma.wasm" "pulse_priority_score" "0x5a" 9 9
+    elif [ "$STRICT" -eq 1 ]; then
+        echo "FAIL: pulse_plasma.wasm missing in --strict mode" >&2
+        exit 1
+    fi
+    if [ -f "$TARGET/ledger_plasma.wasm" ]; then
+        # ledger_plasma.wasm imports env.plasma_cb_audit_sink_* host callbacks; validate & AOT-compile with wasmtime
+        wasmtime compile "$TARGET/ledger_plasma.wasm" -o "$TARGET/ledger_plasma.cwasm"
+    elif [ "$STRICT" -eq 1 ]; then
+        echo "FAIL: ledger_plasma.wasm missing in --strict mode" >&2
+        exit 1
+    fi
+    echo "  PASS: wasmtime verified ABI hashes & functional exports across conformance, pulse, and ledger WASM32 modules"
 elif [ "$STRICT" -eq 1 ]; then
     echo "FAIL: wasmtime not found in --strict mode" >&2
     exit 1

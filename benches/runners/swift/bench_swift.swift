@@ -12,8 +12,8 @@ func runBench(_ name: String, iters: Int, _ body: () -> Void) {
         for _ in 0..<warm { body() }
     }
     var samples: [Double] = []
-    samples.reserveCapacity(9)
-    for _ in 0..<9 {
+    samples.reserveCapacity(21)
+    for _ in 0..<21 {
         let t0 = DispatchTime.now().uptimeNanoseconds
         for _ in 0..<iters { body() }
         let dt = DispatchTime.now().uptimeNanoseconds &- t0
@@ -53,33 +53,33 @@ struct SwiftBenchMain {
         let book10k = SoaCandleBook(count: 10_000)
 
         var acc: Int64 = 0
-        runBench("tier0_add_cents", iters: 2_000_000) {
+        runBench("tier0_add_cents", iters: 1_000_000) {
             acc = blackBox(addCents(a: acc, b: 7))
         }
         _ = blackBox(acc)
 
-        runBench("tier1_pod_1k", iters: 5_000) {
+        runBench("tier1_pod_1k", iters: 3_000) {
             _ = blackBox(sumCandles(candles: c1k))
         }
-        runBench("tier1_pod_10k", iters: 1_000) {
+        runBench("tier1_pod_10k", iters: 500) {
             _ = blackBox(sumCandles(candles: c10k))
         }
-        runBench("tier1_soa_1k", iters: 20_000) {
+        runBench("tier1_soa_1k", iters: 10_000) {
             _ = blackBox(sumSoaColumns(open: open1k, close: close1k))
         }
-        runBench("tier1_soa_10k", iters: 3_000) {
+        runBench("tier1_soa_10k", iters: 1_500) {
             _ = blackBox(sumSoaColumns(open: open10k, close: close10k))
         }
-        runBench("tier1_soa_book_10k", iters: 3_000) {
+        runBench("tier1_soa_book_10k", iters: 1_500) {
             _ = blackBox(book10k.sumSpread())
         }
-        runBench("tier2_small_str", iters: 30_000) {
+        runBench("tier2_small_str", iters: 15_000) {
             _ = blackBox(echoSmallStr(s: "blood-plasma-ffi"))
         }
-        runBench("tier2_snapshot", iters: 15_000) {
+        runBench("tier2_snapshot", iters: 8_000) {
             _ = blackBox(buildSnapshot(id: 42))
         }
-        runBench("tier2_spill_64k", iters: 1_500) {
+        runBench("tier2_spill_64k", iters: 800) {
             _ = blackBox(buildSpillPayload(byteLen: 65_536))
         }
         book10k.close()

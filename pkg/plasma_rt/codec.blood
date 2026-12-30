@@ -131,7 +131,7 @@ impl<T: Data> Data for Vec<T> {
         for _i in 0..n {
             let before = cur.pos
             let item: T = Data.decode_wire(mut cur, data)?
-            if cur.pos == before && n > 65536 { fail .Truncated }
+            if cur.pos == before && n > 1 { fail .Truncated }
             out.push(move item)
         }
         out
@@ -179,7 +179,7 @@ impl<K: Data + std.Eq + std.Hash, V: Data> Data for Map<K, V> {
             let before = cur.pos
             let k: K = Data.decode_wire(mut cur, data)?
             let v: V = Data.decode_wire(mut cur, data)?
-            if cur.pos == before && n > 65536 { fail .Truncated }
+            if cur.pos == before && n > 1 { fail .Truncated }
             out.insert(move k, move v)
         }
         out

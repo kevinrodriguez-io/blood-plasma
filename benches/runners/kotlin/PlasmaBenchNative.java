@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
 
+/** Local fallback when kotlinc is not installed; explicitly reports lang="java_raw_jni". */
 public final class PlasmaBenchNative {
     public static native long abiHash();
     public static native int wireVersion();
@@ -23,12 +24,37 @@ public final class PlasmaBenchNative {
     static volatile double sinkF64;
     static volatile int sinkInt;
 
+    private static int decodeSnapshot(byte[] out) {
+        ByteBuffer bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
+        long id = bb.getLong();
+        int ownerLen = bb.getInt();
+        byte[] ownerBytes = new byte[ownerLen];
+        bb.get(ownerBytes);
+        String owner = new String(ownerBytes, StandardCharsets.UTF_8);
+        long bal = bb.getLong();
+        int nTags = bb.getInt();
+        int acc = (int) (id ^ bal) + owner.length();
+        for (int i = 0; i < nTags; i++) {
+            int tl = bb.getInt();
+            byte[] tb = new byte[tl];
+            bb.get(tb);
+            acc += new String(tb, StandardCharsets.UTF_8).length();
+        }
+        if (bb.get() != 0) {
+            int nl = bb.getInt();
+            byte[] nb = new byte[nl];
+            bb.get(nb);
+            acc += new String(nb, StandardCharsets.UTF_8).length();
+        }
+        return acc;
+    }
+
     private static void runBench(String name, int iters, Runnable fn) {
         int warm = Math.max(iters / 4, 1);
         for (int w = 0; w < 3; w++) {
             for (int i = 0; i < warm; i++) fn.run();
         }
-        double[] samples = new double[9];
+        double[] samples = new double[21];
         for (int s = 0; s < samples.length; s++) {
             long t0 = System.nanoTime();
             for (int i = 0; i < iters; i++) fn.run();
@@ -41,7 +67,7 @@ public final class PlasmaBenchNative {
         double ops = med > 0.0 ? 1e9 / med : 0.0;
         System.out.printf(
             Locale.ROOT,
-            "{\"lang\":\"kotlin_jni\",\"bench\":\"%s\",\"median_ns\":%.3f,\"p95_ns\":%.3f,\"ops_per_sec\":%.1f}%n",
+            "{\"lang\":\"java_raw_jni\",\"bench\":\"%s\",\"median_ns\":%.3f,\"p95_ns\":%.3f,\"ops_per_sec\":%.1f}%n",
             name, med, p95, ops);
     }
 
@@ -72,31 +98,29 @@ public final class PlasmaBenchNative {
         byte[] o10kArr = o10k.array(), cl10kArr = cl10k.array();
         long book10k = plasma_bench_soa_candle_book_new(10000);
 
-        byte[] strBytes = "blood-plasma-ffi".getBytes(StandardCharsets.UTF_8);
-        byte[] strIn = ByteBuffer.allocate(4 + strBytes.length).order(ByteOrder.LITTLE_ENDIAN)
-            .putInt(strBytes.length).put(strBytes).array();
-        byte[] idIn = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(42L).array();
-        byte[] spillIn = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(65536).array();
-
         final long[] acc = new long[] { 0L };
-        runBench("tier0_add_cents", 500_000, () -> { acc[0] = plasma_bench_add_cents(acc[0], 7L); });
+        runBench("tier0_add_cents", 300_000, () -> { acc[0] = plasma_bench_add_cents(acc[0], 7L); });
         sinkI64 = acc[0];
-        runBench("tier1_pod_1k", 10_000, () -> { sinkF64 = plasma_bench_sum_candles(c1kArr); });
-        runBench("tier1_pod_10k", 2_000, () -> { sinkF64 = plasma_bench_sum_candles(c10kArr); });
-        runBench("tier1_soa_1k", 10_000, () -> { sinkF64 = plasma_bench_sum_soa_columns(o1kArr, cl1kArr); });
-        runBench("tier1_soa_10k", 2_000, () -> { sinkF64 = plasma_bench_sum_soa_columns(o10kArr, cl10kArr); });
-        runBench("tier1_soa_book_10k", 3_000, () -> { sinkF64 = plasma_bench_soa_candle_book_sum_spread(book10k); });
-        runBench("tier2_small_str", 30_000, () -> {
-            byte[] out = plasma_bench_echo_small_str(strIn);
+        runBench("tier1_pod_1k", 5_000, () -> { sinkF64 = plasma_bench_sum_candles(c1kArr); });
+        runBench("tier1_pod_10k", 1_000, () -> { sinkF64 = plasma_bench_sum_candles(c10kArr); });
+        runBench("tier1_soa_1k", 5_000, () -> { sinkF64 = plasma_bench_sum_soa_columns(o1kArr, cl1kArr); });
+        runBench("tier1_soa_10k", 1_000, () -> { sinkF64 = plasma_bench_sum_soa_columns(o10kArr, cl10kArr); });
+        runBench("tier1_soa_book_10k", 1_500, () -> { sinkF64 = plasma_bench_soa_candle_book_sum_spread(book10k); });
+        runBench("tier2_small_str", 15_000, () -> {
+            byte[] sb = "blood-plasma-ffi".getBytes(StandardCharsets.UTF_8);
+            byte[] in = ByteBuffer.allocate(4 + sb.length).order(ByteOrder.LITTLE_ENDIAN).putInt(sb.length).put(sb).array();
+            byte[] out = plasma_bench_echo_small_str(in);
             int n = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).getInt();
             sinkInt = new String(out, 4, n, StandardCharsets.UTF_8).length();
         });
-        runBench("tier2_snapshot", 15_000, () -> {
-            byte[] out = plasma_bench_build_snapshot(idIn);
-            sinkInt = out.length;
+        runBench("tier2_snapshot", 8_000, () -> {
+            byte[] in = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(42L).array();
+            byte[] out = plasma_bench_build_snapshot(in);
+            sinkInt = decodeSnapshot(out);
         });
-        runBench("tier2_spill_64k", 1_500, () -> {
-            byte[] out = plasma_bench_build_spill_payload(spillIn);
+        runBench("tier2_spill_64k", 800, () -> {
+            byte[] in = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(65536).array();
+            byte[] out = plasma_bench_build_spill_payload(in);
             int n = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).getInt();
             sinkInt = new String(out, 4, n, StandardCharsets.UTF_8).length();
         });

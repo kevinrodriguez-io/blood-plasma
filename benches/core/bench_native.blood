@@ -1,5 +1,11 @@
 namespace plasma_bench
 
+// Native in-process Blood baseline (`blood bench benches/core/bench_native.blood`).
+// Measures pure Blood execution throughput (no FFI crossing) alongside the 8 foreign
+// language FFI runners in `benches/runners/`.
+// Note: `bench_tier0_add_cents` benchmarks the raw Blood function directly; cross-language
+// FFI call overhead is measured in `benches/runners/{c,rust,swift,kotlin,csharp,go,python,ts}`.
+
 // Native Blood `blood bench` microbenchmarks measuring Blood core + PWF v1 wire + std.SoA directly.
 
 pub fn bench_tier0_add_cents(mut b: std.perf.Bencher) -> u64 {

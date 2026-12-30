@@ -424,9 +424,9 @@ internal static class PlasmaCodecs
         foreach (var it_0 in v.Notes) {
             w.WriteStr(it_0);
         }
-        if (v.LastMemo is { } opt_0) { w.WriteU8(1);
+        { if (v.LastMemo is { } opt_0) { w.WriteU8(1);
             w.WriteStr(opt_0);
-        } else { w.WriteU8(0); }
+        } else { w.WriteU8(0); } }
     }
     public static AccountSnapshot Dec_account_snapshot(ref PlasmaWireReader r) => new AccountSnapshot(
         r.ReadStr(),

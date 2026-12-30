@@ -53,6 +53,21 @@ class PlasmaWireReader:
     def read_bytes(self) -> bytes:
         n = self.read_u32(); b = self.data[self.pos:self.pos + n]; self.pos += n; return b
 
+def _aligned_array(c_type: Any, items: Sequence[Any], align: int) -> tuple[Any, Any]:
+    n = len(items)
+    if n == 0:
+        return None, None
+    if align <= 8:
+        arr = (c_type * n)(*items)
+        return arr, arr
+    sz = ctypes.sizeof(c_type)
+    raw = (ctypes.c_uint8 * (n * sz + align))()
+    pad = (-ctypes.addressof(raw)) % align
+    arr = (c_type * n).from_buffer(raw, pad)
+    for i, item in enumerate(items):
+        arr[i] = item
+    return raw, ctypes.byref(arr)
+
 class _C_BenchCandle(ctypes.Structure):
     _fields_ = [
         ("ts", ctypes.c_int64),

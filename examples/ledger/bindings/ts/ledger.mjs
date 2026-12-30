@@ -373,31 +373,41 @@ export class LedgerModule {
   }
 
   candleMid(c) {
-    const raw = new Uint8Array(24);
-    const dv = new DataView(raw.buffer);
-    dv.setBigInt64(0, c.ts, true);
-    dv.setFloat64(8, c.open, true);
-    dv.setFloat64(16, c.close, true);
-    const ptr = raw.length > 0 ? (this.exports.blood_alloc(raw.length, 16) >>> 0) : 0;
-    if (ptr !== 0) new Uint8Array(this.exports.memory.buffer, ptr, raw.length).set(raw);
+    const raw_0 = new Uint8Array(24);
+    const dv_0 = new DataView(raw_0.buffer);
+    dv_0.setBigInt64(0, c.ts, true);
+    dv_0.setFloat64(8, c.open, true);
+    dv_0.setFloat64(16, c.close, true);
+    let ptr_0 = 0;
     try {
-      return this.exports.ledger_candle_mid(ptr, raw.length);
-    } finally { if (ptr !== 0) this.exports.blood_free(ptr, raw.length); }
+      ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
+      if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
+      new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+      return this.exports.ledger_candle_mid(ptr_0);
+    } finally {
+      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+    }
   }
 
   sumCandles(candles) {
-    const raw = new Uint8Array(candles.length * 24);
-    const dv = new DataView(raw.buffer);
+    const raw_0 = new Uint8Array(candles.length * 24);
+    const dv_0 = new DataView(raw_0.buffer);
     for (let _bi = 0; _bi < candles.length; _bi++) {
-      dv.setBigInt64((_bi * 24) + 0, candles[_bi].ts, true);
-      dv.setFloat64((_bi * 24) + 8, candles[_bi].open, true);
-      dv.setFloat64((_bi * 24) + 16, candles[_bi].close, true);
+      dv_0.setBigInt64((_bi * 24) + 0, candles[_bi].ts, true);
+      dv_0.setFloat64((_bi * 24) + 8, candles[_bi].open, true);
+      dv_0.setFloat64((_bi * 24) + 16, candles[_bi].close, true);
     }
-    const ptr = raw.length > 0 ? (this.exports.blood_alloc(raw.length, 16) >>> 0) : 0;
-    if (ptr !== 0) new Uint8Array(this.exports.memory.buffer, ptr, raw.length).set(raw);
+    let ptr_0 = 0;
     try {
-      return this.exports.ledger_sum_candles(ptr, candles.length);
-    } finally { if (ptr !== 0) this.exports.blood_free(ptr, raw.length); }
+      if (raw_0.length > 0) {
+        ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
+        if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
+        new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+      }
+      return this.exports.ledger_sum_candles(ptr_0, candles.length);
+    } finally {
+      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+    }
   }
 
   greetOwner(name) {

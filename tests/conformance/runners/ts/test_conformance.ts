@@ -50,6 +50,7 @@ const U64_MAX = (1n << 64n) - 1n;
 
 const mod = await ConformanceModule.load(wasmBytes);
 assert.ok(PLASMA_ABI_HASH !== 0n);
+assert.notEqual(BigInt.asUintN(64, (mod.exports.conformance_abi_hash as () => bigint)()), PLASMA_ABI_HASH ^ 1n);
 
 // 1. Numeric extremes & IEEE-754 specials
 assert.equal(mod.echoBool(true), true);
@@ -165,6 +166,11 @@ assert.deepEqual(rm.get("pair"), { tag: "IntPair", lo: I64_MIN, hi: U64_MAX });
 const rflt = rm.get("flt");
 assert.ok(rflt && rflt.tag === "FloatSpecial" && Number.isNaN(rflt.f32v) && f64ToBits(rflt.f64v) === 0x8000000000000000n);
 assert.deepEqual(rm.get("blob"), { tag: "TextBlob", text: uni, bytes: nulBytes });
+assert.deepEqual(rm.get("nested"), {
+  tag: "Nested",
+  leaf: { label: `ts:${uni}`, weight: -3.5, raw: nulBytes },
+  priority: Priority.Critical,
+});
 
 assert.equal(mod.validateKey("ts", 8n), "ts=8");
 assert.throws(() => mod.validateKey("", 1n), (e: unknown) => e instanceof ConformanceError && e.detail.kind === "EmptyKey");

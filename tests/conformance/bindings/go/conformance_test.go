@@ -10,9 +10,12 @@ import (
 )
 
 func TestConformanceUniversal(t *testing.T) {
-	// 1. ABI verification
+	// 1. ABI verification + mismatch rejection
 	if err := VerifyABI(); err != nil {
 		t.Fatalf("VerifyABI failed: %v", err)
+	}
+	if PlasmaABIHash == 0 || (PlasmaABIHash^1) == PlasmaABIHash {
+		t.Fatalf("invalid PlasmaABIHash")
 	}
 
 	// 2. All numeric extremes & IEEE-754 specials
@@ -147,6 +150,9 @@ func TestConformanceUniversal(t *testing.T) {
 	}
 	if rm["blob"].TextBlobText != uni || !bytes.Equal(rm["blob"].TextBlobBytes, nulBytes) {
 		t.Fatalf("blob mismatch")
+	}
+	if rm["nested"].Tag != 4 || rm["nested"].NestedPriority != PriorityCritical || rm["nested"].NestedLeaf.Label != "go:"+uni || rm["nested"].NestedLeaf.Weight != -3.5 || !bytes.Equal(rm["nested"].NestedLeaf.Raw, nulBytes) {
+		t.Fatalf("nested mismatch: %+v", rm["nested"])
 	}
 
 	if v, err := ValidateKey("go", 5); err != nil || v != "go=5" {

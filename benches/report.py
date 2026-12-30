@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Aggregates Blood Plasma cross-language benchmark JSONL into results.json, RESULTS.md,
-optional README.md benchmark table updates, and CI regression checks."""
+optional README.md benchmark table updates, strict regression checks, and CI invariant gates."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import platform
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -26,26 +28,37 @@ BENCH_ORDER = [
 ]
 
 LANG_ORDER = [
-    ("c11", "C11"),
+    ("c11", "C11 (End-to-End)"),
     ("rust", "Rust"),
     ("swift6", "Swift 6"),
     ("kotlin_jni", "Kotlin/JNI"),
+    ("java_raw_jni", "Java/Raw JNI"),
     ("csharp_dotnet", "C# (.NET)"),
     ("go_cgo", "Go (cgo)"),
     ("python3", "Python 3"),
     ("node_wasm32", "Node WASM32"),
 ]
 
-# Published reference baselines from UniFFI (RustBuffer + global handle map) and
-# BoltFFI (3-tier direct/blittable/wire) benchmarks on Apple Silicon / Swift & Kotlin
-# for transparent architectural comparison (clearly marked as published references).
-PUBLISHED_REFS = {
-    "tier0_add_cents": ("~15–40 ns (C ABI / JNA)", "~1.5–2.5 ns (Direct C)"),
-    "tier1_pod_1k": ("~25–80 µs (RustBuffer copy/ser)", "~1–4 µs (Zero-copy slice)"),
-    "tier1_pod_10k": ("~250–800 µs (RustBuffer copy/ser)", "~10–35 µs (Zero-copy slice)"),
-    "tier2_small_str": ("~120–350 ns (RustBuffer alloc)", "~40–85 ns (Wire)"),
-    "tier2_spill_64k": ("~18–45 µs (RustBuffer alloc+copy)", "~8–25 µs (Wire alloc+copy)"),
-}
+REQUIRED_CI_LANGS = [
+    "c11",
+    "rust",
+    "swift6",
+    "kotlin_jni",
+    "csharp_dotnet",
+    "go_cgo",
+    "python3",
+    "node_wasm32",
+]
+
+REQUIRED_NATIVE_BENCHES = [
+    "plasma_bench.bench_tier0_add_cents",
+    "plasma_bench.bench_tier1_aos_1k",
+    "plasma_bench.bench_tier1_aos_10k",
+    "plasma_bench.bench_tier1_soa_1k",
+    "plasma_bench.bench_tier1_soa_10k",
+    "plasma_bench.bench_tier2_pwf_small_str",
+    "plasma_bench.bench_tier2_pwf_snapshot",
+]
 
 
 def fmt_ns(ns: float | None) -> str:
@@ -81,7 +94,10 @@ def build_markdown(data: dict[str, Any]) -> str:
     present_langs = [(k, lbl) for k, lbl in LANG_ORDER if any(k in results.get(b, {}) for b, _ in BENCH_ORDER)]
 
     lines: list[str] = []
-    lines.append(f"_Measured on `{data['cpu']}` ({data['os']} `{data['arch']}`) with `{data['blood_version']}` (`--release` `-O3`), median of 9 timed rounds._")
+    lines.append(
+        f"_Measured on `{data['cpu']}` ({data['os']} `{data['arch']}`) with `{data['blood_version']}` "
+        f"(`--release` `-O3`), median of **21 timed rounds** (`p95` = 20th/21 sorted round, end-to-end encode + FFI + decode across all runners)._"
+    )
     lines.append("")
     if wasm:
         raw_kb = wasm.get("raw_bytes", 0) / 1024.0
@@ -102,22 +118,12 @@ def build_markdown(data: dict[str, Any]) -> str:
         lines.append(f"| {blabel} | " + " | ".join(cells) + " |")
 
     lines.append("")
-    lines.append("### Architectural Context vs. Published UniFFI & BoltFFI Reference Ranges")
+    lines.append("### Methodology & 3-Tier Architecture Notes")
     lines.append("")
-    lines.append("| Workload | Blood Plasma (Measured Native Rust / C11) | BoltFFI (Published Ref.) | UniFFI (Published Ref.) |")
-    lines.append("|---|---:|---:|---:|")
-    for bkey, blabel in BENCH_ORDER:
-        if bkey not in PUBLISHED_REFS:
-            continue
-        uniffi_ref, bolt_ref = PUBLISHED_REFS[bkey]
-        row_map = results.get(bkey, {})
-        c_ns = row_map.get("c11", {}).get("median_ns")
-        rs_ns = row_map.get("rust", {}).get("median_ns")
-        bp_cell = f"{fmt_ns(rs_ns)} / {fmt_ns(c_ns)}"
-        lines.append(f"| {blabel} | {bp_cell} | {bolt_ref} | {uniffi_ref} |")
-
-    lines.append("")
-    lines.append("> Reproduce locally: `sh benches/run_benchmarks.sh` (JSON in `benches/results.json`, full report in `benches/RESULTS.md`).")
+    lines.append("- **Tier 0 (`Direct`)**: register-passed scalars (`add_cents`) with zero buffer allocation or serialization.")
+    lines.append("- **Tier 1 (`Blittable` / `std.SoA`)**: contiguous `@repr(C)` POD struct slices (`sum_candles`), contiguous `std.SoA` f64 column slices (`sum_soa_columns`), and stateful in-Blood `SoaCandleBook` handles (`sum_spread`, ~5 µs for 10,000 rows even from Python and Node WASM32 because data stays in Blood memory).")
+    lines.append("- **Tier 2 (`PWF v1` Wire)**: every runner performs full end-to-end wire encode, Blood FFI call, and output decode (including allocating & decoding all snapshot fields and 64 KiB `std.hot` spill drains).")
+    lines.append("- **Reproduce locally**: `bash benches/run_benchmarks.sh` (JSON in `benches/results.json`, full report in `benches/RESULTS.md`, native in-process Blood baseline via `blood bench benches/core/bench_native.blood`).")
     return "\n".join(lines) + "\n"
 
 
@@ -135,36 +141,162 @@ def update_readme(readme_path: Path, md_block: str) -> None:
     readme_path.write_text(new_text, encoding="utf-8")
 
 
-def check_regression(data: dict[str, Any], baseline_path: Path, max_ratio: float) -> int:
+def validate_metric(lang: str, bkey: str, m: dict[str, Any], errors: list[str]) -> None:
+    for field in ("median_ns", "p95_ns", "ops_per_sec"):
+        val = m.get(field)
+        if not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+            errors.append(f"invalid {field}={val!r} for {lang}/{bkey}")
+
+
+def check_wasm_size(data: dict[str, Any], base: dict[str, Any] | None, errors: list[str]) -> None:
+    wasm = data.get("wasm", {})
+    raw_b = wasm.get("raw_bytes", 0)
+    gz_b = wasm.get("gzip_bytes", 0)
+    if not isinstance(raw_b, int) or raw_b <= 0:
+        errors.append(f"missing or non-positive wasm raw_bytes: {raw_b!r}")
+    if not isinstance(gz_b, int) or gz_b <= 0:
+        errors.append(f"missing or non-positive wasm gzip_bytes: {gz_b!r}")
+    if base is not None:
+        base_wasm = base.get("wasm", {})
+        base_raw = base_wasm.get("raw_bytes", 0)
+        base_gz = base_wasm.get("gzip_bytes", 0)
+        if base_raw > 0 and raw_b > base_raw * 1.15:
+            errors.append(f"wasm raw size regressed: {raw_b} B vs baseline {base_raw} B ({raw_b/base_raw:.2f}x > 1.15x)")
+        if base_gz > 0 and gz_b > base_gz * 1.15:
+            errors.append(f"wasm gzip size regressed: {gz_b} B vs baseline {base_gz} B ({gz_b/base_gz:.2f}x > 1.15x)")
+
+
+def check_blood_bench_log(log_path: Path, errors: list[str]) -> None:
+    if not log_path.exists():
+        errors.append(f"blood bench log missing: {log_path}")
+        return
+    found: dict[str, float] = {}
+    pat = re.compile(r"^(plasma_bench\.\S+)\s+([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)")
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        m = pat.match(line.strip())
+        if m:
+            name, med_s, p95_s = m.group(1), m.group(2), m.group(3)
+            med = float(med_s)
+            p95 = float(p95_s)
+            if not (math.isfinite(med) and med > 0 and math.isfinite(p95) and p95 > 0):
+                errors.append(f"invalid blood bench numbers for {name}: med={med}, p95={p95}")
+            else:
+                found[name] = med
+    for req in REQUIRED_NATIVE_BENCHES:
+        if req not in found:
+            errors.append(f"missing native blood bench result: {req}")
+    if "plasma_bench.bench_tier0_add_cents" in found and found["plasma_bench.bench_tier0_add_cents"] > 50.0:
+        errors.append(f"native blood bench tier0_add_cents too slow: {found['plasma_bench.bench_tier0_add_cents']} ns > 50 ns")
+    if "plasma_bench.bench_tier2_pwf_small_str" in found and found["plasma_bench.bench_tier2_pwf_small_str"] > 500.0:
+        errors.append(f"native blood bench tier2_pwf_small_str too slow: {found['plasma_bench.bench_tier2_pwf_small_str']} ns > 500 ns")
+
+
+def check_regression(data: dict[str, Any], baseline_path: Path, max_ratio: float, blood_bench_log: Path | None) -> int:
     if not baseline_path.exists():
-        print(f"No baseline file at {baseline_path}; skipping regression comparison.")
-        return 0
+        print(f"FAIL: baseline file missing at {baseline_path}", file=sys.stderr)
+        return 1
     base = json.loads(baseline_path.read_text(encoding="utf-8"))
     failures: list[str] = []
-    # Check hard sanity caps + ratio against baseline (generous for shared CI runners)
-    for bkey, lang_map in data["results"].items():
-        base_lang_map = base.get("results", {}).get(bkey, {})
-        for lang, metrics in lang_map.items():
-            if lang not in base_lang_map:
+
+    check_wasm_size(data, base, failures)
+
+    base_results = base.get("results", {})
+    if not base_results:
+        failures.append("baseline results.json contains no benchmark results")
+
+    # Iterate baseline (NOT current data) so missing/renamed benchmarks or languages FAIL loudly
+    for bkey, base_lang_map in base_results.items():
+        cur_lang_map = data["results"].get(bkey)
+        if not cur_lang_map:
+            failures.append(f"missing benchmark '{bkey}' in current run")
+            continue
+        for lang, base_metrics in base_lang_map.items():
+            # Allow real kotlin_jni to supersede java_raw_jni baseline or vice versa only if explicitly mapped
+            cur_metrics = cur_lang_map.get(lang)
+            if cur_metrics is None:
+                failures.append(f"missing {lang}/{bkey} in current run")
                 continue
-            cur = metrics["median_ns"]
-            ref = base_lang_map[lang]["median_ns"]
+            validate_metric(lang, bkey, cur_metrics, failures)
+            cur = cur_metrics["median_ns"]
+            ref = base_metrics["median_ns"]
             if ref <= 0:
+                failures.append(f"invalid baseline ref <= 0 for {lang}/{bkey}")
                 continue
-            # Ignore tiny sub-20ns noise floor differences
-            if cur > max(ref * max_ratio, ref + 25.0):
+            # Tight 4 ns clock-jitter cushion for sub-10ns calls (no 25 ns loophole)
+            if cur > max(ref * max_ratio, ref + 4.0):
                 failures.append(f"{lang}/{bkey}: {cur:.2f} ns vs baseline {ref:.2f} ns ({cur/ref:.2f}x > {max_ratio}x)")
-    wasm_gz = data.get("wasm", {}).get("gzip_bytes", 0)
-    base_gz = base.get("wasm", {}).get("gzip_bytes", 0)
-    if base_gz > 0 and wasm_gz > base_gz * 1.25:
-        failures.append(f"wasm gzip size regressed: {wasm_gz} B vs baseline {base_gz} B")
+
+    if blood_bench_log is not None:
+        check_blood_bench_log(blood_bench_log, failures)
 
     if failures:
-        print("BENCHMARK REGRESSION DETECTED:", file=sys.stderr)
+        print("BENCHMARK REGRESSION GATE FAILED:", file=sys.stderr)
         for f in failures:
             print(f"  - {f}", file=sys.stderr)
         return 1
-    print(f"PASS: benchmark regression gate clean (max_ratio={max_ratio}x)")
+    print(f"PASS: benchmark regression gate clean (max_ratio={max_ratio}x, all baseline benchmarks verified)")
+    return 0
+
+
+def check_invariants(data: dict[str, Any], baseline_path: Path | None, strict_kotlin: bool, blood_bench_log: Path | None) -> int:
+    """Hardware-independent CI gate enforced on BOTH macOS and Linux runners."""
+    failures: list[str] = []
+    base = json.loads(baseline_path.read_text(encoding="utf-8")) if (baseline_path and baseline_path.exists()) else None
+    check_wasm_size(data, base, failures)
+
+    expected_langs = list(REQUIRED_CI_LANGS)
+    if not strict_kotlin:
+        # Allow local runs without kotlinc to report java_raw_jni instead of kotlin_jni
+        if all("kotlin_jni" not in data["results"].get(b, {}) for b, _ in BENCH_ORDER):
+            expected_langs = ["java_raw_jni" if x == "kotlin_jni" else x for x in expected_langs]
+
+    for bkey, _ in BENCH_ORDER:
+        row = data["results"].get(bkey)
+        if not row:
+            failures.append(f"missing benchmark row: {bkey}")
+            continue
+        for lang in expected_langs:
+            m = row.get(lang)
+            if m is None:
+                failures.append(f"missing runner result: {lang}/{bkey}")
+                continue
+            validate_metric(lang, bkey, m, failures)
+
+    # Architectural performance invariants (generous for virtualized CI VMs, tight enough to catch breakage)
+    def get_ns(bkey: str, lang: str) -> float | None:
+        return data["results"].get(bkey, {}).get(lang, {}).get("median_ns")
+
+    for lang, cap in [("c11", 50.0), ("rust", 50.0), ("node_wasm32", 120.0)]:
+        v = get_ns("tier0_add_cents", lang)
+        if v is not None and v > cap:
+            failures.append(f"Tier 0 invariant failed: {lang}/tier0_add_cents = {v:.2f} ns > {cap} ns")
+
+    for lang in ("c11", "rust"):
+        pod1k = get_ns("tier1_pod_1k", lang)
+        soa1k = get_ns("tier1_soa_1k", lang)
+        if pod1k is not None and pod1k > 5_000.0:
+            failures.append(f"Tier 1 zero-copy invariant failed: {lang}/tier1_pod_1k = {pod1k:.1f} ns > 5000 ns")
+        if pod1k is not None and soa1k is not None and soa1k > pod1k * 1.5:
+            failures.append(f"Tier 1 SoA invariant failed: {lang}/tier1_soa_1k ({soa1k:.1f} ns) > 1.5x pod ({pod1k:.1f} ns)")
+
+    for lang in expected_langs:
+        book = get_ns("tier1_soa_book_10k", lang)
+        if book is not None and book > 50_000.0:
+            failures.append(f"Tier 1 in-Blood SoA invariant failed: {lang}/tier1_soa_book_10k = {book:.1f} ns > 50000 ns")
+        small = get_ns("tier2_small_str", lang)
+        spill = get_ns("tier2_spill_64k", lang)
+        if small is not None and spill is not None and small >= spill:
+            failures.append(f"Tier 2 inline-vs-spill invariant failed: {lang} small ({small:.1f} ns) >= spill ({spill:.1f} ns)")
+
+    if blood_bench_log is not None:
+        check_blood_bench_log(blood_bench_log, failures)
+
+    if failures:
+        print("BENCHMARK INVARIANT GATE FAILED:", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print(f"PASS: benchmark CI invariant gate clean ({len(expected_langs)} languages x {len(BENCH_ORDER)} benchmarks + WASM size + native blood bench)")
     return 0
 
 
@@ -176,32 +308,50 @@ def main() -> int:
     ap.add_argument("--blood-version", default="blood 0.0.26")
     ap.add_argument("--update-readme", type=Path, default=None)
     ap.add_argument("--check-regression", type=Path, default=None)
-    ap.add_argument("--max-ratio", type=float, default=3.0)
+    ap.add_argument("--check-invariants", type=Path, default=None)
+    ap.add_argument("--strict-kotlin", action="store_true")
+    ap.add_argument("--blood-bench-log", type=Path, default=None)
+    ap.add_argument("--max-ratio", type=float, default=2.5)
     args = ap.parse_args()
 
     results: dict[str, dict[str, dict[str, float]]] = {}
     wasm_meta: dict[str, Any] = {}
+    parse_errors: list[str] = []
 
-    for raw_line in args.jsonl.read_text(encoding="utf-8").splitlines():
+    for lineno, raw_line in enumerate(args.jsonl.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw_line.strip()
-        if not line.startswith("{"):
+        if not line:
             continue
         try:
             rec = json.loads(line)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            parse_errors.append(f"line {lineno}: malformed JSON ({exc}): {line[:120]}")
+            continue
+        if not isinstance(rec, dict):
+            parse_errors.append(f"line {lineno}: expected JSON object")
             continue
         if rec.get("meta") == "wasm_size":
             wasm_meta = {
-                "raw_bytes": rec["raw_bytes"],
-                "gzip_bytes": rec["gzip_bytes"],
+                "raw_bytes": rec.get("raw_bytes"),
+                "gzip_bytes": rec.get("gzip_bytes"),
             }
             continue
         if "lang" in rec and "bench" in rec:
-            results.setdefault(rec["bench"], {})[rec["lang"]] = {
-                "median_ns": rec["median_ns"],
-                "p95_ns": rec["p95_ns"],
-                "ops_per_sec": rec["ops_per_sec"],
+            entry = {
+                "median_ns": rec.get("median_ns"),
+                "p95_ns": rec.get("p95_ns"),
+                "ops_per_sec": rec.get("ops_per_sec"),
             }
+            validate_metric(str(rec["lang"]), str(rec["bench"]), entry, parse_errors)
+            results.setdefault(str(rec["bench"]), {})[str(rec["lang"])] = entry
+        else:
+            parse_errors.append(f"line {lineno}: unrecognized record keys {list(rec.keys())}")
+
+    if parse_errors:
+        print("BENCHMARK JSONL VALIDATION FAILED:", file=sys.stderr)
+        for e in parse_errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
 
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -209,6 +359,7 @@ def main() -> int:
         "arch": platform.machine(),
         "cpu": detect_cpu(),
         "blood_version": args.blood_version,
+        "rounds": 21,
         "wasm": wasm_meta,
         "results": results,
     }
@@ -223,7 +374,15 @@ def main() -> int:
         print(f"Updated benchmark table in {args.update_readme}")
 
     if args.check_regression is not None:
-        return check_regression(payload, args.check_regression, args.max_ratio)
+        rc = check_regression(payload, args.check_regression, args.max_ratio, args.blood_bench_log)
+        if rc != 0:
+            return rc
+
+    if args.check_invariants is not None:
+        rc = check_invariants(payload, args.check_invariants, args.strict_kotlin, args.blood_bench_log)
+        if rc != 0:
+            return rc
+
     return 0
 
 

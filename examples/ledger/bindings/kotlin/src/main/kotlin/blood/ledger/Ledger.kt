@@ -120,8 +120,8 @@ internal class PlasmaWireReader(data: ByteArray) {
     fun readI64(): Long = bb.long
     fun readF32(): Float = java.lang.Float.intBitsToFloat(bb.int)
     fun readF64(): Double = java.lang.Double.longBitsToDouble(bb.long)
-    fun readStr(): String { val n = bb.int; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
-    fun readBytes(): ByteArray { val n = bb.int; val b = ByteArray(n); bb.get(b); return b }
+    fun readStr(): String { val n = bb.int; require(n >= 0 && n <= bb.remaining()) { "plasma wire truncated" }; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
+    fun readBytes(): ByteArray { val n = bb.int; require(n >= 0 && n <= bb.remaining()) { "plasma wire truncated" }; val b = ByteArray(n); bb.get(b); return b }
 }
 
 private val plasmaExecutor = Executors.newCachedThreadPool { r ->
@@ -157,6 +157,17 @@ internal fun dec_candle(r: PlasmaWireReader): Candle = Candle(
     close = r.readF64()
 )
 
+internal fun pack_c_candle(bb: ByteBuffer, base: Int, v: Candle) {
+    bb.putLong(base + 0, v.ts)
+    bb.putLong(base + 8, java.lang.Double.doubleToRawLongBits(v.open))
+    bb.putLong(base + 16, java.lang.Double.doubleToRawLongBits(v.close))
+}
+internal fun unpack_c_candle(bb: ByteBuffer, base: Int): Candle = Candle(
+    ts = bb.getLong(base + 0),
+    open = java.lang.Double.longBitsToDouble(bb.getLong(base + 8)),
+    close = java.lang.Double.longBitsToDouble(bb.getLong(base + 16))
+)
+
 internal fun enc_account_snapshot(w: PlasmaWireWriter, v: AccountSnapshot) {
     w.writeStr(v.owner)
     w.writeI64(v.balanceCents)
@@ -164,9 +175,11 @@ internal fun enc_account_snapshot(w: PlasmaWireWriter, v: AccountSnapshot) {
     for (it_0 in v.notes) {
         w.writeStr(it_0)
     }
-    if (v.lastMemo != null) { w.writeU8(1)
-        w.writeStr(v.lastMemo)
-    } else { w.writeU8(0) }
+    (v.lastMemo).let { ov_0 ->
+        if (ov_0 != null) { w.writeU8(1)
+            w.writeStr(ov_0)
+        } else { w.writeU8(0) }
+    }
 }
 internal fun dec_account_snapshot(r: PlasmaWireReader): AccountSnapshot = AccountSnapshot(
     owner = r.readStr(),
@@ -206,11 +219,11 @@ fun feeBps(amountCents: Long, bps: UInt): Long {
 }
 
 fun candleMid(c: Candle): Double {
-    return LedgerNative.ledger_candle_mid(PlasmaWireWriter().apply { enc_candle(this, c) }.toByteArray())
+    return LedgerNative.ledger_candle_mid(ByteArray(24).also { _pb -> pack_c_candle(ByteBuffer.wrap(_pb).order(ByteOrder.LITTLE_ENDIAN), 0, c) })
 }
 
 fun sumCandles(candles: List<Candle>): Double {
-    return LedgerNative.ledger_sum_candles(PlasmaWireWriter().apply { for (it in candles) enc_candle(this, it) }.toByteArray())
+    return LedgerNative.ledger_sum_candles(ByteArray(candles.size * 24).also { _pb -> val _pbb = ByteBuffer.wrap(_pb).order(ByteOrder.LITTLE_ENDIAN); for (_pi in candles.indices) pack_c_candle(_pbb, _pi * 24, candles[_pi]) })
 }
 
 fun greetOwner(name: String): String {

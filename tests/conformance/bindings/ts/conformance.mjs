@@ -318,8 +318,7 @@ export class ConformanceModule {
   }
 
   echoExtremes(x) {
-    const _retPtr = this.exports.blood_alloc(56, 16) >>> 0;
-    if (_retPtr === 0) throw new Error("Plasma WASM allocation failed (sret)");
+    let _retPtr = 0;
     const raw_0 = new Uint8Array(56);
     const dv_0 = new DataView(raw_0.buffer);
     dv_0.setInt8(0, x.vI8);
@@ -333,9 +332,13 @@ export class ConformanceModule {
     dv_0.setFloat32(32, x.vF32, true);
     dv_0.setFloat64(40, x.vF64, true);
     dv_0.setUint32(48, x.priority, true);
-    const ptr_0 = raw_0.length > 0 ? (this.exports.blood_alloc(raw_0.length, 16) >>> 0) : 0;
-    if (ptr_0 !== 0) new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+    let ptr_0 = 0;
     try {
+      _retPtr = this.exports.blood_alloc(56, 16) >>> 0;
+      if (_retPtr === 0) throw new Error("Plasma WASM allocation failed (sret)");
+      ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
+      if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
+      new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
       this.exports.conformance_echo_extremes(_retPtr, ptr_0);
       const _rdv = new DataView(this.exports.memory.buffer);
       return { vI8: _rdv.getInt8((_retPtr) + 0), vU8: _rdv.getUint8((_retPtr) + 1), vI16: _rdv.getInt16((_retPtr) + 2, true), vU16: _rdv.getUint16((_retPtr) + 4, true), vI32: _rdv.getInt32((_retPtr) + 8, true), vU32: _rdv.getUint32((_retPtr) + 12, true), vI64: _rdv.getBigInt64((_retPtr) + 16, true), vU64: _rdv.getBigUint64((_retPtr) + 24, true), vF32: _rdv.getFloat32((_retPtr) + 32, true), vF64: _rdv.getFloat64((_retPtr) + 40, true), priority: _rdv.getUint32((_retPtr) + 48, true) };
@@ -353,9 +356,13 @@ export class ConformanceModule {
       dv_0.setBigUint64(((_bi * 32) + 16) + 0, xs[_bi].inner.id, true);
       dv_0.setFloat64(((_bi * 32) + 16) + 8, xs[_bi].inner.weight, true);
     }
-    const ptr_0 = raw_0.length > 0 ? (this.exports.blood_alloc(raw_0.length, 16) >>> 0) : 0;
-    if (ptr_0 !== 0) new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+    let ptr_0 = 0;
     try {
+      if (raw_0.length > 0) {
+        ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
+        if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
+        new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+      }
       return this.exports.conformance_sum_outer_padded(ptr_0, xs.length);
     } finally {
       if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
@@ -368,16 +375,24 @@ export class ConformanceModule {
     for (let _bi = 0; _bi < a.length; _bi++) {
       dv_0.setFloat64(_bi * 8, a[_bi], true);
     }
-    const ptr_0 = raw_0.length > 0 ? (this.exports.blood_alloc(raw_0.length, 16) >>> 0) : 0;
-    if (ptr_0 !== 0) new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+    let ptr_0 = 0;
     const raw_1 = new Uint8Array(b.length * 8);
     const dv_1 = new DataView(raw_1.buffer);
     for (let _bi = 0; _bi < b.length; _bi++) {
       dv_1.setFloat64(_bi * 8, b[_bi], true);
     }
-    const ptr_1 = raw_1.length > 0 ? (this.exports.blood_alloc(raw_1.length, 16) >>> 0) : 0;
-    if (ptr_1 !== 0) new Uint8Array(this.exports.memory.buffer, ptr_1, raw_1.length).set(raw_1);
+    let ptr_1 = 0;
     try {
+      if (raw_0.length > 0) {
+        ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
+        if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
+        new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+      }
+      if (raw_1.length > 0) {
+        ptr_1 = this.exports.blood_alloc(raw_1.length, 16) >>> 0;
+        if (ptr_1 === 0) throw new Error("Plasma WASM allocation failed");
+        new Uint8Array(this.exports.memory.buffer, ptr_1, raw_1.length).set(raw_1);
+      }
       return this.exports.conformance_dot_f64_slices(ptr_0, a.length, ptr_1, b.length);
     } finally {
       if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);

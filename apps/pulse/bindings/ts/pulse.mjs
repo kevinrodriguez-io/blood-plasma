@@ -197,18 +197,24 @@ export class PulseModule {
   }
 
   summarizeSamples(samples) {
-    const raw = new Uint8Array(samples.length * 24);
-    const dv = new DataView(raw.buffer);
+    const raw_0 = new Uint8Array(samples.length * 24);
+    const dv_0 = new DataView(raw_0.buffer);
     for (let _bi = 0; _bi < samples.length; _bi++) {
-      dv.setBigInt64((_bi * 24) + 0, samples[_bi].tsMs, true);
-      dv.setFloat64((_bi * 24) + 8, samples[_bi].latencyUs, true);
-      dv.setFloat64((_bi * 24) + 16, samples[_bi].load, true);
+      dv_0.setBigInt64((_bi * 24) + 0, samples[_bi].tsMs, true);
+      dv_0.setFloat64((_bi * 24) + 8, samples[_bi].latencyUs, true);
+      dv_0.setFloat64((_bi * 24) + 16, samples[_bi].load, true);
     }
-    const ptr = raw.length > 0 ? (this.exports.blood_alloc(raw.length, 16) >>> 0) : 0;
-    if (ptr !== 0) new Uint8Array(this.exports.memory.buffer, ptr, raw.length).set(raw);
+    let ptr_0 = 0;
     try {
-      return this.exports.pulse_summarize_samples(ptr, samples.length);
-    } finally { if (ptr !== 0) this.exports.blood_free(ptr, raw.length); }
+      if (raw_0.length > 0) {
+        ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
+        if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
+        new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
+      }
+      return this.exports.pulse_summarize_samples(ptr_0, samples.length);
+    } finally {
+      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+    }
   }
 
   formatBadge(title, urgency, impact) {

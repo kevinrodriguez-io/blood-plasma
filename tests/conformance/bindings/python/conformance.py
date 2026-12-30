@@ -53,6 +53,21 @@ class PlasmaWireReader:
     def read_bytes(self) -> bytes:
         n = self.read_u32(); b = self.data[self.pos:self.pos + n]; self.pos += n; return b
 
+def _aligned_array(c_type: Any, items: Sequence[Any], align: int) -> tuple[Any, Any]:
+    n = len(items)
+    if n == 0:
+        return None, None
+    if align <= 8:
+        arr = (c_type * n)(*items)
+        return arr, arr
+    sz = ctypes.sizeof(c_type)
+    raw = (ctypes.c_uint8 * (n * sz + align))()
+    pad = (-ctypes.addressof(raw)) % align
+    arr = (c_type * n).from_buffer(raw, pad)
+    for i, item in enumerate(items):
+        arr[i] = item
+    return raw, ctypes.byref(arr)
+
 class _C_NumericExtremes(ctypes.Structure):
     _fields_ = [
         ("v_i8", ctypes.c_int8),
@@ -463,7 +478,8 @@ class ConformanceLibrary:
         return NumericExtremes._from_c(self._lib.conformance_echo_extremes(x._to_c()))
 
     def sum_outer_padded(self, xs: Sequence[OuterPadded]) -> float:
-        return self._lib.conformance_sum_outer_padded((_C_OuterPadded * len(xs))(*[x._to_c() for x in xs]), len(xs))
+        _keep_0, _ptr_0 = _aligned_array(_C_OuterPadded, [x._to_c() for x in xs], 16)
+        return self._lib.conformance_sum_outer_padded(_ptr_0, len(xs))
 
     def dot_f64_slices(self, a: Sequence[float], b: Sequence[float]) -> float:
         return self._lib.conformance_dot_f64_slices((ctypes.c_double * len(a))(*a), len(a), (ctypes.c_double * len(b))(*b), len(b))

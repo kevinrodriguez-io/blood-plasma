@@ -108,6 +108,11 @@ test "lower_contract pre-computes service vtables, resolved needs, snapshots, an
         }
 
         @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct SingleScalar {
+            pub score: u64
+        }
+
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
         pub struct Holder {
             pub tag: u8
             pub inner: AlignedRow
@@ -143,6 +148,9 @@ test "lower_contract pre-computes service vtables, resolved needs, snapshots, an
         pub fn flip_row(r: AlignedRow) -> AlignedRow { r }
 
         @derive(plasma_rt.Export)
+        pub fn bump_scalar(s: SingleScalar) -> SingleScalar { s }
+
+        @derive(plasma_rt.Export)
         pub fn Store.new() -> Store { Store { n: 0 } }
 
         @derive(plasma_rt.Export)
@@ -157,10 +165,11 @@ test "lower_contract pre-computes service vtables, resolved needs, snapshots, an
     assert m.c_mod == "CCorePlasma"
     assert m.has_services == true
     assert m.has_service_errors == true
-    assert m.records.len() == 2
+    assert m.records.len() == 3
     assert m.records[0].needs_alignas == true
     assert m.records[0].is_overaligned == true
-    assert m.records[1].is_overaligned == true
+    assert m.records[1].is_overaligned == false
+    assert m.records[2].is_overaligned == true
     assert m.find_record("AlignedRow").is_some()
     assert m.services.len() == 1
     assert m.services[0].vt_size == 32
@@ -201,11 +210,17 @@ test "lower_contract pre-computes service vtables, resolved needs, snapshots, an
     assert go.contains("enc_aligned_row(w, val)")
     assert !go.contains("var w wireWriter")
 
-    // TS Blittable record return uses WASM32 sret pointer + DataView unpack; multi-slice allocates both buffers; ESM guards Symbol.dispose
+    // TS Blittable record return uses WASM32 sret pointer inside try/finally + OOM checks;
+    // single-scalar @repr(C) struct passes/returns directly as scalar (WebAssembly Basic C ABI)
     let ts = gen_ts(m.c)
-    assert ts.contains("const _retPtr = this.exports.blood_alloc(16, 16) >>> 0;")
+    assert ts.contains("_retPtr = this.exports.blood_alloc(16, 16) >>> 0;")
+    assert ts.contains("if (ptr_0 === 0) throw new Error(\"Plasma WASM allocation failed\");")
     assert ts.contains("(_retPtr, ptr_0)")
     assert ts.contains("(ptr_0, a.length, ptr_1, b.length)")
+    assert ts.contains("bumpScalar(s: SingleScalar): SingleScalar")
+    assert ts.contains("return { score: BigInt.asUintN(64, (this.exports.core_bump_scalar as (...a: unknown[]) => bigint)(s.score)) };")
+    let py = gen_python(m.c)
+    assert py.contains("_aligned_array(_C_AlignedRow")
     let mjs = gen_js_esm(m.c)
     assert !mjs.contains("[Symbol.dispose]() {")
     assert mjs.contains("if (typeof Symbol !== \"undefined\" && Symbol.dispose)")

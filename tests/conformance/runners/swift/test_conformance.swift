@@ -7,8 +7,10 @@ import CConformancePlasma
 @main
 struct SwiftConformanceTest {
     static func main() throws {
-        // 1. ABI verification
+        // 1. ABI verification + mismatch rejection
         try ConformancePlasma.verifyABI()
+        precondition(conformance_abi_hash() == ConformancePlasma.expectedAbiHash)
+        precondition(conformance_abi_hash() != (ConformancePlasma.expectedAbiHash ^ 1))
 
         // 2. All numeric extremes & IEEE-754 specials
         precondition(echoBool(v: true) == true)
@@ -108,6 +110,11 @@ struct SwiftConformanceTest {
             preconditionFailure("Expected .floatSpecial")
         }
         precondition(rm["blob"] == .textBlob(text: uni, bytes: nulBytes))
+        if case let .nested(leaf, priority) = rm["nested"] {
+            precondition(priority == .critical && leaf.label == "sw:\(uni)" && leaf.weight == -3.5 && leaf.raw == nulBytes)
+        } else {
+            preconditionFailure("Expected .nested")
+        }
 
         let vk = try validateKey(key: "sw", value: 12)
         precondition(vk == "sw=12")

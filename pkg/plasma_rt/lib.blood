@@ -67,38 +67,6 @@ pub fn hot_with_shared<T: std.Storable + ?Discard, R: ?Discard>(
     .None
 }
 
-/// Borrows a short-lived `std.hot` runtime handle box mutably, retrying transient `.Busy`
-/// contention (~20 ns atomic borrow windows) so concurrent cross-thread calls on a shared
-/// non-service Blood object serialize cleanly without spurious `STATUS_BAD_HANDLE` errors,
-/// while returning `.None` immediately on `.Invalid`.
-pub fn hot_with_shared_mut<T: std.Storable + ?Discard, R: ?Discard>(
-    raw: u64,
-    f: (mut T) -> R from { f },
-) -> Option<R> {
-    if raw == 0 { return .None }
-    let key = std.hot.box_key<T>()
-    while true {
-        match std.hot.try_box_lease<T>(raw, key) {
-            .Claimed { value } => {
-                let (lease, v) = move value
-                let res = f(mut v)
-                std.hot.box_restore(move lease, move v)
-                return .Some(move res)
-            }
-            .Invalid => return .None
-            .Busy => {}
-        }
-    }
-    .None
-}
-
-/// Drops a cross-thread `std.hot` object handle safely, waiting out transient `.Busy`
-/// borrows on non-service objects so concurrent `drop` never leaks handles, while
-/// returning `false` immediately on `.Invalid` (e.g. double-close).
-pub fn handle_drop_shared<T: std.Storable>(raw: u64) -> bool {
-    hot_take_shared<T>(raw).is_some()
-}
-
 /// Retires and extracts a short-lived `std.hot` runtime handle box, waiting out transient
 /// ~20 ns `.Busy` borrows so concurrent `async_free`/`stream_free`/`unwatch`/`drop` never
 /// leak handles, while returning `.None` immediately on `.Invalid`.

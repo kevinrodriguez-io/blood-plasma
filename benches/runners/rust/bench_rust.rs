@@ -10,7 +10,7 @@ fn run_bench<F: FnMut()>(name: &str, iters: usize, mut f: F) {
             f();
         }
     }
-    let mut samples = [0.0_f64; 9];
+    let mut samples = [0.0_f64; 21];
     for s in samples.iter_mut() {
         let t0 = Instant::now();
         for _ in 0..iters {
@@ -47,33 +47,33 @@ fn main() {
     let book10k = plasma_bench_plasma::SoaCandleBook::new(10_000);
 
     let mut acc: i64 = 0;
-    run_bench("tier0_add_cents", 2_000_000, || {
+    run_bench("tier0_add_cents", 1_000_000, || {
         acc = black_box(plasma_bench_plasma::add_cents(black_box(acc), 7));
     });
     black_box(acc);
 
-    run_bench("tier1_pod_1k", 20_000, || {
+    run_bench("tier1_pod_1k", 10_000, || {
         black_box(plasma_bench_plasma::sum_candles(black_box(c1k)));
     });
-    run_bench("tier1_pod_10k", 3_000, || {
+    run_bench("tier1_pod_10k", 1_500, || {
         black_box(plasma_bench_plasma::sum_candles(black_box(&c10k)));
     });
-    run_bench("tier1_soa_1k", 20_000, || {
+    run_bench("tier1_soa_1k", 10_000, || {
         black_box(plasma_bench_plasma::sum_soa_columns(black_box(open1k), black_box(close1k)));
     });
-    run_bench("tier1_soa_10k", 3_000, || {
+    run_bench("tier1_soa_10k", 1_500, || {
         black_box(plasma_bench_plasma::sum_soa_columns(black_box(&open10k), black_box(&close10k)));
     });
-    run_bench("tier1_soa_book_10k", 3_000, || {
+    run_bench("tier1_soa_book_10k", 1_500, || {
         black_box(book10k.sum_spread());
     });
-    run_bench("tier2_small_str", 50_000, || {
+    run_bench("tier2_small_str", 25_000, || {
         black_box(plasma_bench_plasma::echo_small_str(black_box("blood-plasma-ffi")));
     });
-    run_bench("tier2_snapshot", 20_000, || {
+    run_bench("tier2_snapshot", 10_000, || {
         black_box(plasma_bench_plasma::build_snapshot(black_box(42)));
     });
-    run_bench("tier2_spill_64k", 2_000, || {
+    run_bench("tier2_spill_64k", 1_000, || {
         black_box(plasma_bench_plasma::build_spill_payload(black_box(65_536)));
     });
 }

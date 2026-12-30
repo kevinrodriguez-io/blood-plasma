@@ -22,8 +22,8 @@ func runGoBench(name string, iters int, fn func()) {
 	for i := 0; i < warm; i++ {
 		fn()
 	}
-	samples := make([]float64, 9)
-	for s := 0; s < 9; s++ {
+	samples := make([]float64, 21)
+	for s := 0; s < 21; s++ {
 		t0 := time.Now()
 		for i := 0; i < iters; i++ {
 			fn()
@@ -62,35 +62,35 @@ func TestRunBenchmarks(t *testing.T) {
 	defer book10k.Close()
 
 	var acc int64
-	runGoBench("tier0_add_cents", 200000, func() {
+	runGoBench("tier0_add_cents", 100000, func() {
 		acc = AddCents(acc, 7)
 	})
 	benchSinkI64 = acc
 
-	runGoBench("tier1_pod_1k", 10000, func() {
+	runGoBench("tier1_pod_1k", 5000, func() {
 		benchSinkF64 = SumCandles(c1k)
 	})
-	runGoBench("tier1_pod_10k", 2000, func() {
+	runGoBench("tier1_pod_10k", 1000, func() {
 		benchSinkF64 = SumCandles(c10k)
 	})
-	runGoBench("tier1_soa_1k", 10000, func() {
+	runGoBench("tier1_soa_1k", 5000, func() {
 		benchSinkF64 = SumSoaColumns(open1k, close1k)
 	})
-	runGoBench("tier1_soa_10k", 2000, func() {
+	runGoBench("tier1_soa_10k", 1000, func() {
 		benchSinkF64 = SumSoaColumns(open10k, close10k)
 	})
-	runGoBench("tier1_soa_book_10k", 2000, func() {
+	runGoBench("tier1_soa_book_10k", 1000, func() {
 		benchSinkF64 = book10k.SumSpread()
 	})
-	runGoBench("tier2_small_str", 20000, func() {
+	runGoBench("tier2_small_str", 10000, func() {
 		s, _ := EchoSmallStr("blood-plasma-ffi")
 		benchSinkStr = s
 	})
-	runGoBench("tier2_snapshot", 10000, func() {
+	runGoBench("tier2_snapshot", 5000, func() {
 		snap, _ := BuildSnapshot(42)
 		benchSinkInt = len(snap.Tags)
 	})
-	runGoBench("tier2_spill_64k", 1000, func() {
+	runGoBench("tier2_spill_64k", 500, func() {
 		s, _ := BuildSpillPayload(65536)
 		benchSinkInt = len(s)
 	})

@@ -149,7 +149,7 @@ func enc_task_item(w *wireWriter, v TaskItem) {
 	enc_task_status(w, v.Status)
 	w.writeU32(v.Priority)
 	if v.Assignee != nil { w.writeU8(1)
-		w.writeStr(*v.Assignee)
+		w.writeStr((*v.Assignee))
 	} else { w.writeU8(0) }
 	w.writeF64(v.LatencyUs)
 }

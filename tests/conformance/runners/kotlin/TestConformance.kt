@@ -10,6 +10,7 @@ fun main(args: Array<String>) {
     require(args.isNotEmpty()) { "Pass path to libconformance_jni shared library" }
     System.load(args[0])
     ConformancePlasma.verifyAbi()
+    checkCond(ConformanceNative.abiHash().toULong() != (ConformancePlasma.EXPECTED_ABI_HASH xor 1uL), "abi mismatch check")
 
     // 1. Numeric extremes & IEEE-754 specials
     checkCond(echoBool(true) && !echoBool(false), "echoBool")
@@ -105,6 +106,14 @@ fun main(args: Array<String>) {
     checkCond(flt.f32v.isNaN() && java.lang.Double.doubleToRawLongBits(flt.f64v) == Long.MIN_VALUE, "flt variant")
     val blob = rm["blob"] as PayloadEnum.TextBlob
     checkCond(blob.text == uni && blob.bytes.contentEquals(nulBytes), "blob variant")
+    val nested = rm["nested"] as PayloadEnum.Nested
+    checkCond(
+        nested.priority == Priority.CRITICAL &&
+            nested.leaf.label == "kt:$uni" &&
+            nested.leaf.weight == -3.5 &&
+            nested.leaf.raw.contentEquals(nulBytes),
+        "nested variant",
+    )
 
     checkCond(validateKey("kt", 7L) == "kt=7", "validateKey ok")
     var sawEmpty = false

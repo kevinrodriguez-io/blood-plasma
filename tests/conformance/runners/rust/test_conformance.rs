@@ -4,9 +4,36 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::thread;
 
+extern "C" {
+    fn conformance_abi_hash() -> u64;
+    fn conformance_stress_counter_new(
+        in_ptr: *const u8,
+        in_len: usize,
+        out_ptr: *mut u8,
+        out_cap: usize,
+        out_written: *mut u64,
+        out_handle: *mut u64,
+    ) -> u32;
+    fn conformance_stress_counter_add(handle: u64, delta: i64) -> i64;
+    fn conformance_stress_counter_value(handle: u64) -> i64;
+    fn conformance_stress_counter_label(
+        handle: u64,
+        in_ptr: *const u8,
+        in_len: usize,
+        out_ptr: *mut u8,
+        out_cap: usize,
+        out_written: *mut u64,
+        out_handle: *mut u64,
+    ) -> u32;
+    fn conformance_stress_counter_drop(handle: u64) -> u32;
+}
+
 fn main() {
-    // 1. ABI verification
+    // 1. ABI verification + mismatch rejection
     conformance_plasma::verify_abi().expect("ABI mismatch");
+    let raw_hash = unsafe { conformance_abi_hash() };
+    assert_eq!(raw_hash, conformance_plasma::PLASMA_ABI_HASH);
+    assert_ne!(raw_hash, conformance_plasma::PLASMA_ABI_HASH ^ 1);
 
     // 2. Numeric extremes & IEEE-754 specials
     assert_eq!(conformance_plasma::echo_bool(true), true);
@@ -148,6 +175,22 @@ fn main() {
         }
         other => panic!("unexpected variant: {:?}", other),
     }
+    assert_eq!(
+        rm.get("blob"),
+        Some(&conformance_plasma::PayloadEnum::TextBlob {
+            text: uni.to_string(),
+            bytes: nul_bytes.clone(),
+        })
+    );
+    match rm.get("nested").unwrap() {
+        conformance_plasma::PayloadEnum::Nested { leaf, priority } => {
+            assert_eq!(*priority, conformance_plasma::Priority::Critical);
+            assert_eq!(leaf.label, format!("rs:{}", uni));
+            assert!((leaf.weight - (-3.5)).abs() < 1e-12);
+            assert_eq!(leaf.raw, nul_bytes);
+        }
+        other => panic!("unexpected nested variant: {:?}", other),
+    }
 
     assert_eq!(conformance_plasma::validate_key("rs", 42).unwrap(), "rs=42");
     assert_eq!(
@@ -163,32 +206,82 @@ fn main() {
         conformance_plasma::ConformanceError::Overflow { .. }
     ));
 
-    // 5. Object lifecycle: concurrent multi-thread access + leak check (RAII Drop)
-    let shared = Arc::new(std::sync::Mutex::new(
-        conformance_plasma::StressCounter::new("rs", 10).unwrap(),
-    ));
-    // Also test raw cross-thread calls via &StressCounter.value() and lock-free handle safety:
-    let mut handles = Vec::new();
+    // 5. Object lifecycle: REAL lock-free cross-thread concurrent access (no Rust Mutex!),
+    //    double-close, use-after-close (STATUS_BAD_HANDLE == 2), and 1,000-cycle leak loop.
+    let mut ctor_in = Vec::new();
+    ctor_in.extend_from_slice(&(2u32.to_le_bytes()));
+    ctor_in.extend_from_slice(b"rs");
+    ctor_in.extend_from_slice(&(10i64.to_le_bytes()));
+    let mut scratch = [0u8; 64];
+    let mut written = 0u64;
+    let mut spill = 0u64;
+    let st_new = unsafe {
+        conformance_stress_counter_new(
+            ctor_in.as_ptr(),
+            ctor_in.len(),
+            scratch.as_mut_ptr(),
+            scratch.len(),
+            &mut written,
+            &mut spill,
+        )
+    };
+    assert_eq!(st_new, 0);
+    assert_eq!(spill, 0);
+    assert_eq!(scratch[0], 0);
+    let raw_h = u64::from_le_bytes(scratch[1..9].try_into().unwrap());
+    assert_ne!(raw_h, 0);
+
+    // 4 OS threads mutating ONE shared handle concurrently with ZERO host lock!
+    let mut mut_threads = Vec::new();
     for _ in 0..4 {
-        let s = Arc::clone(&shared);
-        handles.push(thread::spawn(move || {
+        mut_threads.push(thread::spawn(move || {
             for _ in 0..250 {
-                let mut guard = s.lock().unwrap();
-                guard.add(1);
+                let _ = unsafe { conformance_stress_counter_add(raw_h, 1) };
             }
         }));
     }
-    for h in handles {
-        h.join().unwrap();
+    for th in mut_threads {
+        th.join().unwrap();
     }
-    {
-        let mut guard = shared.lock().unwrap();
-        assert_eq!(guard.value(), 1010);
-        assert_eq!(guard.label(), "rs:1010");
-        assert_eq!(guard.append_note(uni), 1);
-        assert_eq!(guard.notes(), vec![uni.to_string()]);
+    assert_eq!(unsafe { conformance_stress_counter_value(raw_h) }, 1010);
+
+    // Double-close safe (first returns 1, second returns 0) + use-after-close returns STATUS_BAD_HANDLE (2)
+    assert_eq!(unsafe { conformance_stress_counter_drop(raw_h) }, 1);
+    assert_eq!(unsafe { conformance_stress_counter_drop(raw_h) }, 0);
+    let st_uac = unsafe {
+        conformance_stress_counter_label(
+            raw_h,
+            std::ptr::null(),
+            0,
+            scratch.as_mut_ptr(),
+            scratch.len(),
+            &mut written,
+            &mut spill,
+        )
+    };
+    assert_eq!(st_uac, 2);
+    assert_eq!(spill, 0);
+
+    // Also test safe high-level Arc<StressCounter> concurrent &self reads with ZERO Mutex
+    let mut ctr = conformance_plasma::StressCounter::new("rs", 10).unwrap();
+    assert_eq!(ctr.add(1000), 1010);
+    assert_eq!(ctr.append_note(uni), 1);
+    let shared_ro = Arc::new(ctr);
+    let mut ro_threads = Vec::new();
+    for _ in 0..4 {
+        let s = Arc::clone(&shared_ro);
+        ro_threads.push(thread::spawn(move || {
+            for _ in 0..100 {
+                assert_eq!(s.value(), 1010);
+                assert_eq!(s.label(), "rs:1010");
+            }
+        }));
     }
-    drop(shared);
+    for th in ro_threads {
+        th.join().unwrap();
+    }
+    assert_eq!(shared_ro.notes(), vec![uni.to_string()]);
+    drop(shared_ro);
 
     // Leak check: 1,000 objects created, mutated, and dropped
     for i in 0..1000_i64 {

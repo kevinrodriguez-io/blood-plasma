@@ -30,6 +30,19 @@ lib_ext = "dylib" if sys.platform == "darwin" else "so"
 lib_path = Path(os.environ.get("CONFORMANCE_LIB", ROOT / f"target/libconformance_plasma.{lib_ext}"))
 lib = ConformanceLibrary(lib_path)
 
+# ABI hash mismatch rejection: verify mismatched expected hash raises RuntimeError
+import conformance as _conf_mod
+_orig_hash = _conf_mod.PLASMA_ABI_HASH
+try:
+    _conf_mod.PLASMA_ABI_HASH = _orig_hash ^ 1
+    try:
+        ConformanceLibrary(lib_path)
+        raise AssertionError("Expected RuntimeError on ABI hash mismatch")
+    except RuntimeError as e:
+        assert "ABI mismatch" in str(e)
+finally:
+    _conf_mod.PLASMA_ABI_HASH = _orig_hash
+
 # 1. All numeric extremes & IEEE-754 specials
 assert lib.echo_bool(True) is True
 assert lib.echo_bool(False) is False

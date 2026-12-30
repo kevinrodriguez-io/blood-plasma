@@ -8,6 +8,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Blood.Pulse;
 
@@ -216,9 +217,9 @@ internal static class PlasmaCodecs
         w.WriteStr(v.Title);
         PlasmaCodecs.Enc_task_status(w, v.Status);
         w.WriteU32(v.Priority);
-        if (v.Assignee is { } opt_0) { w.WriteU8(1);
+        { if (v.Assignee is { } opt_0) { w.WriteU8(1);
             w.WriteStr(opt_0);
-        } else { w.WriteU8(0); }
+        } else { w.WriteU8(0); } }
         w.WriteF64(v.LatencyUs);
     }
     public static TaskItem Dec_task_item(ref PlasmaWireReader r) => new TaskItem(

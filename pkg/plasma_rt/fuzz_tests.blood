@@ -378,11 +378,24 @@ test "verify property: adversarial malformed, truncated, oversized, and invalid-
     )
 }
 
-test "wire rejects Vec<()> zero-byte DoS count and too-small drain_spill cleanly" {
-    let dos: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+test "wire rejects Vec<()> zero-byte DoS count and non-destructive drain_spill cleanly" {
+    // Zero-byte DoS: n == 2, n == 65536, n == 0xFFFFFFFF all fail .Truncated immediately
+    let dos_max: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
     let c = WireCursor.new()
-    let r = try Data.decode_wire<Vec<()>>(mut c, dos)
-    assert r is .Err(.Truncated)
+    assert (try Data.decode_wire<Vec<()>>(mut c, dos_max)) is .Err(.Truncated)
+
+    let dos_64k: [u8; 4] = [0u8, 0u8, 1u8, 0u8]
+    let c64 = WireCursor.new()
+    assert (try Data.decode_wire<Vec<()>>(mut c64, dos_64k)) is .Err(.Truncated)
+
+    let dos_two: [u8; 4] = [2u8, 0u8, 0u8, 0u8]
+    let c2_unit = WireCursor.new()
+    assert (try Data.decode_wire<Vec<()>>(mut c2_unit, dos_two)) is .Err(.Truncated)
+
+    // Nested Vec<Vec<()>> amplification bomb (outer=2, inner=2) rejected cleanly
+    let nested_dos: [u8; 8] = [2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    let cn = WireCursor.new()
+    assert (try Data.decode_wire<Vec<Vec<()>>>(mut cn, nested_dos)) is .Err(.Truncated)
 
     // Oversized string/bytes length bombs fail .Truncated with zero allocation
     let str_bomb: [u8; 6] = [255u8, 255u8, 255u8, 127u8, 65u8, 66u8]
@@ -391,7 +404,7 @@ test "wire rejects Vec<()> zero-byte DoS count and too-small drain_spill cleanly
     let c3 = WireCursor.new()
     assert (try c3.read_bytes(str_bomb)) is .Err(.Truncated)
 
-    // Spill drain with undersized destination buffer frees handle cleanly and returns 0
+    // Non-destructive drain_spill: undersized dst returns 0 and leaves handle intact for retry
     let big: Vec<u8> = Vec.filled(128, 42u8)
     let small_scratch: [u8; 8] = [0u8; 8]
     let written: u64 = 0
@@ -400,6 +413,11 @@ test "wire rejects Vec<()> zero-byte DoS count and too-small drain_spill cleanly
     assert written == 128 && h != 0
     let tiny_dst: [u8; 16] = [0u8; 16]
     assert drain_spill(h, mut tiny_dst) == 0
+    // Retry with sufficient destination buffer succeeds with exact byte equality
+    let full_dst: [u8; 128] = [0u8; 128]
+    assert drain_spill(h, mut full_dst) == 128
+    assert full_dst[0] == 42u8 && full_dst[127] == 42u8
+    // Handle is now retired; subsequent free_spill returns false
     assert free_spill(h) == false
 }
 

@@ -160,7 +160,7 @@ inline void encode_task_item(WireWriter &w, const TaskItem &v) {
     detail::encode_task_status(w, v.status);
     w.write_le<uint32_t>(v.priority);
     if (v.assignee.has_value()) { w.write_u8(1);
-        w.write_str(*v.assignee);
+        w.write_str((*v.assignee));
     } else { w.write_u8(0); }
     w.write_le<double>(v.latency_us);
 }

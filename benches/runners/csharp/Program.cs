@@ -15,7 +15,7 @@ static class BenchProgram
     {
         int warm = Math.Max(iters / 4, 1);
         for (int i = 0; i < warm; i++) fn();
-        double[] samples = new double[9];
+        double[] samples = new double[21];
         double nsPerTick = 1_000_000_000.0 / Stopwatch.Frequency;
         for (int s = 0; s < samples.Length; s++)
         {
@@ -59,16 +59,16 @@ static class BenchProgram
         using var book10k = SoaCandleBook.Create(10_000u);
 
         long acc = 0;
-        RunBench("tier0_add_cents", 2_000_000, () => { acc = PlasmaBenchPlasma.AddCents(acc, 7); });
+        RunBench("tier0_add_cents", 1_000_000, () => { acc = PlasmaBenchPlasma.AddCents(acc, 7); });
         _sinkI64 = acc;
-        RunBench("tier1_pod_1k", 20_000, () => { _sinkF64 = PlasmaBenchPlasma.SumCandles(c1k); });
-        RunBench("tier1_pod_10k", 3_000, () => { _sinkF64 = PlasmaBenchPlasma.SumCandles(c10k); });
-        RunBench("tier1_soa_1k", 20_000, () => { _sinkF64 = PlasmaBenchPlasma.SumSoaColumns(open1k, close1k); });
-        RunBench("tier1_soa_10k", 3_000, () => { _sinkF64 = PlasmaBenchPlasma.SumSoaColumns(open10k, close10k); });
-        RunBench("tier1_soa_book_10k", 3_000, () => { _sinkF64 = book10k.SumSpread(); });
-        RunBench("tier2_small_str", 50_000, () => { _sinkInt = PlasmaBenchPlasma.EchoSmallStr("blood-plasma-ffi").Length; });
-        RunBench("tier2_snapshot", 20_000, () => { _sinkInt = PlasmaBenchPlasma.BuildSnapshot(42UL).Tags.Count; });
-        RunBench("tier2_spill_64k", 2_000, () => { _sinkInt = PlasmaBenchPlasma.BuildSpillPayload(65_536u).Length; });
+        RunBench("tier1_pod_1k", 10_000, () => { _sinkF64 = PlasmaBenchPlasma.SumCandles(c1k); });
+        RunBench("tier1_pod_10k", 1_500, () => { _sinkF64 = PlasmaBenchPlasma.SumCandles(c10k); });
+        RunBench("tier1_soa_1k", 10_000, () => { _sinkF64 = PlasmaBenchPlasma.SumSoaColumns(open1k, close1k); });
+        RunBench("tier1_soa_10k", 1_500, () => { _sinkF64 = PlasmaBenchPlasma.SumSoaColumns(open10k, close10k); });
+        RunBench("tier1_soa_book_10k", 1_500, () => { _sinkF64 = book10k.SumSpread(); });
+        RunBench("tier2_small_str", 25_000, () => { _sinkInt = PlasmaBenchPlasma.EchoSmallStr("blood-plasma-ffi").Length; });
+        RunBench("tier2_snapshot", 10_000, () => { _sinkInt = PlasmaBenchPlasma.BuildSnapshot(42UL).Tags.Count; });
+        RunBench("tier2_spill_64k", 1_000, () => { _sinkInt = PlasmaBenchPlasma.BuildSpillPayload(65_536u).Length; });
 
         if (_sinkI64 == long.MinValue && _sinkF64 == -1.0 && _sinkInt == -1) Console.WriteLine("");
     }

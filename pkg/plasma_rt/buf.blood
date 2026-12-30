@@ -39,15 +39,26 @@ pub fn finish_out(
 
 /// Copies a spilled payload into `dst` and releases the handle in one call.
 /// Returns the byte count written, or `0` if the handle is invalid or `dst` is too small.
+/// Non-destructive on insufficient `dst` capacity: the spill handle remains intact for retry or `free_spill`.
 pub fn drain_spill(handle: u64, mut dst: [u8]) -> u64 {
     if handle == 0 { return 0 }
-    let .Some(bytes) = std.hot.try_box_into_inner<Vec<u8>>(handle) else { return 0 }
-    let n = bytes.len()
-    if dst.len() < n { return 0 }
-    for i in 0..n {
-        dst[i] = bytes[i]
+    let key = std.hot.box_key<Vec<u8>>()
+    match std.hot.try_box_lease<Vec<u8>>(handle, key) {
+        .Claimed { value } => {
+            let (lease, bytes) = move value
+            let n = bytes.len()
+            if dst.len() < n {
+                std.hot.box_restore(move lease, move bytes)
+                return 0
+            }
+            for i in 0..n {
+                dst[i] = bytes[i]
+            }
+            std.hot.box_retire(move lease)
+            n
+        }
+        .Invalid | .Busy => 0
     }
-    n
 }
 
 /// Frees a spilled payload handle without copying (e.g., if the caller cancels or OOMs).

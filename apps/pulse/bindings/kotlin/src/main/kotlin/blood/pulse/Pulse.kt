@@ -80,8 +80,8 @@ internal class PlasmaWireReader(data: ByteArray) {
     fun readI64(): Long = bb.long
     fun readF32(): Float = java.lang.Float.intBitsToFloat(bb.int)
     fun readF64(): Double = java.lang.Double.longBitsToDouble(bb.long)
-    fun readStr(): String { val n = bb.int; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
-    fun readBytes(): ByteArray { val n = bb.int; val b = ByteArray(n); bb.get(b); return b }
+    fun readStr(): String { val n = bb.int; require(n >= 0 && n <= bb.remaining()) { "plasma wire truncated" }; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
+    fun readBytes(): ByteArray { val n = bb.int; require(n >= 0 && n <= bb.remaining()) { "plasma wire truncated" }; val b = ByteArray(n); bb.get(b); return b }
 }
 
 private val plasmaExecutor = Executors.newCachedThreadPool { r ->
@@ -134,14 +134,27 @@ internal fun dec_metric_sample(r: PlasmaWireReader): MetricSample = MetricSample
     load = r.readF64()
 )
 
+internal fun pack_c_metric_sample(bb: ByteBuffer, base: Int, v: MetricSample) {
+    bb.putLong(base + 0, v.tsMs)
+    bb.putLong(base + 8, java.lang.Double.doubleToRawLongBits(v.latencyUs))
+    bb.putLong(base + 16, java.lang.Double.doubleToRawLongBits(v.load))
+}
+internal fun unpack_c_metric_sample(bb: ByteBuffer, base: Int): MetricSample = MetricSample(
+    tsMs = bb.getLong(base + 0),
+    latencyUs = java.lang.Double.longBitsToDouble(bb.getLong(base + 8)),
+    load = java.lang.Double.longBitsToDouble(bb.getLong(base + 16))
+)
+
 internal fun enc_task_item(w: PlasmaWireWriter, v: TaskItem) {
     w.writeI64(v.id.toLong())
     w.writeStr(v.title)
     enc_task_status(w, v.status)
     w.writeI32(v.priority.toInt())
-    if (v.assignee != null) { w.writeU8(1)
-        w.writeStr(v.assignee)
-    } else { w.writeU8(0) }
+    (v.assignee).let { ov_0 ->
+        if (ov_0 != null) { w.writeU8(1)
+            w.writeStr(ov_0)
+        } else { w.writeU8(0) }
+    }
     w.writeF64(v.latencyUs)
 }
 internal fun dec_task_item(r: PlasmaWireReader): TaskItem = TaskItem(
@@ -205,7 +218,7 @@ fun priorityScore(urgency: UInt, impact: UInt): UInt {
 }
 
 fun summarizeSamples(samples: List<MetricSample>): Double {
-    return PulseNative.pulse_summarize_samples(PlasmaWireWriter().apply { for (it in samples) enc_metric_sample(this, it) }.toByteArray())
+    return PulseNative.pulse_summarize_samples(ByteArray(samples.size * 24).also { _pb -> val _pbb = ByteBuffer.wrap(_pb).order(ByteOrder.LITTLE_ENDIAN); for (_pi in samples.indices) pack_c_metric_sample(_pbb, _pi * 24, samples[_pi]) })
 }
 
 fun formatBadge(title: String, urgency: UInt, impact: UInt): String {

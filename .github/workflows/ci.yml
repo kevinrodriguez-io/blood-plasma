@@ -6,62 +6,47 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   BLOOD_VERSION: "0.0.26"
-  KOTLIN_VERSION: "2.1.0"
   BLOOD_SHA256_DARWIN_ARM64: "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
   BLOOD_SHA256_LINUX_X86_64: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+  KOTLIN_VERSION: "2.1.0"
+  KOTLIN_SHA256: "b6698d5728ad8f9edcdd01617d638073191d8a03139cc538a391b4e3759ad297"
+  WASMTIME_VERSION: "52.0.1"
+  WASMTIME_SHA256_DARWIN_ARM64: "3b4db97627b6f58737f9fda994a861a49a38044382eaf357625233361fa57ef3"
+  WASMTIME_SHA256_LINUX_X86_64: "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b"
+  RUST_VERSION: "1.97.1"
+  PLAYWRIGHT_VERSION: "1.66.1"
+  TYPESCRIPT_VERSION: "5.8.3"
 
 jobs:
   blood-core-and-fuzz:
     name: Blood Core, Lint, pkg/verify & 10M Fuzz (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, ubuntu-24.04]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install system C compiler (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+        run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18 clang
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${RUNNER_OS}" = "macOS" ]; then
-            ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
-            EXPECTED="${BLOOD_SHA256_DARWIN_ARM64}"
-          else
-            ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-            EXPECTED="${BLOOD_SHA256_LINUX_X86_64}"
-          fi
-          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}" -o "/tmp/${ASSET}"
-          if command -v shasum >/dev/null 2>&1; then
-            ACTUAL="$(shasum -a 256 "/tmp/${ASSET}" | awk '{print $1}')"
-          else
-            ACTUAL="$(sha256sum "/tmp/${ASSET}" | awk '{print $1}')"
-          fi
-          test "${ACTUAL}" = "${EXPECTED}"
-          rm -rf /tmp/blood-extract
-          mkdir -p /tmp/blood-extract
-          tar -xzf "/tmp/${ASSET}" -C /tmp/blood-extract
-          BLOOD_BIN="$(find /tmp/blood-extract -name blood -type f | head -n 1)"
-          test -n "${BLOOD_BIN}"
-          BLOOD_DIR="$(dirname "${BLOOD_BIN}")"
-          cp -R "${BLOOD_DIR}/." "$HOME/.blood/toolchains/v${BLOOD_VERSION}/"
-          rm -rf /tmp/blood-extract
-          ln -sf "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
-          ln -sf "../default/blood" "$HOME/.blood/bin/blood"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+        run: bash scripts/ci_install_blood.sh
 
       - name: Fetch Blood packages
         run: blood pkg fetch
@@ -74,8 +59,8 @@ jobs:
 
       - name: Adversarial wire fuzzing (blood test --fuzz & native @export seeded fuzz)
         run: |
-          blood test pkg/plasma_rt/fuzz_tests.blood -k "fuzz:" --fuzz 500
-          blood test fixtures/conformance/conformance_tests.blood -k "fuzz:" --seeds 1:200
+          blood test pkg/plasma_rt/fuzz_tests.blood -k "fuzz:" --fuzz 5000
+          blood test fixtures/conformance/conformance_tests.blood -k "fuzz:" --seeds 1:1000
 
       - name: 10,000,000-iteration native release adversarial wire & @export fuzz gate
         run: blood run --release conformance.fuzz10m.main
@@ -83,108 +68,125 @@ jobs:
   conformance-matrix:
     name: 9-Language Conformance, Ledger & Pulse (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, ubuntu-24.04]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: Install system compilers & tools (Linux)
+      - name: Install matched LLVM/LLD wasm32 toolchain (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang lld unzip curl
+        run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18 clang unzip curl xz-utils
+
+      - name: Install matched LLVM/LLD wasm32 toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: brew install llvm lld
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${RUNNER_OS}" = "macOS" ]; then
-            ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
-            EXPECTED="${BLOOD_SHA256_DARWIN_ARM64}"
-          else
-            ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-            EXPECTED="${BLOOD_SHA256_LINUX_X86_64}"
-          fi
-          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}" -o "/tmp/${ASSET}"
-          if command -v shasum >/dev/null 2>&1; then
-            ACTUAL="$(shasum -a 256 "/tmp/${ASSET}" | awk '{print $1}')"
-          else
-            ACTUAL="$(sha256sum "/tmp/${ASSET}" | awk '{print $1}')"
-          fi
-          test "${ACTUAL}" = "${EXPECTED}"
-          rm -rf /tmp/blood-extract
-          mkdir -p /tmp/blood-extract
-          tar -xzf "/tmp/${ASSET}" -C /tmp/blood-extract
-          BLOOD_BIN="$(find /tmp/blood-extract -name blood -type f | head -n 1)"
-          test -n "${BLOOD_BIN}"
-          BLOOD_DIR="$(dirname "${BLOOD_BIN}")"
-          cp -R "${BLOOD_DIR}/." "$HOME/.blood/toolchains/v${BLOOD_VERSION}/"
-          rm -rf /tmp/blood-extract
-          ln -sf "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
-          ln -sf "../default/blood" "$HOME/.blood/bin/blood"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        run: bash scripts/ci_install_blood.sh
 
       - name: Setup Swift 6 (Linux)
         if: runner.os == 'Linux'
-        uses: swift-actions/setup-swift@v2
+        uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2
         with:
           swift-version: "6.0"
 
-      - name: Setup Rust (with wasm-ld / rust-lld)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: wasm32-unknown-unknown
 
       - name: Setup OpenJDK 22
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "22"
 
-      - name: Install Kotlin compiler (${{ env.KOTLIN_VERSION }})
+      - name: Install Kotlin compiler ${{ env.KOTLIN_VERSION }} (SHA-256 verified)
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" -o /tmp/kotlinc.zip
-          unzip -q /tmp/kotlinc.zip -d "$HOME/.kotlin"
+          TMP_KT="$(mktemp -d "${TMPDIR:-/tmp}/kotlin-install-XXXXXX")"
+          trap 'rm -rf "$TMP_KT"' EXIT
+          curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" -o "${TMP_KT}/kotlinc.zip"
+          if command -v shasum >/dev/null 2>&1; then
+            ACTUAL="$(shasum -a 256 "${TMP_KT}/kotlinc.zip" | awk '{print $1}')"
+          else
+            ACTUAL="$(sha256sum "${TMP_KT}/kotlinc.zip" | awk '{print $1}')"
+          fi
+          test "${ACTUAL}" = "${KOTLIN_SHA256}"
+          unzip -q "${TMP_KT}/kotlinc.zip" -d "$HOME/.kotlin"
           echo "$HOME/.kotlin/kotlinc/bin" >> "$GITHUB_PATH"
           "$HOME/.kotlin/kotlinc/bin/kotlinc" -version
 
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "10.0.x"
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.23"
+          cache: false
 
       - name: Setup Python 3
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
-      - name: Install Playwright Chromium for real Browser WASM conformance
+      - name: Install pinned Playwright Chromium & TypeScript compiler
         shell: bash
         run: |
-          npm install --no-save playwright
+          set -euo pipefail
+          npm install --no-save "playwright@${PLAYWRIGHT_VERSION}" "typescript@${TYPESCRIPT_VERSION}"
           if [ "${RUNNER_OS}" = "Linux" ]; then
             npx playwright install --with-deps chromium
           else
             npx playwright install chromium
           fi
 
-      - name: Install Wasmtime
-        uses: bytecodealliance/actions/wasmtime/setup@v2
+      - name: Install Wasmtime v${{ env.WASMTIME_VERSION }} (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            WT_ASSET="wasmtime-v${WASMTIME_VERSION}-aarch64-macos.tar.xz"
+            WT_EXPECTED="${WASMTIME_SHA256_DARWIN_ARM64}"
+          else
+            WT_ASSET="wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
+            WT_EXPECTED="${WASMTIME_SHA256_LINUX_X86_64}"
+          fi
+          TMP_WT="$(mktemp -d "${TMPDIR:-/tmp}/wasmtime-install-XXXXXX")"
+          trap 'rm -rf "$TMP_WT"' EXIT
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/${WT_ASSET}" -o "${TMP_WT}/${WT_ASSET}"
+          if command -v shasum >/dev/null 2>&1; then
+            ACTUAL="$(shasum -a 256 "${TMP_WT}/${WT_ASSET}" | awk '{print $1}')"
+          else
+            ACTUAL="$(sha256sum "${TMP_WT}/${WT_ASSET}" | awk '{print $1}')"
+          fi
+          test "${ACTUAL}" = "${WT_EXPECTED}"
+          mkdir -p "$HOME/.wasmtime/bin"
+          tar -xJf "${TMP_WT}/${WT_ASSET}" -C "${TMP_WT}"
+          WT_BIN="$(find "${TMP_WT}" -name wasmtime -type f | head -n 1)"
+          test -n "${WT_BIN}"
+          cp "${WT_BIN}" "$HOME/.wasmtime/bin/wasmtime"
+          chmod +x "$HOME/.wasmtime/bin/wasmtime"
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+          "$HOME/.wasmtime/bin/wasmtime" --version
 
-      - name: Fetch Blood packages & build plasma CLI + native/WASM32 libraries
+      - name: Fetch Blood packages, build plasma CLI, check binding drift, and build native/WASM32 libraries
         shell: bash
         run: |
           set -euo pipefail
@@ -192,12 +194,13 @@ jobs:
           mkdir -p target
           if [ "${RUNNER_OS}" = "macOS" ]; then LIB_EXT="dylib"; else LIB_EXT="so"; fi
           blood build plasma.cli.main -o target/plasma
+          bash scripts/check_bindings_drift.sh
           blood build ledger --emit cdylib -o "target/libledger_plasma.${LIB_EXT}"
-          BLOOD_WASM_LD="$PWD/scripts/blood_wasm_ld.sh" blood build ledger --target wasm32-unknown-unknown --emit cdylib -o target/ledger_plasma.wasm
+          bash scripts/build_wasm.sh ledger target/ledger_plasma.wasm
           blood build pulse_core --emit cdylib -o "target/libpulse_plasma.${LIB_EXT}"
-          BLOOD_WASM_LD="$PWD/scripts/blood_wasm_ld.sh" blood build pulse_core --target wasm32-unknown-unknown --emit cdylib -o target/pulse_plasma.wasm
+          bash scripts/build_wasm.sh pulse_core target/pulse_plasma.wasm
           blood build conformance --emit cdylib -o "target/libconformance_plasma.${LIB_EXT}"
-          BLOOD_WASM_LD="$PWD/scripts/blood_wasm_ld.sh" blood build conformance --target wasm32-unknown-unknown --emit cdylib -o target/conformance_plasma.wasm
+          bash scripts/build_wasm.sh conformance target/conformance_plasma.wasm
 
       - name: Run Ledger 8-language live integration suite
         run: sh scripts/verify_all.sh
@@ -205,112 +208,105 @@ jobs:
       - name: Run Pulse 5-runtime Proof of Fire
         run: sh apps/pulse/run_proof_of_fire.sh
 
-      - name: Run Universal 9-Language Conformance Matrix (--strict, incl. kotlinc, dotnet, Playwright, wasmtime)
-        run: sh tests/conformance/run_conformance.sh --strict
+      - name: Run Universal 9-Language Conformance Matrix (--strict, incl. kotlinc, dotnet, tsc, Playwright, wasmtime)
+        run: bash tests/conformance/run_conformance.sh --strict
 
   benchmarks:
-    name: Cross-Language Benchmarks & Regression Gate (${{ matrix.os }})
+    name: Cross-Language Benchmarks & Invariant Gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, ubuntu-24.04]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: Install system compilers (Linux)
+      - name: Install matched LLVM/LLD wasm32 toolchain (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+        run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18 clang unzip curl
+
+      - name: Install matched LLVM/LLD wasm32 toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: brew install llvm lld
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${RUNNER_OS}" = "macOS" ]; then
-            ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
-            EXPECTED="${BLOOD_SHA256_DARWIN_ARM64}"
-          else
-            ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-            EXPECTED="${BLOOD_SHA256_LINUX_X86_64}"
-          fi
-          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}" -o "/tmp/${ASSET}"
-          if command -v shasum >/dev/null 2>&1; then
-            ACTUAL="$(shasum -a 256 "/tmp/${ASSET}" | awk '{print $1}')"
-          else
-            ACTUAL="$(sha256sum "/tmp/${ASSET}" | awk '{print $1}')"
-          fi
-          test "${ACTUAL}" = "${EXPECTED}"
-          rm -rf /tmp/blood-extract
-          mkdir -p /tmp/blood-extract
-          tar -xzf "/tmp/${ASSET}" -C /tmp/blood-extract
-          BLOOD_BIN="$(find /tmp/blood-extract -name blood -type f | head -n 1)"
-          test -n "${BLOOD_BIN}"
-          BLOOD_DIR="$(dirname "${BLOOD_BIN}")"
-          cp -R "${BLOOD_DIR}/." "$HOME/.blood/toolchains/v${BLOOD_VERSION}/"
-          rm -rf /tmp/blood-extract
-          ln -sf "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
-          ln -sf "../default/blood" "$HOME/.blood/bin/blood"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        run: bash scripts/ci_install_blood.sh
 
       - name: Setup Swift 6 (Linux)
         if: runner.os == 'Linux'
-        uses: swift-actions/setup-swift@v2
+        uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2
         with:
           swift-version: "6.0"
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: wasm32-unknown-unknown
 
       - name: Setup OpenJDK 22
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "22"
 
+      - name: Install Kotlin compiler ${{ env.KOTLIN_VERSION }} (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_KT="$(mktemp -d "${TMPDIR:-/tmp}/kotlin-install-XXXXXX")"
+          trap 'rm -rf "$TMP_KT"' EXIT
+          curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" -o "${TMP_KT}/kotlinc.zip"
+          if command -v shasum >/dev/null 2>&1; then
+            ACTUAL="$(shasum -a 256 "${TMP_KT}/kotlinc.zip" | awk '{print $1}')"
+          else
+            ACTUAL="$(sha256sum "${TMP_KT}/kotlinc.zip" | awk '{print $1}')"
+          fi
+          test "${ACTUAL}" = "${KOTLIN_SHA256}"
+          unzip -q "${TMP_KT}/kotlinc.zip" -d "$HOME/.kotlin"
+          echo "$HOME/.kotlin/kotlinc/bin" >> "$GITHUB_PATH"
+
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "10.0.x"
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.23"
+          cache: false
 
       - name: Setup Python 3
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
-      - name: Run native blood bench & cross-language benchmark suite
+      - name: Run native blood bench & 8-language benchmark suite with strict invariant + WASM size gate
         shell: bash
         run: |
           set -euo pipefail
           blood pkg fetch
-          blood bench benches/core/bench_native.blood --samples 5 --warmup-ms 20 --min-ms 20
-          if [ "${RUNNER_OS}" = "macOS" ]; then
-            sh benches/run_benchmarks.sh --check-regression
-            cat target/bench_results_ci.md >> "$GITHUB_STEP_SUMMARY"
-          else
-            sh benches/run_benchmarks.sh
-            cat benches/RESULTS.md >> "$GITHUB_STEP_SUMMARY"
-          fi
+          mkdir -p target
+          blood bench benches/core/bench_native.blood --samples 5 --warmup-ms 20 --min-ms 20 | tee target/blood_bench.log
+          bash benches/run_benchmarks.sh --check-invariants --strict --blood-bench-log target/blood_bench.log
+          cat target/bench_results_ci.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload benchmark artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: benchmark-results-${{ matrix.os }}
           path: |
-            benches/RESULTS.md
-            benches/results.json
             target/bench_results_ci.md
             target/bench_results_ci.json
-          if-no-files-found: ignore
+            target/blood_bench.log
+          if-no-files-found: error
