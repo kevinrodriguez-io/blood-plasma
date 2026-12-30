@@ -1,0 +1,175 @@
+namespace plasma
+
+test "template engine renders dedented raw blocks, variables, nested conditionals, and catches errors" {
+    let tmpl = r#"
+        // Module: {{mod}}
+        {{#if has_svc}}
+        import "services"
+        {{#unless is_js}}
+        type Svc = {{svc_ty}}
+        {{/unless}}
+        {{else}}
+        // no services
+        {{/if}}
+        const hash = "0x{{hash}}"
+        const literal = struct{}{}
+    "#
+
+    let v1 = tmpl_vars([
+        ("mod", "ledger"),
+        ("has_svc", "true"),
+        ("is_js", ""),
+        ("svc_ty", "AuditSink"),
+        ("hash", "deadbeef"),
+    ])
+    let r1 = render_template(tmpl, v1)
+    assert r1.contains("// Module: ledger")
+    assert r1.contains("import \"services\"")
+    assert r1.contains("type Svc = AuditSink")
+    assert !r1.contains("// no services")
+    assert r1.contains("const hash = \"0xdeadbeef\"")
+    assert r1.contains("const literal = struct{}{}")
+
+    // Falsy outer branch skips unknown inner variables cleanly
+    let v2 = tmpl_vars([
+        ("mod", "pulse"),
+        ("has_svc", ""),
+        ("hash", "1234"),
+    ])
+    let r2 = render_template(tmpl, v2)
+    assert r2.contains("// no services")
+    assert !r2.contains("import \"services\"")
+    assert r2.contains("const hash = \"0x1234\"")
+
+    // Strict validation catches unknown variables, unknown active conditions, and malformed/mismatched tags
+    let bad_var = render_template_checked("hello {{missing_key}}", Map.new())
+    assert bad_var.is_err()
+    let bad_cond = render_template_checked("{{#if typo_key}}\nhi\n{{/if}}", Map.new())
+    assert bad_cond.is_err()
+    let bad_elif = render_template_checked("{{#elif x}}", tmpl_vars([("x", "true")]))
+    assert bad_elif.is_err()
+    let bad_unclosed = render_template_checked("{{#if ok}}\nhi", tmpl_vars([("ok", "true")]))
+    assert bad_unclosed.is_err()
+    let bad_mismatch = render_template_checked("{{#if ok}}\nhi\n{{/unless}}", tmpl_vars([("ok", "true")]))
+    assert bad_mismatch.is_err()
+
+    // Non-identifier `{{0}}` (e.g. C++ std::array<int, 1>{{0}}) passes through literally
+    let cpp_init = render_template("std::array<int, 1>{{0}}", Map.new())
+    assert cpp_init == "std::array<int, 1>{{0}}"
+
+    // Indented standalone block tags and EOF standalone block tags never leave stray blank/trailing lines
+    let ind_tmpl = r#"
+        import (
+            "a"
+            {{#if extra}}
+            "b"
+            {{else}}
+            "c"
+            {{/if}}
+            "d"
+        )
+        {{#if extra}}
+        var _ = 1
+        {{/if}}
+    "#
+    let ind_true = render_template(ind_tmpl, tmpl_vars([("extra", "true")]))
+    assert ind_true == "import (\n    \"a\"\n    \"b\"\n    \"d\"\n)\nvar _ = 1"
+    let ind_false = render_template(ind_tmpl, tmpl_vars([("extra", "")]))
+    assert ind_false == "import (\n    \"a\"\n    \"c\"\n    \"d\"\n)"
+
+    // Whitespace-only lines deeper than min_indent normalize to empty lines
+    let ws_dedent = dedent_template("\n    a\n        \n    b\n    ")
+    assert ws_dedent == "a\n\nb"
+}
+
+test "CodeWriter manages indentation, blocks, blank lines, and embedded templates" {
+    let w = CodeWriter.new("  ")
+    w.open("class Demo {")
+    w.line("x = 1")
+    w.blank()
+    w.emit_template(r#"
+        fn greet() {
+          return "{{msg}}"
+        }
+    "#, tmpl_vars([("msg", "hi")]))
+    w.close("}")
+    let out = w.finish()
+    assert out == "class Demo {\n  x = 1\n\n  fn greet() {\n    return \"hi\"\n  }\n}\n"
+}
+
+test "lower_contract pre-computes service vtables, resolved needs, snapshots, and layout flags" {
+    let src = """
+        namespace demo.core
+
+        @repr(C) @align(16) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct AlignedRow {
+            pub a: u64
+            pub b: u64
+        }
+
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum CoreErr { Bad }
+
+        @derive(plasma_rt.Service)
+        pub service Hooks {
+            fn ping() -> u64
+            fn audit(msg: str) fails { CoreErr }
+        }
+
+        @derive(plasma_rt.Observable)
+        pub struct Store {
+            priv n: i64
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn run(x: i64) -> i64 needs { std.sys.Clock, Hooks } { x }
+
+        @derive(plasma_rt.Export)
+        pub fn dot(a: [f64], b: [f64]) -> f64 { 0.0 }
+
+        @derive(plasma_rt.Export)
+        pub fn Store.new() -> Store { Store { n: 0 } }
+
+        @derive(plasma_rt.Export)
+        pub fn Store.snapshot(s: Store) -> AlignedRow { AlignedRow { a: 0, b: 0 } }
+        """
+
+    let c = parse_blood_source(src, "core")?
+    let m = lower_contract(c)
+    assert m.pfx == "core"
+    assert m.mod_pascal == "Core"
+    assert m.mod_screaming == "CORE"
+    assert m.c_mod == "CCorePlasma"
+    assert m.has_services == true
+    assert m.has_service_errors == true
+    assert m.records.len() == 1
+    assert m.records[0].needs_alignas == true
+    assert m.records[0].is_overaligned == true
+    assert m.find_record("AlignedRow").is_some()
+    assert m.services.len() == 1
+    assert m.services[0].vt_size == 32
+    assert m.services[0].c_vtable == "core_Hooks_vtable"
+    assert m.services[0].has_wire_ops == true
+    assert m.services[0].has_error_ops == true
+    assert m.functions[0].svcs.len() == 1
+    assert m.functions[0].svcs[0] == "Hooks"
+    assert m.functions[1].slice_indices.len() == 2
+    assert m.functions[1].slice_indices[0] == 0
+    assert m.functions[1].slice_indices[1] == 1
+    assert m.objects[0].drop_sym == "core_store_drop"
+    assert m.objects[0].has_snapshot == true
+    assert m.objects[0].snapshot_name == "snapshot"
+
+    // Namespace-qualified service filtering rejects foreign namespaces and deduplicates
+    let filtered = resolve_contract_services(m.c, ["std.sys.Hooks", "Hooks", "demo.core.Hooks", "other.Hooks"])
+    assert filtered.len() == 1
+    assert filtered[0] == "Hooks"
+
+    // Multi-slice direct calls generate nested pinning/buffers in C# and Swift
+    let cs = gen_csharp(m.c)
+    assert cs.contains("fixed (double* p_a = a)")
+    assert cs.contains("fixed (double* p_b = b)")
+    let sw = gen_swift(m.c)
+    assert sw.contains("a.withUnsafeBufferPointer { buf_a in")
+    assert sw.contains("b.withUnsafeBufferPointer { buf_b in")
+}

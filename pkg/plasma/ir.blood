@@ -1045,29 +1045,7 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
 /// capabilities declared in this contract (rejecting external capabilities like `std.sys.Clock`
 /// even when their leaf name matches a local service name).
 priv fn filter_contract_services(c: Contract, raw_needs: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    for raw in raw_needs {
-        let matched = ""
-        if !raw.contains(".") {
-            if c.find_service(raw).is_some() {
-                matched = raw.clone()
-            }
-        } else {
-            let leaf = leaf_name(raw)
-            let expected = "${c.blood_namespace}.${leaf}"
-            if raw == expected && c.find_service(leaf).is_some() {
-                matched = leaf
-            }
-        }
-        if !matched.is_empty() {
-            let dup = false
-            for existing in out {
-                if existing == matched { dup = true }
-            }
-            if !dup { out.push(matched) }
-        }
-    }
-    out
+    resolve_contract_services(c, raw_needs)
 }
 
 /// Checks if any ABI change is breaking.

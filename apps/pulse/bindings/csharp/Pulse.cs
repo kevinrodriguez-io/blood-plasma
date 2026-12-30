@@ -173,15 +173,13 @@ public class PulseErrorException : Exception
 }
 public sealed class EmptyTitleException : PulseErrorException
 {
-    public EmptyTitleException() : base(0u, "PulseError.EmptyTitle")
-    {
+    public EmptyTitleException() : base(0u, "PulseError.EmptyTitle") {
     }
 }
 public sealed class TaskNotFoundException : PulseErrorException
 {
     public ulong Id { get; }
-    public TaskNotFoundException(ulong id) : base(1u, "PulseError.TaskNotFound")
-    {
+    public TaskNotFoundException(ulong id) : base(1u, "PulseError.TaskNotFound") {
         Id = id;
     }
 }
@@ -189,8 +187,7 @@ public sealed class InvalidPriorityException : PulseErrorException
 {
     public uint Urgency { get; }
     public uint Impact { get; }
-    public InvalidPriorityException(uint urgency, uint impact) : base(2u, "PulseError.InvalidPriority")
-    {
+    public InvalidPriorityException(uint urgency, uint impact) : base(2u, "PulseError.InvalidPriority") {
         Urgency = urgency;
         Impact = impact;
     }
@@ -251,14 +248,17 @@ internal static class PlasmaCodecs
     };
     public static void Enc_pulse_error(PlasmaWireWriter w, PulseErrorException err) {
         if (err is EmptyTitleException x_0) { w.WriteU32(0u);
-            return; }
+            return;
+        }
         if (err is TaskNotFoundException x_1) { w.WriteU32(1u);
             w.WriteU64(x_1.Id);
-            return; }
+            return;
+        }
         if (err is InvalidPriorityException x_2) { w.WriteU32(2u);
             w.WriteU32(x_2.Urgency);
             w.WriteU32(x_2.Impact);
-            return; }
+            return;
+        }
         throw new ArgumentException("Cannot wire-encode base PulseErrorException directly");
     }
 }

@@ -255,7 +255,8 @@ pub fn summarize_samples(samples: &[MetricSample]) -> f64 {
 }
 
 pub fn format_badge(title: &str, urgency: u32, impact: u32) -> Result<String, PulseError> {
-    let mut w = WireWriter::new();
+    let mut w_buf = WireWriter::new();
+    let w = &mut w_buf;
     w.write_str(&title);
     w.write_u32(urgency);
     w.write_u32(impact);
@@ -276,7 +277,8 @@ impl Drop for PulseBoard {
 }
 impl PulseBoard {
     pub fn new(name: &str) -> Self {
-        let mut w = WireWriter::new();
+        let mut w_buf = WireWriter::new();
+        let w = &mut w_buf;
         w.write_str(&name);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_new(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
@@ -289,7 +291,8 @@ impl PulseBoard {
         unsafe { ffi::pulse_pulse_board_task_count(self.handle) }
     }
     pub fn add_task(&mut self, title: &str, urgency: u32, impact: u32) -> Result<TaskItem, PulseError> {
-        let mut w = WireWriter::new();
+        let mut w_buf = WireWriter::new();
+        let w = &mut w_buf;
         w.write_str(&title);
         w.write_u32(urgency);
         w.write_u32(impact);
@@ -300,7 +303,8 @@ impl PulseBoard {
         Ok(dec_task_item(r))
     }
     pub fn claim_next(&mut self, worker_name: &str) -> Option<TaskItem> {
-        let mut w = WireWriter::new();
+        let mut w_buf = WireWriter::new();
+        let w = &mut w_buf;
         w.write_str(&worker_name);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_claim_next(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
@@ -308,7 +312,8 @@ impl PulseBoard {
         if r.read_u8() != 0 { Some(dec_task_item(r)) } else { None }
     }
     pub fn complete_task(&mut self, id: u64, latency_us: f64) -> Result<TaskItem, PulseError> {
-        let mut w = WireWriter::new();
+        let mut w_buf = WireWriter::new();
+        let w = &mut w_buf;
         w.write_u64(id);
         w.write_f64(latency_us);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_complete_task(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });

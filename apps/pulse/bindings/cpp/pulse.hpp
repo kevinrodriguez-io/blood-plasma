@@ -156,9 +156,11 @@ inline TaskItem decode_task_item(WireReader &r) {
     out.title = r.read_str();
     out.status = decode_task_status(r);
     out.priority = r.read_le<uint32_t>();
-    if (r.read_u8() != 0) { std::string ov_0{};
+    if (r.read_u8() != 0) {
+        std::string ov_0{};
         ov_0 = r.read_str();
-        out.assignee = std::move(ov_0); } else { out.assignee = std::nullopt; }
+        out.assignee = std::move(ov_0);
+    } else { out.assignee = std::nullopt; }
     out.latency_us = r.read_le<double>();
     return out;
 }
@@ -175,10 +177,14 @@ inline BoardSnapshot decode_board_snapshot(WireReader &r) {
     BoardSnapshot out{};
     out.board_name = r.read_str();
     out.revision = r.read_le<uint64_t>();
-    { uint32_t n_0 = r.read_le<uint32_t>(); out.tasks.reserve(n_0);
-      for (uint32_t i_0 = 0; i_0 < n_0; ++i_0) { TaskItem el_0{};
-        el_0 = decode_task_item(r);
-        out.tasks.push_back(std::move(el_0)); } }
+    {
+        uint32_t n_0 = r.read_le<uint32_t>(); out.tasks.reserve(n_0);
+        for (uint32_t i_0 = 0; i_0 < n_0; ++i_0) {
+            TaskItem el_0{};
+            el_0 = decode_task_item(r);
+            out.tasks.push_back(std::move(el_0));
+        }
+    }
     out.avg_latency_us = r.read_le<double>();
     return out;
 }
@@ -300,9 +306,11 @@ public:
         });
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         std::optional<TaskItem> res{};
-        if (r.read_u8() != 0) { TaskItem ov_0{};
+        if (r.read_u8() != 0) {
+            TaskItem ov_0{};
             ov_0 = decode_task_item(r);
-            res = std::move(ov_0); } else { res = std::nullopt; }
+            res = std::move(ov_0);
+        } else { res = std::nullopt; }
         return res;
     }
     TaskItem complete_task(uint64_t id, double latency_us) {

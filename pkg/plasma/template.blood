@@ -1,0 +1,317 @@
+namespace plasma
+
+/// Builds a `Map<str, str>` of template variables from key/value pairs.
+pub fn tmpl_vars(pairs: [(str, str)]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for p in pairs {
+        m.insert(p.0.clone(), p.1.clone())
+    }
+    m
+}
+
+/// Clones a borrowed key/value pair into a tuple for `tmpl_vars([...])`.
+pub fn tmpl_kv(key: str, val: str) -> (str, str) {
+    (key.clone(), val.clone())
+}
+
+/// Strips a single leading newline, drops a trailing whitespace-only line, and removes
+/// common leading horizontal indentation across all non-empty lines so `r#"..."#` templates
+/// can sit neatly indented inside Blood source files.
+pub fn dedent_template(raw: str) -> str {
+    let n = raw.len()
+    let start: u64 = 0
+    if start < n && raw.byte(start) == '\r' { start += 1 }
+    if start < n && raw.byte(start) == '\n' { start += 1 }
+
+    let end = n
+    // If the final line contains only horizontal whitespace, strip that final line and its preceding newline
+    let scan = end
+    while scan > start && (raw.byte(scan - 1) == ' ' || raw.byte(scan - 1) == '\t') {
+        scan -= 1
+    }
+    if scan > start && raw.byte(scan - 1) == '\n' {
+        end = scan - 1
+        if end > start && raw.byte(end - 1) == '\r' { end -= 1 }
+    }
+
+    if start >= end { return "" }
+    let trimmed = raw[start..end].clone()
+    let lines = trimmed.split("\n")
+
+    // Compute minimum common leading horizontal indentation across non-empty lines
+    let min_indent: u64 = std.u64.MAX
+    for i in 0..lines.len() {
+        let ln = strip_cr(lines[i])
+        let ind = leading_ws(ln)
+        if ind < ln.len() && ind < min_indent {
+            min_indent = ind
+        }
+    }
+    if min_indent == std.u64.MAX { min_indent = 0 }
+
+    let out = std.text.Builder.new()
+    for i in 0..lines.len() {
+        if i > 0 { out.push_str("\n") }
+        let ln = strip_cr(lines[i])
+        if leading_ws(ln) == ln.len() {
+            continue
+        }
+        if ln.len() <= min_indent {
+            out.push_str(ln)
+        } else {
+            out.push_str(ln[min_indent..ln.len()])
+        }
+    }
+    out.finish()
+}
+
+priv fn strip_cr(s: str) -> str {
+    let n = s.len()
+    if n > 0 && s.byte(n - 1) == '\r' {
+        return s[0..n - 1].clone()
+    }
+    s.clone()
+}
+
+priv fn leading_ws(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn is_tmpl_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !first_ok { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_var_truthy(vars: Map<str, str>, key: str) -> bool {
+    match vars.get_view(key) {
+        .Some(v) => v != "" && v != "false" && v != "0"
+        .None => false
+    }
+}
+
+@derive(Copy)
+priv struct CondFrame {
+    parent_active: bool
+    branch_active: bool
+    saw_else: bool
+    is_unless: bool
+}
+
+priv fn stack_active(frames: Vec<CondFrame>) -> bool {
+    if frames.is_empty() { return true }
+    let top = frames[frames.len() - 1]
+    top.parent_active && top.branch_active
+}
+
+/// Renders a multi-line runtime template with `{{key}}`, `{{#if key}}`, `{{#unless key}}`,
+/// `{{else}}`, `{{/if}}`, and `{{/unless}}`.
+///
+/// Standalone block-tag lines (only whitespace + tag + newline) do not leave stray blank lines.
+/// Returns `.Err(msg)` on unknown variable names, malformed tags, or mismatched/unclosed blocks.
+pub fn render_template_checked(tmpl: str, vars: Map<str, str>) -> Result<str, str> {
+    let src = dedent_template(tmpl)
+    let out = std.text.Builder.new()
+    let frames: Vec<CondFrame> = []
+    let n = src.len()
+    let i: u64 = 0
+    let last_was_standalone_eof = false
+
+    while i < n {
+        // Check for standalone block tag line: `<horiz-ws>{{#if ... | #unless ... | else | /if | /unless}}<horiz-ws>(\n|EOF)`
+        if i == 0 || src.byte(i - 1) == '\n' {
+            let ws_end = i
+            while ws_end < n && (src.byte(ws_end) == ' ' || src.byte(ws_end) == '\t') {
+                ws_end += 1
+            }
+            if ws_end + 4 <= n && src.byte(ws_end) == '{' && src.byte(ws_end + 1) == '{' {
+                if find_close_braces(src, ws_end + 2) is .Some(close_pos) {
+                    let tag: str = src[ws_end + 2..close_pos].trim()
+                    if is_block_tag(tag) {
+                        let after = close_pos + 2
+                        while after < n && (src.byte(after) == ' ' || src.byte(after) == '\t') {
+                            after += 1
+                        }
+                        if after == n || src.byte(after) == '\n' {
+                            match apply_block_tag(tag, vars, mut frames) {
+                                .Ok(()) => {}
+                                .Err(e) => return .Err(e)
+                            }
+                            if after == n {
+                                last_was_standalone_eof = true
+                                i = after
+                            } else {
+                                i = after + 1
+                            }
+                            continue
+                        }
+                    } else if tag.starts_with("#") || tag.starts_with("/") {
+                        return .Err("malformed template block tag '{{${tag}}}'")
+                    }
+                }
+            }
+        }
+
+        // Check for inline `{{...}}`
+        if i + 3 < n && src.byte(i) == '{' && src.byte(i + 1) == '{' {
+            if find_close_braces(src, i + 2) is .Some(close_pos) {
+                let tag: str = src[i + 2..close_pos].trim()
+                if is_block_tag(tag) {
+                    match apply_block_tag(tag, vars, mut frames) {
+                        .Ok(()) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                    i = close_pos + 2
+                    continue
+                }
+                if tag.starts_with("#") || tag.starts_with("/") {
+                    return .Err("malformed template block tag '{{${tag}}}'")
+                }
+                if is_tmpl_ident(tag) {
+                    if stack_active(frames) {
+                        match vars.get_view(tag) {
+                            .Some(val) => out.push_str(val)
+                            .None => return .Err("unknown template variable '{{${tag}}}'")
+                        }
+                    }
+                    i = close_pos + 2
+                    continue
+                }
+            }
+        }
+
+        // Emit newline separately so the next iteration always starts at column 0
+        if src.byte(i) == '\n' {
+            if stack_active(frames) {
+                out.push_str("\n")
+            }
+            i += 1
+            continue
+        }
+
+        // Emit plain text chunk up to next '{' or '\n'
+        let start = i
+        i += 1
+        while i < n && src.byte(i) != '{' && src.byte(i) != '\n' {
+            i += 1
+        }
+        if stack_active(frames) {
+            out.push_str(src[start..i])
+        }
+    }
+
+    if !frames.is_empty() {
+        return .Err("unclosed template conditional block")
+    }
+    let rendered = out.finish()
+    if last_was_standalone_eof && rendered.len() > 0 && rendered.byte(rendered.len() - 1) == '\n' {
+        return .Ok(rendered[0..rendered.len() - 1].clone())
+    }
+    .Ok(rendered)
+}
+
+/// Strict template renderer for code generators: fails immediately via `assert` if any
+/// template contains an unknown variable or mismatched block tag.
+pub fn render_template(tmpl: str, vars: Map<str, str>) -> str {
+    match render_template_checked(tmpl, vars) {
+        .Ok(s) => s
+        .Err(msg) => {
+            assert msg == ""
+            ""
+        }
+    }
+}
+
+priv fn find_close_braces(s: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let j = from
+    while j + 1 < n {
+        if s.byte(j) == '\n' { return .None }
+        if s.byte(j) == '}' && s.byte(j + 1) == '}' {
+            return .Some(j)
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn is_block_tag(tag: str) -> bool {
+    tag.starts_with("#if ") || tag.starts_with("#unless ") || tag == "else" || tag == "/if" || tag == "/unless"
+}
+
+priv fn apply_block_tag(tag: str, vars: Map<str, str>, mut frames: Vec<CondFrame>) -> Result<(), str> {
+    if tag.starts_with("#if ") {
+        let key: str = tag[4..tag.len()].trim()
+        if !is_tmpl_ident(key) {
+            return .Err("invalid #if key '${key}'")
+        }
+        let parent = stack_active(frames)
+        if parent && vars.get_view(key).is_none() {
+            return .Err("unknown template condition variable '${key}'")
+        }
+        let cond = if parent { is_var_truthy(vars, key) } else { false }
+        frames.push(CondFrame {
+            parent_active: parent
+            branch_active: cond
+            saw_else: false
+            is_unless: false
+        })
+        return .Ok(())
+    }
+    if tag.starts_with("#unless ") {
+        let key: str = tag[8..tag.len()].trim()
+        if !is_tmpl_ident(key) {
+            return .Err("invalid #unless key '${key}'")
+        }
+        let parent = stack_active(frames)
+        if parent && vars.get_view(key).is_none() {
+            return .Err("unknown template condition variable '${key}'")
+        }
+        let cond = if parent { !is_var_truthy(vars, key) } else { false }
+        frames.push(CondFrame {
+            parent_active: parent
+            branch_active: cond
+            saw_else: false
+            is_unless: true
+        })
+        return .Ok(())
+    }
+    if tag == "else" {
+        if frames.is_empty() {
+            return .Err("unexpected {{else}} without matching #if/#unless")
+        }
+        let idx = frames.len() - 1
+        if frames[idx].saw_else {
+            return .Err("duplicate {{else}} in conditional block")
+        }
+        frames[idx].saw_else = true
+        frames[idx].branch_active = !frames[idx].branch_active
+        return .Ok(())
+    }
+    if tag == "/if" {
+        if frames.is_empty() || frames[frames.len() - 1].is_unless {
+            return .Err("mismatched {{/if}}")
+        }
+        let _ = frames.pop() catch { std.NotFound { .. } => return .Err("mismatched {{/if}}") }
+        return .Ok(())
+    }
+    if tag == "/unless" {
+        if frames.is_empty() || !frames[frames.len() - 1].is_unless {
+            return .Err("mismatched {{/unless}}")
+        }
+        let _ = frames.pop() catch { std.NotFound { .. } => return .Err("mismatched {{/unless}}") }
+        return .Ok(())
+    }
+    .Err("unknown template block tag '${tag}'")
+}

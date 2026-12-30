@@ -160,13 +160,17 @@ func dec_account_snapshot(r *wireReader) AccountSnapshot {
 	var out AccountSnapshot
 	out.Owner = r.readStr()
 	out.BalanceCents = r.readI64()
-	{ n_0 := int(r.readU32()); s_0 := make([]string, n_0)
-	  for i_0 := 0; i_0 < n_0; i_0++ {
-		s_0[i_0] = r.readStr()
-	  }; out.Notes = s_0 }
+	{
+		n_0 := int(r.readU32()); s_0 := make([]string, n_0)
+		for i_0 := 0; i_0 < n_0; i_0++ {
+			s_0[i_0] = r.readStr()
+		}
+		out.Notes = s_0
+	}
 	if r.readU8() != 0 { var ov_0 string
 		ov_0 = r.readStr()
-		out.LastMemo = &ov_0 }
+		out.LastMemo = &ov_0
+	}
 	return out
 }
 
@@ -280,11 +284,11 @@ func SumCandles(candles []Candle) float64 {
 }
 
 func GreetOwner(name string) (string, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeStr(name)
 	inPtr, inLen := bytesPtr(w.buf)
-	bytes, err := callWire(func(o *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
-		return C.ledger_greet_owner(inPtr, inLen, o, cap, wr, sp)
+	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
+		return C.ledger_greet_owner(inPtr, inLen, outP, cap, wr, sp)
 	})
 	var zero string
 	if err != nil { return zero, err }
@@ -298,12 +302,12 @@ func AuditedTransfer(owner string, amount int64, auditSink AuditSink) (string, e
 	h_auditSink := cgo.NewHandle(auditSink)
 	defer h_auditSink.Delete()
 	vt_auditSink := C.plasma_go_make_vt_AuditSink(C.uint64_t(h_auditSink))
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeStr(owner)
 	w.writeI64(amount)
 	inPtr, inLen := bytesPtr(w.buf)
-	bytes, err := callWire(func(o *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
-		return C.ledger_audited_transfer(&vt_auditSink, inPtr, inLen, o, cap, wr, sp)
+	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
+		return C.ledger_audited_transfer(&vt_auditSink, inPtr, inLen, outP, cap, wr, sp)
 	})
 	var zero string
 	if err != nil { return zero, err }
@@ -321,12 +325,12 @@ func (o *Ledger) Close() error {
 }
 
 func NewLedger(owner string, initialCents int64) (*Ledger, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeStr(owner)
 	w.writeI64(initialCents)
 	inPtr, inLen := bytesPtr(w.buf)
-	bytes, err := callWire(func(o *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
-		return C.ledger_ledger_new(inPtr, inLen, o, cap, wr, sp)
+	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
+		return C.ledger_ledger_new(inPtr, inLen, outP, cap, wr, sp)
 	})
 	if err != nil { return nil, err }
 	r := &wireReader{data: bytes}
@@ -339,7 +343,7 @@ func (o *Ledger) Balance() int64 {
 }
 
 func (o *Ledger) Deposit(amount int64, memo string) (int64, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeI64(amount)
 	w.writeStr(memo)
 	inPtr, inLen := bytesPtr(w.buf)
@@ -356,7 +360,7 @@ func (o *Ledger) Deposit(amount int64, memo string) (int64, error) {
 }
 
 func (o *Ledger) Withdraw(amount int64, memo string) (int64, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeI64(amount)
 	w.writeStr(memo)
 	inPtr, inLen := bytesPtr(w.buf)
@@ -373,7 +377,7 @@ func (o *Ledger) Withdraw(amount int64, memo string) (int64, error) {
 }
 
 func (o *Ledger) Snapshot() (AccountSnapshot, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.ledger_ledger_snapshot(C.uint64_t(o.handle), inPtr, inLen, outP, cap, wr, sp)
@@ -387,7 +391,7 @@ func (o *Ledger) Snapshot() (AccountSnapshot, error) {
 }
 
 func (o *Ledger) LargeReport(repeats uint32) (string, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeU32(repeats)
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
@@ -405,7 +409,7 @@ func (o *Ledger) DepositAudited(amount int64, memo string, auditSink AuditSink) 
 	h_auditSink := cgo.NewHandle(auditSink)
 	defer h_auditSink.Delete()
 	vt_auditSink := C.plasma_go_make_vt_AuditSink(C.uint64_t(h_auditSink))
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeI64(amount)
 	w.writeStr(memo)
 	inPtr, inLen := bytesPtr(w.buf)

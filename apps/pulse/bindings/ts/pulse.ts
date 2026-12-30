@@ -198,6 +198,10 @@ export class PulseModule {
     const { instance } = await WebAssembly.instantiate(bytes, imports);
     return new PulseModule(instance);
   }
+  static async loadUrl(url: string | URL, imports: WebAssembly.Imports = {}): Promise<PulseModule> {
+    const resp = await fetch(url);
+    return PulseModule.load(await resp.arrayBuffer(), imports);
+  }
 
   callWire(sym: string, input: Uint8Array, handle?: bigint, vtPtrs: readonly number[] = []): Uint8Array {
     const e = this.exports;
@@ -241,7 +245,6 @@ export class PulseModule {
   }
 
   summarizeSamples(samples: readonly MetricSample[]): number {
-    // Tier 1 Blittable WASM linear-memory call (exact C11 padded layout)
     const raw = new Uint8Array(samples.length * 24);
     const dv = new DataView(raw.buffer);
     for (let _bi = 0; _bi < samples.length; _bi++) {

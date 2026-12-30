@@ -145,13 +145,19 @@ inline AccountSnapshot decode_account_snapshot(WireReader &r) {
     AccountSnapshot out{};
     out.owner = r.read_str();
     out.balance_cents = r.read_le<int64_t>();
-    { uint32_t n_0 = r.read_le<uint32_t>(); out.notes.reserve(n_0);
-      for (uint32_t i_0 = 0; i_0 < n_0; ++i_0) { std::string el_0{};
-        el_0 = r.read_str();
-        out.notes.push_back(std::move(el_0)); } }
-    if (r.read_u8() != 0) { std::string ov_0{};
+    {
+        uint32_t n_0 = r.read_le<uint32_t>(); out.notes.reserve(n_0);
+        for (uint32_t i_0 = 0; i_0 < n_0; ++i_0) {
+            std::string el_0{};
+            el_0 = r.read_str();
+            out.notes.push_back(std::move(el_0));
+        }
+    }
+    if (r.read_u8() != 0) {
+        std::string ov_0{};
         ov_0 = r.read_str();
-        out.last_memo = std::move(ov_0); } else { out.last_memo = std::nullopt; }
+        out.last_memo = std::move(ov_0);
+    } else { out.last_memo = std::nullopt; }
     return out;
 }
 inline LedgerError decode_ledger_error(WireReader &r) {
