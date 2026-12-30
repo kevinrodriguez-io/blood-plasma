@@ -14,14 +14,72 @@ pub fn gen_go(c: Contract) -> str {
     out.push_line("")
     out.push_line("/*")
     out.push_line("#include \"${pfx}.h\"")
+    if !c.services.is_empty() {
+        out.push_line("#include <string.h>")
+        for s in c.services {
+            let sn = to_snake(s.name)
+            for op in s.ops {
+                if op.pass_mode == .Direct {
+                    let ps = std.text.Builder.new()
+                    let args = std.text.Builder.new()
+                    ps.push_str("uint64_t ctx")
+                    args.push_str("ctx")
+                    for p in op.params {
+                        ps.push_str(", ${c_scalar_type(pfx, p.ty)} p_${p.name}")
+                        args.push_str(", p_${p.name}")
+                    }
+                    let crt = c_scalar_type(pfx, op.ret)
+                    let ps_str = ps.finish()
+                    let args_str = args.finish()
+                    out.push_line("extern ${crt} plasma_go_cb_${pfx}_${sn}_${op.name}(${ps_str});")
+                    out.push_line("static inline ${crt} plasma_go_wrap_${pfx}_${sn}_${op.name}(${ps_str}) {")
+                    if op.ret.kind == .Unit {
+                        out.push_line("    plasma_go_cb_${pfx}_${sn}_${op.name}(${args_str});")
+                    } else {
+                        out.push_line("    return plasma_go_cb_${pfx}_${sn}_${op.name}(${args_str});")
+                    }
+                    out.push_line("}")
+                } else {
+                    out.push_line("extern uint32_t plasma_go_cb_${pfx}_${sn}_${op.name}(uint64_t ctx, uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);")
+                    out.push_line("static inline uint32_t plasma_go_wrap_${pfx}_${sn}_${op.name}(uint64_t ctx, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle) {")
+                    out.push_line("    return plasma_go_cb_${pfx}_${sn}_${op.name}(ctx, (uint8_t *)in_ptr, in_len, out_ptr, out_cap, out_written, out_handle);")
+                    out.push_line("}")
+                }
+            }
+            out.push_line("static inline ${pfx}_${s.name}_vtable plasma_go_make_vt_${s.name}(uint64_t ctx) {")
+            out.push_line("    ${pfx}_${s.name}_vtable vt;")
+            out.push_line("    vt.ctx = ctx;")
+            out.push_line("    vt.drop_fn = NULL;")
+            for op in s.ops {
+                out.push_line("    vt.fn_${op.name} = plasma_go_wrap_${pfx}_${sn}_${op.name};")
+            }
+            out.push_line("    return vt;")
+            out.push_line("}")
+        }
+    }
     out.push_line("*/")
+    let need_errors_pkg = false
+    for s in c.services {
+        for op in s.ops {
+            if !op.error_type.is_empty() { need_errors_pkg = true }
+        }
+    }
     out.push_line("import \"C\"")
     out.push_line("import (")
     out.push_line("\t\"encoding/binary\"")
+    if need_errors_pkg {
+        out.push_line("\t\"errors\"")
+    }
     out.push_line("\t\"fmt\"")
     out.push_line("\t\"math\"")
+    if !c.services.is_empty() {
+        out.push_line("\t\"runtime/cgo\"")
+    }
     out.push_line("\t\"unsafe\"")
     out.push_line(")")
+    if !c.services.is_empty() {
+        out.push_line("var _ cgo.Handle")
+    }
     out.push_line("")
     out.push_line("const (")
     out.push_line("\tPlasmaABIHash     uint64 = 0x${c.abi_hash_hex}")
@@ -116,11 +174,14 @@ pub fn gen_go(c: Contract) -> str {
     for e in c.enums { emit_go_enum_codec(mut out, e) }
     for e in c.errors { emit_go_error_codec(mut out, e) }
 
+    // Foreign services (Go interfaces + cgo.Handle //export trampolines)
+    for s in c.services { emit_go_service(mut out, pfx, s) }
+
     // Standalone Functions
     for f in c.functions { emit_go_fn(mut out, c, pfx, f) }
 
     // Objects
-    for o in c.objects { emit_go_object(mut out, pfx, o) }
+    for o in c.objects { emit_go_object(mut out, c, pfx, o) }
 
     out.finish()
 }
@@ -163,6 +224,10 @@ priv fn emit_go_wire_runtime(mut out: std.text.Builder, pfx: str) {
     out.push_line("\tif st != 0 {")
     out.push_line("\t\tif spill != 0 { C.${pfx}_buf_free(spill) }")
     out.push_line("\t\treturn nil, fmt.Errorf(\"plasma FFI failed with status %d\", uint32(st))")
+    out.push_line("\t}")
+    out.push_line("\tif C.blood_last_trap_code() != 0 {")
+    out.push_line("\t\tif spill != 0 { C.${pfx}_buf_free(spill) }")
+    out.push_line("\t\treturn nil, fmt.Errorf(\"plasma Blood trap: %s\", C.GoString(C.blood_last_trap_msg()))")
     out.push_line("\t}")
     out.push_line("\tif spill == 0 { return append([]byte(nil), scratch[:int(written)]...), nil }")
     out.push_line("\tout := make([]byte, int(written))")
@@ -290,7 +355,187 @@ priv fn emit_go_error_codec(mut out: std.text.Builder, e: EnumDef) {
     out.push_line("\t}")
     out.push_line("\treturn out")
     out.push_line("}")
+    out.push_line("func enc_${sn}(w *wireWriter, e *${e.name}) {")
+    out.push_line("\tw.writeU32(e.Tag)")
+    out.push_line("\tswitch e.Tag {")
+    for v in e.variants {
+        out.push_line("\tcase ${v.tag}:")
+        for f in v.fields { emit_go_write(mut out, "\t\t", "e.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+    }
+    out.push_line("\t}")
+    out.push_line("}")
     out.push_line("")
+}
+
+priv fn go_resolve_services(c: Contract, needs_list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in needs_list {
+        let leaf = leaf_name(s)
+        if c.find_service(leaf).is_some() { out.push(leaf) }
+    }
+    out
+}
+
+priv fn go_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    let cnt: u64 = 0
+    for p in params {
+        if cnt > 0 { b.push_str(", ") }
+        b.push_str("${to_camel(p.name)} ${go_type(p.ty)}")
+        cnt += 1
+    }
+    for s in svcs {
+        if cnt > 0 { b.push_str(", ") }
+        b.push_str("${to_camel(s)} ${s}")
+        cnt += 1
+    }
+    b.finish()
+}
+
+priv fn emit_go_svc_setup(mut out: std.text.Builder, svcs: Vec<str>) {
+    for s in svcs {
+        let cn = to_camel(s)
+        out.push_line("\th_${cn} := cgo.NewHandle(${cn})")
+        out.push_line("\tdefer h_${cn}.Delete()")
+        out.push_line("\tvt_${cn} := C.plasma_go_make_vt_${s}(C.uint64_t(h_${cn}))")
+    }
+}
+
+priv fn go_vt_prefix(svcs: Vec<str>, handle_expr: str) -> str {
+    let b = std.text.Builder.new()
+    if !handle_expr.is_empty() { b.push_str("${handle_expr}, ") }
+    for s in svcs { b.push_str("&vt_${to_camel(s)}, ") }
+    b.finish()
+}
+
+priv fn emit_go_service(mut out: std.text.Builder, pfx: str, s: ServiceDef) {
+    let sn = to_snake(s.name)
+    out.push_line("type ${s.name} interface {")
+    for op in s.ops {
+        let mname = to_pascal(op.name)
+        let ps = go_param_sig(op.params)
+        let rt = go_type(op.ret)
+        let ret_s = if !op.error_type.is_empty() {
+            if rt.is_empty() { " error" } else { " (${rt}, error)" }
+        } else if rt.is_empty() {
+            ""
+        } else {
+            " ${rt}"
+        }
+        out.push_line("\t${mname}(${ps})${ret_s}")
+    }
+    out.push_line("}")
+    out.push_line("")
+    for op in s.ops {
+        let mname = to_pascal(op.name)
+        if op.pass_mode == .Direct {
+            let ps = std.text.Builder.new()
+            let args = std.text.Builder.new()
+            ps.push_str("ctx C.uint64_t")
+            for i in 0..op.params.len() {
+                let p = op.params[i]
+                let pn = "p_${to_camel(p.name)}"
+                ps.push_str(", ${pn} ${go_cgo_type(p.ty)}")
+                if i > 0 { args.push_str(", ") }
+                args.push_str("${go_type(p.ty)}(${pn})")
+            }
+            let crt = if op.ret.kind == .Unit { "" } else { " (res ${go_cgo_type(op.ret)})" }
+            out.push_line("//export plasma_go_cb_${pfx}_${sn}_${op.name}")
+            out.push_line("func plasma_go_cb_${pfx}_${sn}_${op.name}(${ps.finish()})${crt} {")
+            out.push_line("\tdefer func() { _ = recover() }()")
+            out.push_line("\tif ctx == 0 { return }")
+            out.push_line("\tsvc, ok := cgo.Handle(uintptr(ctx)).Value().(${s.name})")
+            out.push_line("\tif !ok || svc == nil { return }")
+            if op.ret.kind == .Unit {
+                out.push_line("\tsvc.${mname}(${args.finish()})")
+            } else {
+                out.push_line("\treturn ${go_cgo_type(op.ret)}(svc.${mname}(${args.finish()}))")
+            }
+            out.push_line("}")
+            out.push_line("")
+        } else {
+            out.push_line("//export plasma_go_cb_${pfx}_${sn}_${op.name}")
+            out.push_line("func plasma_go_cb_${pfx}_${sn}_${op.name}(ctx C.uint64_t, inPtr *C.uint8_t, inLen C.size_t, outPtr *C.uint8_t, outCap C.size_t, outWritten *C.uint64_t, outHandle *C.uint64_t) (st C.uint32_t) {")
+            out.push_line("\tdefer func() {")
+            out.push_line("\t\tif recover() != nil {")
+            out.push_line("\t\t\tif outWritten != nil { *outWritten = 0 }")
+            out.push_line("\t\t\tif outHandle != nil { *outHandle = 0 }")
+            out.push_line("\t\t\tst = C.PLASMA_STATUS_CALLBACK_FAILED")
+            out.push_line("\t\t}")
+            out.push_line("\t}()")
+            out.push_line("\tif outWritten != nil { *outWritten = 0 }")
+            out.push_line("\tif outHandle != nil { *outHandle = 0 }")
+            out.push_line("\tif ctx == 0 || outWritten == nil || outHandle == nil { return C.PLASMA_STATUS_CALLBACK_FAILED }")
+            out.push_line("\tsvc, ok := cgo.Handle(uintptr(ctx)).Value().(${s.name})")
+            out.push_line("\tif !ok || svc == nil { return C.PLASMA_STATUS_CALLBACK_FAILED }")
+            if !op.params.is_empty() {
+                out.push_line("\tif inLen > C.size_t(math.MaxInt32) || (inLen > 0 && inPtr == nil) { return C.PLASMA_STATUS_BAD_INPUT }")
+                out.push_line("\tvar inBytes []byte")
+                out.push_line("\tif inLen > 0 { inBytes = C.GoBytes(unsafe.Pointer(inPtr), C.int(inLen)) }")
+                out.push_line("\tr := &wireReader{data: inBytes}")
+                for p in op.params {
+                    let pn = to_camel(p.name)
+                    out.push_line("\tvar p_${pn} ${go_type(p.ty)}")
+                    emit_go_read_assign(mut out, "\t", "p_${pn}", p.ty, 0)
+                }
+            }
+            let args = std.text.Builder.new()
+            for i in 0..op.params.len() {
+                if i > 0 { args.push_str(", ") }
+                args.push_str("p_${to_camel(op.params[i].name)}")
+            }
+            out.push_line("\tvar w wireWriter")
+            if !op.error_type.is_empty() {
+                if op.ret.kind == .Unit {
+                    out.push_line("\terr := svc.${mname}(${args.finish()})")
+                    out.push_line("\tif err != nil {")
+                    out.push_line("\t\tvar typedErr *${op.error_type}")
+                    out.push_line("\t\tif errors.As(err, &typedErr) {")
+                    out.push_line("\t\t\tw.writeU8(1)")
+                    out.push_line("\t\t\tenc_${to_snake(op.error_type)}(&w, typedErr)")
+                    out.push_line("\t\t} else {")
+                    out.push_line("\t\t\treturn C.PLASMA_STATUS_CALLBACK_FAILED")
+                    out.push_line("\t\t}")
+                    out.push_line("\t} else { w.writeU8(0) }")
+                } else {
+                    out.push_line("\tval, err := svc.${mname}(${args.finish()})")
+                    out.push_line("\tif err != nil {")
+                    out.push_line("\t\tvar typedErr *${op.error_type}")
+                    out.push_line("\t\tif errors.As(err, &typedErr) {")
+                    out.push_line("\t\t\tw.writeU8(1)")
+                    out.push_line("\t\t\tenc_${to_snake(op.error_type)}(&w, typedErr)")
+                    out.push_line("\t\t} else {")
+                    out.push_line("\t\t\treturn C.PLASMA_STATUS_CALLBACK_FAILED")
+                    out.push_line("\t\t}")
+                    out.push_line("\t} else {")
+                    out.push_line("\t\tw.writeU8(0)")
+                    emit_go_write(mut out, "\t\t", "val", op.ret, 0)
+                    out.push_line("\t}")
+                }
+            } else if op.ret.kind == .Unit {
+                out.push_line("\tsvc.${mname}(${args.finish()})")
+            } else {
+                out.push_line("\tval := svc.${mname}(${args.finish()})")
+                emit_go_write(mut out, "\t", "val", op.ret, 0)
+            }
+            out.push_line("\tif C.size_t(len(w.buf)) <= outCap {")
+            out.push_line("\t\tif len(w.buf) > 0 {")
+            out.push_line("\t\t\tif outPtr == nil { return C.PLASMA_STATUS_CALLBACK_FAILED }")
+            out.push_line("\t\t\tC.memcpy(unsafe.Pointer(outPtr), unsafe.Pointer(&w.buf[0]), C.size_t(len(w.buf)))")
+            out.push_line("\t\t}")
+            out.push_line("\t\t*outWritten = C.uint64_t(len(w.buf))")
+            out.push_line("\t\t*outHandle = 0")
+            out.push_line("\t} else {")
+            out.push_line("\t\th := C.${pfx}_buf_create((*C.uint8_t)(unsafe.Pointer(&w.buf[0])), C.size_t(len(w.buf)))")
+            out.push_line("\t\tif h == 0 { return C.PLASMA_STATUS_ALLOC_FAILED }")
+            out.push_line("\t\t*outWritten = C.uint64_t(len(w.buf))")
+            out.push_line("\t\t*outHandle = h")
+            out.push_line("\t}")
+            out.push_line("\treturn C.PLASMA_STATUS_OK")
+            out.push_line("}")
+            out.push_line("")
+        }
+    }
 }
 
 priv fn emit_go_write(mut out: std.text.Builder, ind: str, expr: str, t: TypeRef, d: u64) {
@@ -335,6 +580,7 @@ priv fn emit_go_write(mut out: std.text.Builder, ind: str, expr: str, t: TypeRef
                 out.push_line("${ind}}")
             }
         }
+        .Object => out.push_line("${ind}w.writeU64(${expr}.handle)")
         _ => {}
     }
 }
@@ -357,7 +603,7 @@ priv fn emit_go_read_assign(mut out: std.text.Builder, ind: str, target: str, t:
         .Bytes => out.push_line("${ind}${target} = r.readBytes()")
         .Record => out.push_line("${ind}${target} = dec_${to_snake(t.name)}(r)")
         .Enum => out.push_line("${ind}${target} = dec_${to_snake(t.name)}(r)")
-        .VecOf => {
+        .VecOf | .Slice => {
             if t.args.len() > 0 {
                 out.push_line("${ind}{ n_${d} := int(r.readU32()); s_${d} := make([]${go_type(t.args[0])}, n_${d})")
                 out.push_line("${ind}  for i_${d} := 0; i_${d} < n_${d}; i_${d}++ {")
@@ -365,6 +611,7 @@ priv fn emit_go_read_assign(mut out: std.text.Builder, ind: str, target: str, t:
                 out.push_line("${ind}  }; ${target} = s_${d} }")
             }
         }
+        .Object => out.push_line("${ind}${target} = &${t.name}{handle: r.readU64()}")
         .Opt => {
             if t.args.len() > 0 {
                 out.push_line("${ind}if r.readU8() != 0 { var ov_${d} ${go_type(t.args[0])}")
@@ -400,15 +647,24 @@ priv fn go_record_is_overaligned(c: Contract, r: RecordDef) -> bool {
 }
 
 priv fn emit_go_fn(mut out: std.text.Builder, c: Contract, pfx: str, f: FnDef) {
+    let svcs = go_resolve_services(c, f.needs_services)
     let fname = to_pascal(f.name)
-    let ps = go_param_sig(f.params)
+    let ps = go_param_sig_with_svcs(f.params, svcs)
     if f.pass_mode == .Direct {
         let rt = go_type(f.ret)
         out.push_line("func ${fname}(${ps}) ${rt} {")
+        emit_go_svc_setup(mut out, svcs)
         let args = std.text.Builder.new()
+        let cnt: u64 = 0
+        for s in svcs {
+            if cnt > 0 { args.push_str(", ") }
+            args.push_str("&vt_${to_camel(s)}")
+            cnt += 1
+        }
         for i in 0..f.params.len() {
-            if i > 0 { args.push_str(", ") }
+            if cnt > 0 { args.push_str(", ") }
             args.push_str("${go_cgo_type(f.params[i].ty)}(${to_camel(f.params[i].name)})")
+            cnt += 1
         }
         if f.ret.kind == .Unit {
             out.push_line("\tC.${f.c_symbol}(${args.finish()})")
@@ -422,9 +678,16 @@ priv fn emit_go_fn(mut out: std.text.Builder, c: Contract, pfx: str, f: FnDef) {
     if f.pass_mode == .Blittable {
         let rt = go_type(f.ret)
         out.push_line("func ${fname}(${ps}) ${rt} {")
+        emit_go_svc_setup(mut out, svcs)
         let args = std.text.Builder.new()
+        let cnt: u64 = 0
+        for s in svcs {
+            if cnt > 0 { args.push_str(", ") }
+            args.push_str("&vt_${to_camel(s)}")
+            cnt += 1
+        }
         for i in 0..f.params.len() {
-            if i > 0 { args.push_str(", ") }
+            if cnt > 0 { args.push_str(", ") }
             let p = f.params[i]
             let pn = to_camel(p.name)
             if p.ty.kind == .Slice && p.ty.args.len() > 0 && p.ty.args[0].kind == .Record {
@@ -457,6 +720,7 @@ priv fn emit_go_fn(mut out: std.text.Builder, c: Contract, pfx: str, f: FnDef) {
             } else {
                 args.push_str("${go_cgo_type(p.ty)}(${pn})")
             }
+            cnt += 1
         }
         if f.ret.kind == .Unit {
             out.push_line("\tC.${f.c_symbol}(${args.finish()})")
@@ -470,11 +734,12 @@ priv fn emit_go_fn(mut out: std.text.Builder, c: Contract, pfx: str, f: FnDef) {
     let rt = go_type(f.ret)
     let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
     out.push_line("func ${fname}(${ps}) ${ret_sig} {")
+    emit_go_svc_setup(mut out, svcs)
     out.push_line("\tvar w wireWriter")
     for p in f.params { emit_go_write(mut out, "\t", to_camel(p.name), p.ty, 0) }
     out.push_line("\tinPtr, inLen := bytesPtr(w.buf)")
     out.push_line("\tbytes, err := callWire(func(o *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {")
-    out.push_line("\t\treturn C.${f.c_symbol}(inPtr, inLen, o, cap, wr, sp)")
+    out.push_line("\t\treturn C.${f.c_symbol}(${go_vt_prefix(svcs, "")}inPtr, inLen, o, cap, wr, sp)")
     out.push_line("\t})")
     if rt.is_empty() {
         out.push_line("\tif err != nil { return err }")
@@ -501,7 +766,57 @@ priv fn emit_go_fn(mut out: std.text.Builder, c: Contract, pfx: str, f: FnDef) {
     out.push_line("")
 }
 
-priv fn emit_go_object(mut out: std.text.Builder, pfx: str, o: ObjectDef) {
+priv fn go_blittable_marshal_args(mut out: std.text.Builder, c: Contract, pfx: str, params: Vec<ParamDef>, svcs: Vec<str>, prefix_handle: str) -> str {
+    let args = std.text.Builder.new()
+    let cnt: u64 = 0
+    if !prefix_handle.is_empty() {
+        args.push_str(prefix_handle)
+        cnt += 1
+    }
+    for s in svcs {
+        if cnt > 0 { args.push_str(", ") }
+        args.push_str("&vt_${to_camel(s)}")
+        cnt += 1
+    }
+    for p in params {
+        if cnt > 0 { args.push_str(", ") }
+        let pn = to_camel(p.name)
+        if p.ty.kind == .Slice && p.ty.args.len() > 0 && p.ty.args[0].kind == .Record {
+            let rec = p.ty.args[0].name
+            let over = c.find_record(rec) is .Some(rd) && go_record_is_overaligned(c, rd)
+            if over {
+                out.push_line("\tcarr_${pn} := make([]C.${pfx}_${rec}, len(${pn}))")
+                out.push_line("\tfor i := range ${pn} { carr_${pn}[i] = toC_${to_snake(rec)}(${pn}[i]) }")
+                out.push_line("\tvar p_${pn} *C.${pfx}_${rec}")
+                out.push_line("\tif len(carr_${pn}) > 0 { p_${pn} = &carr_${pn}[0] }")
+                args.push_str("p_${pn}, C.size_t(len(carr_${pn}))")
+            } else {
+                out.push_line("\tvar p_${pn} *C.${pfx}_${rec}")
+                out.push_line("\tif len(${pn}) > 0 { p_${pn} = (*C.${pfx}_${rec})(unsafe.Pointer(&${pn}[0])) }")
+                args.push_str("p_${pn}, C.size_t(len(${pn}))")
+            }
+        } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+            let ct = go_cgo_type(p.ty.args[0])
+            out.push_line("\tvar p_${pn} *${ct}")
+            out.push_line("\tif len(${pn}) > 0 { p_${pn} = (*${ct})(unsafe.Pointer(&${pn}[0])) }")
+            args.push_str("p_${pn}, C.size_t(len(${pn}))")
+        } else if p.ty.kind == .Record {
+            let over = c.find_record(p.ty.name) is .Some(rd) && go_record_is_overaligned(c, rd)
+            if over {
+                out.push_line("\tc_${pn} := toC_${to_snake(p.ty.name)}(${pn})")
+            } else {
+                out.push_line("\tc_${pn} := *(*C.${pfx}_${p.ty.name})(unsafe.Pointer(&${pn}))")
+            }
+            args.push_str("c_${pn}")
+        } else {
+            args.push_str("${go_cgo_type(p.ty)}(${pn})")
+        }
+        cnt += 1
+    }
+    args.finish()
+}
+
+priv fn emit_go_object(mut out: std.text.Builder, c: Contract, pfx: str, o: ObjectDef) {
     let obj_sn = to_snake(o.name)
     out.push_line("type ${o.name} struct { handle uint64 }")
     out.push_line("func (o *${o.name}) Close() error {")
@@ -510,23 +825,24 @@ priv fn emit_go_object(mut out: std.text.Builder, pfx: str, o: ObjectDef) {
     out.push_line("}")
     out.push_line("")
     for m in o.methods {
-        let ps = go_param_sig(m.params)
+        let svcs = go_resolve_services(c, m.needs_services)
+        let ps = go_param_sig_with_svcs(m.params, svcs)
         if m.kind == .Constructor {
             let cname = "New${o.name}"
             if m.pass_mode != .Wire {
-                let args = std.text.Builder.new()
-                for i in 0..m.params.len() {
-                    if i > 0 { args.push_str(", ") }
-                    args.push_str("${go_cgo_type(m.params[i].ty)}(${to_camel(m.params[i].name)})")
-                }
-                out.push_line("func ${cname}(${ps}) *${o.name} { return &${o.name}{handle: uint64(C.${m.c_symbol}(${args.finish()}))} }")
+                out.push_line("func ${cname}(${ps}) *${o.name} {")
+                emit_go_svc_setup(mut out, svcs)
+                let call_args = go_blittable_marshal_args(mut out, c, pfx, m.params, svcs, "")
+                out.push_line("\treturn &${o.name}{handle: uint64(C.${m.c_symbol}(${call_args}))}")
+                out.push_line("}")
             } else {
                 out.push_line("func ${cname}(${ps}) (*${o.name}, error) {")
+                emit_go_svc_setup(mut out, svcs)
                 out.push_line("\tvar w wireWriter")
                 for p in m.params { emit_go_write(mut out, "\t", to_camel(p.name), p.ty, 0) }
                 out.push_line("\tinPtr, inLen := bytesPtr(w.buf)")
                 out.push_line("\tbytes, err := callWire(func(o *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {")
-                out.push_line("\t\treturn C.${m.c_symbol}(inPtr, inLen, o, cap, wr, sp)")
+                out.push_line("\t\treturn C.${m.c_symbol}(${go_vt_prefix(svcs, "")}inPtr, inLen, o, cap, wr, sp)")
                 out.push_line("\t})")
                 out.push_line("\tif err != nil { return nil, err }")
                 out.push_line("\tr := &wireReader{data: bytes}")
@@ -540,25 +856,25 @@ priv fn emit_go_object(mut out: std.text.Builder, pfx: str, o: ObjectDef) {
         } else {
             let mname = to_pascal(m.name)
             let rt = go_type(m.ret)
-            if m.pass_mode == .Direct {
+            if m.pass_mode != .Wire {
                 out.push_line("func (o *${o.name}) ${mname}(${ps}) ${rt} {")
-                let args = std.text.Builder.new()
-                args.push_str("C.uint64_t(o.handle)")
-                for p in m.params { args.push_str(", ${go_cgo_type(p.ty)}(${to_camel(p.name)})") }
+                emit_go_svc_setup(mut out, svcs)
+                let call_args = go_blittable_marshal_args(mut out, c, pfx, m.params, svcs, "C.uint64_t(o.handle)")
                 if rt.is_empty() {
-                    out.push_line("\tC.${m.c_symbol}(${args.finish()})")
+                    out.push_line("\tC.${m.c_symbol}(${call_args})")
                 } else {
-                    out.push_line("\treturn ${rt}(C.${m.c_symbol}(${args.finish()}))")
+                    out.push_line("\treturn ${rt}(C.${m.c_symbol}(${call_args}))")
                 }
                 out.push_line("}")
             } else {
                 let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
                 out.push_line("func (o *${o.name}) ${mname}(${ps}) ${ret_sig} {")
+                emit_go_svc_setup(mut out, svcs)
                 out.push_line("\tvar w wireWriter")
                 for p in m.params { emit_go_write(mut out, "\t", to_camel(p.name), p.ty, 0) }
                 out.push_line("\tinPtr, inLen := bytesPtr(w.buf)")
                 out.push_line("\tbytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {")
-                out.push_line("\t\treturn C.${m.c_symbol}(C.uint64_t(o.handle), inPtr, inLen, outP, cap, wr, sp)")
+                out.push_line("\t\treturn C.${m.c_symbol}(${go_vt_prefix(svcs, "C.uint64_t(o.handle)")}inPtr, inLen, outP, cap, wr, sp)")
                 out.push_line("\t})")
                 if rt.is_empty() {
                     out.push_line("\tif err != nil { return err }")

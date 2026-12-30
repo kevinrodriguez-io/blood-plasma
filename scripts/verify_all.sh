@@ -12,7 +12,7 @@ clang -std=c11 -Wall -Wextra -Werror -I"$BINDINGS/c" "$TESTS/test_c.c" \
 "$TARGET/test_c"
 
 echo "==> 2. C++23"
-clang++ -std=c++23 -Wall -Wextra -I"$BINDINGS/cpp" "$TESTS/test_cpp.cpp" \
+clang++ -std=c++23 -Wall -Wextra -Werror -I"$BINDINGS/cpp" "$TESTS/test_cpp.cpp" \
   -L"$TARGET" -lledger_plasma -Wl,-rpath,"$TARGET" -o "$TARGET/test_cpp"
 "$TARGET/test_cpp"
 
@@ -36,11 +36,11 @@ echo "==> 5. Python 3 (ctypes)"
 python3 "$TESTS/test_python.py"
 
 echo "==> 6. Go (cgo)"
-(cd "$BINDINGS/go" && CGO_LDFLAGS="-L$TARGET -lledger_plasma -Wl,-rpath,$TARGET" go test -v .)
+(cd "$BINDINGS/go" && CGO_LDFLAGS="-L$TARGET -lledger_plasma -Wl,-rpath,$TARGET" go test -count=1 -v .)
 
 echo "==> 7. JVM / Kotlin JNI Native Bridge"
 JAVA_HOME_DIR="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}"
-clang -shared -fPIC -I"$JAVA_HOME_DIR/include" -I"$JAVA_HOME_DIR/include/darwin" \
+clang -shared -fPIC -Wall -Wextra -Werror -I"$JAVA_HOME_DIR/include" -I"$JAVA_HOME_DIR/include/darwin" \
   -I"$BINDINGS/kotlin/jni" "$BINDINGS/kotlin/jni/ledger_jni.c" \
   -L"$TARGET" -lledger_plasma -Wl,-rpath,"$TARGET" -o "$TARGET/libledger_jni.dylib"
 mkdir -p "$TARGET/jni_classes"

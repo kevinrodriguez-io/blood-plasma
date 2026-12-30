@@ -3,8 +3,8 @@
   "module_name": "pulse",
   "blood_namespace": "pulse",
   "version": "0.1.0",
-  "abi_hash": 7690435997224770882,
-  "abi_hash_hex": "6ab9eacb36759d42",
+  "abi_hash": 17191484225250069179,
+  "abi_hash_hex": "ee946bd187c30abb",
   "aliases": [],
   "records": [
     {
@@ -293,7 +293,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             }
           ],
           "ret": {
@@ -351,7 +352,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             },
             {
               "name": "urgency",
@@ -360,7 +362,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             },
             {
               "name": "impact",
@@ -369,7 +372,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             }
           ],
           "ret": {
@@ -395,7 +399,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             }
           ],
           "ret": {
@@ -427,7 +432,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             },
             {
               "name": "latency_us",
@@ -436,7 +442,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             }
           ],
           "ret": {
@@ -499,7 +506,8 @@
             "name": "",
             "args": []
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         },
         {
           "name": "impact",
@@ -508,7 +516,8 @@
             "name": "",
             "args": []
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         }
       ],
       "ret": {
@@ -539,7 +548,8 @@
               }
             ]
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         }
       ],
       "ret": {
@@ -564,7 +574,8 @@
             "name": "",
             "args": []
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         },
         {
           "name": "urgency",
@@ -573,7 +584,8 @@
             "name": "",
             "args": []
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         },
         {
           "name": "impact",
@@ -582,7 +594,8 @@
             "name": "",
             "args": []
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         }
       ],
       "ret": {

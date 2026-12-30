@@ -78,22 +78,14 @@ pub fn gen_swift(c: Contract) -> str {
     for e in c.enums { emit_swift_enum_codec(mut out, e) }
     for e in c.errors { emit_swift_enum_codec(mut out, e) }
 
-    // Foreign Services (`needs { Service }` -> Swift Sendable protocol)
+    // Foreign Services (`needs { Service }` -> Swift Sendable protocol + @convention(c) vtable bridge)
     for s in c.services {
-        out.push_line("/// Foreign Blood service capability (`needs { ${s.name} }`).")
-        out.push_line("public protocol ${s.name}: Sendable {")
-        for op in s.ops {
-            let ps = swift_param_sig(op.params)
-            let rt = if op.ret.kind == .Unit { "" } else { " -> ${swift_type(op.ret)}" }
-            out.push_line("    func ${to_camel(op.name)}(${ps})${rt}")
-        }
-        out.push_line("}")
-        out.push_line("")
+        emit_swift_service(mut out, pfx, s)
     }
 
     // Standalone Functions
     for f in c.functions {
-        emit_swift_fn(mut out, pfx, f)
+        emit_swift_fn(mut out, c, pfx, f)
     }
 
     // Objects + First-class SwiftUI @Observable Stores
@@ -181,7 +173,15 @@ priv fn emit_swift_wire_runtime(mut out: std.text.Builder, pfx: str) {
     out.push_line("    var spill: UInt64 = 0")
     out.push_line("    return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { scratch in")
     out.push_line("        let st = invoke(scratch.baseAddress!, scratch.count, &written, &spill)")
-    out.push_line("        precondition(st == 0, \"Blood Plasma FFI call failed with status \\(st)\")")
+    out.push_line("        if st != 0 {")
+    out.push_line("            if spill != 0 { _ = ${pfx}_buf_free(spill) }")
+    out.push_line("            fatalError(\"Blood Plasma FFI call failed with status \\(st)\")")
+    out.push_line("        }")
+    out.push_line("        if blood_last_trap_code() != 0 {")
+    out.push_line("            if spill != 0 { _ = ${pfx}_buf_free(spill) }")
+    out.push_line("            let msg = blood_last_trap_msg().map { String(cString: $0) } ?? \"unknown\"")
+    out.push_line("            fatalError(\"Blood Plasma trap: \\(msg)\")")
+    out.push_line("        }")
     out.push_line("        if spill == 0 {")
     out.push_line("            return Array(scratch.prefix(Int(written)))")
     out.push_line("        }")
@@ -446,9 +446,10 @@ priv fn swift_read_expr(t: TypeRef) -> str {
         .Enum => "dec_${to_snake(t.name)}(&r)"
         .Error => "dec_${to_snake(t.name)}(&r)"
         .VecOf => if t.args.len() > 0 { "{ let n = Int(r.readU32()); var a: [${swift_type(t.args[0])}] = []; a.reserveCapacity(n); for _ in 0..<n { a.append(${swift_read_expr(t.args[0])}) }; return a }()" } else { "[]" }
+        .Slice => if t.args.len() > 0 { "{ let n = Int(r.readU32()); var a: [${swift_type(t.args[0])}] = []; a.reserveCapacity(n); for _ in 0..<n { a.append(${swift_read_expr(t.args[0])}) }; return a }()" } else { "[]" }
+        .Object => "${t.name}(rawHandle: r.readU64())"
         .Opt => if t.args.len() > 0 { "(r.readU8() != 0 ? ${swift_read_expr(t.args[0])} : nil)" } else { "nil" }
         .MapOf => if t.args.len() >= 2 { "{ let n = Int(r.readU32()); var m: [${swift_type(t.args[0])}: ${swift_type(t.args[1])}] = [:]; for _ in 0..<n { let k = ${swift_read_expr(t.args[0])}; m[k] = ${swift_read_expr(t.args[1])} }; return m }()" } else { "[:]" }
-        _ => "()"
     }
 }
 
@@ -467,7 +468,167 @@ priv fn swift_throws_clause(err: str, is_async: bool) -> str {
     a
 }
 
-priv fn emit_swift_direct_call(mut out: std.text.Builder, ind: str, sym: str, params: Vec<ParamDef>, ret: TypeRef, prefix_handle: str) {
+priv fn swift_resolve_services(c: Contract, needs_list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in needs_list {
+        let leaf = leaf_name(s)
+        if c.find_service(leaf).is_some() { out.push(leaf) }
+    }
+    out
+}
+
+priv fn emit_swift_service(mut out: std.text.Builder, pfx: str, s: ServiceDef) {
+    out.push_line("/// Foreign Blood service capability (`needs { ${s.name} }`).")
+    out.push_line("public protocol ${s.name}: Sendable {")
+    for op in s.ops {
+        let ps = swift_param_sig(op.params)
+        let tc = swift_throws_clause(op.error_type, false)
+        let rt = if op.ret.kind == .Unit { "" } else { " -> ${swift_type(op.ret)}" }
+        out.push_line("    func ${to_camel(op.name)}(${ps})${tc}${rt}")
+    }
+    out.push_line("}")
+    out.push_line("")
+    out.push_line("private final class PlasmaServiceBox_${s.name}: @unchecked Sendable {")
+    out.push_line("    let impl: any ${s.name}")
+    out.push_line("    init(_ impl: any ${s.name}) { self.impl = impl }")
+    out.push_line("}")
+    out.push_line("")
+    out.push_line("private func plasmaMakeVTable_${s.name}(_ box: PlasmaServiceBox_${s.name}) -> ${pfx}_${s.name}_vtable {")
+    out.push_line("    let ctxVal = UInt64(UInt(bitPattern: Unmanaged.passUnretained(box).toOpaque()))")
+    let fields = std.text.Builder.new()
+    fields.push_str("ctx: ctxVal, drop_fn: nil")
+    for op in s.ops {
+        let fn_name = to_camel(op.name)
+        if op.pass_mode == .Direct {
+            let ps = std.text.Builder.new()
+            ps.push_str("ctx")
+            let call_args = std.text.Builder.new()
+            for i in 0..op.params.len() {
+                let p = op.params[i]
+                let pn = to_camel(p.name)
+                ps.push_str(", p_${pn}")
+                if i > 0 { call_args.push_str(", ") }
+                call_args.push_str("${pn}: p_${pn}")
+            }
+            out.push_line("    let tramp_${op.name}: @convention(c) (UInt64${swift_c_param_types(op.params)}) -> ${swift_c_ret_type(op.ret)} = { ${ps.finish()} in")
+            out.push_line("        guard let rawPtr = UnsafeRawPointer(bitPattern: UInt(ctx)) else { return${if op.ret.kind == .Unit { "" } else { " ${swift_zero_literal(op.ret)}" }} }")
+            out.push_line("        let b = Unmanaged<PlasmaServiceBox_${s.name}>.fromOpaque(rawPtr).takeUnretainedValue()")
+            if op.ret.kind == .Unit {
+                out.push_line("        b.impl.${fn_name}(${call_args.finish()})")
+            } else {
+                out.push_line("        return b.impl.${fn_name}(${call_args.finish()})")
+            }
+            out.push_line("    }")
+        } else {
+            out.push_line("    let tramp_${op.name}: @convention(c) (UInt64, UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<UInt64>?, UnsafeMutablePointer<UInt64>?) -> UInt32 = { ctx, inPtr, inLen, outPtr, outCap, outWritten, outHandle in")
+            out.push_line("        guard let rawPtr = UnsafeRawPointer(bitPattern: UInt(ctx)) else {")
+            out.push_line("            outWritten?.pointee = 0; outHandle?.pointee = 0; return 5")
+            out.push_line("        }")
+            out.push_line("        let b = Unmanaged<PlasmaServiceBox_${s.name}>.fromOpaque(rawPtr).takeUnretainedValue()")
+            if !op.params.is_empty() {
+                out.push_line("        let inBytes: [UInt8] = (inPtr != nil && inLen > 0) ? Array(UnsafeBufferPointer(start: inPtr!, count: inLen)) : []")
+                out.push_line("        var r = PlasmaWireReader(bytes: inBytes)")
+                for p in op.params {
+                    let pn = to_camel(p.name)
+                    out.push_line("        let p_${pn}: ${swift_type(p.ty)} = ${swift_read_expr(p.ty)}")
+                }
+            }
+            let call_args = std.text.Builder.new()
+            for i in 0..op.params.len() {
+                let pn = to_camel(op.params[i].name)
+                if i > 0 { call_args.push_str(", ") }
+                call_args.push_str("${pn}: p_${pn}")
+            }
+            if op.error_type.is_empty() && op.ret.kind == .Unit {
+                out.push_line("        b.impl.${fn_name}(${call_args.finish()})")
+                out.push_line("        outWritten?.pointee = 0")
+                out.push_line("        outHandle?.pointee = 0")
+                out.push_line("        return 0")
+            } else {
+                out.push_line("        var w = PlasmaWireWriter()")
+                if !op.error_type.is_empty() {
+                    out.push_line("        do {")
+                    if op.ret.kind == .Unit {
+                        out.push_line("            try b.impl.${fn_name}(${call_args.finish()})")
+                        out.push_line("            w.writeU8(0)")
+                    } else {
+                        out.push_line("            let val = try b.impl.${fn_name}(${call_args.finish()})")
+                        out.push_line("            w.writeU8(0)")
+                        emit_swift_write(mut out, "            ", "val", op.ret, 0)
+                    }
+                    out.push_line("        } catch let err as ${op.error_type} {")
+                    out.push_line("            w.writeU8(1)")
+                    out.push_line("            enc_${to_snake(op.error_type)}(&w, err)")
+                    out.push_line("        } catch {")
+                    out.push_line("            outWritten?.pointee = 0")
+                    out.push_line("            outHandle?.pointee = 0")
+                    out.push_line("            return 5")
+                    out.push_line("        }")
+                } else {
+                    out.push_line("        let val = b.impl.${fn_name}(${call_args.finish()})")
+                    emit_swift_write(mut out, "        ", "val", op.ret, 0)
+                }
+                out.push_line("        let resp = w.bytes")
+                out.push_line("        if resp.count <= outCap {")
+                out.push_line("            if resp.count > 0 {")
+                out.push_line("                guard let dst = outPtr else { outWritten?.pointee = 0; outHandle?.pointee = 0; return 5 }")
+                out.push_line("                resp.withUnsafeBufferPointer { src in dst.update(from: src.baseAddress!, count: resp.count) }")
+                out.push_line("            }")
+                out.push_line("            outWritten?.pointee = UInt64(resp.count)")
+                out.push_line("            outHandle?.pointee = 0")
+                out.push_line("        } else {")
+                out.push_line("            let h = resp.withUnsafeBufferPointer { src in ${pfx}_buf_create(src.baseAddress, src.count) }")
+                out.push_line("            if h == 0 { outWritten?.pointee = 0; outHandle?.pointee = 0; return 3 }")
+                out.push_line("            outWritten?.pointee = UInt64(resp.count)")
+                out.push_line("            outHandle?.pointee = h")
+                out.push_line("        }")
+                out.push_line("        return 0")
+            }
+            out.push_line("    }")
+        }
+        fields.push_str(", fn_${op.name}: tramp_${op.name}")
+    }
+    out.push_line("    return ${pfx}_${s.name}_vtable(${fields.finish()})")
+    out.push_line("}")
+    out.push_line("")
+}
+
+priv fn swift_c_param_types(params: Vec<ParamDef>) -> str {
+    let b = std.text.Builder.new()
+    for p in params {
+        b.push_str(", ${swift_type(p.ty)}")
+    }
+    b.finish()
+}
+
+priv fn swift_c_ret_type(t: TypeRef) -> str {
+    if t.kind == .Unit { "Void" } else { swift_type(t) }
+}
+
+priv fn swift_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+    let base = swift_param_sig(params)
+    if svcs.is_empty() { return base }
+    let b = std.text.Builder.new()
+    b.push_str(base)
+    let cnt = params.len()
+    for s in svcs {
+        if cnt > 0 { b.push_str(", ") }
+        b.push_str("${to_camel(s)}: any ${s}")
+        cnt += 1
+    }
+    b.finish()
+}
+
+priv fn swift_vtable_c_args(svcs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..svcs.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str("vtPtr_${to_snake(svcs[i])}")
+    }
+    b.finish()
+}
+
+priv fn emit_swift_direct_call(mut out: std.text.Builder, ind: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, ret: TypeRef, prefix_handle: str) {
     // Handle zero-copy POD slice parameter if present (single slice fast-path)
     let slice_idx: i64 = -1
     for i in 0..params.len() {
@@ -480,6 +641,11 @@ priv fn emit_swift_direct_call(mut out: std.text.Builder, ind: str, sym: str, pa
         let args = std.text.Builder.new()
         let cnt: u64 = 0
         if !prefix_handle.is_empty() { args.push_str(prefix_handle); cnt += 1 }
+        for s in svcs {
+            if cnt > 0 { args.push_str(", ") }
+            args.push_str("vtPtr_${to_snake(s)}")
+            cnt += 1
+        }
         for i in 0..params.len() {
             if cnt > 0 { args.push_str(", ") }
             if i.to_i64() == slice_idx {
@@ -508,6 +674,11 @@ priv fn emit_swift_direct_call(mut out: std.text.Builder, ind: str, sym: str, pa
     let args = std.text.Builder.new()
     let cnt: u64 = 0
     if !prefix_handle.is_empty() { args.push_str(prefix_handle); cnt += 1 }
+    for s in svcs {
+        if cnt > 0 { args.push_str(", ") }
+        args.push_str("vtPtr_${to_snake(s)}")
+        cnt += 1
+    }
     for p in params {
         if cnt > 0 { args.push_str(", ") }
         let pn = to_camel(p.name)
@@ -531,30 +702,85 @@ priv fn emit_swift_direct_call(mut out: std.text.Builder, ind: str, sym: str, pa
     }
 }
 
-priv fn emit_swift_fn(mut out: std.text.Builder, pfx: str, f: FnDef) {
+priv fn swift_zero_literal(t: TypeRef) -> str {
+    match t.kind {
+        .Bool => "false"
+        .F32 | .F64 => "0.0"
+        _ => "0"
+    }
+}
+
+priv fn emit_swift_service_open(mut out: std.text.Builder, ind: str, svcs: Vec<str>, bind_pfx: str, ret_ty: str) {
+    if svcs.is_empty() { return }
+    for s in svcs {
+        let sn = to_snake(s)
+        out.push_line("${ind}let box_${sn} = PlasmaServiceBox_${s}(${to_camel(s)})")
+        out.push_line("${ind}let vt_${sn} = plasmaMakeVTable_${s}(box_${sn})")
+    }
+    out.push_line("${ind}${bind_pfx}withExtendedLifetime(box_${to_snake(svcs[0])}) { () -> ${ret_ty} in")
+    for idx in 1..svcs.len() {
+        out.push_line("${ind}    withExtendedLifetime(box_${to_snake(svcs[idx])}) { () -> ${ret_ty} in")
+    }
+    for s in svcs {
+        let sn = to_snake(s)
+        out.push_line("${ind}    withUnsafePointer(to: vt_${sn}) { (vtPtr_${sn}) -> ${ret_ty} in")
+    }
+}
+
+priv fn emit_swift_service_close(mut out: std.text.Builder, ind: str, svcs: Vec<str>) {
+    if svcs.is_empty() { return }
+    for _i in 0..svcs.len() {
+        out.push_line("${ind}    }")
+    }
+    for _i in 1..svcs.len() {
+        out.push_line("${ind}    }")
+    }
+    out.push_line("${ind}}")
+}
+
+priv fn emit_swift_fn(mut out: std.text.Builder, c: Contract, pfx: str, f: FnDef) {
+    let svcs = swift_resolve_services(c, f.needs_services)
     let fname = to_camel(f.name)
-    let ps = swift_param_sig(f.params)
+    let ps = swift_param_sig_with_svcs(f.params, svcs)
     let tc = swift_throws_clause(f.error_type, f.is_async)
     let rt = if f.ret.kind == .Unit { "" } else { " -> ${swift_type(f.ret)}" }
     out.push_line("public func ${fname}(${ps})${tc}${rt} {")
     if f.pass_mode != .Wire {
-        emit_swift_direct_call(mut out, "    ", f.c_symbol, f.params, f.ret, "")
+        let rkw = if f.ret.kind == .Unit { "" } else { "return " }
+        emit_swift_service_open(mut out, "    ", svcs, rkw, swift_type(f.ret))
+        let ind = if svcs.is_empty() { "    " } else { "            " }
+        emit_swift_direct_call(mut out, ind, f.c_symbol, f.params, svcs, f.ret, "")
+        emit_swift_service_close(mut out, "    ", svcs)
         out.push_line("}")
         out.push_line("")
         return
     }
     let wdecl = if f.params.is_empty() { "let" } else { "var" }
+    let vt_args = swift_vtable_c_args(svcs)
+    let vt_pfx = if vt_args.is_empty() { "" } else { "${vt_args}, " }
     out.push_line("    ${wdecl} w = PlasmaWireWriter()")
     for p in f.params { emit_swift_write(mut out, "    ", to_camel(p.name), p.ty, 0) }
-    out.push_line("    let outBytes = w.bytes.withUnsafeBufferPointer { inBuf in")
-    out.push_line("        plasmaCallWire { o, cap, wr, sp in ${f.c_symbol}(inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }")
-    out.push_line("    }")
-    out.push_line("    var r = PlasmaWireReader(bytes: outBytes)")
-    if !f.error_type.is_empty() {
-        out.push_line("    if r.readU8() != 0 { throw dec_${to_snake(f.error_type)}(&r) }")
+    if svcs.is_empty() {
+        out.push_line("    let outBytes = w.bytes.withUnsafeBufferPointer { inBuf in")
+        out.push_line("        plasmaCallWire { o, cap, wr, sp in ${f.c_symbol}(inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }")
+        out.push_line("    }")
+    } else {
+        emit_swift_service_open(mut out, "    ", svcs, "let outBytes: [UInt8] = ", "[UInt8]")
+        out.push_line("            w.bytes.withUnsafeBufferPointer { inBuf in")
+        out.push_line("                plasmaCallWire { o, cap, wr, sp in ${f.c_symbol}(${vt_pfx}inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }")
+        out.push_line("            }")
+        emit_swift_service_close(mut out, "    ", svcs)
     }
-    if f.ret.kind != .Unit {
-        out.push_line("    return ${swift_read_expr(f.ret)}")
+    if !f.error_type.is_empty() || f.ret.kind != .Unit {
+        out.push_line("    var r = PlasmaWireReader(bytes: outBytes)")
+        if !f.error_type.is_empty() {
+            out.push_line("    if r.readU8() != 0 { throw dec_${to_snake(f.error_type)}(&r) }")
+        }
+        if f.ret.kind != .Unit {
+            out.push_line("    return ${swift_read_expr(f.ret)}")
+        }
+    } else {
+        out.push_line("    _ = outBytes")
     }
     out.push_line("}")
     out.push_line("")
@@ -576,24 +802,36 @@ priv fn emit_swift_object(mut out: std.text.Builder, c: Contract, pfx: str, o: O
     out.push_line("")
 
     for m in o.methods {
-        let ps = swift_param_sig(m.params)
+        let svcs = swift_resolve_services(c, m.needs_services)
+        let ps = swift_param_sig_with_svcs(m.params, svcs)
         let tc = swift_throws_clause(m.error_type, m.is_async)
+        let vt_args = swift_vtable_c_args(svcs)
+        let vt_pfx = if vt_args.is_empty() { "" } else { "${vt_args}, " }
         if m.kind == .Constructor {
             out.push_line("    public convenience init(${ps})${tc} {")
             if m.pass_mode != .Wire {
-                let args = std.text.Builder.new()
-                for i in 0..m.params.len() {
-                    if i > 0 { args.push_str(", ") }
-                    args.push_str(to_camel(m.params[i].name))
-                }
-                out.push_line("        self.init(rawHandle: ${m.c_symbol}(${args.finish()}))")
+                out.push_line("        let h: UInt64 = { () -> UInt64 in")
+                emit_swift_service_open(mut out, "            ", svcs, "return ", "UInt64")
+                let ind = if svcs.is_empty() { "            " } else { "                    " }
+                emit_swift_direct_call(mut out, ind, m.c_symbol, m.params, svcs, TypeRef.prim(.U64), "")
+                emit_swift_service_close(mut out, "            ", svcs)
+                out.push_line("        }()")
+                out.push_line("        self.init(rawHandle: h)")
             } else {
                 let wdecl = if m.params.is_empty() { "let" } else { "var" }
                 out.push_line("        ${wdecl} w = PlasmaWireWriter()")
                 for p in m.params { emit_swift_write(mut out, "        ", to_camel(p.name), p.ty, 0) }
-                out.push_line("        let outBytes = w.bytes.withUnsafeBufferPointer { inBuf in")
-                out.push_line("            plasmaCallWire { o, cap, wr, sp in ${m.c_symbol}(inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }")
-                out.push_line("        }")
+                if svcs.is_empty() {
+                    out.push_line("        let outBytes = w.bytes.withUnsafeBufferPointer { inBuf in")
+                    out.push_line("            plasmaCallWire { o, cap, wr, sp in ${m.c_symbol}(inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }")
+                    out.push_line("        }")
+                } else {
+                    emit_swift_service_open(mut out, "        ", svcs, "let outBytes: [UInt8] = ", "[UInt8]")
+                    out.push_line("                w.bytes.withUnsafeBufferPointer { inBuf in")
+                    out.push_line("                    plasmaCallWire { o, cap, wr, sp in ${m.c_symbol}(${vt_pfx}inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }")
+                    out.push_line("                }")
+                    emit_swift_service_close(mut out, "        ", svcs)
+                }
                 out.push_line("        var r = PlasmaWireReader(bytes: outBytes)")
                 if !m.error_type.is_empty() {
                     out.push_line("        if r.readU8() != 0 { throw dec_${to_snake(m.error_type)}(&r) }")
@@ -604,12 +842,23 @@ priv fn emit_swift_object(mut out: std.text.Builder, c: Contract, pfx: str, o: O
         } else if m.kind == .Stream {
             let item_ty = swift_type(m.ret)
             let mname = to_camel(m.name)
+            let stream_ps = std.text.Builder.new()
+            stream_ps.push_str("pollIntervalNs: UInt64 = 16_000_000")
+            let next_ps = std.text.Builder.new()
+            let next_call = std.text.Builder.new()
+            for i in 0..svcs.len() {
+                let sn = to_camel(svcs[i])
+                stream_ps.push_str(", ${sn}: any ${svcs[i]}")
+                if i > 0 { next_ps.push_str(", "); next_call.push_str(", ") }
+                next_ps.push_str("${sn}: any ${svcs[i]}")
+                next_call.push_str("${sn}: ${sn}")
+            }
             out.push_line("    /// SwiftUI-ready `AsyncStream` polling reactive updates from Blood.")
-            out.push_line("    public func ${mname}Stream(pollIntervalNs: UInt64 = 16_000_000) -> AsyncStream<${item_ty}> {")
+            out.push_line("    public func ${mname}Stream(${stream_ps.finish()}) -> AsyncStream<${item_ty}> {")
             out.push_line("        AsyncStream { continuation in")
             out.push_line("            let task = Task {")
             out.push_line("                while !Task.isCancelled {")
-            out.push_line("                    if let item = self.${mname}Next() { continuation.yield(item) }")
+            out.push_line("                    if let item = self.${mname}Next(${next_call.finish()}) { continuation.yield(item) }")
             out.push_line("                    try? await Task.sleep(nanoseconds: pollIntervalNs)")
             out.push_line("                }")
             out.push_line("                continuation.finish()")
@@ -617,8 +866,14 @@ priv fn emit_swift_object(mut out: std.text.Builder, c: Contract, pfx: str, o: O
             out.push_line("            continuation.onTermination = { _ in task.cancel() }")
             out.push_line("        }")
             out.push_line("    }")
-            out.push_line("    public func ${mname}Next() -> ${item_ty}? {")
-            out.push_line("        let outBytes = plasmaCallWire { o, cap, wr, sp in ${m.c_symbol}(rawHandle, nil, 0, o, cap, wr, sp) }")
+            out.push_line("    public func ${mname}Next(${next_ps.finish()}) -> ${item_ty}? {")
+            if svcs.is_empty() {
+                out.push_line("        let outBytes = plasmaCallWire { o, cap, wr, sp in ${m.c_symbol}(rawHandle, nil, 0, o, cap, wr, sp) }")
+            } else {
+                emit_swift_service_open(mut out, "        ", svcs, "let outBytes: [UInt8] = ", "[UInt8]")
+                out.push_line("                plasmaCallWire { o, cap, wr, sp in ${m.c_symbol}(rawHandle, ${vt_pfx}nil, 0, o, cap, wr, sp) }")
+                emit_swift_service_close(mut out, "        ", svcs)
+            }
             out.push_line("        if outBytes.isEmpty { return nil }")
             out.push_line("        var r = PlasmaWireReader(bytes: outBytes)")
             out.push_line("        return ${swift_read_expr(m.ret)}")
@@ -628,20 +883,36 @@ priv fn emit_swift_object(mut out: std.text.Builder, c: Contract, pfx: str, o: O
             let rt = if m.ret.kind == .Unit { "" } else { " -> ${swift_type(m.ret)}" }
             out.push_line("    public func ${mname}(${ps})${tc}${rt} {")
             if m.pass_mode != .Wire {
-                emit_swift_direct_call(mut out, "        ", m.c_symbol, m.params, m.ret, "rawHandle")
+                let rkw = if m.ret.kind == .Unit { "" } else { "return " }
+                emit_swift_service_open(mut out, "        ", svcs, rkw, swift_type(m.ret))
+                let ind = if svcs.is_empty() { "        " } else { "                " }
+                emit_swift_direct_call(mut out, ind, m.c_symbol, m.params, svcs, m.ret, "rawHandle")
+                emit_swift_service_close(mut out, "        ", svcs)
             } else {
                 let wdecl = if m.params.is_empty() { "let" } else { "var" }
                 out.push_line("        ${wdecl} w = PlasmaWireWriter()")
                 for p in m.params { emit_swift_write(mut out, "        ", to_camel(p.name), p.ty, 0) }
-                out.push_line("        let outBytes = w.bytes.withUnsafeBufferPointer { inBuf in")
-                out.push_line("            plasmaCallWire { o, cap, wr, sp in ${m.c_symbol}(rawHandle, inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }")
-                out.push_line("        }")
-                out.push_line("        var r = PlasmaWireReader(bytes: outBytes)")
-                if !m.error_type.is_empty() {
-                    out.push_line("        if r.readU8() != 0 { throw dec_${to_snake(m.error_type)}(&r) }")
+                if svcs.is_empty() {
+                    out.push_line("        let outBytes = w.bytes.withUnsafeBufferPointer { inBuf in")
+                    out.push_line("            plasmaCallWire { o, cap, wr, sp in ${m.c_symbol}(rawHandle, inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }")
+                    out.push_line("        }")
+                } else {
+                    emit_swift_service_open(mut out, "        ", svcs, "let outBytes: [UInt8] = ", "[UInt8]")
+                    out.push_line("                w.bytes.withUnsafeBufferPointer { inBuf in")
+                    out.push_line("                    plasmaCallWire { o, cap, wr, sp in ${m.c_symbol}(rawHandle, ${vt_pfx}inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }")
+                    out.push_line("                }")
+                    emit_swift_service_close(mut out, "        ", svcs)
                 }
-                if m.ret.kind != .Unit {
-                    out.push_line("        return ${swift_read_expr(m.ret)}")
+                if !m.error_type.is_empty() || m.ret.kind != .Unit {
+                    out.push_line("        var r = PlasmaWireReader(bytes: outBytes)")
+                    if !m.error_type.is_empty() {
+                        out.push_line("        if r.readU8() != 0 { throw dec_${to_snake(m.error_type)}(&r) }")
+                    }
+                    if m.ret.kind != .Unit {
+                        out.push_line("        return ${swift_read_expr(m.ret)}")
+                    }
+                } else {
+                    out.push_line("        _ = outBytes")
                 }
             }
             out.push_line("    }")
@@ -657,7 +928,7 @@ priv fn emit_swift_object(mut out: std.text.Builder, c: Contract, pfx: str, o: O
         let snap_name = ""
         let snap_ty = ""
         for m in o.methods {
-            if m.name == "snapshot" && m.params.is_empty() && m.error_type.is_empty() {
+            if m.name == "snapshot" && m.params.is_empty() && m.error_type.is_empty() && swift_resolve_services(c, m.needs_services).is_empty() {
                 snap_name = to_camel(m.name)
                 snap_ty = swift_type(m.ret)
             }
@@ -689,15 +960,24 @@ priv fn emit_swift_object(mut out: std.text.Builder, c: Contract, pfx: str, o: O
         out.push_line("    }")
         for m in o.methods {
             if m.kind == .MutMethod {
+                let svcs = swift_resolve_services(c, m.needs_services)
                 let mname = to_camel(m.name)
-                let ps = swift_param_sig(m.params)
+                let ps = swift_param_sig_with_svcs(m.params, svcs)
                 let tc = swift_throws_clause(m.error_type, m.is_async)
                 let rt = if m.ret.kind == .Unit { "" } else { " -> ${swift_type(m.ret)}" }
                 let call_args = std.text.Builder.new()
+                let cnt: u64 = 0
                 for i in 0..m.params.len() {
-                    if i > 0 { call_args.push_str(", ") }
+                    if cnt > 0 { call_args.push_str(", ") }
                     let pn = to_camel(m.params[i].name)
                     call_args.push_str("${pn}: ${pn}")
+                    cnt += 1
+                }
+                for s in svcs {
+                    if cnt > 0 { call_args.push_str(", ") }
+                    let sn = to_camel(s)
+                    call_args.push_str("${sn}: ${sn}")
+                    cnt += 1
                 }
                 let try_kw = if !m.error_type.is_empty() { "try " } else { "" }
                 out.push_line("    public func ${mname}(${ps})${tc}${rt} {")

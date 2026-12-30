@@ -28,7 +28,10 @@ pub enum LedgerError {
 /// Foreign host audit capability (`needs { AuditSink }`).
 @derive(plasma_rt.Service)
 pub service AuditSink {
-    fn on_tx(owner: str, delta_cents: i64)
+    /// Tier 0 direct register callback into the foreign host.
+    fn fee_override(amount_cents: i64) -> i64
+    /// Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`.
+    fn on_tx(owner: str, delta_cents: i64) -> str fails { LedgerError }
 }
 
 /// Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
@@ -133,4 +136,26 @@ pub fn Ledger.large_report(l: Ledger, repeats: u32) -> str {
         b.push_str("[${i}] owner=${l.owner} balance=${l.balance_cents}\n")
     }
     b.finish()
+}
+
+/// Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+/// and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
+@derive(plasma_rt.Export)
+pub fn audited_transfer(owner: str, amount: i64) -> str needs { AuditSink } fails { LedgerError } {
+    if amount <= 0 { fail .InvalidAmount }
+    let fee = AuditSink.fee_override(amount)
+    let net = amount - fee
+    let receipt = AuditSink.on_tx(owner, net)?
+    "${receipt}|net=${net}|fee=${fee}"
+}
+
+/// Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+/// re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
+@derive(plasma_rt.Export)
+pub fn Ledger.deposit_audited(mut l: Ledger, amount: i64, memo: str) -> str needs { AuditSink } fails { LedgerError } {
+    if amount <= 0 { fail .InvalidAmount }
+    let receipt = AuditSink.on_tx(l.owner, amount)?
+    l.balance_cents += amount
+    l.notes.push(memo.clone())
+    "${receipt}|bal=${l.balance_cents}"
 }

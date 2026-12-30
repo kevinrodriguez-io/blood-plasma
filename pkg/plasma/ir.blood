@@ -156,6 +156,7 @@ pub struct ParamDef {
     pub name: str
     pub ty: TypeRef
     pub is_mut: bool = false
+    pub is_byte_slice: bool = false
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -207,6 +208,8 @@ pub struct ServiceOpDef {
     pub params: Vec<ParamDef> = []
     pub ret: TypeRef
     pub error_type: str = ""
+    pub pass_mode: PassMode = .Wire
+    pub wasm_import: str = ""
     pub doc: str = ""
 }
 
@@ -536,27 +539,47 @@ pub fn Contract.finalize(mut c: Contract) {
     }
     for i in 0..c.functions.len() {
         for j in 0..c.functions[i].params.len() {
+            if c.functions[i].params[j].ty.kind == .Slice
+                && c.functions[i].params[j].ty.args.len() == 1
+                && c.functions[i].params[j].ty.args[0].kind == .U8
+            {
+                c.functions[i].params[j].is_byte_slice = true
+            }
             resolve_type_ref(snap2, mut c.functions[i].params[j].ty, 0)
         }
         resolve_type_ref(snap2, mut c.functions[i].ret, 0)
         if !c.functions[i].error_type.is_empty() {
             c.functions[i].error_type = resolve_error_alias(snap2, c.functions[i].error_type)
         }
+        c.functions[i].needs_services = filter_contract_services(snap2, c.functions[i].needs_services)
     }
     for i in 0..c.objects.len() {
         for j in 0..c.objects[i].methods.len() {
             for k in 0..c.objects[i].methods[j].params.len() {
+                if c.objects[i].methods[j].params[k].ty.kind == .Slice
+                    && c.objects[i].methods[j].params[k].ty.args.len() == 1
+                    && c.objects[i].methods[j].params[k].ty.args[0].kind == .U8
+                {
+                    c.objects[i].methods[j].params[k].is_byte_slice = true
+                }
                 resolve_type_ref(snap2, mut c.objects[i].methods[j].params[k].ty, 0)
             }
             resolve_type_ref(snap2, mut c.objects[i].methods[j].ret, 0)
             if !c.objects[i].methods[j].error_type.is_empty() {
                 c.objects[i].methods[j].error_type = resolve_error_alias(snap2, c.objects[i].methods[j].error_type)
             }
+            c.objects[i].methods[j].needs_services = filter_contract_services(snap2, c.objects[i].methods[j].needs_services)
         }
     }
     for i in 0..c.services.len() {
         for j in 0..c.services[i].ops.len() {
             for k in 0..c.services[i].ops[j].params.len() {
+                if c.services[i].ops[j].params[k].ty.kind == .Slice
+                    && c.services[i].ops[j].params[k].ty.args.len() == 1
+                    && c.services[i].ops[j].params[k].ty.args[0].kind == .U8
+                {
+                    c.services[i].ops[j].params[k].is_byte_slice = true
+                }
                 resolve_type_ref(snap2, mut c.services[i].ops[j].params[k].ty, 0)
             }
             resolve_type_ref(snap2, mut c.services[i].ops[j].ret, 0)
@@ -633,8 +656,22 @@ pub fn Contract.finalize(mut c: Contract) {
         }
     }
 
-    // 4. Assign C export symbol names & 3-tier pass modes
+    // 4. Assign C export symbol names, service callback pass modes/WASM imports, & 3-tier pass modes
     let prefix = to_snake(c.module_name)
+    for i in 0..c.services.len() {
+        let svc_sn = to_snake(c.services[i].name)
+        for j in 0..c.services[i].ops.len() {
+            let op_sn = to_snake(c.services[i].ops[j].name)
+            c.services[i].ops[j].wasm_import = "plasma_cb_${prefix}_${svc_sn}_${op_sn}"
+            let direct_ok = c.services[i].ops[j].error_type.is_empty() && c.services[i].ops[j].ret.is_primitive()
+            if direct_ok {
+                for p in c.services[i].ops[j].params {
+                    if !p.ty.is_scalar_value() { direct_ok = false }
+                }
+            }
+            c.services[i].ops[j].pass_mode = if direct_ok { .Direct } else { .Wire }
+        }
+    }
     let resolved = c.clone()
     for i in 0..c.functions.len() {
         if c.functions[i].c_symbol.is_empty() {
@@ -656,6 +693,9 @@ pub fn Contract.finalize(mut c: Contract) {
                 c.objects[i].methods[j].c_symbol = "${prefix}_${obj_sn}_${m_sn}"
             }
             if c.objects[i].methods[j].kind == .Stream {
+                c.objects[i].methods[j].pass_mode = .Wire
+            } else if c.objects[i].methods[j].kind != .Constructor && !c.objects[i].methods[j].needs_services.is_empty() {
+                // Instance methods with foreign services always use Wire so STATUS_BAD_HANDLE & STATUS_REENTRANT surface cleanly
                 c.objects[i].methods[j].pass_mode = .Wire
             } else if c.objects[i].methods[j].kind != .Constructor && c.objects[i].methods[j].ret.kind == .Record {
                 // Instance methods returning records use Wire so bad-handle returns STATUS_BAD_HANDLE cleanly
@@ -749,6 +789,7 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
         h.write_str(f.error_type)
         h.write_u64(f.needs_services.len())
         for svc in f.needs_services { h.write_str(svc) }
+        h.write_u64(f.params.len())
         for p in f.params {
             h.write_str(p.name)
             h.write_str(p.ty.signature_key())
@@ -768,6 +809,7 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
             h.write_str(m.error_type)
             h.write_u64(m.needs_services.len())
             for svc in m.needs_services { h.write_str(svc) }
+            h.write_u64(m.params.len())
             for p in m.params {
                 h.write_str(p.name)
                 h.write_str(p.ty.signature_key())
@@ -777,10 +819,15 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
     for s in c.services {
         h.write_str("S")
         h.write_str(s.name)
+        h.write_u64(s.ops.len())
         for op in s.ops {
+            h.write_str("OP")
             h.write_str(op.name)
+            h.write_byte(pass_mode_code(op.pass_mode))
+            h.write_str(op.wasm_import)
             h.write_str(op.ret.signature_key())
             h.write_str(op.error_type)
+            h.write_u64(op.params.len())
             for p in op.params {
                 h.write_str(p.name)
                 h.write_str(p.ty.signature_key())
@@ -919,13 +966,18 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
             changes.push(AbiChange { kind: .Breaking, symbol: s.name.clone(), detail: "service removed" })
             continue
         }
-        for op in s.ops {
+        for old_idx in 0..s.ops.len() {
+            let op = s.ops[old_idx]
             let found = false
-            for nop in ns.ops {
+            for new_idx in 0..ns.ops.len() {
+                let nop = ns.ops[new_idx]
                 if nop.name == op.name {
                     found = true
-                    if nop.params != op.params || nop.ret != op.ret || nop.error_type != op.error_type {
-                        changes.push(AbiChange { kind: .Breaking, symbol: "${s.name}.${op.name}", detail: "service op signature changed" })
+                    if old_idx != new_idx {
+                        changes.push(AbiChange { kind: .Breaking, symbol: "${s.name}.${op.name}", detail: "service op vtable slot reordered" })
+                    }
+                    if nop.params != op.params || nop.ret != op.ret || nop.error_type != op.error_type || nop.pass_mode != op.pass_mode || nop.wasm_import != op.wasm_import {
+                        changes.push(AbiChange { kind: .Breaking, symbol: "${s.name}.${op.name}", detail: "service op signature, wasm import, or pass mode changed" })
                     }
                 }
             }
@@ -941,6 +993,11 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
             if !existed {
                 changes.push(AbiChange { kind: .Breaking, symbol: "${s.name}.${nop.name}", detail: "service op added (breaks foreign implementers)" })
             }
+        }
+    }
+    for ns in new.services {
+        if old.find_service(ns.name).is_none() {
+            changes.push(AbiChange { kind: .Compatible, symbol: ns.name.clone(), detail: "service added" })
         }
     }
 
@@ -980,6 +1037,35 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
         }
     }
     changes
+}
+
+/// Filters and deduplicates a `needs { ... }` list down to `@derive(plasma_rt.Service)`
+/// capabilities declared in this contract (rejecting external capabilities like `std.sys.Clock`
+/// even when their leaf name matches a local service name).
+priv fn filter_contract_services(c: Contract, raw_needs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in raw_needs {
+        let matched = ""
+        if !raw.contains(".") {
+            if c.find_service(raw).is_some() {
+                matched = raw.clone()
+            }
+        } else {
+            let leaf = leaf_name(raw)
+            let expected = "${c.blood_namespace}.${leaf}"
+            if raw == expected && c.find_service(leaf).is_some() {
+                matched = leaf
+            }
+        }
+        if !matched.is_empty() {
+            let dup = false
+            for existing in out {
+                if existing == matched { dup = true }
+            }
+            if !dup { out.push(matched) }
+        }
+    }
+    out
 }
 
 /// Checks if any ABI change is breaking.

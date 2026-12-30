@@ -250,3 +250,240 @@ test "codegen handles nested @repr(C) structs, @align(4)/@align(16), Map<K,V>, b
         assert ts.contains("dv.setBigInt64(((_bi * 24) + 8) + 8")
     }
 }
+
+test "bidirectional foreign services emit bridges across all 10 targets and track ABI diffs" {
+    let src_v1 = """
+        namespace vault
+
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum VaultErr {
+            Denied
+            Limit { max: i64 }
+        }
+
+        @derive(plasma_rt.Service)
+        pub service Clock {
+            fn now_ms() -> i64
+        }
+
+        @derive(plasma_rt.Service)
+        pub service Policy {
+            fn authorize(actor: str, amount: i64) -> str fails { VaultErr }
+            fn log_event(msg: str)
+        }
+
+        @derive(plasma_rt.Object)
+        pub struct Safe {
+            priv total: i64
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn stamp(x: i64) -> i64 needs { Clock } {
+            x + Clock.now_ms()
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn Safe.new() -> Safe { Safe { total: 0 } }
+
+        @derive(plasma_rt.Export)
+        pub fn Safe.withdraw_checked(mut s: Safe, actor: str, amount: i64) -> str needs { Clock, vault.Policy } fails { VaultErr } {
+            let _ = Clock.now_ms()
+            let id = Policy.authorize(actor, amount)?
+            Policy.log_event(id.clone())
+            id
+        }
+        """
+
+    let src_v2 = """
+        namespace vault
+
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum VaultErr {
+            Denied
+            Limit { max: i64 }
+        }
+
+        @derive(plasma_rt.Service)
+        pub service Clock {
+            fn now_ms() -> u64
+        }
+
+        @derive(plasma_rt.Service)
+        pub service Policy {
+            fn authorize(actor: str, amount: i64) -> str fails { VaultErr }
+            fn log_event(msg: str)
+        }
+
+        @derive(plasma_rt.Object)
+        pub struct Safe {
+            priv total: i64
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn stamp(x: i64) -> i64 { x }
+
+        @derive(plasma_rt.Export)
+        pub fn Safe.new() -> Safe { Safe { total: 0 } }
+
+        @derive(plasma_rt.Export)
+        pub fn Safe.withdraw_checked(mut s: Safe, actor: str, amount: i64) -> str needs { Clock, vault.Policy } fails { VaultErr } {
+            let id = Policy.authorize(actor, amount)?
+            id
+        }
+        """
+
+    let c1 = plasma.parse_blood_source(src_v1, "vault")?
+    let c2 = plasma.parse_blood_source(src_v2, "vault")?
+
+    // IR classification: Clock.now_ms is Direct, Policy.authorize & log_event are Wire; qualified `vault.Policy` normalized to `Policy`
+    assert c1.services.len() == 2
+    assert c1.services[0].ops[0].pass_mode == .Direct
+    assert c1.services[0].ops[0].wasm_import == "plasma_cb_vault_clock_now_ms"
+    assert c1.services[1].ops[0].pass_mode == .Wire
+    assert c1.services[1].ops[0].error_type == "VaultErr"
+    assert c1.services[1].ops[1].pass_mode == .Wire
+    assert c1.objects[0].methods[1].needs_services.len() == 2
+    assert c1.objects[0].methods[1].needs_services[1] == "Policy"
+
+    // ABI hash & diff detect service op signature change and removed `needs { Clock }`
+    assert c1.abi_hash != c2.abi_hash
+    let diffs = plasma.diff_contracts(c1, c2)
+    let saw_svc_break = false
+    let saw_fn_needs_break = false
+    for d in diffs {
+        if d.kind == .Breaking && d.symbol == "Clock.now_ms" { saw_svc_break = true }
+        if d.kind == .Breaking && d.symbol == "vault_stamp" { saw_fn_needs_break = true }
+    }
+    assert saw_svc_break
+    assert saw_fn_needs_break
+
+    provide { std.sys.MemFs } {
+        let _ = write_bundle(c1, "/svcout", ["all"], false)?
+
+        // 1. Blood glue: vtable, @indirect, @target(os = "wasm"), layer S.Foreign, nested provide, try_box_claim, buf_create
+        let bf = std.sys.Fs.read_text("/svcout/blood/vault_plasma_ffi.blood")?
+        assert bf.contains("@export(\"vault_buf_create\")")
+        assert bf.contains("pub struct Clock_VTable")
+        assert bf.contains("extern service _PlasmaRaw_Policy")
+        assert bf.contains("@indirect fn authorize(")
+        assert bf.contains("@target(os = \"wasm\")")
+        assert bf.contains("= \"plasma_cb_vault_policy_authorize\"")
+        assert bf.contains("pub layer Policy.Foreign(_plasma_vt: Policy_VTable): Policy")
+        assert bf.contains("if std.os.target() is .Wasm")
+        assert bf.contains("provide { Clock.Foreign(vt_clock), Policy.Foreign(vt_policy) }")
+        assert bf.contains("std.hot.try_box_claim<Safe>(handle)")
+        assert bf.contains("plasma_rt.STATUS_REENTRANT")
+
+        // 2. C11 header
+        let ch = std.sys.Fs.read_text("/svcout/c/vault.h")?
+        assert ch.contains("#define PLASMA_STATUS_REENTRANT 4u")
+        assert ch.contains("#define PLASMA_STATUS_CALLBACK_FAILED 5u")
+        assert ch.contains("typedef struct vault_Policy_vtable")
+        assert ch.contains("uint64_t vault_buf_create(const uint8_t *ptr, size_t len);")
+        assert ch.contains("vault_stamp(const vault_Clock_vtable *vt_clock, int64_t x)")
+        assert ch.contains("vault_safe_withdraw_checked(uint64_t handle, const vault_Clock_vtable *vt_clock, const vault_Policy_vtable *vt_policy,")
+
+        // 3. Swift 6
+        let sw = std.sys.Fs.read_text("/svcout/swift/Sources/VaultPlasma/Vault.swift")?
+        assert sw.contains("public protocol Policy: Sendable")
+        assert sw.contains("func authorize(actor: String, amount: Int64) throws(VaultErr) -> String")
+        assert sw.contains("@convention(c)")
+        assert sw.contains("withExtendedLifetime(box_clock)")
+        assert sw.contains("withUnsafePointer(to: vt_policy)")
+
+        // 4. Kotlin & JNI
+        let kt = std.sys.Fs.read_text("/svcout/kotlin/src/main/kotlin/blood/vault/Vault.kt")?
+        assert kt.contains("interface Policy")
+        assert kt.contains("@JvmStatic fun dispatch_Policy_authorize")
+        let jni = std.sys.Fs.read_text("/svcout/kotlin/jni/vault_jni.c")?
+        assert jni.contains("AttachCurrentThread(vm, (void **)&env, NULL)")
+        assert jni.contains("NewGlobalRef(env, j_svc_policy)")
+
+        // 5. TypeScript & Browser ESM (no TS `!` operator in .mjs!)
+        let ts = std.sys.Fs.read_text("/svcout/ts/vault.ts")?
+        assert ts.contains("export interface VaultServices")
+        assert ts.contains("envImports[\"plasma_cb_vault_policy_authorize\"]")
+        let mjs = std.sys.Fs.read_text("/svcout/ts/vault.mjs")?
+        assert mjs.contains("envImports[\"plasma_cb_vault_clock_now_ms\"]")
+        assert !mjs.contains("holder.mod!")
+
+        // 6. Rust
+        let rs = std.sys.Fs.read_text("/svcout/rust/lib.rs")?
+        assert rs.contains("pub struct Policy_VTable")
+        assert rs.contains("pub trait Policy: Send + Sync")
+        assert rs.contains("std::panic::catch_unwind")
+        assert rs.contains("pub fn withdraw_checked(&mut self, actor: &str, amount: i64, clock: &dyn Clock, policy: &dyn Policy)")
+
+        // 7. C++23
+        let cpp = std.sys.Fs.read_text("/svcout/cpp/vault.hpp")?
+        assert cpp.contains("class Policy")
+        assert cpp.contains("make_vt_policy")
+        assert cpp.contains("catch (const VaultErr &err)")
+
+        // 8. Python 3
+        let py = std.sys.Fs.read_text("/svcout/python/vault.py")?
+        assert py.contains("class Policy(Protocol):")
+        assert py.contains("class _C_Policy_VTable(ctypes.Structure):")
+        assert py.contains("ctypes.CFUNCTYPE")
+
+        // 9. C# .NET 9
+        let cs = std.sys.Fs.read_text("/svcout/csharp/Vault.cs")?
+        assert cs.contains("public interface IPolicy")
+        assert cs.contains("[UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]")
+        assert cs.contains("GCHandle.Alloc(policy)")
+
+        // 10. Go cgo
+        let go = std.sys.Fs.read_text("/svcout/go/vault.go")?
+        assert go.contains("type Policy interface")
+        assert go.contains("//export plasma_go_cb_vault_policy_authorize")
+        assert go.contains("cgo.NewHandle(policy)")
+    }
+}
+
+test "IR filters non-contract capabilities, deduplicates needs, and detects service op vtable reordering" {
+    let base = """
+        namespace netdemo
+
+        @derive(plasma_rt.Service)
+        pub service Clock {
+            fn mono_ns() -> u64
+            fn wall_ms() -> i64
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn sample() -> u64 needs { std.sys.Clock, Clock, netdemo.Clock } {
+            Clock.mono_ns()
+        }
+        """
+
+    let reordered = """
+        namespace netdemo
+
+        @derive(plasma_rt.Service)
+        pub service Clock {
+            fn wall_ms() -> i64
+            fn mono_ns() -> u64
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn sample() -> u64 needs { Clock } {
+            Clock.mono_ns()
+        }
+        """
+
+    let c1 = plasma.parse_blood_source(base, "netdemo")?
+    let c2 = plasma.parse_blood_source(reordered, "netdemo")?
+
+    // `std.sys.Clock` must NOT collide with local `Clock`, and `Clock` + `netdemo.Clock` deduplicate to 1 entry
+    assert c1.functions[0].needs_services.len() == 1
+    assert c1.functions[0].needs_services[0] == "Clock"
+
+    // Swapping op declaration order is a breaking vtable ABI change
+    assert c1.abi_hash != c2.abi_hash
+    let diffs = plasma.diff_contracts(c1, c2)
+    let saw_reorder = false
+    for d in diffs {
+        if d.kind == .Breaking && d.detail.contains("reordered") { saw_reorder = true }
+    }
+    assert saw_reorder
+}

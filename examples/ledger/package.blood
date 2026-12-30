@@ -5,6 +5,6 @@ Package {
         Dep { name: "plasma_rt" }
     ]
     ffi: Ffi {
-        symbols: ["ledger_*", "plasma_*"]
+        symbols: ["ledger_*", "plasma_*", "@indirect"]
     }
 }
