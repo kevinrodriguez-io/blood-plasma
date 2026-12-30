@@ -1596,7 +1596,6 @@ priv fn emit_kt_soa_types(mut w: CodeWriter, m: LoweredModule, lsoa: LoweredSoA)
     w.close("}")
     for f in r.fields {
         let eb = kt_elem_bytes(m.c, f.ty)
-        let fnm = to_camel(f.name)
         w.line("@Deprecated(\"Use withBuffers for race-free scoped access\")")
         w.open("fun unsafe${to_pascal(f.name)}Buffer(): ByteBuffer {")
         w.line("val rl = rwLock.readLock(); rl.lock()")

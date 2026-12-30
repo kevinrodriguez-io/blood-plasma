@@ -96,7 +96,10 @@ private final class PlasmaThreadLifecycle: @unchecked Sendable {
     private init() {
         var k: pthread_key_t = 0
         let rc = pthread_key_create(&k) { raw in
-            Unmanaged<PlasmaThreadBox>.fromOpaque(raw).release()
+            let _opt: UnsafeMutableRawPointer? = raw
+            if let ptr = _opt {
+                Unmanaged<PlasmaThreadBox>.fromOpaque(ptr).release()
+            }
         }
         self.key = k
         self.keyReady = (rc == 0)

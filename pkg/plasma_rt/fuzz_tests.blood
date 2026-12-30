@@ -200,7 +200,7 @@ test "verify property: PWF v1 scalar, float bit-pattern, string, and bytes round
                     && rs == s
                     && rraw == raw
             } catch {
-                _ => false
+                WireError.Truncated | WireError.InvalidBool | WireError.InvalidUtf8 | WireError.InvalidTag | WireError.TrailingBytes | WireError.InvalidValue | WireError.MaxDepth => false
             }
             ok
         },
@@ -230,7 +230,7 @@ test "verify property: PWF v1 nested Option<Vec<Map<str, PayloadEnum>>> and Erro
                 cur.expect_eof(bytes)?
                 env2 == env && err2 == err
             } catch {
-                _ => false
+                WireError.Truncated | WireError.InvalidBool | WireError.InvalidUtf8 | WireError.InvalidTag | WireError.TrailingBytes | WireError.InvalidValue | WireError.MaxDepth => false
             }
             ok
         },

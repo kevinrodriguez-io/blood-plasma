@@ -162,7 +162,7 @@ static class ConformanceProgram
         Check(ConformancePlasma.TriggerTrapWire(0u, "ok") == "ok:ok", "trap wire ok");
         bool sawTrap = false;
         try { _ = ConformancePlasma.TriggerTrapWire(1u, "boom"); }
-        catch (InvalidOperationException e) { sawTrap = e.Message.Contains("trap", StringComparison.OrdinalIgnoreCase); }
+        catch (PlasmaTrapError e) { sawTrap = e.Code != 0 && e.Message.Contains("trap", StringComparison.OrdinalIgnoreCase); }
         Check(sawTrap, "trap propagation");
         Check(ConformancePlasma.TriggerTrapWire(0u, "recovered") == "ok:recovered", "post-trap recovery");
 
