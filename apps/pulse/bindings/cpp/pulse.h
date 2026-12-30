@@ -47,6 +47,7 @@ extern "C" {
 #define PLASMA_STATUS_POISONED 8u
 #endif
 
+/** Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1). */
 typedef struct pulse_MetricSample {
     int64_t ts_ms;
     double latency_us;
@@ -58,17 +59,23 @@ PLASMA_STATIC_ASSERT(offsetof(pulse_MetricSample, ts_ms) == 0u, "Blood Plasma of
 PLASMA_STATIC_ASSERT(offsetof(pulse_MetricSample, latency_us) == 8u, "Blood Plasma offset mismatch for pulse_MetricSample.latency_us");
 PLASMA_STATIC_ASSERT(offsetof(pulse_MetricSample, load) == 16u, "Blood Plasma offset mismatch for pulse_MetricSample.load");
 
+/** Lifecycle state of a Pulse task. */
 typedef enum pulse_TaskStatus {
     PULSE_TASK_STATUS_TODO = 0u,
     PULSE_TASK_STATUS_RUNNING = 1u,
     PULSE_TASK_STATUS_DONE = 2u,
 } pulse_TaskStatus;
 
+/** Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc. */
 /* Wire error tags for PulseError */
 #define PULSE_PULSE_ERROR_EMPTY_TITLE 0u
 #define PULSE_PULSE_ERROR_TASK_NOT_FOUND 1u
 #define PULSE_PULSE_ERROR_INVALID_PRIORITY 2u
 
+/**
+ * Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+ * SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
+ */
 typedef uint64_t pulse_PulseBoard_handle;
 
 /* Blood embedding runtime hooks (prefixed by --rt-prefix blood) */
@@ -85,20 +92,39 @@ uint64_t pulse_buf_create(const uint8_t *ptr, size_t len);
 uint64_t pulse_watch_next(uint64_t watch_handle);
 uint64_t pulse_watch_try_next(uint64_t watch_handle);
 
+/** Tier 0 direct register call: computes weighted priority score (0..100). */
 uint32_t pulse_priority_score(uint32_t urgency, uint32_t impact);
+/**
+ * Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation`
+ * when `urgency == 0 || urgency > 10`; used to verify bidirectional dual-staticlib TLS isolation).
+ */
 uint32_t pulse_checked_urgency(uint32_t urgency);
+/** Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds. */
 double pulse_summarize_samples(const pulse_MetricSample *samples_ptr, size_t samples_len);
+/** Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust. */
 uint32_t pulse_format_badge(const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/**
+ * Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+ * SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
+ */
 uint32_t pulse_pulse_board_drop(uint64_t handle);
 uint64_t pulse_pulse_board_watch(uint64_t handle);
 uint32_t pulse_pulse_board_unwatch(uint64_t handle, uint64_t watch_handle);
+/** Creates a new `PulseBoard` handle. */
 uint32_t pulse_pulse_board_new(const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/** Tier 0 direct handle read: returns current board revision. */
 uint64_t pulse_pulse_board_revision(uint64_t handle);
+/** Tier 0 direct handle read: returns total task count. */
 uint64_t pulse_pulse_board_task_count(uint64_t handle);
+/** Adds a validated task to the board and returns the created `TaskItem`. */
 uint32_t pulse_pulse_board_add_task(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/** Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server). */
 uint32_t pulse_pulse_board_claim_next(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/** Marks a task `Done` with measured execution latency (in microseconds). */
 uint32_t pulse_pulse_board_complete_task(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/** Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`). */
 uint32_t pulse_pulse_board_snapshot(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/** Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport. */
 uint32_t pulse_pulse_board_snapshot_json(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
 
 #ifdef __cplusplus

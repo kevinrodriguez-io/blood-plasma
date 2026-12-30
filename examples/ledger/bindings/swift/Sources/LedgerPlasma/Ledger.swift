@@ -241,9 +241,15 @@ private struct PlasmaWireWriter {
 private struct PlasmaWireReader {
     let bytes: [UInt8]
     var pos: Int = 0
+    var depth: Int = 0
     @inline(__always) private func ensure(_ n: Int) throws {
         guard n >= 0, n <= bytes.count - pos else { throw PlasmaRuntimeError.wireDecode("truncated wire buffer") }
     }
+    mutating func enterDepth() throws {
+        depth += 1
+        if depth > 64 { throw PlasmaRuntimeError.wireDecode("max wire depth exceeded") }
+    }
+    mutating func leaveDepth() { if depth > 0 { depth -= 1 } }
     mutating func readU8() throws -> UInt8 { try ensure(1); defer { pos += 1 }; return bytes[pos] }
     mutating func readI8() throws -> Int8 { Int8(bitPattern: try readU8()) }
     mutating func readBool() throws -> Bool { try readU8() != 0 }
@@ -268,10 +274,12 @@ private struct PlasmaWireReader {
         let n = Int(try readU32()); try ensure(n); let d = Data(bytes[pos..<(pos + n)]); pos += n; return d
     }
     mutating func readList<T>(_ elem: (inout PlasmaWireReader) throws -> T) throws -> [T] {
+        try enterDepth(); defer { leaveDepth() }
         let n = Int(try readU32()); var a: [T] = []; a.reserveCapacity(min(n, bytes.count - pos))
         for _ in 0..<n { a.append(try elem(&self)) }; return a
     }
     mutating func readMap<K: Hashable, V>(key: (inout PlasmaWireReader) throws -> K, val: (inout PlasmaWireReader) throws -> V) throws -> [K: V] {
+        try enterDepth(); defer { leaveDepth() }
         let n = Int(try readU32()); var m: [K: V] = [:]
         for _ in 0..<n { let k = try key(&self); m[k] = try val(&self) }; return m
     }
@@ -477,6 +485,7 @@ private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
     }
 }
 
+/// Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`).
 public struct Candle: Sendable, Equatable, Hashable, Codable {
     public var ts: Int64
     public var open: Double
@@ -490,6 +499,7 @@ public struct Candle: Sendable, Equatable, Hashable, Codable {
     internal init(fromC raw: ledger_Candle) { self.init(ts: raw.ts, open: raw.open, close: raw.close) }
 }
 
+/// Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2).
 public struct AccountSnapshot: Sendable, Equatable, Hashable, Codable {
     public var owner: String
     public var balanceCents: Int64
@@ -503,6 +513,8 @@ public struct AccountSnapshot: Sendable, Equatable, Hashable, Codable {
     }
 }
 
+/// Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+/// Kotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc.
 public enum LedgerError: Error, Sendable, Equatable, Hashable, Codable, LocalizedError {
     case insufficientFunds(available: Int64, requested: Int64)
     case invalidAmount
@@ -536,7 +548,7 @@ private func dec_account_snapshot(_ r: inout PlasmaWireReader) throws -> Account
     let f_owner: String = try r.readStr()
     let f_balanceCents: Int64 = try r.readI64()
     let f_notes: [String] = try r.readList { r in try r.readStr() }
-    let f_lastMemo: String? = (try r.readU8() != 0 ? try r.readStr() : nil)
+    let f_lastMemo: String? = try { (r: inout PlasmaWireReader) throws -> String? in guard try r.readU8() != 0 else { return nil }; try r.enterDepth(); defer { r.leaveDepth() }; return try r.readStr() }(&r)
     return AccountSnapshot(owner: f_owner, balanceCents: f_balanceCents, notes: f_notes, lastMemo: f_lastMemo)
 }
 
@@ -560,9 +572,12 @@ private func dec_ledger_error(_ r: inout PlasmaWireReader) throws -> LedgerError
     }
 }
 
+/// Foreign host audit capability (`needs { AuditSink }`).
 /// Foreign Blood service capability (`needs { AuditSink }`).
 public protocol AuditSink: Sendable {
+    /// Tier 0 direct register callback into the foreign host.
     func feeOverride(amountCents: Int64) -> Int64
+    /// Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`.
     func onTx(owner: String, deltaCents: Int64) throws(LedgerError) -> String
 }
 
@@ -628,6 +643,7 @@ private func plasmaMakeVTable_AuditSink(_ box: PlasmaServiceBox_AuditSink) -> le
     return ledger_AuditSink_vtable(ctx: ctxVal, drop_fn: nil, fn_fee_override: tramp_fee_override, fn_on_tx: tramp_on_tx)
 }
 
+/// Tier 0 direct register call: adds two cent amounts.
 public func addCents(a: Int64, b: Int64) -> Int64 {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let _raw: Int64 = ledger_add_cents(a, b)
@@ -643,6 +659,7 @@ public func tryAddCents(a: Int64, b: Int64) throws(PlasmaTrapError) -> Int64 {
     return _raw
 }
 
+/// Tier 0 direct register call: computes basis-point fee.
 public func feeBps(amountCents: Int64, bps: UInt32) -> Int64 {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let _raw: Int64 = ledger_fee_bps(amountCents, bps)
@@ -658,6 +675,7 @@ public func tryFeeBps(amountCents: Int64, bps: UInt32) throws(PlasmaTrapError) -
     return _raw
 }
 
+/// Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation` when `n <= 0`).
 public func checkedPositive(n: Int64) -> Int64 {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let _raw: Int64 = ledger_checked_positive(n)
@@ -673,6 +691,7 @@ public func tryCheckedPositive(n: Int64) throws(PlasmaTrapError) -> Int64 {
     return _raw
 }
 
+/// Tier 1 blittable POD struct by value.
 public func candleMid(c: Candle) -> Double {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let _raw: Double = ledger_candle_mid(c.toC())
@@ -688,6 +707,7 @@ public func tryCandleMid(c: Candle) throws(PlasmaTrapError) -> Double {
     return _raw
 }
 
+/// Tier 1 zero-copy contiguous `[Candle]` slice summation.
 public func sumCandles(candles: [Candle]) -> Double {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let cItems = candles.map { $0.toC() }
@@ -709,6 +729,7 @@ public func trySumCandles(candles: [Candle]) throws(PlasmaTrapError) -> Double {
     return _raw
 }
 
+/// Tier 2 string roundtrip.
 public func greetOwner(name: String) -> String {
     var w = PlasmaWireWriter()
     w.writeStr(name)
@@ -730,6 +751,8 @@ public func tryGreetOwner(name: String) throws -> String {
     return try r.readStr()
 }
 
+/// Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+/// and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
 public func auditedTransfer(owner: String, amount: Int64, auditSink: any AuditSink) throws(LedgerError) -> String {
     var w = PlasmaWireWriter()
     w.writeStr(owner)
@@ -767,6 +790,10 @@ public func tryAuditedTransfer(owner: String, amount: Int64, auditSink: any Audi
     return try r.readStr()
 }
 
+/// Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+/// Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+/// Passing `symbol == "__TRAP__"` triggers an `integer_overflow` trap on the worker thread
+/// to exercise cross-thread trap propagation into caller TLS.
 public func fetchQuoteAsync(symbol: String, delayMs: UInt64) async throws -> String {
     try Task.checkCancellation()
     PlasmaThreadLifecycle.shared.ensureRegistered()
@@ -786,8 +813,10 @@ public func fetchQuoteAsync(symbol: String, delayMs: UInt64) async throws -> Str
     return try r.readStr()
 }
 
-/// Zero-polling push-driven bounded `AsyncStream` backed by Blood `StreamSink<Candle>`.
-/// Traps terminate with `fatalError`; use `tryStreamTicks` to catch `PlasmaTrapError`.
+/// Push-driven bounded candle stream with backpressure and immediate foreign wakeups.
+/// Passing `symbol == "__TRAP__"` emits `count` candles and then triggers an `integer_overflow`
+/// trap on the producer worker thread to exercise buffered-drain + mid-stream trap propagation.
+/// Zero-polling push-driven bounded `AsyncStream` backed by Blood `StreamSink<Candle>`. Traps terminate with `fatalError`; use `tryStreamTicks` to catch `PlasmaTrapError`.
 public func streamTicks(symbol: String, count: UInt32, intervalMs: UInt64, capacity: UInt32 = 64) -> AsyncStream<Candle> {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     var w = PlasmaWireWriter()
@@ -913,6 +942,8 @@ private final class PlasmaWatchToken_Ledger: @unchecked Sendable {
     deinit { stop() }
 }
 
+/// Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+/// `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
 public final class Ledger: @unchecked Sendable {
     internal var rawHandle: UInt64
     private let lock = NSLock()
@@ -926,6 +957,7 @@ public final class Ledger: @unchecked Sendable {
     }
     deinit { close() }
 
+    /// Constructs a new `Ledger` handle (validates initial balance >= 0).
     public convenience init(owner: String, initialCents: Int64) throws(LedgerError) {
         var w = PlasmaWireWriter()
         w.writeStr(owner)
@@ -949,6 +981,7 @@ public final class Ledger: @unchecked Sendable {
         return Ledger(rawHandle: try r.readU64())
     }
 
+    /// Tier 0 direct handle read: returns current balance in cents.
     public func balance() -> Int64 {
         PlasmaThreadLifecycle.shared.ensureRegistered()
         let _raw: Int64 = ledger_ledger_balance(snapshotRawHandle())
@@ -962,6 +995,7 @@ public final class Ledger: @unchecked Sendable {
         return _raw
     }
 
+    /// Deposits positive cents and records a memo note.
     public func deposit(amount: Int64, memo: String) throws(LedgerError) -> Int64 {
         var w = PlasmaWireWriter()
         w.writeI64(amount)
@@ -985,6 +1019,7 @@ public final class Ledger: @unchecked Sendable {
         return try r.readI64()
     }
 
+    /// Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`.
     public func withdraw(amount: Int64, memo: String) throws(LedgerError) -> Int64 {
         var w = PlasmaWireWriter()
         w.writeI64(amount)
@@ -1008,6 +1043,7 @@ public final class Ledger: @unchecked Sendable {
         return try r.readI64()
     }
 
+    /// Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding.
     public func snapshot() -> AccountSnapshot {
         let w = PlasmaWireWriter()
         let outBytes = w.bytes.withUnsafeBufferPointer { inBuf in
@@ -1025,6 +1061,7 @@ public final class Ledger: @unchecked Sendable {
         return try dec_account_snapshot(&r)
     }
 
+    /// Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB).
     public func largeReport(repeats: UInt32) -> String {
         var w = PlasmaWireWriter()
         w.writeU32(repeats)
@@ -1044,6 +1081,7 @@ public final class Ledger: @unchecked Sendable {
         return try r.readStr()
     }
 
+    /// Read-only index lookup into recorded memo notes (traps with `bounds_check` when `idx >= notes.len()`).
     public func noteAt(idx: UInt64) -> String {
         var w = PlasmaWireWriter()
         w.writeU64(idx)
@@ -1063,6 +1101,8 @@ public final class Ledger: @unchecked Sendable {
         return try r.readStr()
     }
 
+    /// Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+    /// re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
     public func depositAudited(amount: Int64, memo: String, auditSink: any AuditSink) throws(LedgerError) -> String {
         var w = PlasmaWireWriter()
         w.writeI64(amount)
@@ -1098,6 +1138,8 @@ public final class Ledger: @unchecked Sendable {
         return try r.readStr()
     }
 
+    /// Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+    /// immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
     /// Lazy zero-polling push-driven `AsyncStream` woken immediately on every Blood mutation.
     public func eventsStream() -> AsyncStream<AccountSnapshot> {
         let token = PlasmaWatchToken_Ledger()
@@ -1151,6 +1193,8 @@ public final class Ledger: @unchecked Sendable {
 }
 
 #if canImport(Observation)
+/// Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+/// `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
 /// First-class SwiftUI `@Observable` state store backed by Blood `Ledger`.
 @available(macOS 14.0, iOS 17.0, visionOS 1.0, *)
 @Observable

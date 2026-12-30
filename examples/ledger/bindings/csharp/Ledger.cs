@@ -83,6 +83,7 @@ public static partial class LedgerPlasma
         [LibraryImport(LibName)] internal static partial uint ledger_ledger_events(ulong handle, byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong outWritten, out ulong outHandle);
     }
 
+    /// <summary>Tier 0 direct register call: adds two cent amounts.</summary>
     public static unsafe long AddCents(long a, long b)
     {
         PlasmaThreadHook.EnsureRegistered();
@@ -91,6 +92,7 @@ public static partial class LedgerPlasma
         return _res;
     }
 
+    /// <summary>Tier 0 direct register call: computes basis-point fee.</summary>
     public static unsafe long FeeBps(long amountCents, uint bps)
     {
         PlasmaThreadHook.EnsureRegistered();
@@ -99,6 +101,7 @@ public static partial class LedgerPlasma
         return _res;
     }
 
+    /// <summary>Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation` when `n &lt;= 0`).</summary>
     public static unsafe long CheckedPositive(long n)
     {
         PlasmaThreadHook.EnsureRegistered();
@@ -107,6 +110,7 @@ public static partial class LedgerPlasma
         return _res;
     }
 
+    /// <summary>Tier 1 blittable POD struct by value.</summary>
     public static unsafe double CandleMid(Candle c)
     {
         PlasmaThreadHook.EnsureRegistered();
@@ -115,6 +119,7 @@ public static partial class LedgerPlasma
         return _res;
     }
 
+    /// <summary>Tier 1 zero-copy contiguous `[Candle]` slice summation.</summary>
     public static unsafe double SumCandles(ReadOnlySpan<Candle> candles)
     {
         PlasmaThreadHook.EnsureRegistered();
@@ -126,6 +131,7 @@ public static partial class LedgerPlasma
         }
     }
 
+    /// <summary>Tier 2 string roundtrip.</summary>
     public static unsafe string GreetOwner(string name)
     {
         var w = new PlasmaWireWriter();
@@ -135,6 +141,10 @@ public static partial class LedgerPlasma
         return r.ReadStr();
     }
 
+    /// <summary>
+    /// Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+    /// and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
+    /// </summary>
     public static unsafe string AuditedTransfer(string owner, long amount, IAuditSink auditSink)
     {
         GCHandle gc_audit_sink = default;
@@ -154,6 +164,12 @@ public static partial class LedgerPlasma
         }
     }
 
+    /// <summary>
+    /// Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+    /// Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+    /// Passing `symbol == "__TRAP__"` triggers an `integer_overflow` trap on the worker thread
+    /// to exercise cross-thread trap propagation into caller TLS.
+    /// </summary>
     private static unsafe ulong _Start_ledger_fetch_quote_async(ReadOnlySpan<byte> input) => PlasmaTransport.StartAsync(input, Native.ledger_fetch_quote_async_start);
     public static async Task<string> FetchQuoteAsync(string symbol, ulong delayMs, CancellationToken ct = default)
     {
@@ -171,6 +187,11 @@ public static partial class LedgerPlasma
         return Decode(bytes);
     }
 
+    /// <summary>
+    /// Push-driven bounded candle stream with backpressure and immediate foreign wakeups.
+    /// Passing `symbol == "__TRAP__"` emits `count` candles and then triggers an `integer_overflow`
+    /// trap on the producer worker thread to exercise buffered-drain + mid-stream trap propagation.
+    /// </summary>
     private static unsafe ulong _Sub_ledger_stream_ticks(ReadOnlySpan<byte> input, uint capacity) => PlasmaTransport.SubscribeStream(input, capacity, Native.ledger_stream_ticks_subscribe);
     public static async IAsyncEnumerable<Candle> StreamTicks(string symbol, uint count, ulong intervalMs, uint capacity = 64u, [EnumeratorCancellation] CancellationToken ct = default)
     {
@@ -223,6 +244,7 @@ internal sealed class PlasmaWireWriter
     public void WriteF64(double v) => WriteI64(BitConverter.DoubleToInt64Bits(v));
     public void WriteStr(string s) { var b = Encoding.UTF8.GetBytes(s); WriteU32((uint)b.Length); Ensure(b.Length); b.CopyTo(_buf, _pos); _pos += b.Length; }
     public void WriteBytes(byte[] b) { WriteU32((uint)b.Length); Ensure(b.Length); b.CopyTo(_buf, _pos); _pos += b.Length; }
+    public void WriteUuid(Guid g) { Ensure(16); g.TryWriteBytes(_buf.AsSpan(_pos, 16), bigEndian: true, out _); _pos += 16; }
     public ReadOnlySpan<byte> AsSpan() => _buf.AsSpan(0, _pos);
 }
 
@@ -230,6 +252,9 @@ internal ref struct PlasmaWireReader(ReadOnlySpan<byte> data)
 {
     private readonly ReadOnlySpan<byte> _data = data;
     private int _pos = 0;
+    private int _depth = 0;
+    public void EnterDepth() { if (++_depth > 64) throw new InvalidOperationException("Blood Plasma max wire depth exceeded"); }
+    public void LeaveDepth() { if (_depth > 0) _depth--; }
     public byte ReadU8() => _data[_pos++];
     public sbyte ReadI8() => (sbyte)_data[_pos++];
     public bool ReadBool() => ReadU8() != 0;
@@ -243,6 +268,7 @@ internal ref struct PlasmaWireReader(ReadOnlySpan<byte> data)
     public double ReadF64() => BitConverter.Int64BitsToDouble(ReadI64());
     public string ReadStr() { int n = (int)ReadU32(); var s = Encoding.UTF8.GetString(_data.Slice(_pos, n)); _pos += n; return s; }
     public byte[] ReadBytes() { int n = (int)ReadU32(); var b = _data.Slice(_pos, n).ToArray(); _pos += n; return b; }
+    public Guid ReadUuid() { var g = new Guid(_data.Slice(_pos, 16), bigEndian: true); _pos += 16; return g; }
 }
 
 internal static class PlasmaHelpers
@@ -250,17 +276,45 @@ internal static class PlasmaHelpers
     public delegate T ElemReader<T>(ref PlasmaWireReader r);
     public static List<T> ReadList<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
     {
-        int n = (int)r.ReadU32();
-        var list = new List<T>(Math.Min(n, 4096));
-        for (int i = 0; i < n; i++) list.Add(readElem(ref r));
-        return list;
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var list = new List<T>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) list.Add(readElem(ref r));
+            return list;
+        }
+        finally { r.LeaveDepth(); }
+    }
+    public static HashSet<T> ReadSet<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
+    {
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var set = new HashSet<T>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) set.Add(readElem(ref r));
+            return set;
+        }
+        finally { r.LeaveDepth(); }
     }
     public static Dictionary<K, V> ReadDict<K, V>(ref PlasmaWireReader r, ElemReader<K> readKey, ElemReader<V> readVal) where K : notnull
     {
-        int n = (int)r.ReadU32();
-        var dict = new Dictionary<K, V>(Math.Min(n, 4096));
-        for (int i = 0; i < n; i++) { var k = readKey(ref r); dict[k] = readVal(ref r); }
-        return dict;
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var dict = new Dictionary<K, V>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) { var k = readKey(ref r); dict[k] = readVal(ref r); }
+            return dict;
+        }
+        finally { r.LeaveDepth(); }
+    }
+    public static T ReadBox<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
+    {
+        r.EnterDepth();
+        try { return readElem(ref r); }
+        finally { r.LeaveDepth(); }
     }
 }
 
@@ -463,10 +517,16 @@ internal static class PlasmaTransport
     }
 }
 
+/// <summary>Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`).</summary>
 [StructLayout(LayoutKind.Sequential)]
 public readonly record struct Candle(long Ts, double Open, double Close);
+/// <summary>Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2).</summary>
 public sealed record AccountSnapshot(string Owner, long BalanceCents, List<string> Notes, string? LastMemo);
 
+/// <summary>
+/// Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+/// Kotlin `sealed class LedgerError`, Rust `Result&lt;T, LedgerError&gt;`, etc.
+/// </summary>
 public class LedgerErrorException : Exception
 {
     public uint Tag { get; }
@@ -487,9 +547,12 @@ public sealed class InvalidAmountException : LedgerErrorException
     }
 }
 
+/// <summary>Foreign host audit capability (`needs { AuditSink }`).</summary>
 public interface IAuditSink
 {
+    /// <summary>Tier 0 direct register callback into the foreign host.</summary>
     long FeeOverride(long amountCents);
+    /// <summary>Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`.</summary>
     string OnTx(string owner, long deltaCents);
 }
 
@@ -593,7 +656,7 @@ internal static class PlasmaCodecs
         r.ReadStr(),
         r.ReadI64(),
         PlasmaHelpers.ReadList(ref r, (ref PlasmaWireReader rr) => rr.ReadStr()),
-        (r.ReadU8() != 0 ? (string?) r.ReadStr() : (string?) null)
+        (r.ReadU8() != 0 ? (string?) PlasmaHelpers.ReadBox(ref r, (ref PlasmaWireReader rr) => rr.ReadStr()) : (string?) null)
     );
     public static LedgerErrorException Dec_ledger_error(ref PlasmaWireReader r) => r.ReadU32() switch {
         0u => new InsufficientFundsException(r.ReadI64(), r.ReadI64()),
@@ -613,6 +676,10 @@ internal static class PlasmaCodecs
     }
 }
 
+/// <summary>
+/// Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+/// `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
+/// </summary>
 public sealed class Ledger : IDisposable
 {
     private long _handle;
@@ -626,6 +693,7 @@ public sealed class Ledger : IDisposable
     }
     ~Ledger() => Dispose();
 
+    /// <summary>Constructs a new `Ledger` handle (validates initial balance &gt;= 0).</summary>
     public static unsafe Ledger Create(string owner, long initialCents)
     {
         var w = new PlasmaWireWriter();
@@ -636,6 +704,7 @@ public sealed class Ledger : IDisposable
         if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_ledger_error(ref r);
         return new Ledger(r.ReadU64());
     }
+    /// <summary>Tier 0 direct handle read: returns current balance in cents.</summary>
     public unsafe long Balance()
     {
         ulong h = RawHandle;
@@ -645,6 +714,7 @@ public sealed class Ledger : IDisposable
         PlasmaTransport.CheckTrap();
         return _res;
     }
+    /// <summary>Deposits positive cents and records a memo note.</summary>
     public unsafe long Deposit(long amount, string memo)
     {
         ulong h = RawHandle;
@@ -657,6 +727,7 @@ public sealed class Ledger : IDisposable
         if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_ledger_error(ref r);
         return r.ReadI64();
     }
+    /// <summary>Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`.</summary>
     public unsafe long Withdraw(long amount, string memo)
     {
         ulong h = RawHandle;
@@ -669,6 +740,7 @@ public sealed class Ledger : IDisposable
         if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_ledger_error(ref r);
         return r.ReadI64();
     }
+    /// <summary>Returns a rich snapshot (strings, `Vec&lt;str&gt;`, `Option&lt;str&gt;`) for SwiftUI/Compose UI binding.</summary>
     public unsafe AccountSnapshot Snapshot()
     {
         ulong h = RawHandle;
@@ -678,6 +750,7 @@ public sealed class Ledger : IDisposable
         var r = new PlasmaWireReader(bytes);
         return PlasmaCodecs.Dec_account_snapshot(ref r);
     }
+    /// <summary>Generates a large multi-kilobyte report to exercise the spill-buffer drain path (&gt; 4 KiB).</summary>
     public unsafe string LargeReport(uint repeats)
     {
         ulong h = RawHandle;
@@ -688,6 +761,7 @@ public sealed class Ledger : IDisposable
         var r = new PlasmaWireReader(bytes);
         return r.ReadStr();
     }
+    /// <summary>Read-only index lookup into recorded memo notes (traps with `bounds_check` when `idx &gt;= notes.len()`).</summary>
     public unsafe string NoteAt(ulong idx)
     {
         ulong h = RawHandle;
@@ -698,6 +772,10 @@ public sealed class Ledger : IDisposable
         var r = new PlasmaWireReader(bytes);
         return r.ReadStr();
     }
+    /// <summary>
+    /// Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+    /// re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
+    /// </summary>
     public unsafe string DepositAudited(long amount, string memo, IAuditSink auditSink)
     {
         ulong h = RawHandle;
@@ -718,6 +796,10 @@ public sealed class Ledger : IDisposable
             if (gc_audit_sink.IsAllocated) gc_audit_sink.Free();
         }
     }
+    /// <summary>
+    /// Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+    /// immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
+    /// </summary>
     public unsafe AccountSnapshot Events()
     {
         ulong h = RawHandle;

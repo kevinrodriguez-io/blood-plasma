@@ -5,8 +5,10 @@
 #define PULSE_PLASMA_HPP
 
 #include "pulse.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <compare>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -158,9 +160,19 @@ struct WireWriter {
         write_le<uint32_t>(static_cast<uint32_t>(b.size()));
         buf.insert(buf.end(), b.begin(), b.end());
     }
+    void write_uuid(const std::array<uint8_t, 16> &u) {
+        buf.insert(buf.end(), u.begin(), u.end());
+    }
 };
 struct WireReader {
-    const uint8_t *data; size_t len; size_t pos = 0;
+    const uint8_t *data; size_t len; size_t pos = 0; uint32_t depth = 0;
+    struct DepthGuard {
+        WireReader &r;
+        explicit DepthGuard(WireReader &r_) : r(r_) {
+            if (++r.depth > 64u) throw std::runtime_error("plasma wire max depth exceeded");
+        }
+        ~DepthGuard() { --r.depth; }
+    };
     void need(size_t n) { if (len - pos < n) throw std::runtime_error("plasma wire truncated"); }
     uint8_t read_u8() { need(1); return data[pos++]; }
     int8_t read_i8() { return static_cast<int8_t>(read_u8()); }
@@ -168,6 +180,7 @@ struct WireReader {
     template <typename T> T read_le() { need(sizeof(T)); T v{}; std::memcpy(&v, data + pos, sizeof(T)); pos += sizeof(T); return v; }
     std::string read_str() { uint32_t n = read_le<uint32_t>(); need(n); std::string s(reinterpret_cast<const char*>(data + pos), n); pos += n; return s; }
     std::vector<uint8_t> read_bytes() { uint32_t n = read_le<uint32_t>(); need(n); std::vector<uint8_t> v(data + pos, data + pos + n); pos += n; return v; }
+    std::array<uint8_t, 16> read_uuid() { need(16); std::array<uint8_t, 16> u{}; std::memcpy(u.data(), data + pos, 16); pos += 16; return u; }
 };
 template <typename Call>
 inline std::vector<uint8_t> call_wire(Call &&fn) {
@@ -198,14 +211,17 @@ inline std::vector<uint8_t> call_wire(Call &&fn) {
 }
 } // namespace detail
 
+/** Lifecycle state of a Pulse task. */
 enum class TaskStatus : uint32_t {
     Todo = 0u,
     Running = 1u,
     Done = 2u,
 };
 
+/** Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1). */
 using MetricSample = ::pulse_MetricSample;
 
+/** Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc. */
 struct PulseError : public std::runtime_error {
     enum class Tag : uint32_t {
         EmptyTitle = 0u,
@@ -220,6 +236,7 @@ struct PulseError : public std::runtime_error {
     explicit PulseError(Tag t, const std::string &msg) : std::runtime_error(msg), tag(t) {}
 };
 
+/** Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire). */
 struct TaskItem {
     uint64_t id;
     std::string title;
@@ -229,6 +246,7 @@ struct TaskItem {
     double latency_us;
 };
 
+/** Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync. */
 struct BoardSnapshot {
     std::string board_name;
     uint64_t revision;
@@ -278,6 +296,7 @@ inline TaskItem decode_task_item(WireReader &r) {
     out.status = detail::decode_task_status(r);
     out.priority = r.read_le<uint32_t>();
     if (r.read_u8() != 0) {
+        detail::WireReader::DepthGuard _dg_0(r);
         std::string ov_0{};
         ov_0 = r.read_str();
         out.assignee = std::move(ov_0);
@@ -299,7 +318,8 @@ inline BoardSnapshot decode_board_snapshot(WireReader &r) {
     out.board_name = r.read_str();
     out.revision = r.read_le<uint64_t>();
     {
-        uint32_t n_0 = r.read_le<uint32_t>(); out.tasks.reserve(n_0);
+        detail::WireReader::DepthGuard _dg_0(r);
+        uint32_t n_0 = r.read_le<uint32_t>(); out.tasks.reserve(std::min<size_t>(n_0, 4096));
         for (uint32_t i_0 = 0; i_0 < n_0; ++i_0) {
             TaskItem el_0{};
             el_0 = detail::decode_task_item(r);
@@ -352,6 +372,7 @@ inline void encode_pulse_error(WireWriter &w, const PulseError &err) {
 }
 } // namespace detail
 
+/** Tier 0 direct register call: computes weighted priority score (0..100). */
 inline uint32_t priority_score(uint32_t urgency, uint32_t impact) {
     detail::ensure_thread_registered();
     auto _res = ::pulse_priority_score(urgency, impact);
@@ -359,6 +380,10 @@ inline uint32_t priority_score(uint32_t urgency, uint32_t impact) {
     return _res;
 }
 
+/**
+ * Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation`
+ * when `urgency == 0 || urgency > 10`; used to verify bidirectional dual-staticlib TLS isolation).
+ */
 inline uint32_t checked_urgency(uint32_t urgency) {
     detail::ensure_thread_registered();
     auto _res = ::pulse_checked_urgency(urgency);
@@ -366,6 +391,7 @@ inline uint32_t checked_urgency(uint32_t urgency) {
     return _res;
 }
 
+/** Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds. */
 inline double summarize_samples(std::span<const MetricSample> samples) {
     detail::ensure_thread_registered();
     auto _res = ::pulse_summarize_samples(samples.data(), samples.size());
@@ -373,6 +399,7 @@ inline double summarize_samples(std::span<const MetricSample> samples) {
     return _res;
 }
 
+/** Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust. */
 inline std::string format_badge(std::string_view title, uint32_t urgency, uint32_t impact) {
     detail::WireWriter w;
     w.write_str(title);
@@ -388,6 +415,10 @@ inline std::string format_badge(std::string_view title, uint32_t urgency, uint32
     return res;
 }
 
+/**
+ * Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+ * SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
+ */
 class PulseBoard {
     uint64_t handle_ = 0;
     explicit PulseBoard(uint64_t h) noexcept : handle_(h) {}
@@ -417,6 +448,7 @@ public:
         void close() noexcept { detail::ensure_thread_registered(); uint64_t wh = watch_handle_.exchange(0, std::memory_order_acq_rel); if (wh != 0) { ::pulse_pulse_board_unwatch(obj_handle_, wh); } }
     };
     Watcher watch() const noexcept { detail::ensure_thread_registered(); return Watcher(handle_, ::pulse_pulse_board_watch(handle_)); }
+    /** Creates a new `PulseBoard` handle. */
     static PulseBoard create(std::string_view name) {
         detail::WireWriter w;
         w.write_str(name);
@@ -426,18 +458,21 @@ public:
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         return PulseBoard(r.read_le<uint64_t>());
     }
+    /** Tier 0 direct handle read: returns current board revision. */
     uint64_t revision() const {
         detail::ensure_thread_registered();
         auto _res = ::pulse_pulse_board_revision(handle_);
         detail::check_trap();
         return _res;
     }
+    /** Tier 0 direct handle read: returns total task count. */
     uint64_t task_count() const {
         detail::ensure_thread_registered();
         auto _res = ::pulse_pulse_board_task_count(handle_);
         detail::check_trap();
         return _res;
     }
+    /** Adds a validated task to the board and returns the created `TaskItem`. */
     TaskItem add_task(std::string_view title, uint32_t urgency, uint32_t impact) {
         detail::WireWriter w;
         w.write_str(title);
@@ -452,6 +487,7 @@ public:
         res = detail::decode_task_item(r);
         return res;
     }
+    /** Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server). */
     std::optional<TaskItem> claim_next(std::string_view worker_name) {
         detail::WireWriter w;
         w.write_str(worker_name);
@@ -461,12 +497,14 @@ public:
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         std::optional<TaskItem> res{};
         if (r.read_u8() != 0) {
+            detail::WireReader::DepthGuard _dg_0(r);
             TaskItem ov_0{};
             ov_0 = detail::decode_task_item(r);
             res = std::move(ov_0);
         } else { res = std::nullopt; }
         return res;
     }
+    /** Marks a task `Done` with measured execution latency (in microseconds). */
     TaskItem complete_task(uint64_t id, double latency_us) {
         detail::WireWriter w;
         w.write_le<uint64_t>(id);
@@ -480,6 +518,7 @@ public:
         res = detail::decode_task_item(r);
         return res;
     }
+    /** Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`). */
     BoardSnapshot snapshot() const {
         detail::WireWriter w;
         auto bytes = detail::call_wire([&](uint8_t *o, size_t cap, uint64_t *wr, uint64_t *sp) {
@@ -490,6 +529,7 @@ public:
         res = detail::decode_board_snapshot(r);
         return res;
     }
+    /** Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport. */
     std::string snapshot_json() const {
         detail::WireWriter w;
         auto bytes = detail::call_wire([&](uint8_t *o, size_t cap, uint64_t *wr, uint64_t *sp) {

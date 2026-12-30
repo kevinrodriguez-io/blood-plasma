@@ -7,6 +7,7 @@
   "abi_hash": 16110556408280987792,
   "abi_hash_hex": "df9431b2297b3890",
   "aliases": [],
+  "refined_types": [],
   "records": [
     {
       "name": "MetricSample",
@@ -19,6 +20,10 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -29,6 +34,10 @@
             "args": []
           },
           "offset": 8,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -39,12 +48,18 @@
             "args": []
           },
           "offset": 16,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         }
       ],
       "repr_c": true,
       "repr_packed": false,
       "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
       "blittable": true,
       "c_size": 24,
       "c_align": 8,
@@ -61,6 +76,10 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -71,6 +90,10 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -81,6 +104,10 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -91,6 +118,10 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -107,6 +138,10 @@
             ]
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -117,12 +152,18 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         }
       ],
       "repr_c": false,
       "repr_packed": false,
       "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
       "blittable": false,
       "c_size": 0,
       "c_align": 0,
@@ -139,6 +180,10 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -149,6 +194,10 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -165,6 +214,10 @@
             ]
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -175,12 +228,18 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         }
       ],
       "repr_c": false,
       "repr_packed": false,
       "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
       "blittable": false,
       "c_size": 0,
       "c_align": 0,
@@ -216,6 +275,9 @@
       "is_c_style": true,
       "repr_u32": false,
       "is_error": false,
+      "is_recursive": false,
+      "is_synthetic_union": false,
+      "union_members": [],
       "doc": "Lifecycle state of a Pulse task."
     }
   ],
@@ -242,6 +304,10 @@
                 "args": []
               },
               "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
               "doc": ""
             }
           ],
@@ -260,6 +326,10 @@
                 "args": []
               },
               "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
               "doc": ""
             },
             {
@@ -270,6 +340,10 @@
                 "args": []
               },
               "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
               "doc": ""
             }
           ],
@@ -280,6 +354,9 @@
       "is_c_style": false,
       "repr_u32": false,
       "is_error": true,
+      "is_recursive": false,
+      "is_synthetic_union": false,
+      "union_members": [],
       "doc": "Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc."
     }
   ],
@@ -301,7 +378,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -310,6 +391,7 @@
             "args": []
           },
           "error_type": "",
+          "error_types": [],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -332,6 +414,7 @@
             "args": []
           },
           "error_type": "",
+          "error_types": [],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -354,6 +437,7 @@
             "args": []
           },
           "error_type": "",
+          "error_types": [],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -378,7 +462,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             },
             {
               "name": "urgency",
@@ -388,7 +476,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             },
             {
               "name": "impact",
@@ -398,7 +490,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -407,6 +503,9 @@
             "args": []
           },
           "error_type": "PulseError",
+          "error_types": [
+            "PulseError"
+          ],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -431,7 +530,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -446,6 +549,7 @@
             ]
           },
           "error_type": "",
+          "error_types": [],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -470,7 +574,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             },
             {
               "name": "latency_us",
@@ -480,7 +588,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -489,6 +601,9 @@
             "args": []
           },
           "error_type": "PulseError",
+          "error_types": [
+            "PulseError"
+          ],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -511,6 +626,7 @@
             "args": []
           },
           "error_type": "",
+          "error_types": [],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -533,6 +649,7 @@
             "args": []
           },
           "error_type": "",
+          "error_types": [],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -562,7 +679,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         },
         {
           "name": "impact",
@@ -572,7 +693,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -581,6 +706,7 @@
         "args": []
       },
       "error_type": "",
+      "error_types": [],
       "needs_services": [],
       "is_async": false,
       "is_stream": false,
@@ -605,7 +731,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -614,6 +744,7 @@
         "args": []
       },
       "error_type": "",
+      "error_types": [],
       "needs_services": [],
       "is_async": false,
       "is_stream": false,
@@ -644,7 +775,11 @@
             ]
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -653,6 +788,7 @@
         "args": []
       },
       "error_type": "",
+      "error_types": [],
       "needs_services": [],
       "is_async": false,
       "is_stream": false,
@@ -677,7 +813,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         },
         {
           "name": "urgency",
@@ -687,7 +827,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         },
         {
           "name": "impact",
@@ -697,7 +841,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -706,6 +854,9 @@
         "args": []
       },
       "error_type": "PulseError",
+      "error_types": [
+        "PulseError"
+      ],
       "needs_services": [],
       "is_async": false,
       "is_stream": false,

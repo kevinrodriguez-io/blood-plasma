@@ -747,6 +747,15 @@ priv fn panama_java_type(t: TypeRef) -> str {
         .Opt => if t.args.len() > 0 { "Optional<${panama_boxed_type(t.args[0])}>" } else { "Optional<Byte>" }
         .MapOf => if t.args.len() >= 2 { "Map<${panama_boxed_type(t.args[0])}, ${panama_boxed_type(t.args[1])}>" } else { "Map<String, String>" }
         .Record | .Enum | .Object | .Error => t.name.clone()
+        .Duration => "java.time.Duration"
+        .Timestamp => "java.time.Instant"
+        .Instant => "long"
+        .Uuid => "java.util.UUID"
+        .Url => "java.net.URI"
+        .SetOf => if t.args.len() > 0 { "java.util.Set<${panama_boxed_type(t.args[0])}>" } else { "java.util.Set<String>" }
+        .Tuple | .OwnedSlice | .SoA | .SoAView => "Object"
+        .BoxOf => if t.args.len() > 0 { panama_java_type(t.args[0]) } else { "Object" }
+        .Refined => if t.args.len() > 0 { panama_java_type(t.args[0]) } else { t.name.clone() }
     }
 }
 
@@ -1103,6 +1112,25 @@ priv fn emit_panama_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
             }
         }
         .Object => w.line("w.writeU64(${expr}.rawHandle());")
+        .Duration => w.line("w.writeI64(${expr}.toNanos());")
+        .Timestamp => w.line("w.writeI64(Math.addExact(Math.multiplyExact(${expr}.getEpochSecond(), 1_000_000_000L), ${expr}.getNano()));")
+        .Instant => w.line("w.writeU64(${expr});")
+        .Uuid => w.line("w.writeI64(Long.reverseBytes(${expr}.getMostSignificantBits())); w.writeI64(Long.reverseBytes(${expr}.getLeastSignificantBits()));")
+        .Url => w.line("w.writeStr(${expr}.toString());")
+        .SetOf => {
+            if t.args.len() > 0 {
+                w.line("w.writeU32(${expr}.size());")
+                w.open("for (${panama_boxed_type(t.args[0])} it_${d} : ${expr}) {")
+                emit_panama_write(mut w, "it_${d}", t.args[0], d + 1)
+                w.close("}")
+            }
+        }
+        .BoxOf | .Refined => {
+            if t.args.len() > 0 { emit_panama_write(mut w, expr, t.args[0], d + 1) }
+        }
+        .Tuple | .OwnedSlice | .SoA | .SoAView => {
+            w.line("throw new UnsupportedOperationException(\"Panama wire encode unsupported for complex Issue #6 type\");")
+        }
     }
 }
 
@@ -1157,6 +1185,28 @@ priv fn emit_panama_read_decl(mut w: CodeWriter, var_name: str, t: TypeRef, d: u
                 w.line("${var_name}.put(k_${d}, v_${d});")
                 w.close("}")
             }
+        }
+        .Duration => w.line("java.time.Duration ${var_name} = java.time.Duration.ofNanos(r.readI64());")
+        .Timestamp => w.line("java.time.Instant ${var_name} = java.time.Instant.ofEpochSecond(0L, r.readI64());")
+        .Instant => w.line("long ${var_name} = r.readI64();")
+        .Uuid => w.line("java.util.UUID ${var_name} = new java.util.UUID(Long.reverseBytes(r.readI64()), Long.reverseBytes(r.readI64()));")
+        .Url => w.line("java.net.URI ${var_name} = java.net.URI.create(r.readStr());")
+        .SetOf => {
+            if t.args.len() > 0 {
+                let et = panama_boxed_type(t.args[0])
+                w.line("int n_${d} = r.readU32();")
+                w.line("java.util.Set<${et}> ${var_name} = new java.util.LinkedHashSet<>(Math.min(n_${d}, 4096));")
+                w.open("for (int i_${d} = 0; i_${d} < n_${d}; i_${d}++) {")
+                emit_panama_read_decl(mut w, "el_${d}", t.args[0], d + 1)
+                w.line("${var_name}.add(el_${d});")
+                w.close("}")
+            }
+        }
+        .BoxOf | .Refined => {
+            if t.args.len() > 0 { emit_panama_read_decl(mut w, var_name, t.args[0], d + 1) }
+        }
+        .Tuple | .OwnedSlice | .SoA | .SoAView => {
+            w.line("${jt} ${var_name} = null; throw new UnsupportedOperationException(\"Panama wire decode unsupported for complex Issue #6 type\");")
         }
     }
 }

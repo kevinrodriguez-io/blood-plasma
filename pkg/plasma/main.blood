@@ -257,12 +257,19 @@ priv fn format_inspect(c: plasma.Contract) -> str {
             b.push_line("    - type ${a.name} = ${a.target.signature_key()}")
         }
     }
+    if !c.refined_types.is_empty() {
+        b.push_line("  refined:   ${c.refined_types.len()}")
+        for rf in c.refined_types {
+            b.push_line("    - type ${rf.name} = ${rf.base.signature_key()} where ${rf.predicate}")
+        }
+    }
     b.push_line("  records:   ${c.records.len()}")
     for r in c.records {
+        let soa_tag = if r.has_soa { " + std.SoA" } else { "" }
         let tier = if r.blittable {
-            "Tier-1 Blittable (@repr(C), ${r.c_size}B align ${r.c_align})"
+            "Tier-1 Blittable (@repr(C), ${r.c_size}B align ${r.c_align}${soa_tag})"
         } else {
-            "Tier-2 Wire"
+            "Tier-2 Wire${soa_tag}"
         }
         b.push_line("    - struct ${r.name} [${tier}] (${r.fields.len()} fields)")
     }

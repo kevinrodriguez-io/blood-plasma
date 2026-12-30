@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import struct
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol, Sequence
@@ -99,8 +99,34 @@ class PlasmaWireWriter:
     def finish(self) -> bytes: return bytes(self.buf)
 
 class PlasmaWireReader:
-    __slots__ = ("data", "pos")
-    def __init__(self, data: bytes) -> None: self.data = data; self.pos = 0
+    __slots__ = ("data", "pos", "_depth")
+    def __init__(self, data: bytes) -> None: self.data = data; self.pos = 0; self._depth = 0
+    def _enter_depth(self) -> None:
+        self._depth += 1
+        if self._depth > 64: raise ValueError("plasma wire max depth exceeded")
+    def _leave_depth(self) -> None:
+        if self._depth > 0: self._depth -= 1
+    def read_list(self, read_elem: Any) -> list[Any]:
+        self._enter_depth()
+        try: return [read_elem(self) for _ in range(self.read_u32())]
+        finally: self._leave_depth()
+    def read_set(self, read_elem: Any) -> set[Any]:
+        self._enter_depth()
+        try: return {read_elem(self) for _ in range(self.read_u32())}
+        finally: self._leave_depth()
+    def read_map(self, read_key: Any, read_val: Any) -> dict[Any, Any]:
+        self._enter_depth()
+        try: return {read_key(self): read_val(self) for _ in range(self.read_u32())}
+        finally: self._leave_depth()
+    def read_opt(self, read_elem: Any) -> Any:
+        if self.read_u8() == 0: return None
+        self._enter_depth()
+        try: return read_elem(self)
+        finally: self._leave_depth()
+    def read_box(self, read_elem: Any) -> Any:
+        self._enter_depth()
+        try: return read_elem(self)
+        finally: self._leave_depth()
     def _take(self, fmt: str, n: int) -> Any:
         v = struct.unpack_from(fmt, self.data, self.pos)[0]; self.pos += n; return v
     def read_u8(self) -> int: return self._take("<B", 1)
@@ -119,6 +145,12 @@ class PlasmaWireReader:
     def read_bytes(self) -> bytes:
         n = self.read_u32(); b = self.data[self.pos:self.pos + n]; self.pos += n; return b
 
+class TaskStatus(IntEnum):
+    """Lifecycle state of a Pulse task."""
+    TODO = 0
+    RUNNING = 1
+    DONE = 2
+
 class _C_MetricSample(ctypes.Structure):
     _fields_ = [
         ("ts_ms", ctypes.c_int64),
@@ -128,6 +160,7 @@ class _C_MetricSample(ctypes.Structure):
 
 @dataclass(frozen=True, slots=True)
 class MetricSample:
+    """Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1)."""
     ts_ms: int
     latency_us: float
     load: float
@@ -135,6 +168,7 @@ class MetricSample:
 
 @dataclass(frozen=True, slots=True)
 class TaskItem:
+    """Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire)."""
     id: int
     title: str
     status: TaskStatus
@@ -144,18 +178,14 @@ class TaskItem:
 
 @dataclass(frozen=True, slots=True)
 class BoardSnapshot:
+    """Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync."""
     board_name: str
     revision: int
     tasks: list[TaskItem]
     avg_latency_us: float
 
-class TaskStatus(IntEnum):
-    TODO = 0
-    RUNNING = 1
-    DONE = 2
-
 class PulseError(Exception):
-    pass
+    """Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc."""
 
 class PulseError_EmptyTitle(PulseError):
     def __init__(self) -> None: super().__init__("PulseError.EmptyTitle")
@@ -197,7 +227,7 @@ def _dec_task_item(r: PlasmaWireReader) -> TaskItem:
         title=r.read_str(),
         status=_dec_task_status(r),
         priority=r.read_u32(),
-        assignee=(r.read_str() if r.read_u8() != 0 else None),
+        assignee=r.read_opt(lambda r: r.read_str()),
         latency_us=r.read_f64(),
     )
 
@@ -212,7 +242,7 @@ def _dec_board_snapshot(r: PlasmaWireReader) -> BoardSnapshot:
     return BoardSnapshot(
         board_name=r.read_str(),
         revision=r.read_u64(),
-        tasks=[_dec_task_item(r) for _ in range(r.read_u32())],
+        tasks=r.read_list(lambda r: _dec_task_item(r)),
         avg_latency_us=r.read_f64(),
     )
 
@@ -387,24 +417,30 @@ class PulseLibrary:
         return bytes(out_arr)
 
     def priority_score(self, urgency: int, impact: int) -> int:
+        """Tier 0 direct register call: computes weighted priority score (0..100)."""
         self._ensure_thread()
         _res = self._lib.pulse_priority_score(urgency, impact)
         self._check_trap()
         return _res
 
     def checked_urgency(self, urgency: int) -> int:
+        """Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation`
+        when `urgency == 0 || urgency > 10`; used to verify bidirectional dual-staticlib TLS isolation).
+        """
         self._ensure_thread()
         _res = self._lib.pulse_checked_urgency(urgency)
         self._check_trap()
         return _res
 
     def summarize_samples(self, samples: Sequence[MetricSample]) -> float:
+        """Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds."""
         self._ensure_thread()
         _res = self._lib.pulse_summarize_samples((_C_MetricSample * len(samples))(*[x._to_c() for x in samples]), len(samples))
         self._check_trap()
         return _res
 
     def format_badge(self, title: str, urgency: int, impact: int) -> str:
+        """Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust."""
         w = PlasmaWireWriter()
         w.write_str(title)
         w.write_u32(urgency)
@@ -415,6 +451,7 @@ class PulseLibrary:
         return r.read_str()
 
     def create_pulse_board(self, name: str) -> PulseBoard:
+        """Creates a new `PulseBoard` handle."""
         w = PlasmaWireWriter()
         w.write_str(name)
         out = self._call_wire("pulse_pulse_board_new", w.finish())
@@ -422,12 +459,14 @@ class PulseLibrary:
         return PulseBoard(self, r.read_u64())
 
 class PulseBoard:
+    """Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+    SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
+    """
     __slots__ = ("_lib", "_handle")
     def __init__(self, lib: PulseLibrary, handle: int) -> None:
         self._lib = lib; self._handle = handle
     def close(self) -> None:
         if self._handle != 0:
-            self._lib._ensure_thread()
             self._lib._lib.pulse_pulse_board_drop(self._handle)
             self._handle = 0
     def __enter__(self) -> PulseBoard: return self
@@ -439,18 +478,21 @@ class PulseBoard:
     def unwatch(self, watch_handle: int) -> None: self._lib._ensure_thread(); self._lib._lib.pulse_pulse_board_unwatch(self._handle, watch_handle); self._lib._check_trap()
 
     def revision(self) -> int:
+        """Tier 0 direct handle read: returns current board revision."""
         self._lib._ensure_thread()
         _res = self._lib._lib.pulse_pulse_board_revision(self._handle)
         self._lib._check_trap()
         return _res
 
     def task_count(self) -> int:
+        """Tier 0 direct handle read: returns total task count."""
         self._lib._ensure_thread()
         _res = self._lib._lib.pulse_pulse_board_task_count(self._handle)
         self._lib._check_trap()
         return _res
 
     def add_task(self, title: str, urgency: int, impact: int) -> TaskItem:
+        """Adds a validated task to the board and returns the created `TaskItem`."""
         w = PlasmaWireWriter()
         w.write_str(title)
         w.write_u32(urgency)
@@ -461,13 +503,15 @@ class PulseBoard:
         return _dec_task_item(r)
 
     def claim_next(self, worker_name: str) -> TaskItem | None:
+        """Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server)."""
         w = PlasmaWireWriter()
         w.write_str(worker_name)
         out = self._lib._call_wire("pulse_pulse_board_claim_next", w.finish(), self._handle)
         r = PlasmaWireReader(out)
-        return (_dec_task_item(r) if r.read_u8() != 0 else None)
+        return r.read_opt(lambda r: _dec_task_item(r))
 
     def complete_task(self, id: int, latency_us: float) -> TaskItem:
+        """Marks a task `Done` with measured execution latency (in microseconds)."""
         w = PlasmaWireWriter()
         w.write_u64(id)
         w.write_f64(latency_us)
@@ -477,12 +521,14 @@ class PulseBoard:
         return _dec_task_item(r)
 
     def snapshot(self) -> BoardSnapshot:
+        """Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`)."""
         w = PlasmaWireWriter()
         out = self._lib._call_wire("pulse_pulse_board_snapshot", w.finish(), self._handle)
         r = PlasmaWireReader(out)
         return _dec_board_snapshot(r)
 
     def snapshot_json(self) -> str:
+        """Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport."""
         w = PlasmaWireWriter()
         out = self._lib._call_wire("pulse_pulse_board_snapshot_json", w.finish(), self._handle)
         r = PlasmaWireReader(out)

@@ -241,9 +241,15 @@ private struct PlasmaWireWriter {
 private struct PlasmaWireReader {
     let bytes: [UInt8]
     var pos: Int = 0
+    var depth: Int = 0
     @inline(__always) private func ensure(_ n: Int) throws {
         guard n >= 0, n <= bytes.count - pos else { throw PlasmaRuntimeError.wireDecode("truncated wire buffer") }
     }
+    mutating func enterDepth() throws {
+        depth += 1
+        if depth > 64 { throw PlasmaRuntimeError.wireDecode("max wire depth exceeded") }
+    }
+    mutating func leaveDepth() { if depth > 0 { depth -= 1 } }
     mutating func readU8() throws -> UInt8 { try ensure(1); defer { pos += 1 }; return bytes[pos] }
     mutating func readI8() throws -> Int8 { Int8(bitPattern: try readU8()) }
     mutating func readBool() throws -> Bool { try readU8() != 0 }
@@ -268,10 +274,12 @@ private struct PlasmaWireReader {
         let n = Int(try readU32()); try ensure(n); let d = Data(bytes[pos..<(pos + n)]); pos += n; return d
     }
     mutating func readList<T>(_ elem: (inout PlasmaWireReader) throws -> T) throws -> [T] {
+        try enterDepth(); defer { leaveDepth() }
         let n = Int(try readU32()); var a: [T] = []; a.reserveCapacity(min(n, bytes.count - pos))
         for _ in 0..<n { a.append(try elem(&self)) }; return a
     }
     mutating func readMap<K: Hashable, V>(key: (inout PlasmaWireReader) throws -> K, val: (inout PlasmaWireReader) throws -> V) throws -> [K: V] {
+        try enterDepth(); defer { leaveDepth() }
         let n = Int(try readU32()); var m: [K: V] = [:]
         for _ in 0..<n { let k = try key(&self); m[k] = try val(&self) }; return m
     }
@@ -341,6 +349,7 @@ private func plasmaTryCallWire(_ invoke: (UnsafeMutablePointer<UInt8>, Int, Unsa
     }
 }
 
+/// Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1).
 public struct MetricSample: Sendable, Equatable, Hashable, Codable {
     public var tsMs: Int64
     public var latencyUs: Double
@@ -354,6 +363,7 @@ public struct MetricSample: Sendable, Equatable, Hashable, Codable {
     internal init(fromC raw: pulse_MetricSample) { self.init(tsMs: raw.ts_ms, latencyUs: raw.latency_us, load: raw.load) }
 }
 
+/// Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire).
 public struct TaskItem: Sendable, Equatable, Hashable, Codable, Identifiable {
     public var id: UInt64
     public var title: String
@@ -371,6 +381,7 @@ public struct TaskItem: Sendable, Equatable, Hashable, Codable, Identifiable {
     }
 }
 
+/// Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync.
 public struct BoardSnapshot: Sendable, Equatable, Hashable, Codable {
     public var boardName: String
     public var revision: UInt64
@@ -384,12 +395,14 @@ public struct BoardSnapshot: Sendable, Equatable, Hashable, Codable {
     }
 }
 
+/// Lifecycle state of a Pulse task.
 public enum TaskStatus: UInt32, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case todo = 0
     case running = 1
     case done = 2
 }
 
+/// Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc.
 public enum PulseError: Error, Sendable, Equatable, Hashable, Codable, LocalizedError {
     case emptyTitle
     case taskNotFound(id: UInt64)
@@ -424,7 +437,7 @@ private func dec_task_item(_ r: inout PlasmaWireReader) throws -> TaskItem {
     let f_title: String = try r.readStr()
     let f_status: TaskStatus = try dec_task_status(&r)
     let f_priority: UInt32 = try r.readU32()
-    let f_assignee: String? = (try r.readU8() != 0 ? try r.readStr() : nil)
+    let f_assignee: String? = try { (r: inout PlasmaWireReader) throws -> String? in guard try r.readU8() != 0 else { return nil }; try r.enterDepth(); defer { r.leaveDepth() }; return try r.readStr() }(&r)
     let f_latencyUs: Double = try r.readF64()
     return TaskItem(id: f_id, title: f_title, status: f_status, priority: f_priority, assignee: f_assignee, latencyUs: f_latencyUs)
 }
@@ -488,6 +501,7 @@ private func dec_pulse_error(_ r: inout PlasmaWireReader) throws -> PulseError {
     }
 }
 
+/// Tier 0 direct register call: computes weighted priority score (0..100).
 public func priorityScore(urgency: UInt32, impact: UInt32) -> UInt32 {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let _raw: UInt32 = pulse_priority_score(urgency, impact)
@@ -503,6 +517,8 @@ public func tryPriorityScore(urgency: UInt32, impact: UInt32) throws(PlasmaTrapE
     return _raw
 }
 
+/// Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation`
+/// when `urgency == 0 || urgency > 10`; used to verify bidirectional dual-staticlib TLS isolation).
 public func checkedUrgency(urgency: UInt32) -> UInt32 {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let _raw: UInt32 = pulse_checked_urgency(urgency)
@@ -518,6 +534,7 @@ public func tryCheckedUrgency(urgency: UInt32) throws(PlasmaTrapError) -> UInt32
     return _raw
 }
 
+/// Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds.
 public func summarizeSamples(samples: [MetricSample]) -> Double {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let cItems = samples.map { $0.toC() }
@@ -539,6 +556,7 @@ public func trySummarizeSamples(samples: [MetricSample]) throws(PlasmaTrapError)
     return _raw
 }
 
+/// Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust.
 public func formatBadge(title: String, urgency: UInt32, impact: UInt32) throws(PulseError) -> String {
     var w = PlasmaWireWriter()
     w.writeStr(title)
@@ -605,6 +623,8 @@ private final class PlasmaWatchToken_PulseBoard: @unchecked Sendable {
     deinit { stop() }
 }
 
+/// Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+/// SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
 public final class PulseBoard: @unchecked Sendable {
     internal var rawHandle: UInt64
     private let lock = NSLock()
@@ -618,6 +638,7 @@ public final class PulseBoard: @unchecked Sendable {
     }
     deinit { close() }
 
+    /// Creates a new `PulseBoard` handle.
     public convenience init(name: String) {
         var w = PlasmaWireWriter()
         w.writeStr(name)
@@ -637,6 +658,7 @@ public final class PulseBoard: @unchecked Sendable {
         return PulseBoard(rawHandle: try r.readU64())
     }
 
+    /// Tier 0 direct handle read: returns current board revision.
     public func revision() -> UInt64 {
         PlasmaThreadLifecycle.shared.ensureRegistered()
         let _raw: UInt64 = pulse_pulse_board_revision(snapshotRawHandle())
@@ -650,6 +672,7 @@ public final class PulseBoard: @unchecked Sendable {
         return _raw
     }
 
+    /// Tier 0 direct handle read: returns total task count.
     public func taskCount() -> UInt64 {
         PlasmaThreadLifecycle.shared.ensureRegistered()
         let _raw: UInt64 = pulse_pulse_board_task_count(snapshotRawHandle())
@@ -663,6 +686,7 @@ public final class PulseBoard: @unchecked Sendable {
         return _raw
     }
 
+    /// Adds a validated task to the board and returns the created `TaskItem`.
     public func addTask(title: String, urgency: UInt32, impact: UInt32) throws(PulseError) -> TaskItem {
         var w = PlasmaWireWriter()
         w.writeStr(title)
@@ -688,6 +712,7 @@ public final class PulseBoard: @unchecked Sendable {
         return try dec_task_item(&r)
     }
 
+    /// Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server).
     public func claimNext(workerName: String) -> TaskItem? {
         var w = PlasmaWireWriter()
         w.writeStr(workerName)
@@ -695,7 +720,7 @@ public final class PulseBoard: @unchecked Sendable {
             plasmaCallWire { o, cap, wr, sp in pulse_pulse_board_claim_next(snapshotRawHandle(), inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }
         }
         var r = PlasmaWireReader(bytes: outBytes)
-        return try! { (r: inout PlasmaWireReader) throws -> TaskItem? in (try r.readU8() != 0 ? try dec_task_item(&r) : nil) }(&r)
+        return try! { (r: inout PlasmaWireReader) throws -> TaskItem? in try { (r: inout PlasmaWireReader) throws -> TaskItem? in guard try r.readU8() != 0 else { return nil }; try r.enterDepth(); defer { r.leaveDepth() }; return try dec_task_item(&r) }(&r) }(&r)
     }
     public func tryClaimNext(workerName: String) throws -> TaskItem? {
         var w = PlasmaWireWriter()
@@ -704,9 +729,10 @@ public final class PulseBoard: @unchecked Sendable {
             try plasmaCallWireThrowing { o, cap, wr, sp in pulse_pulse_board_claim_next(snapshotRawHandle(), inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }
         }
         var r = PlasmaWireReader(bytes: outBytes)
-        return (try r.readU8() != 0 ? try dec_task_item(&r) : nil)
+        return try { (r: inout PlasmaWireReader) throws -> TaskItem? in guard try r.readU8() != 0 else { return nil }; try r.enterDepth(); defer { r.leaveDepth() }; return try dec_task_item(&r) }(&r)
     }
 
+    /// Marks a task `Done` with measured execution latency (in microseconds).
     public func completeTask(id: UInt64, latencyUs: Double) throws(PulseError) -> TaskItem {
         var w = PlasmaWireWriter()
         w.writeU64(id)
@@ -730,6 +756,7 @@ public final class PulseBoard: @unchecked Sendable {
         return try dec_task_item(&r)
     }
 
+    /// Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`).
     public func snapshot() -> BoardSnapshot {
         let w = PlasmaWireWriter()
         let outBytes = w.bytes.withUnsafeBufferPointer { inBuf in
@@ -747,6 +774,7 @@ public final class PulseBoard: @unchecked Sendable {
         return try dec_board_snapshot(&r)
     }
 
+    /// Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport.
     public func snapshotJson() -> String {
         let w = PlasmaWireWriter()
         let outBytes = w.bytes.withUnsafeBufferPointer { inBuf in
@@ -777,6 +805,8 @@ public final class PulseBoard: @unchecked Sendable {
 }
 
 #if canImport(Observation)
+/// Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+/// SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
 /// First-class SwiftUI `@Observable` state store backed by Blood `PulseBoard`.
 @available(macOS 14.0, iOS 17.0, visionOS 1.0, *)
 @Observable

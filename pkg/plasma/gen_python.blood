@@ -8,6 +8,12 @@ from __future__ import annotations
 import ctypes
 import struct
 import threading
+{{#if has_time}}
+from datetime import datetime, timedelta, timezone
+{{/if}}
+{{#if has_uuid}}
+import uuid
+{{/if}}
 {{#if has_async}}
 import asyncio
 {{else}}
@@ -15,13 +21,16 @@ import asyncio
 import asyncio
 {{/if}}
 {{/if}}
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol, Sequence
 
 PLASMA_ABI_HASH: int = 0x{{abi_hash_hex}}
 PLASMA_WIRE_VERSION: int = 1
+{{#if has_time}}
+_PLASMA_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+{{/if}}
 
 class PlasmaTrapError(RuntimeError):
     """Raised when Blood code triggers a runtime trap across the Plasma FFI firewall."""
@@ -106,11 +115,49 @@ class PlasmaWireWriter:
         b = s.encode("utf-8"); self.write_u32(len(b)); self.buf.extend(b)
     def write_bytes(self, b: bytes) -> None:
         self.write_u32(len(b)); self.buf.extend(b)
+{{#if has_time}}
+    def write_duration(self, d: timedelta) -> None:
+        ns = (d.days * 86400 + d.seconds) * 1_000_000_000 + d.microseconds * 1_000
+        self.write_i64(ns)
+    def write_timestamp(self, dt: datetime) -> None:
+        u = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        self.write_duration(u - _PLASMA_EPOCH)
+{{/if}}
+{{#if has_uuid}}
+    def write_uuid(self, u: uuid.UUID) -> None:
+        self.buf.extend(u.bytes)
+{{/if}}
     def finish(self) -> bytes: return bytes(self.buf)
 
 class PlasmaWireReader:
-    __slots__ = ("data", "pos")
-    def __init__(self, data: bytes) -> None: self.data = data; self.pos = 0
+    __slots__ = ("data", "pos", "_depth")
+    def __init__(self, data: bytes) -> None: self.data = data; self.pos = 0; self._depth = 0
+    def _enter_depth(self) -> None:
+        self._depth += 1
+        if self._depth > 64: raise ValueError("plasma wire max depth exceeded")
+    def _leave_depth(self) -> None:
+        if self._depth > 0: self._depth -= 1
+    def read_list(self, read_elem: Any) -> list[Any]:
+        self._enter_depth()
+        try: return [read_elem(self) for _ in range(self.read_u32())]
+        finally: self._leave_depth()
+    def read_set(self, read_elem: Any) -> set[Any]:
+        self._enter_depth()
+        try: return {read_elem(self) for _ in range(self.read_u32())}
+        finally: self._leave_depth()
+    def read_map(self, read_key: Any, read_val: Any) -> dict[Any, Any]:
+        self._enter_depth()
+        try: return {read_key(self): read_val(self) for _ in range(self.read_u32())}
+        finally: self._leave_depth()
+    def read_opt(self, read_elem: Any) -> Any:
+        if self.read_u8() == 0: return None
+        self._enter_depth()
+        try: return read_elem(self)
+        finally: self._leave_depth()
+    def read_box(self, read_elem: Any) -> Any:
+        self._enter_depth()
+        try: return read_elem(self)
+        finally: self._leave_depth()
     def _take(self, fmt: str, n: int) -> Any:
         v = struct.unpack_from(fmt, self.data, self.pos)[0]; self.pos += n; return v
     def read_u8(self) -> int: return self._take("<B", 1)
@@ -128,6 +175,75 @@ class PlasmaWireReader:
         n = self.read_u32(); s = self.data[self.pos:self.pos + n].decode("utf-8"); self.pos += n; return s
     def read_bytes(self) -> bytes:
         n = self.read_u32(); b = self.data[self.pos:self.pos + n]; self.pos += n; return b
+{{#if has_time}}
+    def read_duration(self) -> timedelta:
+        return timedelta(microseconds=self.read_i64() // 1000)
+    def read_timestamp(self) -> datetime:
+        return _PLASMA_EPOCH + self.read_duration()
+{{/if}}
+{{#if has_uuid}}
+    def read_uuid(self) -> uuid.UUID:
+        b = self.data[self.pos:self.pos + 16]; self.pos += 16; return uuid.UUID(bytes=b)
+{{/if}}
+{{#if has_zero_copy}}
+
+class _PlasmaViewLease:
+    __slots__ = ("_owner",)
+    def __init__(self, owner: Any) -> None: self._owner = owner
+    def __del__(self) -> None:
+        o = self._owner
+        if o is not None:
+            self._owner = None
+            o._release_lease()
+{{/if}}
+{{#if has_owned_slices}}
+
+class OwnedSlice:
+    """Zero-copy read-only memoryview/NumPy-compatible view over Blood-owned memory (`plasma_rt.OwnedSlice<T>`).
+    Defers Blood memory release until all exported `memoryview`s are released/GC'd so `close()` cannot cause UAF."""
+    __slots__ = ("_ptr", "_length", "_capacity", "_handle", "_ctype", "_drop_fn", "_lock", "_closed", "_active_views")
+    def __init__(self, ptr: int, length: int, capacity: int, handle: int, ctype: Any, drop_fn: Any) -> None:
+        self._ptr = ptr; self._length = length; self._capacity = capacity
+        self._handle = handle; self._ctype = ctype; self._drop_fn = drop_fn
+        self._lock = threading.Lock(); self._closed = False; self._active_views = 0
+    def __len__(self) -> int:
+        with self._lock: return 0 if self._closed else self._length
+    @property
+    def capacity(self) -> int: return self._capacity
+    def memoryview(self) -> memoryview:
+        fmt = getattr(self._ctype, "_type_", None)
+        with self._lock:
+            if self._closed: raise ValueError("OwnedSlice has been closed")
+            if self._length == 0 or self._ptr == 0 or self._handle == 0:
+                return (memoryview(b"").cast(fmt) if fmt else memoryview((self._ctype * 0)())).toreadonly()
+            arr = (self._ctype * self._length).from_address(self._ptr)
+            self._active_views += 1
+            arr._plasma_lease = _PlasmaViewLease(self)
+            mv = memoryview(arr)
+            return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
+    def to_list(self) -> list[Any]:
+        with self.memoryview() as mv:
+            return list(mv)
+    def _release_lease(self) -> None:
+        h = 0
+        with self._lock:
+            if self._active_views > 0: self._active_views -= 1
+            if self._closed and self._active_views == 0 and self._handle != 0:
+                h = self._handle; self._handle = 0; self._ptr = 0; self._length = 0
+        if h != 0 and self._drop_fn is not None:
+            self._drop_fn(h)
+    def close(self) -> None:
+        h = 0
+        with self._lock:
+            self._closed = True
+            if self._active_views == 0 and self._handle != 0:
+                h = self._handle; self._handle = 0; self._ptr = 0; self._length = 0
+        if h != 0 and self._drop_fn is not None:
+            self._drop_fn(h)
+    def __enter__(self) -> OwnedSlice: return self
+    def __exit__(self, *_: object) -> None: self.close()
+    def __del__(self) -> None: self.close()
+{{/if}}
 "#
 
 const PY_LIBRARY_INIT_TMPL: str = r#"
@@ -483,6 +599,24 @@ pub fn gen_python(c: Contract) -> str {
     w.emit_template(PY_PREAMBLE_AND_WIRE_TMPL, vars)
     w.blank()
 
+    // Refined wrapper types (`pub type Port = u16 where self > 0`) & C-style IntEnums
+    // (emitted before records so dataclass default values can reference them directly!)
+    for rf in m.c.refined_types {
+        emit_py_refined_type(mut w, rf)
+    }
+    for e in m.c.enums {
+        if e.is_c_style {
+            w.open("class ${e.name}(IntEnum):")
+            emit_doc_py_docstring(mut w, e.doc)
+            for v in e.variants {
+                emit_doc_py_comment(mut w, v.doc)
+                w.line("${to_screaming(v.name)} = ${v.tag}")
+            }
+            w.dedent()
+            w.blank()
+        }
+    }
+
     // Records (+ ctypes.Structure for blittable PODs)
     for lr in m.records {
         let r = lr.def
@@ -494,12 +628,33 @@ pub fn gen_python(c: Contract) -> str {
             w.dedent()
             w.blank()
         }
-        w.line("@dataclass(frozen=True, slots=True)")
-        w.open("class ${r.name}:")
-        if r.fields.is_empty() {
-            w.line("pass")
+        let seen_def = false
+        let needs_kw_only = false
+        for f in r.fields {
+            if format_py_default(m.c, f.default_val, f.ty, true).is_some() {
+                seen_def = true
+            } else if seen_def {
+                needs_kw_only = true
+            }
+        }
+        if needs_kw_only {
+            w.line("@dataclass(frozen=True, slots=True, kw_only=True)")
         } else {
-            for f in r.fields { w.line("${f.name}: ${py_type(f.ty)}") }
+            w.line("@dataclass(frozen=True, slots=True)")
+        }
+        w.open("class ${r.name}:")
+        emit_doc_py_docstring(mut w, r.doc)
+        if r.fields.is_empty() {
+            if r.doc.is_empty() { w.line("pass") }
+        } else {
+            for f in r.fields {
+                emit_doc_py_comment(mut w, f.doc)
+                let def_s = match format_py_default(m.c, f.default_val, f.ty, true) {
+                    .Some(dv) => " = ${dv}"
+                    .None => ""
+                }
+                w.line("${f.name}: ${py_type(f.ty)}${def_s}")
+            }
         }
         if r.blittable {
             let args = std.text.Builder.new()
@@ -520,34 +675,47 @@ pub fn gen_python(c: Contract) -> str {
         w.blank()
     }
 
-    // Enums & Error Exceptions
+    // Zero-copy `@derive(std.SoA)` types
+    for lsoa in m.soa_records {
+        emit_py_soa_types(mut w, lsoa)
+    }
+
+    // Tagged payload enums & Error Exceptions
     for e in m.c.enums {
-        if e.is_c_style {
-            w.open("class ${e.name}(IntEnum):")
-            for v in e.variants { w.line("${to_screaming(v.name)} = ${v.tag}") }
-            w.dedent()
-        } else {
-            for v in e.variants {
-                w.line("@dataclass(frozen=True, slots=True)")
-                w.open("class ${e.name}_${v.name}:")
-                if v.fields.is_empty() {
-                    w.line("pass")
-                } else {
-                    for f in v.fields { w.line("${f.name}: ${py_type(f.ty)}") }
+        if e.is_c_style { continue }
+        emit_doc_py_comment(mut w, e.doc)
+        for v in e.variants {
+            w.line("@dataclass(frozen=True, slots=True)")
+            w.open("class ${e.name}_${v.name}:")
+            emit_doc_py_docstring(mut w, v.doc)
+            if v.fields.is_empty() {
+                if v.doc.is_empty() { w.line("pass") }
+            } else {
+                for f in v.fields {
+                    emit_doc_py_comment(mut w, f.doc)
+                    w.line("${f.name}: ${py_type(f.ty)}")
                 }
-                w.dedent()
             }
+            w.dedent()
         }
+        let union_parts = std.text.Builder.new()
+        for i in 0..e.variants.len() {
+            if i > 0 { union_parts.push_str(" | ") }
+            union_parts.push_str("${e.name}_${e.variants[i].name}")
+        }
+        w.line("${e.name} = ${union_parts.finish()}")
         w.blank()
     }
 
     for e in m.c.errors {
         w.open("class ${e.name}(Exception):")
-        w.line("pass")
+        emit_doc_py_docstring(mut w, e.doc)
+        if e.doc.is_empty() { w.line("pass") }
         w.dedent()
         w.blank()
         for v in e.variants {
             w.open("class ${e.name}_${v.name}(${e.name}):")
+            emit_doc_py_docstring(mut w, v.doc)
             if v.fields.is_empty() {
                 w.line("def __init__(self) -> None: super().__init__(\"${e.name}.${v.name}\")")
             } else {
@@ -563,22 +731,33 @@ pub fn gen_python(c: Contract) -> str {
         w.blank()
     }
 
-    for lr in m.records { emit_py_record_codec(mut w, lr.def) }
-    for e in m.c.enums { emit_py_enum_codec(mut w, e) }
-    for e in m.c.errors { emit_py_error_codec(mut w, e) }
-    for ls in m.services { emit_py_service(mut w, m.pfx, ls) }
+    for rf in m.c.refined_types { emit_py_refined_codec(mut w, m, rf) }
+    for lr in m.records { emit_py_record_codec(mut w, m, lr.def) }
+    for e in m.c.enums { emit_py_enum_codec(mut w, m, e) }
+    for e in m.c.errors { emit_py_error_codec(mut w, m, e) }
+    for ls in m.services { emit_py_service(mut w, m, ls) }
 
     // Library loader class
     w.emit_template(PY_LIBRARY_INIT_TMPL, vars)
     w.indent()
     w.indent()
+    for oe in m.owned_slice_elems {
+        if oe.used_as_owned_slice {
+            w.line("self._lib.${oe.drop_sym}.argtypes = [ctypes.c_uint64]")
+            w.line("self._lib.${oe.drop_sym}.restype = ctypes.c_uint32")
+        }
+    }
+    for lsoa in m.soa_records {
+        w.line("self._lib.${lsoa.drop_sym}.argtypes = [ctypes.c_uint64]")
+        w.line("self._lib.${lsoa.drop_sym}.restype = ctypes.c_uint32")
+    }
     for lf in m.functions {
         if lf.is_async {
             emit_py_ctypes_async_setup(mut w, lf.def.c_symbol, lf.svcs, false)
         } else if lf.uses_stream_sink {
             emit_py_ctypes_stream_setup(mut w, lf.def.c_symbol, lf.svcs, false)
         } else {
-            emit_py_ctypes_setup(mut w, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
+            emit_py_ctypes_setup(mut w, m.c, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
         }
     }
     for lo in m.objects {
@@ -598,12 +777,12 @@ pub fn gen_python(c: Contract) -> str {
                 emit_py_ctypes_stream_setup(mut w, md.c_symbol, lm.svcs, true)
             } else if md.kind == .Constructor {
                 if md.pass_mode != .Wire {
-                    emit_py_ctypes_setup(mut w, md.c_symbol, md.pass_mode, md.params, lm.svcs, TypeRef.prim(.U64), false)
+                    emit_py_ctypes_setup(mut w, m.c, md.c_symbol, md.pass_mode, md.params, lm.svcs, TypeRef.prim(.U64), false)
                 } else {
                     emit_py_ctypes_wire_setup(mut w, md.c_symbol, lm.svcs, false)
                 }
             } else {
-                emit_py_ctypes_setup(mut w, md.c_symbol, md.pass_mode, md.params, lm.svcs, md.ret, true)
+                emit_py_ctypes_setup(mut w, m.c, md.c_symbol, md.pass_mode, md.params, lm.svcs, md.ret, true)
             }
         }
     }
@@ -612,18 +791,19 @@ pub fn gen_python(c: Contract) -> str {
     w.emit_template(PY_CALL_WIRE_TMPL, vars)
     w.blank()
 
-    for lf in m.functions { emit_py_fn(mut w, lf) }
+    for lf in m.functions { emit_py_fn(mut w, m, lf) }
     for lo in m.objects {
         for lm in lo.methods {
             let md = lm.def
             if md.kind != .Constructor { continue }
-            let ps = py_param_sig_with_svcs(md.params, lm.svcs)
+            let ps = py_param_sig_with_svcs(m.c, md.params, lm.svcs, true)
             let ctor_fn = if md.name == "new" { "create_${lo.snake}" } else { "create_${lo.snake}_${to_snake(md.name)}" }
             if lm.is_async {
                 w.open("async def ${ctor_fn}(self${ps}) -> ${lo.name}:")
+                emit_doc_py_docstring(mut w, md.doc)
                 emit_py_svc_setup(mut w, "self._lib", lm.svcs)
                 w.line("w = PlasmaWireWriter()")
-                for p in md.params { emit_py_write(mut w, p.name, p.ty, 0) }
+                for p in md.params { emit_py_write(mut w, m, p.name, p.ty, 0) }
                 let vtp = py_vt_tuple_arg(lm.svcs)
                 w.line("h = self._start_async(\"${md.c_symbol}_start\", w.finish()${if vtp.is_empty() { "" } else { ", None, ${vtp}" }})")
                 let err_flag = if lm.has_error { "True" } else { "False" }
@@ -636,15 +816,17 @@ pub fn gen_python(c: Contract) -> str {
                 continue
             }
             w.open("def ${ctor_fn}(self${ps}) -> ${lo.name}:")
+            emit_doc_py_docstring(mut w, md.doc)
+            emit_py_soa_view_checks(mut w, m.c, md.params)
             emit_py_svc_setup(mut w, "self._lib", lm.svcs)
             if md.pass_mode != .Wire {
                 w.line("self._ensure_thread()")
-                w.line("h = int(self._lib.${md.c_symbol}(${py_direct_args_with_svcs(md.params, lm.svcs)}))")
+                w.line("h = int(self._lib.${md.c_symbol}(${py_direct_args_with_svcs(m.c, md.params, lm.svcs)}))")
                 w.line("self._check_trap()")
                 w.line("return ${lo.name}(self, h)")
             } else {
                 w.line("w = PlasmaWireWriter()")
-                for p in md.params { emit_py_write(mut w, p.name, p.ty, 0) }
+                for p in md.params { emit_py_write(mut w, m, p.name, p.ty, 0) }
                 let vtp = py_vt_tuple_arg(lm.svcs)
                 w.line("out = self._call_wire(\"${md.c_symbol}\", w.finish()${if vtp.is_empty() { "" } else { ", None, ${vtp}" }})")
                 w.line("r = PlasmaWireReader(out)")
@@ -659,9 +841,22 @@ pub fn gen_python(c: Contract) -> str {
 
     // Object classes with context manager (`with`) + `__del__`
     for lo in m.objects {
-        w.emit_template(PY_OBJECT_HEADER_TMPL, tmpl_vars([tmpl_kv("obj", lo.name), tmpl_kv("mod_pascal", m.mod_pascal), tmpl_kv("drop_sym", lo.drop_sym)]))
+        w.open("class ${lo.name}:")
+        emit_doc_py_docstring(mut w, lo.def.doc)
+        w.line("__slots__ = (\"_lib\", \"_handle\")")
+        w.open("def __init__(self, lib: ${m.mod_pascal}Library, handle: int) -> None:")
+        w.line("self._lib = lib; self._handle = handle")
+        w.dedent()
+        w.open("def close(self) -> None:")
+        w.open("if self._handle != 0:")
+        w.line("self._lib._lib.${lo.drop_sym}(self._handle)")
+        w.line("self._handle = 0")
+        w.dedent()
+        w.dedent()
+        w.line("def __enter__(self) -> ${lo.name}: return self")
+        w.line("def __exit__(self, *_: object) -> None: self.close()")
+        w.line("def __del__(self) -> None: self.close()")
         w.blank()
-        w.indent()
         if lo.has_watch {
             w.line("def watch(self) -> int: self._lib._ensure_thread(); h = int(self._lib._lib.${lo.watch_sym}(self._handle)); self._lib._check_trap(); return h")
             w.line("def watch_next(self, watch_handle: int) -> int: self._lib._ensure_thread(); rev = int(self._lib._lib.${m.sym_watch_next}(watch_handle)); self._lib._check_trap(); return rev")
@@ -671,19 +866,20 @@ pub fn gen_python(c: Contract) -> str {
         for lm in lo.methods {
             let md = lm.def
             if md.kind == .Constructor { continue }
-            let ps = py_param_sig_with_svcs(md.params, lm.svcs)
+            let ps = py_param_sig_with_svcs(m.c, md.params, lm.svcs, !lm.uses_stream_sink)
             if lm.is_async {
                 w.open("async def ${md.name}(self${ps}) -> ${py_type(md.ret)}:")
+                emit_doc_py_docstring(mut w, md.doc)
                 emit_py_svc_setup(mut w, "self._lib._lib", lm.svcs)
                 w.line("w = PlasmaWireWriter()")
-                for p in md.params { emit_py_write(mut w, p.name, p.ty, 0) }
+                for p in md.params { emit_py_write(mut w, m, p.name, p.ty, 0) }
                 let vtp = py_vt_tuple_arg(lm.svcs)
                 w.line("h = self._lib._start_async(\"${md.c_symbol}_start\", w.finish(), self._handle${if vtp.is_empty() { "" } else { ", ${vtp}" }})")
                 w.line("out = await self._lib._await_async(h)")
                 if lm.has_error || !lm.is_void {
                     w.line("r = PlasmaWireReader(out)")
                     if lm.has_error { w.line("if r.read_u8() != 0: raise _dec_${to_snake(md.error_type)}(r)") }
-                    if !lm.is_void { w.line("return ${py_read_expr(md.ret)}") }
+                    if !lm.is_void { w.line("return ${py_read_expr(m, md.ret, "self._lib._lib")}") }
                 }
                 w.dedent()
                 w.blank()
@@ -692,12 +888,13 @@ pub fn gen_python(c: Contract) -> str {
             if lm.uses_stream_sink {
                 let cap_p = safe_injected_param(md.params, "capacity", "stream_capacity")
                 w.open("async def ${md.name}(self${ps}, ${cap_p}: int = 64) -> AsyncIterator[${py_type(md.ret)}]:")
+                emit_doc_py_docstring(mut w, md.doc)
                 emit_py_svc_setup(mut w, "self._lib._lib", lm.svcs)
                 w.line("w = PlasmaWireWriter()")
-                for p in md.params { emit_py_write(mut w, p.name, p.ty, 0) }
+                for p in md.params { emit_py_write(mut w, m, p.name, p.ty, 0) }
                 let vtp = py_vt_tuple_arg(lm.svcs)
                 w.line("sub = self._lib._subscribe_stream(\"${md.c_symbol}_subscribe\", w.finish(), ${cap_p}, self._handle${if vtp.is_empty() { "" } else { ", ${vtp}" }})")
-                let dec_lam = if md.ret.kind == .Unit { "lambda _r: None" } else { "lambda r: ${py_read_expr(md.ret)}" }
+                let dec_lam = if md.ret.kind == .Unit { "lambda _r: None" } else { "lambda r: ${py_read_expr(m, md.ret, "self._lib._lib")}" }
                 w.line("_it = self._lib._iter_stream(sub, ${dec_lam})")
                 w.open("try:")
                 w.open("async for _item in _it:")
@@ -712,9 +909,11 @@ pub fn gen_python(c: Contract) -> str {
                 continue
             }
             w.open("def ${md.name}(self${ps}) -> ${py_type(md.ret)}:")
+            emit_doc_py_docstring(mut w, md.doc)
+            emit_py_soa_view_checks(mut w, m.c, md.params)
             emit_py_svc_setup(mut w, "self._lib._lib", lm.svcs)
             if md.pass_mode != .Wire {
-                let args = py_direct_args_with_svcs(md.params, lm.svcs)
+                let args = py_direct_args_with_svcs(m.c, md.params, lm.svcs)
                 let sep = if args.is_empty() { "" } else { ", " }
                 w.line("self._lib._ensure_thread()")
                 if lm.is_void {
@@ -727,12 +926,12 @@ pub fn gen_python(c: Contract) -> str {
                 }
             } else {
                 w.line("w = PlasmaWireWriter()")
-                for p in md.params { emit_py_write(mut w, p.name, p.ty, 0) }
+                for p in md.params { emit_py_write(mut w, m, p.name, p.ty, 0) }
                 let vtp = py_vt_tuple_arg(lm.svcs)
                 w.line("out = self._lib._call_wire(\"${md.c_symbol}\", w.finish(), self._handle${if vtp.is_empty() { "" } else { ", ${vtp}" }})")
                 w.line("r = PlasmaWireReader(out)")
                 if lm.has_error { w.line("if r.read_u8() != 0: raise _dec_${to_snake(md.error_type)}(r)") }
-                if !lm.is_void { w.line("return ${py_read_expr(md.ret)}") }
+                if !lm.is_void { w.line("return ${py_read_expr(m, md.ret, "self._lib._lib")}") }
             }
             w.dedent()
             w.blank()
@@ -790,19 +989,145 @@ pub fn gen_python(c: Contract) -> str {
     w.finish()
 }
 
+priv fn emit_py_refined_type(mut w: CodeWriter, rf: RefinedDef) {
+    let bt = py_type(rf.base)
+    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .Python)
+    w.line("@dataclass(frozen=True, slots=True)")
+    w.open("class ${rf.name}:")
+    emit_doc_py_docstring(mut w, append_doc_note(rf.doc, "Refinement invariant: ${rf.predicate}"))
+    w.line("value: ${bt}")
+    w.line("@staticmethod")
+    w.line("def check(value: ${bt}) -> bool: return ${pred}")
+    w.open("def __post_init__(self) -> None:")
+    w.open("if not self.check(self.value):")
+    w.line("raise ValueError(f\"${rf.name} refinement failed (${escape_string_lit(rf.predicate)}): {self.value!r}\")")
+    w.dedent()
+    w.dedent()
+    w.dedent()
+    w.blank()
+}
+
+priv fn emit_py_refined_codec(mut w: CodeWriter, m: LoweredModule, rf: RefinedDef) {
+    let sn = to_snake(rf.name)
+    w.open("def _enc_${sn}(w: PlasmaWireWriter, v: ${rf.name}) -> None:")
+    emit_py_write(mut w, m, "v.value", rf.base, 0)
+    w.dedent()
+    w.line("def _dec_${sn}(r: PlasmaWireReader) -> ${rf.name}: return ${rf.name}(${py_read_expr(m, rf.base, "None")})")
+    w.blank()
+}
+
+priv fn emit_py_soa_types(mut w: CodeWriter, lsoa: LoweredSoA) {
+    let r = lsoa.def
+    w.line("@dataclass(frozen=True, slots=True)")
+    w.open("class ${lsoa.name}SoAView:")
+    emit_doc_py_docstring(mut w, append_doc_note(r.doc, "Zero-copy column input view for `${r.name}.SoA.View`."))
+    for f in r.fields {
+        emit_doc_py_comment(mut w, f.doc)
+        w.line("${f.name}: Sequence[${py_type(f.ty)}]")
+    }
+    w.dedent()
+    w.blank()
+
+    w.open("class ${lsoa.name}SoA:")
+    emit_doc_py_docstring(mut w, append_doc_note(r.doc, "Zero-copy read-only memoryview/NumPy-compatible Structure-of-Arrays container (`${r.name}.SoA`). Defers drop until all exported column views are released."))
+    let slots = std.text.Builder.new()
+    slots.push_str("\"_length\", \"_handle\", \"_drop_fn\", \"_lock\", \"_closed\", \"_active_views\"")
+    for f in r.fields { slots.push_str(", \"_col_${f.name}\"") }
+    w.line("__slots__ = (${slots.finish()})")
+    let ip = std.text.Builder.new()
+    ip.push_str("self, length: int, handle: int, drop_fn: Any")
+    for f in r.fields { ip.push_str(", col_${f.name}: int") }
+    w.open("def __init__(${ip.finish()}) -> None:")
+    w.line("self._length = length; self._handle = handle; self._drop_fn = drop_fn")
+    w.line("self._lock = threading.Lock(); self._closed = False; self._active_views = 0")
+    for f in r.fields { w.line("self._col_${f.name} = col_${f.name}") }
+    w.dedent()
+    w.open("def __len__(self) -> int:")
+    w.line("with self._lock: return 0 if self._closed else self._length")
+    w.dedent()
+    for f in r.fields {
+        let ct = py_ctype(f.ty)
+        w.line("@property")
+        w.open("def ${f.name}(self) -> memoryview:")
+        emit_doc_py_docstring(mut w, f.doc)
+        w.line("fmt = getattr(${ct}, \"_type_\", None)")
+        w.open("with self._lock:")
+        w.line("if self._closed: raise ValueError(\"${lsoa.name}SoA has been closed\")")
+        w.open("if self._length == 0 or self._col_${f.name} == 0 or self._handle == 0:")
+        w.line("return (memoryview(b\"\").cast(fmt) if fmt else memoryview((${ct} * 0)())).toreadonly()")
+        w.dedent()
+        w.line("arr = (${ct} * self._length).from_address(self._col_${f.name})")
+        w.line("self._active_views += 1")
+        w.line("arr._plasma_lease = _PlasmaViewLease(self)")
+        w.line("mv = memoryview(arr)")
+        w.line("return (mv.cast(\"B\").cast(fmt) if fmt else mv).toreadonly()")
+        w.dedent()
+        w.dedent()
+    }
+    w.open("def _release_lease(self) -> None:")
+    w.line("h = 0")
+    w.open("with self._lock:")
+    w.line("if self._active_views > 0: self._active_views -= 1")
+    w.open("if self._closed and self._active_views == 0 and self._handle != 0:")
+    w.line("h = self._handle; self._handle = 0; self._length = 0")
+    for f in r.fields { w.line("self._col_${f.name} = 0") }
+    w.dedent()
+    w.dedent()
+    w.open("if h != 0 and self._drop_fn is not None:")
+    w.line("self._drop_fn(h)")
+    w.dedent()
+    w.dedent()
+    w.open("def close(self) -> None:")
+    w.line("h = 0")
+    w.open("with self._lock:")
+    w.line("self._closed = True")
+    w.open("if self._active_views == 0 and self._handle != 0:")
+    w.line("h = self._handle; self._handle = 0; self._length = 0")
+    for f in r.fields { w.line("self._col_${f.name} = 0") }
+    w.dedent()
+    w.dedent()
+    w.open("if h != 0 and self._drop_fn is not None:")
+    w.line("self._drop_fn(h)")
+    w.dedent()
+    w.dedent()
+    w.line("def __enter__(self) -> ${lsoa.name}SoA: return self")
+    w.line("def __exit__(self, *_: object) -> None: self.close()")
+    w.line("def __del__(self) -> None: self.close()")
+    w.dedent()
+    w.blank()
+}
+
 priv fn py_type(t: TypeRef) -> str {
     match t.kind {
         .Unit => "None"
         .Bool => "bool"
-        .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .I64 | .U64 => "int"
+        .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .I64 | .U64 | .Instant => "int"
         .F32 | .F64 => "float"
-        .Str => "str"
+        .Str | .Url => "str"
         .Bytes => "bytes"
+        .Duration => "timedelta"
+        .Timestamp => "datetime"
+        .Uuid => "uuid.UUID"
         .Slice => if t.args.len() > 0 { "Sequence[${py_type(t.args[0])}]" } else { "bytes" }
         .VecOf => if t.args.len() > 0 { "list[${py_type(t.args[0])}]" } else { "bytes" }
+        .SetOf => if t.args.len() > 0 { "set[${py_type(t.args[0])}]" } else { "set[str]" }
+        .BoxOf => if t.args.len() > 0 { py_type(t.args[0]) } else { "int" }
+        .OwnedSlice => "OwnedSlice"
+        .SoA => "${t.name}SoA"
+        .SoAView => "${t.name}SoAView"
         .Opt => if t.args.len() > 0 { "${py_type(t.args[0])} | None" } else { "int | None" }
         .MapOf => if t.args.len() >= 2 { "dict[${py_type(t.args[0])}, ${py_type(t.args[1])}]" } else { "dict[str, str]" }
-        .Record | .Enum | .Object | .Error => t.name.clone()
+        .Tuple => {
+            let b = std.text.Builder.new()
+            b.push_str("tuple[")
+            for i in 0..t.args.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_str(py_type(t.args[i]))
+            }
+            b.push_str("]")
+            b.finish()
+        }
+        .Record | .Enum | .Object | .Error | .Refined => t.name.clone()
     }
 }
 
@@ -817,7 +1142,7 @@ priv fn py_ctype(t: TypeRef) -> str {
         .I32 => "ctypes.c_int32"
         .U32 => "ctypes.c_uint32"
         .I64 => "ctypes.c_int64"
-        .U64 => "ctypes.c_uint64"
+        .U64 | .Instant => "ctypes.c_uint64"
         .F32 => "ctypes.c_float"
         .F64 => "ctypes.c_double"
         .Record => "_C_${t.name}"
@@ -827,14 +1152,19 @@ priv fn py_ctype(t: TypeRef) -> str {
     }
 }
 
-priv fn emit_py_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
+priv fn emit_py_service(mut w: CodeWriter, m: LoweredModule, ls: LoweredService) {
+    let pfx = m.pfx
     let s = ls.def
     let sn = ls.snake
     w.open("class ${s.name}(Protocol):")
+    emit_doc_py_docstring(mut w, s.doc)
     if s.ops.is_empty() {
-        w.line("pass")
+        if s.doc.is_empty() { w.line("pass") }
     } else {
-        for op in s.ops { w.line("def ${op.name}(self${py_param_sig(op.params)}) -> ${py_type(op.ret)}: ...") }
+        for op in s.ops {
+            emit_doc_py_comment(mut w, op.doc)
+            w.line("def ${op.name}(self${py_param_sig(op.params)}) -> ${py_type(op.ret)}: ...")
+        }
     }
     w.dedent()
     w.blank()
@@ -897,7 +1227,7 @@ priv fn emit_py_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
                 w.dedent()
                 w.line("in_bytes = ctypes.string_at(in_ptr, in_len) if (in_ptr and in_len > 0) else b\"\"")
                 w.line("r = PlasmaWireReader(in_bytes)")
-                for p in op.params { w.line("p_${p.name} = ${py_read_expr(p.ty)}") }
+                for p in op.params { w.line("p_${p.name} = ${py_read_expr(m, p.ty, "lib")}") }
             } else {
                 w.open("if in_len != 0:")
                 w.line("return 1")
@@ -917,7 +1247,7 @@ priv fn emit_py_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
                 } else {
                     w.line("val = impl.${op.name}(${args.finish()})")
                     w.line("w.write_u8(0)")
-                    emit_py_write(mut w, "val", op.ret, 0)
+                    emit_py_write(mut w, m, "val", op.ret, 0)
                 }
                 w.dedent()
                 w.open("except ${op.error_type} as err:")
@@ -928,7 +1258,7 @@ priv fn emit_py_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
                 w.line("impl.${op.name}(${args.finish()})")
             } else {
                 w.line("val = impl.${op.name}(${args.finish()})")
-                emit_py_write(mut w, "val", op.ret, 0)
+                emit_py_write(mut w, m, "val", op.ret, 0)
             }
             w.emit_template(PY_CB_FINISH_TMPL, tmpl_vars([tmpl_kv("pfx", pfx)]))
             w.dedent()
@@ -975,7 +1305,7 @@ priv fn emit_py_ctypes_wire_setup(mut w: CodeWriter, sym: str, svcs: Vec<str>, i
     w.line("self._lib.${sym}.restype = ctypes.c_uint32")
 }
 
-priv fn emit_py_ctypes_setup(mut w: CodeWriter, sym: str, mode: PassMode, params: Vec<ParamDef>, svcs: Vec<str>, ret: TypeRef, include_handle: bool) {
+priv fn emit_py_ctypes_setup(mut w: CodeWriter, c: Contract, sym: str, mode: PassMode, params: Vec<ParamDef>, svcs: Vec<str>, ret: TypeRef, include_handle: bool) {
     if mode == .Wire {
         emit_py_ctypes_wire_setup(mut w, sym, svcs, include_handle)
         return
@@ -985,17 +1315,50 @@ priv fn emit_py_ctypes_setup(mut w: CodeWriter, sym: str, mode: PassMode, params
     if include_handle { at.push_str("ctypes.c_uint64"); cnt += 1 }
     for s in svcs { if cnt > 0 { at.push_str(", ") }; at.push_str("ctypes.POINTER(_C_${s}_VTable)"); cnt += 1 }
     for p in params {
-        if cnt > 0 { at.push_str(", ") }
-        at.push_str(if p.ty.kind == .Slice { "ctypes.c_void_p, ctypes.c_size_t" } else { py_ctype(p.ty) })
-        cnt += 1
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) {
+                for _f in r.fields {
+                    if cnt > 0 { at.push_str(", ") }
+                    at.push_str("ctypes.c_void_p, ctypes.c_size_t")
+                    cnt += 1
+                }
+            }
+        } else {
+            if cnt > 0 { at.push_str(", ") }
+            at.push_str(if p.ty.kind == .Slice { "ctypes.c_void_p, ctypes.c_size_t" } else { py_ctype(p.ty) })
+            cnt += 1
+        }
     }
     w.line("self._lib.${sym}.argtypes = [${at.finish()}]")
     w.line("self._lib.${sym}.restype = ${py_ctype(ret)}")
 }
 
-priv fn py_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+priv fn py_first_default_idx(c: Contract, params: Vec<ParamDef>, allow_defaults: bool) -> u64 {
+    if !allow_defaults { return params.len() }
+    let idx = params.len()
+    while idx > 0 {
+        if format_py_default(c, params[idx - 1].default_val, params[idx - 1].ty, false).is_some() {
+            idx -= 1
+        } else {
+            break
+        }
+    }
+    idx
+}
+
+priv fn py_param_sig_with_svcs(c: Contract, params: Vec<ParamDef>, svcs: Vec<str>, allow_defaults: bool = false) -> str {
+    let def_start = py_first_default_idx(c, params, allow_defaults && svcs.is_empty())
     let b = std.text.Builder.new()
-    for p in params { b.push_str(", ${p.name}: ${py_type(p.ty)}") }
+    for i in 0..params.len() {
+        let p = params[i]
+        let ds = if i >= def_start {
+            match format_py_default(c, p.default_val, p.ty, false) {
+                .Some(dv) => " = ${dv}"
+                .None => ""
+            }
+        } else { "" }
+        b.push_str(", ${p.name}: ${py_type(p.ty)}${ds}")
+    }
     for s in svcs { b.push_str(", ${to_snake(s)}: ${s}") }
     b.finish()
 }
@@ -1016,7 +1379,7 @@ priv fn py_vt_tuple_arg(svcs: Vec<str>) -> str {
     b.finish()
 }
 
-priv fn py_direct_args_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+priv fn py_direct_args_with_svcs(c: Contract, params: Vec<ParamDef>, svcs: Vec<str>) -> str {
     let b = std.text.Builder.new()
     let cnt: u64 = 0
     for s in svcs {
@@ -1024,7 +1387,7 @@ priv fn py_direct_args_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
         b.push_str("ctypes.byref(_vt_${to_snake(s)})")
         cnt += 1
     }
-    let rest = py_direct_args(params)
+    let rest = py_direct_args(c, params)
     if !rest.is_empty() {
         if cnt > 0 { b.push_str(", ") }
         b.push_str(rest)
@@ -1038,40 +1401,76 @@ priv fn py_param_sig(params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
-priv fn py_direct_args(params: Vec<ParamDef>) -> str {
+priv fn py_direct_args(c: Contract, params: Vec<ParamDef>) -> str {
     let b = std.text.Builder.new()
+    let cnt: u64 = 0
     for i in 0..params.len() {
-        if i > 0 { b.push_str(", ") }
         let p = params[i]
-        if p.ty.kind == .Record {
-            b.push_str("${p.name}._to_c()")
-        } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
-            if p.ty.args[0].kind == .Record {
-                b.push_str("(_C_${p.ty.args[0].name} * len(${p.name}))(*[x._to_c() for x in ${p.name}]), len(${p.name})")
-            } else {
-                b.push_str("(${py_ctype(p.ty.args[0])} * len(${p.name}))(*${p.name}), len(${p.name})")
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) {
+                for f in r.fields {
+                    if cnt > 0 { b.push_str(", ") }
+                    let col = "${p.name}.${f.name}"
+                    if f.ty.kind == .Record {
+                        b.push_str("(_C_${f.ty.name} * len(${col}))(*[x._to_c() for x in ${col}]), len(${col})")
+                    } else {
+                        b.push_str("(${py_ctype(f.ty)} * len(${col}))(*${col}), len(${col})")
+                    }
+                    cnt += 1
+                }
             }
         } else {
-            b.push_str(p.name)
+            if cnt > 0 { b.push_str(", ") }
+            if p.ty.kind == .Record {
+                b.push_str("${p.name}._to_c()")
+            } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+                if p.ty.args[0].kind == .Record {
+                    b.push_str("(_C_${p.ty.args[0].name} * len(${p.name}))(*[x._to_c() for x in ${p.name}]), len(${p.name})")
+                } else {
+                    b.push_str("(${py_ctype(p.ty.args[0])} * len(${p.name}))(*${p.name}), len(${p.name})")
+                }
+            } else {
+                b.push_str(p.name)
+            }
+            cnt += 1
         }
     }
     b.finish()
 }
 
-priv fn emit_py_fn(mut w: CodeWriter, lf: LoweredFn) {
+priv fn emit_py_soa_view_checks(mut w: CodeWriter, c: Contract, params: Vec<ParamDef>) {
+    for p in params {
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) && r.fields.len() >= 2 {
+                let f0 = r.fields[0].name
+                let cond = std.text.Builder.new()
+                for fi in 1..r.fields.len() {
+                    if fi > 1 { cond.push_str(" or ") }
+                    cond.push_str("len(${p.name}.${r.fields[fi].name}) != len(${p.name}.${f0})")
+                }
+                w.open("if ${cond.finish()}:")
+                w.line("raise ValueError(\"${r.name}SoAView column length mismatch\")")
+                w.dedent()
+            }
+        }
+    }
+}
+
+priv fn emit_py_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let f = lf.def
     if lf.is_async {
-        w.open("async def ${f.name}(self${py_param_sig_with_svcs(f.params, lf.svcs)}) -> ${py_type(f.ret)}:")
+        w.open("async def ${f.name}(self${py_param_sig_with_svcs(m.c, f.params, lf.svcs, true)}) -> ${py_type(f.ret)}:")
+        emit_doc_py_docstring(mut w, f.doc)
         emit_py_svc_setup(mut w, "self._lib", lf.svcs)
         w.line("w = PlasmaWireWriter()")
-        for p in f.params { emit_py_write(mut w, p.name, p.ty, 0) }
+        for p in f.params { emit_py_write(mut w, m, p.name, p.ty, 0) }
         let vtp = py_vt_tuple_arg(lf.svcs)
         w.line("h = self._start_async(\"${f.c_symbol}_start\", w.finish()${if vtp.is_empty() { "" } else { ", None, ${vtp}" }})")
         w.line("out = await self._await_async(h)")
         if lf.has_error || !lf.is_void {
             w.line("r = PlasmaWireReader(out)")
             if lf.has_error { w.line("if r.read_u8() != 0: raise _dec_${to_snake(f.error_type)}(r)") }
-            if !lf.is_void { w.line("return ${py_read_expr(f.ret)}") }
+            if !lf.is_void { w.line("return ${py_read_expr(m, f.ret, "self._lib")}") }
         }
         w.dedent()
         w.blank()
@@ -1079,13 +1478,14 @@ priv fn emit_py_fn(mut w: CodeWriter, lf: LoweredFn) {
     }
     if lf.uses_stream_sink {
         let cap_p = safe_injected_param(f.params, "capacity", "stream_capacity")
-        w.open("async def ${f.name}(self${py_param_sig_with_svcs(f.params, lf.svcs)}, ${cap_p}: int = 64) -> AsyncIterator[${py_type(f.ret)}]:")
+        w.open("async def ${f.name}(self${py_param_sig_with_svcs(m.c, f.params, lf.svcs, false)}, ${cap_p}: int = 64) -> AsyncIterator[${py_type(f.ret)}]:")
+        emit_doc_py_docstring(mut w, f.doc)
         emit_py_svc_setup(mut w, "self._lib", lf.svcs)
         w.line("w = PlasmaWireWriter()")
-        for p in f.params { emit_py_write(mut w, p.name, p.ty, 0) }
+        for p in f.params { emit_py_write(mut w, m, p.name, p.ty, 0) }
         let vtp = py_vt_tuple_arg(lf.svcs)
         w.line("sub = self._subscribe_stream(\"${f.c_symbol}_subscribe\", w.finish(), ${cap_p}${if vtp.is_empty() { "" } else { ", None, ${vtp}" }})")
-        let dec_lam = if f.ret.kind == .Unit { "lambda _r: None" } else { "lambda r: ${py_read_expr(f.ret)}" }
+        let dec_lam = if f.ret.kind == .Unit { "lambda _r: None" } else { "lambda r: ${py_read_expr(m, f.ret, "self._lib")}" }
         w.line("_it = self._iter_stream(sub, ${dec_lam})")
         w.open("try:")
         w.open("async for _item in _it:")
@@ -1099,10 +1499,12 @@ priv fn emit_py_fn(mut w: CodeWriter, lf: LoweredFn) {
         w.blank()
         return
     }
-    w.open("def ${f.name}(self${py_param_sig_with_svcs(f.params, lf.svcs)}) -> ${py_type(f.ret)}:")
+    w.open("def ${f.name}(self${py_param_sig_with_svcs(m.c, f.params, lf.svcs, true)}) -> ${py_type(f.ret)}:")
+    emit_doc_py_docstring(mut w, f.doc)
+    emit_py_soa_view_checks(mut w, m.c, f.params)
     emit_py_svc_setup(mut w, "self._lib", lf.svcs)
     if f.pass_mode != .Wire {
-        let args = py_direct_args_with_svcs(f.params, lf.svcs)
+        let args = py_direct_args_with_svcs(m.c, f.params, lf.svcs)
         w.line("self._ensure_thread()")
         if lf.is_void {
             w.line("self._lib.${f.c_symbol}(${args})")
@@ -1114,32 +1516,32 @@ priv fn emit_py_fn(mut w: CodeWriter, lf: LoweredFn) {
         }
     } else {
         w.line("w = PlasmaWireWriter()")
-        for p in f.params { emit_py_write(mut w, p.name, p.ty, 0) }
+        for p in f.params { emit_py_write(mut w, m, p.name, p.ty, 0) }
         let vtp = py_vt_tuple_arg(lf.svcs)
         w.line("out = self._call_wire(\"${f.c_symbol}\", w.finish()${if vtp.is_empty() { "" } else { ", None, ${vtp}" }})")
         w.line("r = PlasmaWireReader(out)")
         if lf.has_error { w.line("if r.read_u8() != 0: raise _dec_${to_snake(f.error_type)}(r)") }
-        if !lf.is_void { w.line("return ${py_read_expr(f.ret)}") }
+        if !lf.is_void { w.line("return ${py_read_expr(m, f.ret, "self._lib")}") }
     }
     w.dedent()
     w.blank()
 }
 
-priv fn emit_py_record_codec(mut w: CodeWriter, r: RecordDef) {
+priv fn emit_py_record_codec(mut w: CodeWriter, m: LoweredModule, r: RecordDef) {
     let sn = to_snake(r.name)
     w.open("def _enc_${sn}(w: PlasmaWireWriter, v: ${r.name}) -> None:")
     if r.fields.is_empty() { w.line("pass") }
-    for f in r.fields { emit_py_write(mut w, "v.${f.name}", f.ty, 0) }
+    for f in r.fields { emit_py_write(mut w, m, "v.${f.name}", f.ty, 0) }
     w.dedent()
     w.open("def _dec_${sn}(r: PlasmaWireReader) -> ${r.name}:")
     w.open("return ${r.name}(")
-    for f in r.fields { w.line("${f.name}=${py_read_expr(f.ty)},") }
+    for f in r.fields { w.line("${f.name}=${py_read_expr(m, f.ty, "None")},") }
     w.close(")")
     w.dedent()
     w.blank()
 }
 
-priv fn emit_py_enum_codec(mut w: CodeWriter, e: EnumDef) {
+priv fn emit_py_enum_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef) {
     let sn = to_snake(e.name)
     if e.is_c_style {
         w.line("def _enc_${sn}(w: PlasmaWireWriter, v: ${e.name}) -> None: w.write_u32(int(v))")
@@ -1151,7 +1553,7 @@ priv fn emit_py_enum_codec(mut w: CodeWriter, e: EnumDef) {
     for v in e.variants {
         w.open("if isinstance(v, ${e.name}_${v.name}):")
         w.line("w.write_u32(${v.tag})")
-        for f in v.fields { emit_py_write(mut w, "v.${f.name}", f.ty, 0) }
+        for f in v.fields { emit_py_write(mut w, m, "v.${f.name}", f.ty, 0) }
         w.line("return")
         w.dedent()
     }
@@ -1163,7 +1565,7 @@ priv fn emit_py_enum_codec(mut w: CodeWriter, e: EnumDef) {
         let args = std.text.Builder.new()
         for i in 0..v.fields.len() {
             if i > 0 { args.push_str(", ") }
-            args.push_str("${v.fields[i].name}=${py_read_expr(v.fields[i].ty)}")
+            args.push_str("${v.fields[i].name}=${py_read_expr(m, v.fields[i].ty, "None")}")
         }
         w.line("if tag == ${v.tag}: return ${e.name}_${v.name}(${args.finish()})")
     }
@@ -1172,7 +1574,7 @@ priv fn emit_py_enum_codec(mut w: CodeWriter, e: EnumDef) {
     w.blank()
 }
 
-priv fn emit_py_error_codec(mut w: CodeWriter, e: EnumDef) {
+priv fn emit_py_error_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef) {
     let sn = to_snake(e.name)
     w.open("def _dec_${sn}(r: PlasmaWireReader) -> ${e.name}:")
     w.line("tag = r.read_u32()")
@@ -1180,7 +1582,7 @@ priv fn emit_py_error_codec(mut w: CodeWriter, e: EnumDef) {
         let args = std.text.Builder.new()
         for i in 0..v.fields.len() {
             if i > 0 { args.push_str(", ") }
-            args.push_str("${py_read_expr(v.fields[i].ty)}")
+            args.push_str(py_read_expr(m, v.fields[i].ty, "None"))
         }
         w.line("if tag == ${v.tag}: return ${e.name}_${v.name}(${args.finish()})")
     }
@@ -1190,7 +1592,7 @@ priv fn emit_py_error_codec(mut w: CodeWriter, e: EnumDef) {
     for v in e.variants {
         w.open("if isinstance(err, ${e.name}_${v.name}):")
         w.line("w.write_u32(${v.tag})")
-        for f in v.fields { emit_py_write(mut w, "err.${f.name}", f.ty, 0) }
+        for f in v.fields { emit_py_write(mut w, m, "err.${f.name}", f.ty, 0) }
         w.line("return")
         w.dedent()
     }
@@ -1199,7 +1601,7 @@ priv fn emit_py_error_codec(mut w: CodeWriter, e: EnumDef) {
     w.blank()
 }
 
-priv fn emit_py_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
+priv fn emit_py_write(mut w: CodeWriter, m: LoweredModule, expr: str, t: TypeRef, d: u64) {
     match t.kind {
         .Unit => {}
         .Bool => w.line("w.write_bool(${expr})")
@@ -1210,25 +1612,36 @@ priv fn emit_py_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .I32 => w.line("w.write_i32(${expr})")
         .U32 => w.line("w.write_u32(${expr})")
         .I64 => w.line("w.write_i64(${expr})")
-        .U64 => w.line("w.write_u64(${expr})")
+        .U64 | .Instant => w.line("w.write_u64(${expr})")
         .F32 => w.line("w.write_f32(${expr})")
         .F64 => w.line("w.write_f64(${expr})")
-        .Str => w.line("w.write_str(${expr})")
+        .Str | .Url => w.line("w.write_str(${expr})")
         .Bytes => w.line("w.write_bytes(${expr})")
-        .Record | .Enum | .Error => w.line("_enc_${to_snake(t.name)}(w, ${expr})")
-        .VecOf | .Slice => {
+        .Duration => w.line("w.write_duration(${expr})")
+        .Timestamp => w.line("w.write_timestamp(${expr})")
+        .Uuid => w.line("w.write_uuid(${expr})")
+        .Record | .Enum | .Error | .Refined => w.line("_enc_${to_snake(t.name)}(w, ${expr})")
+        .VecOf | .Slice | .SetOf => {
             if t.args.len() > 0 {
                 w.line("w.write_u32(len(${expr}))")
                 w.open("for _it_${d} in ${expr}:")
-                emit_py_write(mut w, "_it_${d}", t.args[0], d + 1)
+                emit_py_write(mut w, m, "_it_${d}", t.args[0], d + 1)
                 w.dedent()
+            }
+        }
+        .BoxOf => {
+            if t.args.len() > 0 { emit_py_write(mut w, m, expr, t.args[0], d + 1) }
+        }
+        .Tuple => {
+            for ti in 0..t.args.len() {
+                emit_py_write(mut w, m, "${expr}[${ti}]", t.args[ti], d + 1)
             }
         }
         .Opt => {
             if t.args.len() > 0 {
                 w.open("if ${expr} is not None:")
                 w.line("w.write_u8(1)")
-                emit_py_write(mut w, expr, t.args[0], d + 1)
+                emit_py_write(mut w, m, expr, t.args[0], d + 1)
                 w.dedent()
                 w.open("else:")
                 w.line("w.write_u8(0)")
@@ -1239,12 +1652,23 @@ priv fn emit_py_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
             if t.args.len() >= 2 {
                 w.line("w.write_u32(len(${expr}))")
                 w.open("for _k_${d}, _v_${d} in ${expr}.items():")
-                emit_py_write(mut w, "_k_${d}", t.args[0], d + 1)
-                emit_py_write(mut w, "_v_${d}", t.args[1], d + 1)
+                emit_py_write(mut w, m, "_k_${d}", t.args[0], d + 1)
+                emit_py_write(mut w, m, "_v_${d}", t.args[1], d + 1)
                 w.dedent()
             }
         }
-        _ => w.line("w.write_u64(${expr}._handle)")
+        .SoAView => {
+            if m.c.find_record(t.name) is .Some(r) {
+                for f in r.fields {
+                    w.line("w.write_u32(len(${expr}.${f.name}))")
+                    w.open("for _it_${d}_${f.name} in ${expr}.${f.name}:")
+                    emit_py_write(mut w, m, "_it_${d}_${f.name}", f.ty, d + 1)
+                    w.dedent()
+                }
+            }
+        }
+        .Object => w.line("w.write_u64(${expr}._handle)")
+        .OwnedSlice | .SoA => {}
     }
 }
 
@@ -1257,7 +1681,7 @@ priv fn py_zero_literal(t: TypeRef) -> str {
     }
 }
 
-priv fn py_read_expr(t: TypeRef) -> str {
+priv fn py_read_expr(m: LoweredModule, t: TypeRef, lib_expr: str) -> str {
     match t.kind {
         .Unit => "None"
         .Bool => "r.read_bool()"
@@ -1268,15 +1692,49 @@ priv fn py_read_expr(t: TypeRef) -> str {
         .I32 => "r.read_i32()"
         .U32 => "r.read_u32()"
         .I64 => "r.read_i64()"
-        .U64 => "r.read_u64()"
+        .U64 | .Instant => "r.read_u64()"
         .F32 => "r.read_f32()"
         .F64 => "r.read_f64()"
-        .Str => "r.read_str()"
+        .Str | .Url => "r.read_str()"
         .Bytes => "r.read_bytes()"
-        .Record | .Enum | .Error => "_dec_${to_snake(t.name)}(r)"
-        .VecOf | .Slice => if t.args.len() > 0 { "[${py_read_expr(t.args[0])} for _ in range(r.read_u32())]" } else { "[]" }
-        .Opt => if t.args.len() > 0 { "(${py_read_expr(t.args[0])} if r.read_u8() != 0 else None)" } else { "None" }
-        .MapOf => if t.args.len() >= 2 { "{${py_read_expr(t.args[0])}: ${py_read_expr(t.args[1])} for _ in range(r.read_u32())}" } else { "{}" }
-        _ => "None"
+        .Duration => "r.read_duration()"
+        .Timestamp => "r.read_timestamp()"
+        .Uuid => "r.read_uuid()"
+        .Record | .Enum | .Error | .Refined => "_dec_${to_snake(t.name)}(r)"
+        .VecOf | .Slice => if t.args.len() > 0 { "r.read_list(lambda r: ${py_read_expr(m, t.args[0], lib_expr)})" } else { "[]" }
+        .SetOf => if t.args.len() > 0 { "r.read_set(lambda r: ${py_read_expr(m, t.args[0], lib_expr)})" } else { "set()" }
+        .BoxOf => if t.args.len() > 0 { "r.read_box(lambda r: ${py_read_expr(m, t.args[0], lib_expr)})" } else { "0" }
+        .Tuple => {
+            let b = std.text.Builder.new()
+            b.push_str("(")
+            for ti in 0..t.args.len() {
+                if ti > 0 { b.push_str(", ") }
+                b.push_str(py_read_expr(m, t.args[ti], lib_expr))
+            }
+            if t.args.len() == 1 { b.push_str(",") }
+            b.push_str(")")
+            b.finish()
+        }
+        .OwnedSlice => {
+            if t.args.len() > 0 {
+                let drop_sym = match m.find_slice_elem(t.args[0]) {
+                    .Some(oe) => oe.drop_sym
+                    .None => "${m.pfx}_slice_drop_${elem_type_key(t.args[0])}"
+                }
+                "OwnedSlice(r.read_u64(), r.read_u64(), r.read_u64(), r.read_u64(), ${py_ctype(t.args[0])}, ${lib_expr}.${drop_sym})"
+            } else { "None" }
+        }
+        .SoA => {
+            if m.find_soa(t.name) is .Some(lsoa) {
+                let b = std.text.Builder.new()
+                b.push_str("${lsoa.name}SoA(r.read_u64(), r.read_u64(), ${lib_expr}.${lsoa.drop_sym}")
+                for _f in lsoa.def.fields { b.push_str(", r.read_u64()") }
+                b.push_str(")")
+                b.finish()
+            } else { "None" }
+        }
+        .Opt => if t.args.len() > 0 { "r.read_opt(lambda r: ${py_read_expr(m, t.args[0], lib_expr)})" } else { "None" }
+        .MapOf => if t.args.len() >= 2 { "r.read_map(lambda r: ${py_read_expr(m, t.args[0], lib_expr)}, lambda r: ${py_read_expr(m, t.args[1], lib_expr)})" } else { "{}" }
+        .Object | .SoAView => "None"
     }
 }

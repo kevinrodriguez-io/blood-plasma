@@ -202,14 +202,49 @@ private struct PlasmaWireWriter {
     mutating func writeF64(_ v: Double) { writeU64(v.bitPattern) }
     mutating func writeStr(_ s: String) { let utf8 = Array(s.utf8); writeU32(UInt32(utf8.count)); bytes.append(contentsOf: utf8) }
     mutating func writeBytes(_ d: Data) { writeU32(UInt32(d.count)); bytes.append(contentsOf: d) }
+{{#if has_duration}}
+    mutating func writeDuration(_ d: Duration) {
+        let c = d.components
+        let (secNs, ov1) = c.seconds.multipliedReportingOverflow(by: 1_000_000_000)
+        let (ns, ov2) = secNs.addingReportingOverflow(c.attoseconds / 1_000_000_000)
+        precondition(!ov1 && !ov2, "Blood Plasma Duration out of Int64 nanosecond range")
+        writeI64(ns)
+    }
+{{/if}}
+{{#if has_timestamp}}
+    mutating func writeTimestamp(_ d: Date) {
+        let t = d.timeIntervalSince1970
+        precondition(t.isFinite && t >= -9_223_372_036.0 && t <= 9_223_372_036.0, "Blood Plasma Timestamp out of Int64 nanosecond range")
+        let sec = floor(t)
+        let sub = (t - sec) * 1_000_000_000.0
+        let (secNs, ov1) = Int64(sec).multipliedReportingOverflow(by: 1_000_000_000)
+        let (ns, ov2) = secNs.addingReportingOverflow(Int64(sub.rounded()))
+        precondition(!ov1 && !ov2, "Blood Plasma Timestamp out of Int64 nanosecond range")
+        writeI64(ns)
+    }
+{{/if}}
+{{#if has_uuid}}
+    mutating func writeUuid(_ u: UUID) {
+        withUnsafeBytes(of: u.uuid) { bytes.append(contentsOf: $0) }
+    }
+{{/if}}
+{{#if has_url}}
+    mutating func writeUrl(_ u: URL) { writeStr(u.absoluteString) }
+{{/if}}
 }
 
 private struct PlasmaWireReader {
     let bytes: [UInt8]
     var pos: Int = 0
+    var depth: Int = 0
     @inline(__always) private func ensure(_ n: Int) throws {
         guard n >= 0, n <= bytes.count - pos else { throw PlasmaRuntimeError.wireDecode("truncated wire buffer") }
     }
+    mutating func enterDepth() throws {
+        depth += 1
+        if depth > 64 { throw PlasmaRuntimeError.wireDecode("max wire depth exceeded") }
+    }
+    mutating func leaveDepth() { if depth > 0 { depth -= 1 } }
     mutating func readU8() throws -> UInt8 { try ensure(1); defer { pos += 1 }; return bytes[pos] }
     mutating func readI8() throws -> Int8 { Int8(bitPattern: try readU8()) }
     mutating func readBool() throws -> Bool { try readU8() != 0 }
@@ -233,11 +268,50 @@ private struct PlasmaWireReader {
     mutating func readBytes() throws -> Data {
         let n = Int(try readU32()); try ensure(n); let d = Data(bytes[pos..<(pos + n)]); pos += n; return d
     }
+{{#if has_duration}}
+    mutating func readDuration() throws -> Duration { Duration.nanoseconds(try readI64()) }
+{{/if}}
+{{#if has_timestamp}}
+    mutating func readTimestamp() throws -> Date {
+        let ns = try readI64()
+        let sec = Double(ns / 1_000_000_000)
+        let rem = Double(ns % 1_000_000_000) / 1_000_000_000.0
+        return Date(timeIntervalSince1970: sec + rem)
+    }
+{{/if}}
+{{#if has_uuid}}
+    mutating func readUuid() throws -> UUID {
+        try ensure(16)
+        let p = pos; pos += 16
+        return UUID(uuid: (
+            bytes[p], bytes[p+1], bytes[p+2], bytes[p+3],
+            bytes[p+4], bytes[p+5], bytes[p+6], bytes[p+7],
+            bytes[p+8], bytes[p+9], bytes[p+10], bytes[p+11],
+            bytes[p+12], bytes[p+13], bytes[p+14], bytes[p+15]
+        ))
+    }
+{{/if}}
+{{#if has_url}}
+    mutating func readUrl() throws -> URL {
+        let s = try readStr()
+        guard let u = URL(string: s) else { throw PlasmaRuntimeError.wireDecode("invalid URL: \(s)") }
+        return u
+    }
+{{/if}}
     mutating func readList<T>(_ elem: (inout PlasmaWireReader) throws -> T) throws -> [T] {
+        try enterDepth(); defer { leaveDepth() }
         let n = Int(try readU32()); var a: [T] = []; a.reserveCapacity(min(n, bytes.count - pos))
         for _ in 0..<n { a.append(try elem(&self)) }; return a
     }
+{{#if has_sets}}
+    mutating func readSet<T: Hashable>(_ elem: (inout PlasmaWireReader) throws -> T) throws -> Set<T> {
+        try enterDepth(); defer { leaveDepth() }
+        let n = Int(try readU32()); var s: Set<T> = []; s.reserveCapacity(min(n, bytes.count - pos))
+        for _ in 0..<n { s.insert(try elem(&self)) }; return s
+    }
+{{/if}}
     mutating func readMap<K: Hashable, V>(key: (inout PlasmaWireReader) throws -> K, val: (inout PlasmaWireReader) throws -> V) throws -> [K: V] {
+        try enterDepth(); defer { leaveDepth() }
         let n = Int(try readU32()); var m: [K: V] = [:]
         for _ in 0..<n { let k = try key(&self); m[k] = try val(&self) }; return m
     }
@@ -448,6 +522,69 @@ private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
     }
 }
 {{/if}}
+{{#if has_owned_slices}}
+
+/// Zero-copy owned slice backed by Blood memory (`plasma_rt.OwnedSlice<T>`).
+/// Use `withUnsafeBufferPointer` for thread-safe scoped access that cannot race with `close()`.
+public final class PlasmaOwnedSlice<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ptr: UInt64
+    private var _count: Int
+    public let capacity: Int
+    private var handle: UInt64
+    private let dropFn: @Sendable (UInt64) -> UInt32
+
+    internal init(ptr: UInt64, count: Int, capacity: Int, handle: UInt64, dropFn: @escaping @Sendable (UInt64) -> UInt32) {
+        self.ptr = ptr
+        self._count = count
+        self.capacity = capacity
+        self.handle = handle
+        self.dropFn = dropFn
+    }
+
+    public var count: Int { lock.lock(); defer { lock.unlock() }; return _count }
+    public var isEmpty: Bool { count == 0 }
+
+    @available(*, deprecated, message: "Use withUnsafeBufferPointer(_:) or copyArray() for race-free scoped access")
+    public var unsafeBuffer: UnsafeBufferPointer<T> {
+        lock.lock()
+        let p = ptr; let n = _count; let h = handle
+        lock.unlock()
+        guard n > 0, h != 0, let raw = UnsafeRawPointer(bitPattern: UInt(p)) else {
+            return UnsafeBufferPointer(start: nil, count: 0)
+        }
+        return UnsafeBufferPointer(start: raw.assumingMemoryBound(to: T.self), count: n)
+    }
+
+    public func withUnsafeBufferPointer<R>(_ body: (UnsafeBufferPointer<T>) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        let buf: UnsafeBufferPointer<T>
+        if _count > 0, handle != 0, let raw = UnsafeRawPointer(bitPattern: UInt(ptr)) {
+            buf = UnsafeBufferPointer(start: raw.assumingMemoryBound(to: T.self), count: _count)
+        } else {
+            buf = UnsafeBufferPointer(start: nil, count: 0)
+        }
+        return try body(buf)
+    }
+
+    public func copyArray() -> [T] {
+        withUnsafeBufferPointer { Array($0) }
+    }
+
+    public func close() {
+        lock.lock()
+        let h = handle
+        handle = 0
+        ptr = 0
+        _count = 0
+        lock.unlock()
+        if h != 0 { _ = dropFn(h) }
+    }
+
+    deinit { close() }
+}
+{{/if}}
 "#
 
 const SWIFT_PACKAGE_TMPL: str = r#"
@@ -590,13 +727,16 @@ pub fn gen_swift_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     w.emit_template(SWIFT_RUNTIME_ERROR_AND_WIRE_TMPL, vars)
     w.blank()
 
-    for lr in m.records { emit_swift_record(mut w, m.pfx, lr.def) }
-    for e in m.c.enums { emit_swift_enum(mut w, e, false) }
-    for e in m.c.errors { emit_swift_enum(mut w, e, true) }
-    for lr in m.records { emit_swift_record_codec(mut w, lr.def) }
-    for e in m.c.enums { emit_swift_enum_codec(mut w, e) }
-    for e in m.c.errors { emit_swift_enum_codec(mut w, e) }
-    for ls in m.services { emit_swift_service(mut w, m.pfx, ls) }
+    for rf in m.c.refined_types { emit_swift_refined_type(mut w, m.c, rf) }
+    for lr in m.records { emit_swift_record(mut w, m.c, m.pfx, lr.def) }
+    for lsoa in m.soa_records { emit_swift_soa_types(mut w, m.pfx, lsoa) }
+    for e in m.c.enums { emit_swift_enum(mut w, m.c, e, false) }
+    for e in m.c.errors { emit_swift_enum(mut w, m.c, e, true) }
+    for rf in m.c.refined_types { emit_swift_refined_codec(mut w, m, rf) }
+    for lr in m.records { emit_swift_record_codec(mut w, m, lr.def) }
+    for e in m.c.enums { emit_swift_enum_codec(mut w, m, e) }
+    for e in m.c.errors { emit_swift_enum_codec(mut w, m, e) }
+    for ls in m.services { emit_swift_service(mut w, m, ls) }
     for lf in m.functions { emit_swift_fn(mut w, m, lf) }
     for lo in m.objects { emit_swift_object(mut w, m, lo) }
 
@@ -609,6 +749,22 @@ pub fn gen_swift_package(c: Contract) -> str {
     let w = CodeWriter.new("    ")
     w.emit_template(SWIFT_PACKAGE_TMPL, m.base_vars())
     w.finish()
+}
+
+priv fn swift_c_elem_type(pfx: str, t: TypeRef) -> str {
+    match t.kind {
+        .Record => "${pfx}_${t.name}"
+        .Enum => "UInt32"
+        _ => swift_type(t)
+    }
+}
+
+priv fn swift_ret_type(pfx: str, t: TypeRef) -> str {
+    match t.kind {
+        .OwnedSlice => if t.args.len() > 0 { "PlasmaOwnedSlice<${swift_c_elem_type(pfx, t.args[0])}>" } else { "PlasmaOwnedSlice<UInt8>" }
+        .Opt => if t.args.len() > 0 && t.args[0].kind == .OwnedSlice { "${swift_ret_type(pfx, t.args[0])}?" } else { swift_type(t) }
+        _ => swift_type(t)
+    }
 }
 
 /// Generates a binary-target `Package.swift` pointing to a packaged `.xcframework`
@@ -647,27 +803,219 @@ priv fn swift_type(t: TypeRef) -> str {
         .U8 => "UInt8"
         .U16 => "UInt16"
         .U32 => "UInt32"
-        .U64 => "UInt64"
+        .U64 | .Instant => "UInt64"
         .F32 => "Float"
         .F64 => "Double"
         .Str => "String"
         .Bytes => "Data"
+        .Duration => "Duration"
+        .Timestamp => "Date"
+        .Uuid => "UUID"
+        .Url => "URL"
         .Slice | .VecOf => if t.args.len() > 0 { "[${swift_type(t.args[0])}]" } else { "[UInt8]" }
+        .SetOf => if t.args.len() > 0 { "Set<${swift_type(t.args[0])}>" } else { "Set<String>" }
+        .BoxOf => if t.args.len() > 0 { swift_type(t.args[0]) } else { "UInt8" }
+        .OwnedSlice => if t.args.len() > 0 { "PlasmaOwnedSlice<${swift_type(t.args[0])}>" } else { "PlasmaOwnedSlice<UInt8>" }
+        .SoA => "${t.name}SoA"
+        .SoAView => "${t.name}SoAView"
         .Opt => if t.args.len() > 0 { "${swift_type(t.args[0])}?" } else { "UInt8?" }
         .MapOf => if t.args.len() >= 2 { "[${swift_type(t.args[0])}: ${swift_type(t.args[1])}]" } else { "[String: String]" }
-        .Record | .Enum | .Object | .Error => t.name.clone()
+        .Tuple => {
+            let b = std.text.Builder.new()
+            b.push_str("(")
+            for i in 0..t.args.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_str(swift_type(t.args[i]))
+            }
+            b.push_str(")")
+            b.finish()
+        }
+        .Record | .Enum | .Object | .Error | .Refined => t.name.clone()
     }
 }
 
-priv fn emit_swift_record(mut w: CodeWriter, pfx: str, r: RecordDef) {
+priv fn swift_type_has_tuple(c: Contract, t: TypeRef, depth: u64) -> bool {
+    if depth > 8 { return false }
+    if t.kind is .Tuple | .OwnedSlice | .SoA | .SoAView { return true }
+    if t.kind == .Refined {
+        if c.find_refined(t.name) is .Some(rf) {
+            return swift_type_has_tuple(c, rf.base, depth + 1)
+        }
+    }
+    for a in t.args {
+        if swift_type_has_tuple(c, a, depth + 1) { return true }
+    }
+    if t.kind == .Record {
+        if c.find_record(t.name) is .Some(r) {
+            for f in r.fields { if swift_type_has_tuple(c, f.ty, depth + 1) { return true } }
+        }
+    }
+    if t.kind == .Enum {
+        if c.find_enum(t.name) is .Some(e) {
+            for v in e.variants {
+                for f in v.fields { if swift_type_has_tuple(c, f.ty, depth + 1) { return true } }
+            }
+        }
+    }
+    if t.kind == .Error {
+        if c.find_error(t.name) is .Some(e) {
+            for v in e.variants {
+                for f in v.fields { if swift_type_has_tuple(c, f.ty, depth + 1) { return true } }
+            }
+        }
+    }
+    false
+}
+
+priv fn emit_swift_refined_type(mut w: CodeWriter, c: Contract, rf: RefinedDef) {
+    let bt = swift_type(rf.base)
+    let len_e = if rf.base.kind == .Str { "value.utf8.count" } else if rf.base.kind is .Bytes | .VecOf | .SetOf | .MapOf { "value.count" } else { "" }
+    let pred = translate_refinement_pred(rf.predicate, "value", rf.base, .CLike, "", "", len_e)
+    let proto = if swift_type_has_tuple(c, rf.base, 0) { "Sendable" } else { "Sendable, Equatable, Hashable, Codable" }
+    emit_doc_slash3(mut w, append_doc_note(rf.doc, "Refinement invariant: `${rf.predicate}`"))
+    w.open("public struct ${rf.name}: ${proto} {")
+    w.line("public let value: ${bt}")
+    w.line("public static func check(_ value: ${bt}) -> Bool { ${pred} }")
+    w.open("public init(_ value: ${bt}) throws {")
+    w.open("guard Self.check(value) else {")
+    w.line("throw PlasmaRuntimeError.wireDecode(\"${rf.name} refinement failed (${escape_string_lit(rf.predicate)}): \\(value)\")")
+    w.close("}")
+    w.line("self.value = value")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_swift_refined_codec(mut w: CodeWriter, m: LoweredModule, rf: RefinedDef) {
+    let sn = to_snake(rf.name)
+    w.open("private func enc_${sn}(_ w: inout PlasmaWireWriter, _ v: ${rf.name}) {")
+    emit_swift_write(mut w, m, "v.value", rf.base, 0)
+    w.close("}")
+    w.open("private func dec_${sn}(_ r: inout PlasmaWireReader) throws -> ${rf.name} {")
+    w.line("let raw: ${swift_type(rf.base)} = ${swift_read_expr(m, rf.base)}")
+    w.line("return try ${rf.name}(raw)")
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_swift_soa_types(mut w: CodeWriter, pfx: str, lsoa: LoweredSoA) {
+    let r = lsoa.def
+    emit_doc_slash3(mut w, append_doc_note(r.doc, "Zero-copy column input view for `${r.name}.SoA.View`."))
+    w.open("public struct ${lsoa.name}SoAView: Sendable {")
+    for f in r.fields {
+        emit_doc_slash3(mut w, f.doc)
+        w.line("public var ${to_camel(f.name)}: [${swift_type(f.ty)}]")
+    }
+    let ip = std.text.Builder.new()
+    for i in 0..r.fields.len() {
+        if i > 0 { ip.push_str(", ") }
+        ip.push_str("${to_camel(r.fields[i].name)}: [${swift_type(r.fields[i].ty)}]")
+    }
+    w.open("public init(${ip.finish()}) {")
+    for f in r.fields {
+        let fnm = to_camel(f.name)
+        w.line("self.${fnm} = ${fnm}")
+    }
+    w.close("}")
+    w.close("}")
+    w.blank()
+
+    emit_doc_slash3(mut w, append_doc_note(r.doc, "Thread-safe zero-copy owned Structure-of-Arrays container (`${r.name}.SoA`). Prefer `withColumns` for race-free scoped access."))
+    w.open("public final class ${lsoa.name}SoA: @unchecked Sendable {")
+    w.line("private let lock = NSLock()")
+    w.line("private var _count: Int")
+    w.line("private var handle: UInt64")
+    for f in r.fields { w.line("private var col_${f.name}: UInt64") }
+    let cp = std.text.Builder.new()
+    cp.push_str("count: Int, handle: UInt64")
+    for f in r.fields { cp.push_str(", col_${f.name}: UInt64") }
+    w.open("internal init(${cp.finish()}) {")
+    w.line("self._count = count; self.handle = handle")
+    for f in r.fields { w.line("self.col_${f.name} = col_${f.name}") }
+    w.close("}")
+    w.line("public var count: Int { lock.lock(); defer { lock.unlock() }; return _count }")
+    w.line("public var isEmpty: Bool { count == 0 }")
+    for f in r.fields {
+        let st = swift_c_elem_type(pfx, f.ty)
+        emit_doc_slash3(mut w, f.doc)
+        w.line("@available(*, deprecated, message: \"Use withColumns(_:) or copyView() for race-free scoped access\")")
+        w.open("public var unsafe${to_pascal(f.name)}: UnsafeBufferPointer<${st}> {")
+        w.line("lock.lock(); let n = _count; let h = handle; let p = col_${f.name}; lock.unlock()")
+        w.line("guard n > 0, h != 0, let raw = UnsafeRawPointer(bitPattern: UInt(p)) else { return UnsafeBufferPointer(start: nil, count: 0) }")
+        w.line("return UnsafeBufferPointer(start: raw.assumingMemoryBound(to: ${st}.self), count: n)")
+        w.close("}")
+    }
+    let col_tys = std.text.Builder.new()
+    let col_args = std.text.Builder.new()
+    for i in 0..r.fields.len() {
+        let fl = r.fields[i]
+        let st = swift_c_elem_type(pfx, fl.ty)
+        if i > 0 { col_tys.push_str(", "); col_args.push_str(", ") }
+        col_tys.push_str("UnsafeBufferPointer<${st}>")
+        col_args.push_str("_b_${fl.name}")
+    }
+    w.open("public func withColumns<R>(_ body: (${col_tys.finish()}) throws -> R) rethrows -> R {")
+    w.line("lock.lock(); defer { lock.unlock() }")
+    for fl in r.fields {
+        let st = swift_c_elem_type(pfx, fl.ty)
+        w.line("let _b_${fl.name}: UnsafeBufferPointer<${st}> = (_count > 0 && handle != 0) ? (UnsafeRawPointer(bitPattern: UInt(col_${fl.name})).map { UnsafeBufferPointer(start: $0.assumingMemoryBound(to: ${st}.self), count: _count) } ?? UnsafeBufferPointer(start: nil, count: 0)) : UnsafeBufferPointer(start: nil, count: 0)")
+    }
+    w.line("return try body(${col_args.finish()})")
+    w.close("}")
+    w.open("public func copyView() -> ${lsoa.name}SoAView {")
+    let va = std.text.Builder.new()
+    let ca = std.text.Builder.new()
+    for i in 0..r.fields.len() {
+        if i > 0 { va.push_str(", "); ca.push_str(", ") }
+        let fl = r.fields[i]
+        let fnm = to_camel(fl.name)
+        ca.push_str("_c${i}")
+        if fl.ty.kind == .Record {
+            va.push_str("${fnm}: Array(_c${i}).map { ${fl.ty.name}(fromC: $0) }")
+        } else if fl.ty.kind == .Enum {
+            va.push_str("${fnm}: Array(_c${i}).map { guard let _v = ${fl.ty.name}(rawValue: $0) else { preconditionFailure(\"Invalid ${fl.ty.name} discriminant: \\($0)\") }; return _v }")
+        } else {
+            va.push_str("${fnm}: Array(_c${i})")
+        }
+    }
+    w.line("withColumns { ${ca.finish()} in ${lsoa.name}SoAView(${va.finish()}) }")
+    w.close("}")
+    w.open("public func close() {")
+    w.line("lock.lock(); let h = handle; handle = 0; _count = 0")
+    for f in r.fields { w.line("col_${f.name} = 0") }
+    w.line("lock.unlock()")
+    w.line("if h != 0 { _ = ${lsoa.drop_sym}(h) }")
+    w.close("}")
+    w.line("deinit { close() }")
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_swift_record(mut w: CodeWriter, c: Contract, pfx: str, r: RecordDef) {
+    emit_doc_slash3(mut w, r.doc)
     let has_id = for f in r.fields { if f.name == "id" { break true } } else { false }
-    let proto = if has_id { "Sendable, Equatable, Hashable, Codable, Identifiable" } else { "Sendable, Equatable, Hashable, Codable" }
+    let has_tuple = for f in r.fields { if swift_type_has_tuple(c, f.ty, 0) { break true } } else { false }
+    let proto = if has_tuple {
+        if has_id { "Sendable, Identifiable" } else { "Sendable" }
+    } else if has_id {
+        "Sendable, Equatable, Hashable, Codable, Identifiable"
+    } else {
+        "Sendable, Equatable, Hashable, Codable"
+    }
     w.open("public struct ${r.name}: ${proto} {")
-    for f in r.fields { w.line("public var ${to_camel(f.name)}: ${swift_type(f.ty)}") }
+    for f in r.fields {
+        emit_doc_slash3(mut w, f.doc)
+        w.line("public var ${to_camel(f.name)}: ${swift_type(f.ty)}")
+    }
     let init_params = std.text.Builder.new()
     for i in 0..r.fields.len() {
         if i > 0 { init_params.push_str(", ") }
-        init_params.push_str("${to_camel(r.fields[i].name)}: ${swift_type(r.fields[i].ty)}")
+        let f = r.fields[i]
+        let def_s = match format_swift_default(c, f.default_val, f.ty) {
+            .Some(dv) => " = ${dv}"
+            .None => ""
+        }
+        init_params.push_str("${to_camel(f.name)}: ${swift_type(f.ty)}${def_s}")
     }
     w.open("public init(${init_params.finish()}) {")
     for f in r.fields {
@@ -700,16 +1048,25 @@ priv fn emit_swift_record(mut w: CodeWriter, pfx: str, r: RecordDef) {
     w.blank()
 }
 
-priv fn emit_swift_enum(mut w: CodeWriter, e: EnumDef, is_err: bool) {
+priv fn emit_swift_enum(mut w: CodeWriter, c: Contract, e: EnumDef, is_err: bool) {
+    emit_doc_slash3(mut w, e.doc)
+    let has_tuple = for v in e.variants {
+        let inner = for f in v.fields { if swift_type_has_tuple(c, f.ty, 0) { break true } } else { false }
+        if inner { break true }
+    } else { false }
     let proto = if is_err {
-        "Error, Sendable, Equatable, Hashable, Codable, LocalizedError"
+        if has_tuple { "Error, Sendable, LocalizedError" } else { "Error, Sendable, Equatable, Hashable, Codable, LocalizedError" }
     } else if e.is_c_style {
         "UInt32, Sendable, Equatable, Hashable, Codable, CaseIterable"
+    } else if has_tuple {
+        "Sendable"
     } else {
         "Sendable, Equatable, Hashable, Codable"
     }
-    w.open("public enum ${e.name}: ${proto} {")
+    let ind_kw = if e.is_recursive { "indirect " } else { "" }
+    w.open("public ${ind_kw}enum ${e.name}: ${proto} {")
     for v in e.variants {
+        emit_doc_slash3(mut w, v.doc)
         let vn = to_camel(v.name)
         if v.fields.is_empty() {
             w.line(if e.is_c_style && !is_err { "case ${vn} = ${v.tag}" } else { "case ${vn}" })
@@ -729,16 +1086,16 @@ priv fn emit_swift_enum(mut w: CodeWriter, e: EnumDef, is_err: bool) {
     w.blank()
 }
 
-priv fn emit_swift_record_codec(mut w: CodeWriter, r: RecordDef) {
+priv fn emit_swift_record_codec(mut w: CodeWriter, m: LoweredModule, r: RecordDef) {
     let sn = to_snake(r.name)
     w.open("private func enc_${sn}(_ w: inout PlasmaWireWriter, _ v: ${r.name}) {")
-    for f in r.fields { emit_swift_write(mut w, "v.${to_camel(f.name)}", f.ty, 0) }
+    for f in r.fields { emit_swift_write(mut w, m, "v.${to_camel(f.name)}", f.ty, 0) }
     w.close("}")
     w.open("private func dec_${sn}(_ r: inout PlasmaWireReader) throws -> ${r.name} {")
     let init_args = std.text.Builder.new()
     for i in 0..r.fields.len() {
         let fnm = to_camel(r.fields[i].name)
-        w.line("let f_${fnm}: ${swift_type(r.fields[i].ty)} = ${swift_read_expr(r.fields[i].ty)}")
+        w.line("let f_${fnm}: ${swift_type(r.fields[i].ty)} = ${swift_read_expr(m, r.fields[i].ty)}")
         if i > 0 { init_args.push_str(", ") }
         init_args.push_str("${fnm}: f_${fnm}")
     }
@@ -747,7 +1104,7 @@ priv fn emit_swift_record_codec(mut w: CodeWriter, r: RecordDef) {
     w.blank()
 }
 
-priv fn emit_swift_enum_codec(mut w: CodeWriter, e: EnumDef) {
+priv fn emit_swift_enum_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef) {
     let sn = to_snake(e.name)
     w.open("private func enc_${sn}(_ w: inout PlasmaWireWriter, _ v: ${e.name}) {")
     w.line("switch v {")
@@ -763,7 +1120,7 @@ priv fn emit_swift_enum_codec(mut w: CodeWriter, e: EnumDef) {
             }
             w.open("case .${vn}(${binds.finish()}):")
             w.line("w.writeU32(${v.tag})")
-            for f in v.fields { emit_swift_write(mut w, "f_${to_camel(f.name)}", f.ty, 0) }
+            for f in v.fields { emit_swift_write(mut w, m, "f_${to_camel(f.name)}", f.ty, 0) }
             w.dedent()
         }
     }
@@ -780,7 +1137,7 @@ priv fn emit_swift_enum_codec(mut w: CodeWriter, e: EnumDef) {
             let args = std.text.Builder.new()
             for i in 0..v.fields.len() {
                 let fnm = to_camel(v.fields[i].name)
-                w.line("let f_${fnm}: ${swift_type(v.fields[i].ty)} = ${swift_read_expr(v.fields[i].ty)}")
+                w.line("let f_${fnm}: ${swift_type(v.fields[i].ty)} = ${swift_read_expr(m, v.fields[i].ty)}")
                 if i > 0 { args.push_str(", ") }
                 args.push_str("${fnm}: f_${fnm}")
             }
@@ -794,7 +1151,7 @@ priv fn emit_swift_enum_codec(mut w: CodeWriter, e: EnumDef) {
     w.blank()
 }
 
-priv fn emit_swift_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
+priv fn emit_swift_write(mut w: CodeWriter, m: LoweredModule, expr: str, t: TypeRef, d: u64) {
     match t.kind {
         .Unit => {}
         .Bool => w.line("w.writeBool(${expr})")
@@ -805,24 +1162,36 @@ priv fn emit_swift_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .I32 => w.line("w.writeI32(${expr})")
         .U32 => w.line("w.writeU32(${expr})")
         .I64 => w.line("w.writeI64(${expr})")
-        .U64 => w.line("w.writeU64(${expr})")
+        .U64 | .Instant => w.line("w.writeU64(${expr})")
         .F32 => w.line("w.writeF32(${expr})")
         .F64 => w.line("w.writeF64(${expr})")
         .Str => w.line("w.writeStr(${expr})")
         .Bytes => w.line("w.writeBytes(${expr})")
-        .Record | .Enum | .Error => w.line("enc_${to_snake(t.name)}(&w, ${expr})")
-        .VecOf | .Slice => {
+        .Duration => w.line("w.writeDuration(${expr})")
+        .Timestamp => w.line("w.writeTimestamp(${expr})")
+        .Uuid => w.line("w.writeUuid(${expr})")
+        .Url => w.line("w.writeUrl(${expr})")
+        .Record | .Enum | .Error | .Refined => w.line("enc_${to_snake(t.name)}(&w, ${expr})")
+        .VecOf | .Slice | .SetOf => {
             if t.args.len() > 0 {
                 w.line("w.writeU32(UInt32(${expr}.count))")
                 w.open("for it_${d} in ${expr} {")
-                emit_swift_write(mut w, "it_${d}", t.args[0], d + 1)
+                emit_swift_write(mut w, m, "it_${d}", t.args[0], d + 1)
                 w.close("}")
+            }
+        }
+        .BoxOf => {
+            if t.args.len() > 0 { emit_swift_write(mut w, m, expr, t.args[0], d + 1) }
+        }
+        .Tuple => {
+            for ti in 0..t.args.len() {
+                emit_swift_write(mut w, m, "${expr}.${ti}", t.args[ti], d + 1)
             }
         }
         .Opt => {
             if t.args.len() > 0 {
                 w.open("if let ov_${d} = ${expr} { w.writeU8(1)")
-                emit_swift_write(mut w, "ov_${d}", t.args[0], d + 1)
+                emit_swift_write(mut w, m, "ov_${d}", t.args[0], d + 1)
                 w.close("} else { w.writeU8(0) }")
             }
         }
@@ -830,16 +1199,28 @@ priv fn emit_swift_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
             if t.args.len() >= 2 {
                 w.line("w.writeU32(UInt32(${expr}.count))")
                 w.open("for (k_${d}, v_${d}) in ${expr} {")
-                emit_swift_write(mut w, "k_${d}", t.args[0], d + 1)
-                emit_swift_write(mut w, "v_${d}", t.args[1], d + 1)
+                emit_swift_write(mut w, m, "k_${d}", t.args[0], d + 1)
+                emit_swift_write(mut w, m, "v_${d}", t.args[1], d + 1)
                 w.close("}")
             }
         }
-        _ => w.line("w.writeU64(${expr}.rawHandle)")
+        .SoAView => {
+            if m.c.find_record(t.name) is .Some(r) {
+                for f in r.fields {
+                    let fnm = to_camel(f.name)
+                    w.line("w.writeU32(UInt32(${expr}.${fnm}.count))")
+                    w.open("for it_${d}_${f.name} in ${expr}.${fnm} {")
+                    emit_swift_write(mut w, m, "it_${d}_${f.name}", f.ty, d + 1)
+                    w.close("}")
+                }
+            }
+        }
+        .Object => w.line("w.writeU64(${expr}.rawHandle)")
+        .OwnedSlice | .SoA => {}
     }
 }
 
-priv fn swift_read_expr(t: TypeRef) -> str {
+priv fn swift_read_expr(m: LoweredModule, t: TypeRef) -> str {
     match t.kind {
         .Unit => "()"
         .Bool => "try r.readBool()"
@@ -850,28 +1231,79 @@ priv fn swift_read_expr(t: TypeRef) -> str {
         .I32 => "try r.readI32()"
         .U32 => "try r.readU32()"
         .I64 => "try r.readI64()"
-        .U64 => "try r.readU64()"
+        .U64 | .Instant => "try r.readU64()"
         .F32 => "try r.readF32()"
         .F64 => "try r.readF64()"
         .Str => "try r.readStr()"
         .Bytes => "try r.readBytes()"
-        .Record | .Enum | .Error => "try dec_${to_snake(t.name)}(&r)"
-        .VecOf | .Slice => if t.args.len() > 0 { "try r.readList { r in ${swift_read_expr(t.args[0])} }" } else { "[]" }
+        .Duration => "try r.readDuration()"
+        .Timestamp => "try r.readTimestamp()"
+        .Uuid => "try r.readUuid()"
+        .Url => "try r.readUrl()"
+        .Record | .Enum | .Error | .Refined => "try dec_${to_snake(t.name)}(&r)"
+        .VecOf | .Slice => if t.args.len() > 0 { "try r.readList { r in ${swift_read_expr(m, t.args[0])} }" } else { "[]" }
+        .SetOf => if t.args.len() > 0 { "try r.readSet { r in ${swift_read_expr(m, t.args[0])} }" } else { "[]" }
+        .BoxOf => if t.args.len() > 0 { "try { (r: inout PlasmaWireReader) throws -> ${swift_type(t.args[0])} in try r.enterDepth(); defer { r.leaveDepth() }; return ${swift_read_expr(m, t.args[0])} }(&r)" } else { "0" }
+        .Tuple => {
+            let b = std.text.Builder.new()
+            b.push_str("try { (r: inout PlasmaWireReader) throws -> ${swift_type(t)} in ")
+            for ti in 0..t.args.len() {
+                b.push_str("let _t${ti} = ${swift_read_expr(m, t.args[ti])}; ")
+            }
+            b.push_str("return (")
+            for ti in 0..t.args.len() {
+                if ti > 0 { b.push_str(", ") }
+                b.push_str("_t${ti}")
+            }
+            b.push_str(") }(&r)")
+            b.finish()
+        }
+        .OwnedSlice => {
+            if t.args.len() > 0 {
+                let cel = swift_c_elem_type(m.pfx, t.args[0])
+                let drop_sym = match m.find_slice_elem(t.args[0]) {
+                    .Some(oe) => oe.drop_sym
+                    .None => "${m.pfx}_slice_drop_${elem_type_key(t.args[0])}"
+                }
+                "try { (r: inout PlasmaWireReader) throws -> PlasmaOwnedSlice<${cel}> in let p = try r.readU64(); let n = Int(try r.readU64()); let c = Int(try r.readU64()); let h = try r.readU64(); return PlasmaOwnedSlice<${cel}>(ptr: p, count: n, capacity: c, handle: h, dropFn: { ${drop_sym}($0) }) }(&r)"
+            } else { "()" }
+        }
+        .SoA => {
+            if m.find_soa(t.name) is .Some(lsoa) {
+                let b = std.text.Builder.new()
+                b.push_str("try { (r: inout PlasmaWireReader) throws -> ${lsoa.name}SoA in let n = Int(try r.readU64()); let h = try r.readU64(); ")
+                for f in lsoa.def.fields {
+                    b.push_str("let c_${f.name} = try r.readU64(); ")
+                }
+                b.push_str("return ${lsoa.name}SoA(count: n, handle: h")
+                for f in lsoa.def.fields { b.push_str(", col_${f.name}: c_${f.name}") }
+                b.push_str(") }(&r)")
+                b.finish()
+            } else { "()" }
+        }
         .Object => "${t.name}(rawHandle: try r.readU64())"
-        .Opt => if t.args.len() > 0 { "(try r.readU8() != 0 ? ${swift_read_expr(t.args[0])} : nil)" } else { "nil" }
-        .MapOf => if t.args.len() >= 2 { "try r.readMap(key: { r in ${swift_read_expr(t.args[0])} }, val: { r in ${swift_read_expr(t.args[1])} })" } else { "[:]" }
+        .Opt => if t.args.len() > 0 { "try { (r: inout PlasmaWireReader) throws -> ${swift_ret_type(m.pfx, t)} in guard try r.readU8() != 0 else { return nil }; try r.enterDepth(); defer { r.leaveDepth() }; return ${swift_read_expr(m, t.args[0])} }(&r)" } else { "nil" }
+        .MapOf => if t.args.len() >= 2 { "try r.readMap(key: { r in ${swift_read_expr(m, t.args[0])} }, val: { r in ${swift_read_expr(m, t.args[1])} })" } else { "[:]" }
+        .SoAView => "()"
     }
 }
 
-priv fn swift_read_expr_bang(t: TypeRef) -> str {
-    "try! { (r: inout PlasmaWireReader) throws -> ${swift_type(t)} in ${swift_read_expr(t)} }(&r)"
+priv fn swift_read_expr_bang(m: LoweredModule, t: TypeRef) -> str {
+    "try! { (r: inout PlasmaWireReader) throws -> ${swift_ret_type(m.pfx, t)} in ${swift_read_expr(m, t)} }(&r)"
 }
 
-priv fn swift_param_sig(params: Vec<ParamDef>) -> str {
+priv fn swift_param_sig(c: Contract, params: Vec<ParamDef>, allow_defaults: bool = false) -> str {
     let b = std.text.Builder.new()
     for i in 0..params.len() {
         if i > 0 { b.push_str(", ") }
-        b.push_str("${to_camel(params[i].name)}: ${swift_type(params[i].ty)}")
+        let p = params[i]
+        let def_s = if allow_defaults {
+            match format_swift_default(c, p.default_val, p.ty) {
+                .Some(dv) => " = ${dv}"
+                .None => ""
+            }
+        } else { "" }
+        b.push_str("${to_camel(p.name)}: ${swift_type(p.ty)}${def_s}")
     }
     b.finish()
 }
@@ -882,12 +1314,14 @@ priv fn swift_throws_clause(err: str, is_async: bool) -> str {
     ""
 }
 
-priv fn emit_swift_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
+priv fn emit_swift_service(mut w: CodeWriter, m: LoweredModule, ls: LoweredService) {
+    let pfx = m.pfx
     let s = ls.def
-    w.line("/// Foreign Blood service capability (`needs { ${s.name} }`).")
+    emit_doc_slash3(mut w, append_doc_note(s.doc, "Foreign Blood service capability (`needs { ${s.name} }`)."))
     w.open("public protocol ${s.name}: Sendable {")
     for op in s.ops {
-        let ps = swift_param_sig(op.params)
+        emit_doc_slash3(mut w, op.doc)
+        let ps = swift_param_sig(m.c, op.params, false)
         let tc = swift_throws_clause(op.error_type, false)
         let rt = if op.ret.kind == .Unit { "" } else { " -> ${swift_type(op.ret)}" }
         w.line("func ${to_camel(op.name)}(${ps})${tc}${rt}")
@@ -935,7 +1369,7 @@ priv fn emit_swift_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
                 w.open("do {")
                 w.line("let inBytes: [UInt8] = inLen > 0 ? Array(UnsafeBufferPointer(start: inPtr!, count: inLen)) : []")
                 w.line("var r = PlasmaWireReader(bytes: inBytes)")
-                for p in op.params { w.line("p_${to_camel(p.name)} = ${swift_read_expr(p.ty)}") }
+                for p in op.params { w.line("p_${to_camel(p.name)} = ${swift_read_expr(m, p.ty)}") }
                 w.line("guard r.pos == inBytes.count else { throw PlasmaRuntimeError.wireDecode(\"trailing bytes\") }")
                 w.dedent()
                 w.open("} catch {")
@@ -963,7 +1397,7 @@ priv fn emit_swift_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
                     } else {
                         w.line("let val = try b.impl.${fn_name}(${call_args.finish()})")
                         w.line("w.writeU8(0)")
-                        emit_swift_write(mut w, "val", op.ret, 0)
+                        emit_swift_write(mut w, m, "val", op.ret, 0)
                     }
                     w.dedent()
                     w.open("} catch let err as ${op.error_type} {")
@@ -975,7 +1409,7 @@ priv fn emit_swift_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
                     w.close("}")
                 } else {
                     w.line("let val = b.impl.${fn_name}(${call_args.finish()})")
-                    emit_swift_write(mut w, "val", op.ret, 0)
+                    emit_swift_write(mut w, m, "val", op.ret, 0)
                 }
                 w.emit_template(SWIFT_CB_FINISH_TMPL, tmpl_vars([tmpl_kv("pfx", pfx)]))
             }
@@ -998,8 +1432,8 @@ priv fn swift_c_ret_type(t: TypeRef) -> str {
     if t.kind == .Unit { "Void" } else { swift_type(t) }
 }
 
-priv fn swift_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
-    let base = swift_param_sig(params)
+priv fn swift_param_sig_with_svcs(c: Contract, params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+    let base = swift_param_sig(c, params, true)
     if svcs.is_empty() { return base }
     let b = std.text.Builder.new()
     b.push_str(base)
@@ -1034,19 +1468,34 @@ priv fn emit_swift_direct_invoke(mut w: CodeWriter, m: LoweredModule, sym: str, 
     if !prefix_handle.is_empty() { args.push_str(prefix_handle); cnt += 1 }
     for s in svcs { if cnt > 0 { args.push_str(", ") }; args.push_str("vtPtr_${to_snake(s)}"); cnt += 1 }
     for p in params {
-        if cnt > 0 { args.push_str(", ") }
         let pn = to_camel(p.name)
-        if p.ty.kind == .Slice {
+        if p.ty.kind == .SoAView {
+            if m.c.find_record(p.ty.name) is .Some(r) {
+                for f in r.fields {
+                    if cnt > 0 { args.push_str(", ") }
+                    let bname = "buf_${pn}_${f.name}"
+                    args.push_str("${bname}.baseAddress, ${bname}.count")
+                    cnt += 1
+                }
+            }
+        } else if p.ty.kind == .Slice {
+            if cnt > 0 { args.push_str(", ") }
             let bname = if multi_slice { "buf_${pn}" } else { "buf" }
             args.push_str("${bname}.baseAddress, ${bname}.count")
+            cnt += 1
         } else if p.ty.kind == .Record {
+            if cnt > 0 { args.push_str(", ") }
             args.push_str("${pn}.toC()")
+            cnt += 1
         } else if p.ty.kind == .Enum {
+            if cnt > 0 { args.push_str(", ") }
             args.push_str("${pn}.rawValue")
+            cnt += 1
         } else {
+            if cnt > 0 { args.push_str(", ") }
             args.push_str(pn)
+            cnt += 1
         }
-        cnt += 1
     }
     let raw_call = "${sym}(${args.finish()})"
     let raw_ty = swift_raw_c_ret_type(m.pfx, ret)
@@ -1068,6 +1517,18 @@ priv fn emit_swift_direct_invoke(mut w: CodeWriter, m: LoweredModule, sym: str, 
         for k in 0..slice_indices.len() {
             let sp = params[slice_indices[k]]
             let sp_name = to_camel(sp.name)
+            if sp.ty.kind == .SoAView {
+                if m.c.find_record(sp.ty.name) is .Some(r) {
+                    for f in r.fields {
+                        let fnm = to_camel(f.name)
+                        if f.ty.kind == .Record {
+                            w.line("let cItems_${sp_name}_${f.name} = ${sp_name}.${fnm}.map { $0.toC() }")
+                        } else if f.ty.kind == .Enum {
+                            w.line("let cItems_${sp_name}_${f.name} = ${sp_name}.${fnm}.map { $0.rawValue }")
+                        }
+                    }
+                }
+            } else {
             let items_name = if multi_slice { "cItems_${sp_name}" } else { "cItems" }
             let elem_is_rec = sp.ty.args.len() > 0 && sp.ty.args[0].kind == .Record
             let elem_is_enum = sp.ty.args.len() > 0 && sp.ty.args[0].kind == .Enum
@@ -1076,24 +1537,45 @@ priv fn emit_swift_direct_invoke(mut w: CodeWriter, m: LoweredModule, sym: str, 
             } else if elem_is_enum {
                 w.line("let ${items_name} = ${sp_name}.map { $0.rawValue }")
             }
+            }
         }
+        let close_count: u64 = 0
         for k in 0..slice_indices.len() {
             let sp = params[slice_indices[k]]
             let sp_name = to_camel(sp.name)
-            let bname = if multi_slice { "buf_${sp_name}" } else { "buf" }
-            let items_name = if multi_slice { "cItems_${sp_name}" } else { "cItems" }
-            let outer_pfx = if k == 0 && !is_unit {
-                if !svcs.is_empty() { "return " } else { "let _raw: ${raw_ty} = " }
-            } else { "" }
-            let needs_map = sp.ty.args.len() > 0 && (sp.ty.args[0].kind == .Record || sp.ty.args[0].kind == .Enum)
-            if needs_map {
-                w.open("${outer_pfx}${items_name}.withUnsafeBufferPointer { ${bname} in")
+            if sp.ty.kind == .SoAView {
+                if m.c.find_record(sp.ty.name) is .Some(r) {
+                    for f in r.fields {
+                        let fnm = to_camel(f.name)
+                        let bname = "buf_${sp_name}_${f.name}"
+                        let outer_pfx = if close_count == 0 && !is_unit {
+                            if !svcs.is_empty() { "return " } else { "let _raw: ${raw_ty} = " }
+                        } else { "" }
+                        if f.ty.kind == .Record || f.ty.kind == .Enum {
+                            w.open("${outer_pfx}cItems_${sp_name}_${f.name}.withUnsafeBufferPointer { ${bname} in")
+                        } else {
+                            w.open("${outer_pfx}${sp_name}.${fnm}.withUnsafeBufferPointer { ${bname} in")
+                        }
+                        close_count += 1
+                    }
+                }
             } else {
-                w.open("${outer_pfx}${sp_name}.withUnsafeBufferPointer { ${bname} in")
+                let bname = if multi_slice { "buf_${sp_name}" } else { "buf" }
+                let items_name = if multi_slice { "cItems_${sp_name}" } else { "cItems" }
+                let outer_pfx = if close_count == 0 && !is_unit {
+                    if !svcs.is_empty() { "return " } else { "let _raw: ${raw_ty} = " }
+                } else { "" }
+                let needs_map = sp.ty.args.len() > 0 && (sp.ty.args[0].kind == .Record || sp.ty.args[0].kind == .Enum)
+                if needs_map {
+                    w.open("${outer_pfx}${items_name}.withUnsafeBufferPointer { ${bname} in")
+                } else {
+                    w.open("${outer_pfx}${sp_name}.withUnsafeBufferPointer { ${bname} in")
+                }
+                close_count += 1
             }
         }
         w.line(raw_call)
-        for _k in 0..slice_indices.len() {
+        for _k in 0..close_count {
             w.close("}")
         }
     }
@@ -1148,14 +1630,14 @@ priv fn emit_swift_service_close(mut w: CodeWriter, svcs: Vec<str>) {
     for _i in 0..svcs.len() * 2 { w.close("}") }
 }
 
-priv fn emit_swift_wire_call(mut w: CodeWriter, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_pfx: str, throwing: bool) {
+priv fn emit_swift_wire_call(mut w: CodeWriter, m: LoweredModule, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_pfx: str, throwing: bool) {
     let wdecl = if params.is_empty() { "let" } else { "var" }
     let vt_args = swift_vtable_c_args(svcs)
     let vt_pfx = if vt_args.is_empty() { "" } else { "${vt_args}, " }
     let call_fn = if throwing { "try plasmaCallWireThrowing" } else { "plasmaCallWire" }
     let try_kw = if throwing { "try " } else { "" }
     w.line("${wdecl} w = PlasmaWireWriter()")
-    for p in params { emit_swift_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_swift_write(mut w, m, to_camel(p.name), p.ty, 0) }
     if svcs.is_empty() {
         w.open("let outBytes = ${try_kw}w.bytes.withUnsafeBufferPointer { inBuf in")
         w.line("${call_fn} { o, cap, wr, sp in ${sym}(${handle_pfx}inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }")
@@ -1176,7 +1658,7 @@ priv fn emit_swift_async_body(mut w: CodeWriter, m: LoweredModule, sym: str, par
     w.line("try Task.checkCancellation()")
     w.line("PlasmaThreadLifecycle.shared.ensureRegistered()")
     w.line("${wdecl} w = PlasmaWireWriter()")
-    for p in params { emit_swift_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_swift_write(mut w, m, to_camel(p.name), p.ty, 0) }
     if svcs.is_empty() {
         w.open("let asyncHandle: UInt64 = w.bytes.withUnsafeBufferPointer { inBuf in")
         w.line("${sym}_start(${handle_pfx}inBuf.baseAddress, inBuf.count)")
@@ -1200,7 +1682,7 @@ priv fn emit_swift_async_body(mut w: CodeWriter, m: LoweredModule, sym: str, par
     } else if !error_type.is_empty() || !is_void {
         w.line("var r = PlasmaWireReader(bytes: outBytes)")
         if !error_type.is_empty() { w.line("if try r.readU8() != 0 { throw try dec_${to_snake(error_type)}(&r) }") }
-        if !is_void { w.line("return ${swift_read_expr(ret)}") }
+        if !is_void { w.line("return ${swift_read_expr(m, ret)}") }
     } else {
         w.line("_ = outBytes")
     }
@@ -1212,7 +1694,7 @@ priv fn emit_swift_sink_stream_body(mut w: CodeWriter, m: LoweredModule, sym: st
     let vt_pfx = if vt_args.is_empty() { "" } else { "${vt_args}, " }
     w.line("PlasmaThreadLifecycle.shared.ensureRegistered()")
     w.line("${wdecl} w = PlasmaWireWriter()")
-    for p in params { emit_swift_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params { emit_swift_write(mut w, m, to_camel(p.name), p.ty, 0) }
     if svcs.is_empty() {
         w.open("let subHandle: UInt64 = w.bytes.withUnsafeBufferPointer { inBuf in")
         w.line("${sym}_subscribe(${handle_pfx}inBuf.baseAddress, inBuf.count, ${cap_param})")
@@ -1252,7 +1734,7 @@ priv fn emit_swift_sink_stream_body(mut w: CodeWriter, m: LoweredModule, sym: st
             w.line("cont.resume(returning: ())")
         } else {
             w.line("var r = PlasmaWireReader(bytes: frame)")
-            w.line("let item: ${swift_type(item_ty)} = ${swift_read_expr(item_ty)}")
+            w.line("let item: ${swift_type(item_ty)} = ${swift_read_expr(m, item_ty)}")
             w.line("cont.resume(returning: item)")
         }
         w.dedent()
@@ -1286,7 +1768,7 @@ priv fn emit_swift_sink_stream_body(mut w: CodeWriter, m: LoweredModule, sym: st
         w.line("cont.resume(returning: ())")
     } else {
         w.line("var r = PlasmaWireReader(bytes: frame)")
-        w.line("let item: ${swift_type(item_ty)} = ${swift_read_expr_bang(item_ty)}")
+        w.line("let item: ${swift_type(item_ty)} = ${swift_read_expr_bang(m, item_ty)}")
         w.line("cont.resume(returning: item)")
     }
     w.close("}")
@@ -1301,14 +1783,28 @@ priv fn emit_swift_sink_stream_body(mut w: CodeWriter, m: LoweredModule, sym: st
     w.close("})")
 }
 
+priv fn emit_swift_soa_view_checks(mut w: CodeWriter, c: Contract, params: Vec<ParamDef>) {
+    for p in params {
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) && r.fields.len() >= 2 {
+                let pn = to_camel(p.name)
+                let f0 = to_camel(r.fields[0].name)
+                for fi in 1..r.fields.len() {
+                    let fnm = to_camel(r.fields[fi].name)
+                    w.line("precondition(${pn}.${fnm}.count == ${pn}.${f0}.count, \"${r.name}SoAView column length mismatch\")")
+                }
+            }
+        }
+    }
+}
+
 priv fn emit_swift_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let f = lf.def
     if lf.uses_stream_sink {
-        let base_ps = swift_param_sig_with_svcs(f.params, lf.svcs)
+        let base_ps = swift_param_sig_with_svcs(m.c, f.params, lf.svcs)
         let sep = if base_ps.is_empty() { "" } else { ", " }
         let cap_p = safe_injected_param(f.params, "capacity", "streamCapacity")
-        w.line("/// Zero-polling push-driven bounded `AsyncStream` backed by Blood `StreamSink<${swift_type(f.ret)}>`.")
-        w.line("/// Traps terminate with `fatalError`; use `try${to_pascal(f.name)}` to catch `PlasmaTrapError`.")
+        emit_doc_slash3(mut w, append_doc_note(f.doc, "Zero-polling push-driven bounded `AsyncStream` backed by Blood `StreamSink<${swift_type(f.ret)}>`. Traps terminate with `fatalError`; use `try${to_pascal(f.name)}` to catch `PlasmaTrapError`."))
         w.open("public func ${to_camel(f.name)}(${base_ps}${sep}${cap_p}: UInt32 = 64) -> AsyncStream<${swift_type(f.ret)}> {")
         emit_swift_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret, cap_p, false)
         w.close("}")
@@ -1320,26 +1816,104 @@ priv fn emit_swift_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
         w.blank()
         return
     }
-    let ps = swift_param_sig_with_svcs(f.params, lf.svcs)
+    emit_doc_slash3(mut w, f.doc)
+    let ps = swift_param_sig_with_svcs(m.c, f.params, lf.svcs)
     let tc = swift_throws_clause(f.error_type, f.is_async)
-    let rt = if lf.is_void { "" } else { " -> ${swift_type(f.ret)}" }
+    let rt = if lf.is_void { "" } else { " -> ${swift_ret_type(m.pfx, f.ret)}" }
     w.open("public func ${to_camel(f.name)}(${ps})${tc}${rt} {")
+    emit_swift_soa_view_checks(mut w, m.c, f.params)
     if lf.is_async {
         emit_swift_async_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, false, lf.is_void)
     } else if f.pass_mode != .Wire {
         emit_swift_direct_invoke(mut w, m, f.c_symbol, f.params, lf.svcs, lf.slice_indices, f.ret, "", false)
     } else {
-        emit_swift_wire_call(mut w, f.c_symbol, f.params, lf.svcs, "", false)
+        emit_swift_wire_call(mut w, m, f.c_symbol, f.params, lf.svcs, "", false)
         if lf.has_error || !lf.is_void {
             w.line("var r = PlasmaWireReader(bytes: outBytes)")
             if lf.has_error { w.line("if try! r.readU8() != 0 { throw try! dec_${to_snake(f.error_type)}(&r) }") }
-            if !lf.is_void { w.line("return ${swift_read_expr_bang(f.ret)}") }
+            if !lf.is_void { w.line("return ${swift_read_expr_bang(m, f.ret)}") }
         } else {
             w.line("_ = outBytes")
         }
     }
     w.close("}")
     w.blank()
+    // Zero-copy overload accepting `<T>SoA` directly (holds lock across C call, zero copying).
+    if !lf.is_async && f.pass_mode != .Wire && lf.slice_indices.len() == 1 {
+        let sp = f.params[lf.slice_indices[0]]
+        if sp.ty.kind == .SoAView {
+            if m.c.find_record(sp.ty.name) is .Some(r) {
+                let ov_ps = std.text.Builder.new()
+                let ocnt: u64 = 0
+                for i in 0..f.params.len() {
+                    if ocnt > 0 { ov_ps.push_str(", ") }
+                    let p = f.params[i]
+                    if i == lf.slice_indices[0] {
+                        ov_ps.push_str("${to_camel(p.name)}: ${r.name}SoA")
+                    } else {
+                        let def_s = match format_swift_default(m.c, p.default_val, p.ty) {
+                            .Some(dv) => " = ${dv}"
+                            .None => ""
+                        }
+                        ov_ps.push_str("${to_camel(p.name)}: ${swift_type(p.ty)}${def_s}")
+                    }
+                    ocnt += 1
+                }
+                for s in lf.svcs {
+                    if ocnt > 0 { ov_ps.push_str(", ") }
+                    ov_ps.push_str("${to_camel(s)}: any ${s}")
+                    ocnt += 1
+                }
+                emit_doc_slash3(mut w, append_doc_note(f.doc, "Zero-copy overload passing `${r.name}SoA` directly without copying columns."))
+                w.open("public func ${to_camel(f.name)}(${ov_ps.finish()})${tc}${rt} {")
+                let rkw = if lf.is_void { "" } else { "return " }
+                emit_swift_service_open(mut w, lf.svcs, rkw, swift_ret_type(m.pfx, f.ret), false)
+                let cls_params = std.text.Builder.new()
+                for fi in 0..r.fields.len() {
+                    if fi > 0 { cls_params.push_str(", ") }
+                    cls_params.push_str("_col_${r.fields[fi].name}")
+                }
+                let cargs = std.text.Builder.new()
+                let acnt: u64 = 0
+                for s in lf.svcs { if acnt > 0 { cargs.push_str(", ") }; cargs.push_str("vtPtr_${to_snake(s)}"); acnt += 1 }
+                for i in 0..f.params.len() {
+                    let p = f.params[i]
+                    let pn = to_camel(p.name)
+                    if i == lf.slice_indices[0] {
+                        for fl in r.fields {
+                            if acnt > 0 { cargs.push_str(", ") }
+                            cargs.push_str("_col_${fl.name}.baseAddress, _col_${fl.name}.count")
+                            acnt += 1
+                        }
+                    } else if p.ty.kind == .Record {
+                        if acnt > 0 { cargs.push_str(", ") }
+                        cargs.push_str("${pn}.toC()"); acnt += 1
+                    } else if p.ty.kind == .Enum {
+                        if acnt > 0 { cargs.push_str(", ") }
+                        cargs.push_str("${pn}.rawValue"); acnt += 1
+                    } else {
+                        if acnt > 0 { cargs.push_str(", ") }
+                        cargs.push_str(pn); acnt += 1
+                    }
+                }
+                let raw_call = "${f.c_symbol}(${cargs.finish()})"
+                let ret_expr = if f.ret.kind == .Record {
+                    "${f.ret.name}(fromC: ${raw_call})"
+                } else if f.ret.kind == .Enum {
+                    "${f.ret.name}(rawValue: ${raw_call})!"
+                } else {
+                    raw_call
+                }
+                let inner_rkw = if lf.svcs.is_empty() && !lf.is_void { "return " } else { "" }
+                w.open("${inner_rkw}${to_camel(sp.name)}.withColumns { ${cls_params.finish()} in")
+                w.line(ret_expr)
+                w.close("}")
+                emit_swift_service_close(mut w, lf.svcs)
+                w.close("}")
+                w.blank()
+            }
+        }
+    }
     if !lf.is_async {
         let try_tc = if f.pass_mode != .Wire && !lf.has_error { " throws(PlasmaTrapError)" } else { " throws" }
         w.line("/// Trap-safe throwing variant of `${to_camel(f.name)}` (throws `PlasmaTrapError` instead of calling `fatalError`).")
@@ -1347,11 +1921,11 @@ priv fn emit_swift_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
         if f.pass_mode != .Wire {
             emit_swift_direct_invoke(mut w, m, f.c_symbol, f.params, lf.svcs, lf.slice_indices, f.ret, "", true)
         } else {
-            emit_swift_wire_call(mut w, f.c_symbol, f.params, lf.svcs, "", true)
+            emit_swift_wire_call(mut w, m, f.c_symbol, f.params, lf.svcs, "", true)
             if lf.has_error || !lf.is_void {
                 w.line("var r = PlasmaWireReader(bytes: outBytes)")
                 if lf.has_error { w.line("if try r.readU8() != 0 { throw try dec_${to_snake(f.error_type)}(&r) }") }
-                if !lf.is_void { w.line("return ${swift_read_expr(f.ret)}") }
+                if !lf.is_void { w.line("return ${swift_read_expr(m, f.ret)}") }
             } else {
                 w.line("_ = outBytes")
             }
@@ -1404,6 +1978,7 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
         w.close("}")
         w.blank()
     }
+    emit_doc_slash3(mut w, o.doc)
     w.open("public final class ${lo.name}: @unchecked Sendable {")
     w.line("internal var rawHandle: UInt64")
     w.line("private let lock = NSLock()")
@@ -1424,12 +1999,14 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
     }
     for lm in lo.methods {
         let md = lm.def
-        let ps = swift_param_sig_with_svcs(md.params, lm.svcs)
+        let ps = swift_param_sig_with_svcs(m.c, md.params, lm.svcs)
         let tc = swift_throws_clause(md.error_type, md.is_async)
         let vt_args = swift_vtable_c_args(lm.svcs)
         let vt_pfx = if vt_args.is_empty() { "" } else { "${vt_args}, " }
         if md.kind == .Constructor {
+            emit_doc_slash3(mut w, md.doc)
             w.open("public convenience init(${ps})${tc} {")
+            emit_swift_soa_view_checks(mut w, m.c, md.params)
             if lm.is_async {
                 emit_swift_async_body(mut w, m, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, true, false)
             } else if md.pass_mode != .Wire {
@@ -1438,7 +2015,7 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
                 w.close("}()")
                 w.line("self.init(rawHandle: h)")
             } else {
-                emit_swift_wire_call(mut w, md.c_symbol, md.params, lm.svcs, "", false)
+                emit_swift_wire_call(mut w, m, md.c_symbol, md.params, lm.svcs, "", false)
                 w.line("var r = PlasmaWireReader(bytes: outBytes)")
                 if lm.has_error { w.line("if try! r.readU8() != 0 { throw try! dec_${to_snake(md.error_type)}(&r) }") }
                 w.line("self.init(rawHandle: try! r.readU64())")
@@ -1458,7 +2035,7 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
                     w.close("}()")
                     w.line("return ${lo.name}(rawHandle: h)")
                 } else {
-                    emit_swift_wire_call(mut w, md.c_symbol, md.params, lm.svcs, "", true)
+                    emit_swift_wire_call(mut w, m, md.c_symbol, md.params, lm.svcs, "", true)
                     w.line("var r = PlasmaWireReader(bytes: outBytes)")
                     if lm.has_error { w.line("if try r.readU8() != 0 { throw try dec_${to_snake(md.error_type)}(&r) }") }
                     w.line("return ${lo.name}(rawHandle: try r.readU64())")
@@ -1469,7 +2046,7 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
             let mname = to_camel(md.name)
             let sep = if ps.is_empty() { "" } else { ", " }
             let cap_p = safe_injected_param(md.params, "capacity", "streamCapacity")
-            w.line("/// Zero-polling push-driven bounded `AsyncStream` backed by Blood `StreamSink`.")
+            emit_doc_slash3(mut w, append_doc_note(md.doc, "Zero-polling push-driven bounded `AsyncStream` backed by Blood `StreamSink`."))
             w.open("public func ${mname}(${ps}${sep}${cap_p}: UInt32 = 64) -> AsyncStream<${swift_type(md.ret)}> {")
             w.line("let h = snapshotRawHandle()")
             emit_swift_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "h, ", md.ret, cap_p, false)
@@ -1497,7 +2074,7 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
                 nc_cnt += 1
             }
             let next_call_s = next_call.finish()
-            w.line("/// Lazy zero-polling push-driven `AsyncStream` woken immediately on every Blood mutation.")
+            emit_doc_slash3(mut w, append_doc_note(md.doc, "Lazy zero-polling push-driven `AsyncStream` woken immediately on every Blood mutation."))
             w.open("public func ${mname}Stream(${ps}) -> AsyncStream<${item_ty}> {")
             w.line("let token = PlasmaWatchToken_${lo.name}()")
             w.open("return AsyncStream<${item_ty}>(unfolding: { [weak self] in")
@@ -1532,7 +2109,7 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
             w.line("guard h != 0 else { return nil }")
             let wdecl = if md.params.is_empty() { "let" } else { "var" }
             w.line("${wdecl} w = PlasmaWireWriter()")
-            for p in md.params { emit_swift_write(mut w, to_camel(p.name), p.ty, 0) }
+            for p in md.params { emit_swift_write(mut w, m, to_camel(p.name), p.ty, 0) }
             if lm.svcs.is_empty() {
                 w.open("let outBytesOpt: [UInt8]? = w.bytes.withUnsafeBufferPointer { inBuf in")
                 w.line("plasmaTryCallWire { o, cap, wr, sp in ${md.c_symbol}(h, inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }")
@@ -1548,26 +2125,28 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
             if lm.has_error || !lm.is_void {
                 w.line("var r = PlasmaWireReader(bytes: outBytes)")
                 if lm.has_error { w.line("guard !outBytes.isEmpty, (try? r.readU8()) == 0 else { return nil }") }
-                if !lm.is_void { w.line("return ${swift_read_expr_bang(md.ret)}") } else { w.line("return ()") }
+                if !lm.is_void { w.line("return ${swift_read_expr_bang(m, md.ret)}") } else { w.line("return ()") }
             } else {
                 w.line("_ = outBytes")
                 w.line("return ()")
             }
             w.close("}")
         } else {
-            let rt = if lm.is_void { "" } else { " -> ${swift_type(md.ret)}" }
+            emit_doc_slash3(mut w, md.doc)
+            let rt = if lm.is_void { "" } else { " -> ${swift_ret_type(m.pfx, md.ret)}" }
             w.open("public func ${to_camel(md.name)}(${ps})${tc}${rt} {")
+            emit_swift_soa_view_checks(mut w, m.c, md.params)
             if lm.is_async {
                 w.line("let h = snapshotRawHandle()")
                 emit_swift_async_body(mut w, m, md.c_symbol, md.params, lm.svcs, "h, ", md.error_type, md.ret, false, lm.is_void)
             } else if md.pass_mode != .Wire {
                 emit_swift_direct_invoke(mut w, m, md.c_symbol, md.params, lm.svcs, lm.slice_indices, md.ret, "snapshotRawHandle()", false)
             } else {
-                emit_swift_wire_call(mut w, md.c_symbol, md.params, lm.svcs, "snapshotRawHandle(), ", false)
+                emit_swift_wire_call(mut w, m, md.c_symbol, md.params, lm.svcs, "snapshotRawHandle(), ", false)
                 if lm.has_error || !lm.is_void {
                     w.line("var r = PlasmaWireReader(bytes: outBytes)")
                     if lm.has_error { w.line("if try! r.readU8() != 0 { throw try! dec_${to_snake(md.error_type)}(&r) }") }
-                    if !lm.is_void { w.line("return ${swift_read_expr_bang(md.ret)}") }
+                    if !lm.is_void { w.line("return ${swift_read_expr_bang(m, md.ret)}") }
                 } else {
                     w.line("_ = outBytes")
                 }
@@ -1579,11 +2158,11 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
                 if md.pass_mode != .Wire {
                     emit_swift_direct_invoke(mut w, m, md.c_symbol, md.params, lm.svcs, lm.slice_indices, md.ret, "snapshotRawHandle()", true)
                 } else {
-                    emit_swift_wire_call(mut w, md.c_symbol, md.params, lm.svcs, "snapshotRawHandle(), ", true)
+                    emit_swift_wire_call(mut w, m, md.c_symbol, md.params, lm.svcs, "snapshotRawHandle(), ", true)
                     if lm.has_error || !lm.is_void {
                         w.line("var r = PlasmaWireReader(bytes: outBytes)")
                         if lm.has_error { w.line("if try r.readU8() != 0 { throw try dec_${to_snake(md.error_type)}(&r) }") }
-                        if !lm.is_void { w.line("return ${swift_read_expr(md.ret)}") }
+                        if !lm.is_void { w.line("return ${swift_read_expr(m, md.ret)}") }
                     } else {
                         w.line("_ = outBytes")
                     }
@@ -1611,7 +2190,7 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
             w.line("return nil")
             w.close("}")
             w.line("var r = PlasmaWireReader(bytes: outBytes)")
-            w.line("return ${swift_read_expr_bang(lo.snapshot_ret)}")
+            w.line("return ${swift_read_expr_bang(m, lo.snapshot_ret)}")
         } else {
             w.line("return ${to_camel(lo.snapshot_name)}()")
         }
@@ -1626,7 +2205,7 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
         let snap_name = if lo.has_snapshot { to_camel(lo.snapshot_name) } else { "" }
         let snap_ty = if lo.has_snapshot { swift_type(lo.snapshot_ret) } else { "" }
         w.raw_line("#if canImport(Observation)")
-        w.line("/// First-class SwiftUI `@Observable` state store backed by Blood `${lo.name}`.")
+        emit_doc_slash3(mut w, append_doc_note(o.doc, "First-class SwiftUI `@Observable` state store backed by Blood `${lo.name}`."))
         w.line("@available(macOS 14.0, iOS 17.0, visionOS 1.0, *)")
         w.line("@Observable")
         w.line("@MainActor")
@@ -1685,7 +2264,7 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
             let md = lm.def
             if md.kind != .MutMethod { continue }
             let mname = to_camel(md.name)
-            let ps = swift_param_sig_with_svcs(md.params, lm.svcs)
+            let ps = swift_param_sig_with_svcs(m.c, md.params, lm.svcs)
             let tc = swift_throws_clause(md.error_type, md.is_async)
             let rt = if lm.is_void { "" } else { " -> ${swift_type(md.ret)}" }
             let call_args = std.text.Builder.new()

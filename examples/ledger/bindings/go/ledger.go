@@ -248,7 +248,8 @@ func VerifyABI() error {
 	return nil
 }
 
-type wireWriter struct { buf []byte }
+type wireWriter struct { buf []byte; err error }
+func (w *wireWriter) setErr(err error) { if w.err == nil && err != nil { w.err = err } }
 func (w *wireWriter) writeU8(v uint8) { w.buf = append(w.buf, v) }
 func (w *wireWriter) writeI8(v int8) { w.buf = append(w.buf, byte(v)) }
 func (w *wireWriter) writeBool(v bool) { if v { w.buf = append(w.buf, 1) } else { w.buf = append(w.buf, 0) } }
@@ -263,20 +264,38 @@ func (w *wireWriter) writeF64(v float64) { w.writeU64(math.Float64bits(v)) }
 func (w *wireWriter) writeStr(s string) { w.writeU32(uint32(len(s))); w.buf = append(w.buf, s...) }
 func (w *wireWriter) writeBytes(b []byte) { w.writeU32(uint32(len(b))); w.buf = append(w.buf, b...) }
 
-type wireReader struct { data []byte; pos int }
-func (r *wireReader) readU8() uint8 { v := r.data[r.pos]; r.pos++; return v }
+type wireReader struct { data []byte; pos int; depth int; err error }
+func (r *wireReader) setErr(err error) { if r.err == nil && err != nil { r.err = err } }
+func (r *wireReader) enterDepth() bool {
+	r.depth++
+	if r.depth > 64 {
+		r.setErr(fmt.Errorf("plasma wire max depth exceeded"))
+		return false
+	}
+	return true
+}
+func (r *wireReader) leaveDepth() { if r.depth > 0 { r.depth-- } }
+func (r *wireReader) need(n int) bool {
+	if r.err != nil { return false }
+	if n < 0 || len(r.data)-r.pos < n {
+		r.setErr(fmt.Errorf("plasma wire truncated"))
+		return false
+	}
+	return true
+}
+func (r *wireReader) readU8() uint8 { if !r.need(1) { return 0 }; v := r.data[r.pos]; r.pos++; return v }
 func (r *wireReader) readI8() int8 { return int8(r.readU8()) }
 func (r *wireReader) readBool() bool { return r.readU8() != 0 }
-func (r *wireReader) readU16() uint16 { v := binary.LittleEndian.Uint16(r.data[r.pos:]); r.pos += 2; return v }
+func (r *wireReader) readU16() uint16 { if !r.need(2) { return 0 }; v := binary.LittleEndian.Uint16(r.data[r.pos:]); r.pos += 2; return v }
 func (r *wireReader) readI16() int16 { return int16(r.readU16()) }
-func (r *wireReader) readU32() uint32 { v := binary.LittleEndian.Uint32(r.data[r.pos:]); r.pos += 4; return v }
+func (r *wireReader) readU32() uint32 { if !r.need(4) { return 0 }; v := binary.LittleEndian.Uint32(r.data[r.pos:]); r.pos += 4; return v }
 func (r *wireReader) readI32() int32 { return int32(r.readU32()) }
-func (r *wireReader) readU64() uint64 { v := binary.LittleEndian.Uint64(r.data[r.pos:]); r.pos += 8; return v }
+func (r *wireReader) readU64() uint64 { if !r.need(8) { return 0 }; v := binary.LittleEndian.Uint64(r.data[r.pos:]); r.pos += 8; return v }
 func (r *wireReader) readI64() int64 { return int64(r.readU64()) }
 func (r *wireReader) readF32() float32 { return math.Float32frombits(r.readU32()) }
 func (r *wireReader) readF64() float64 { return math.Float64frombits(r.readU64()) }
-func (r *wireReader) readStr() string { n := int(r.readU32()); s := string(r.data[r.pos : r.pos+n]); r.pos += n; return s }
-func (r *wireReader) readBytes() []byte { n := int(r.readU32()); b := append([]byte(nil), r.data[r.pos:r.pos+n]...); r.pos += n; return b }
+func (r *wireReader) readStr() string { n := int(r.readU32()); if !r.need(n) { return "" }; s := string(r.data[r.pos : r.pos+n]); r.pos += n; return s }
+func (r *wireReader) readBytes() []byte { n := int(r.readU32()); if !r.need(n) { return nil }; b := append([]byte(nil), r.data[r.pos:r.pos+n]...); r.pos += n; return b }
 
 func callWire(fn func(outPtr *C.uint8_t, outCap C.size_t, written *C.uint64_t, spill *C.uint64_t) C.uint32_t) ([]byte, error) {
 	runtime.LockOSThread()
@@ -375,6 +394,7 @@ func streamNextFrame(sub C.uint64_t) ([]byte, uint32, error) {
 	return out, uint32(st), nil
 }
 
+// Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`).
 type Candle struct {
 	Ts int64
 	Open float64
@@ -393,6 +413,7 @@ var (
 	_ [0]struct{} = [16 - unsafe.Offsetof(Candle{}.Close)]struct{}{}
 )
 
+// Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2).
 type AccountSnapshot struct {
 	Owner string
 	BalanceCents int64
@@ -400,6 +421,8 @@ type AccountSnapshot struct {
 	LastMemo *string
 }
 
+// Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+// Kotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc.
 type LedgerError struct {
 	Tag uint32
 	Kind string
@@ -436,16 +459,19 @@ func dec_account_snapshot(r *wireReader) AccountSnapshot {
 	var out AccountSnapshot
 	out.Owner = r.readStr()
 	out.BalanceCents = r.readI64()
-	{
-		n_0 := int(r.readU32()); s_0 := make([]string, n_0)
-		for i_0 := 0; i_0 < n_0; i_0++ {
-			s_0[i_0] = r.readStr()
+	if r.enterDepth() {
+		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := int(n_0); if cap_0 > 4096 { cap_0 = 4096 }; s_0 := make([]string, 0, cap_0)
+		for i_0 := uint64(0); i_0 < n_0 && r.err == nil; i_0++ { var el_0 string
+			el_0 = r.readStr()
+			if r.err == nil { s_0 = append(s_0, el_0) }
 		}
-		out.Notes = s_0
+		out.Notes = s_0 }
+		r.leaveDepth()
 	}
-	if r.readU8() != 0 { var ov_0 string
+	if r.readU8() != 0 && r.enterDepth() { var ov_0 string
 		ov_0 = r.readStr()
 		out.LastMemo = &ov_0
+		r.leaveDepth()
 	}
 	return out
 }
@@ -474,8 +500,11 @@ func enc_ledger_error(w *wireWriter, e *LedgerError) {
 	}
 }
 
+// Foreign host audit capability (`needs { AuditSink }`).
 type AuditSink interface {
+	// Tier 0 direct register callback into the foreign host.
 	FeeOverride(amountCents int64) int64
+	// Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`.
 	OnTx(owner string, deltaCents int64) (string, error)
 }
 
@@ -540,6 +569,7 @@ func plasma_go_cb_ledger_audit_sink_on_tx(ctx C.uint64_t, inPtr *C.uint8_t, inLe
 	return C.PLASMA_STATUS_OK
 }
 
+// Tier 0 direct register call: adds two cent amounts.
 // AddCents invokes Blood directly without LockOSThread; use TryAddCents for trap-safe error reporting.
 func AddCents(a int64, b int64) int64 {
 	C.plasma_go_blood_ledger_ensure_thread()
@@ -554,6 +584,7 @@ func TryAddCents(a int64, b int64) (int64, error) {
 	return res, nil
 }
 
+// Tier 0 direct register call: computes basis-point fee.
 // FeeBps invokes Blood directly without LockOSThread; use TryFeeBps for trap-safe error reporting.
 func FeeBps(amountCents int64, bps uint32) int64 {
 	C.plasma_go_blood_ledger_ensure_thread()
@@ -568,6 +599,7 @@ func TryFeeBps(amountCents int64, bps uint32) (int64, error) {
 	return res, nil
 }
 
+// Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation` when `n <= 0`).
 // CheckedPositive invokes Blood directly without LockOSThread; use TryCheckedPositive for trap-safe error reporting.
 func CheckedPositive(n int64) int64 {
 	C.plasma_go_blood_ledger_ensure_thread()
@@ -582,6 +614,7 @@ func TryCheckedPositive(n int64) (int64, error) {
 	return res, nil
 }
 
+// Tier 1 blittable POD struct by value.
 // CandleMid invokes Blood directly without LockOSThread; use TryCandleMid for trap-safe error reporting.
 func CandleMid(c Candle) float64 {
 	C.plasma_go_blood_ledger_ensure_thread()
@@ -598,6 +631,7 @@ func TryCandleMid(c Candle) (float64, error) {
 	return res, nil
 }
 
+// Tier 1 zero-copy contiguous `[Candle]` slice summation.
 // SumCandles invokes Blood directly without LockOSThread; use TrySumCandles for trap-safe error reporting.
 func SumCandles(candles []Candle) float64 {
 	C.plasma_go_blood_ledger_ensure_thread()
@@ -616,21 +650,26 @@ func TrySumCandles(candles []Candle) (float64, error) {
 	return res, nil
 }
 
+// Tier 2 string roundtrip.
 func GreetOwner(name string) (string, error) {
 	w := &wireWriter{}
 	w.writeStr(name)
+	var zero string
+	if w.err != nil { return zero, w.err }
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.ledger_greet_owner(inPtr, inLen, outP, cap, wr, sp)
 	})
-	var zero string
 	if err != nil { return zero, err }
 	r := &wireReader{data: bytes}
 	var res string
 	res = r.readStr()
+	if r.err != nil { return zero, r.err }
 	return res, nil
 }
 
+// Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+// and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
 func AuditedTransfer(owner string, amount int64, auditSink AuditSink) (string, error) {
 	h_auditSink := cgo.NewHandle(auditSink)
 	defer h_auditSink.Delete()
@@ -638,19 +677,25 @@ func AuditedTransfer(owner string, amount int64, auditSink AuditSink) (string, e
 	w := &wireWriter{}
 	w.writeStr(owner)
 	w.writeI64(amount)
+	var zero string
+	if w.err != nil { return zero, w.err }
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.ledger_audited_transfer(&vt_auditSink, inPtr, inLen, outP, cap, wr, sp)
 	})
-	var zero string
 	if err != nil { return zero, err }
 	r := &wireReader{data: bytes}
-	if r.readU8() != 0 { return zero, dec_ledger_error(r) }
+	if r.readU8() != 0 { e := dec_ledger_error(r); if r.err != nil { return zero, r.err }; return zero, e }
 	var res string
 	res = r.readStr()
+	if r.err != nil { return zero, r.err }
 	return res, nil
 }
 
+// Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+// Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+// Passing `symbol == "__TRAP__"` triggers an `integer_overflow` trap on the worker thread
+// to exercise cross-thread trap propagation into caller TLS.
 func FetchQuoteAsync(ctx context.Context, symbol string, delayMs uint64) (string, error) {
 	var zero string
 	if err := ctx.Err(); err != nil { return zero, err }
@@ -677,6 +722,9 @@ func FetchQuoteAsync(ctx context.Context, symbol string, delayMs uint64) (string
 	return res, nil
 }
 
+// Push-driven bounded candle stream with backpressure and immediate foreign wakeups.
+// Passing `symbol == "__TRAP__"` emits `count` candles and then triggers an `integer_overflow`
+// trap on the producer worker thread to exercise buffered-drain + mid-stream trap propagation.
 // StreamTicks subscribes to a push stream; use TryStreamTicks to observe mid-stream Blood traps.
 func StreamTicks(ctx context.Context, symbol string, count uint32, intervalMs uint64, capacity uint32) (<-chan Candle, error) {
 	if err := ctx.Err(); err != nil { return nil, err }
@@ -799,6 +847,8 @@ func TryStreamTicks(ctx context.Context, symbol string, count uint32, intervalMs
 	return out, nil
 }
 
+// Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+// `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
 type Ledger struct { handle atomic.Uint64 }
 func newLedgerHandle(h uint64) *Ledger { o := &Ledger{}; o.handle.Store(h); return o }
 func (o *Ledger) Close() error {
@@ -806,20 +856,24 @@ func (o *Ledger) Close() error {
 	return nil
 }
 
+// Constructs a new `Ledger` handle (validates initial balance >= 0).
 func NewLedger(owner string, initialCents int64) (*Ledger, error) {
 	w := &wireWriter{}
 	w.writeStr(owner)
 	w.writeI64(initialCents)
+	if w.err != nil { return nil, w.err }
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.ledger_ledger_new(inPtr, inLen, outP, cap, wr, sp)
 	})
 	if err != nil { return nil, err }
 	r := &wireReader{data: bytes}
-	if r.readU8() != 0 { return nil, dec_ledger_error(r) }
-	return newLedgerHandle(r.readU64()), nil
+	if r.readU8() != 0 { e := dec_ledger_error(r); if r.err != nil { return nil, r.err }; return nil, e }
+	h := r.readU64(); if r.err != nil { return nil, r.err }
+	return newLedgerHandle(h), nil
 }
 
+// Tier 0 direct handle read: returns current balance in cents.
 func (o *Ledger) Balance() int64 {
 	C.plasma_go_blood_ledger_ensure_thread()
 	return int64(C.ledger_ledger_balance(C.uint64_t(o.handle.Load())))
@@ -833,84 +887,101 @@ func (o *Ledger) TryBalance() (int64, error) {
 	return res, nil
 }
 
+// Deposits positive cents and records a memo note.
 func (o *Ledger) Deposit(amount int64, memo string) (int64, error) {
 	w := &wireWriter{}
 	w.writeI64(amount)
 	w.writeStr(memo)
+	var zero int64
+	if w.err != nil { return zero, w.err }
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.ledger_ledger_deposit(C.uint64_t(o.handle.Load()), inPtr, inLen, outP, cap, wr, sp)
 	})
-	var zero int64
 	if err != nil { return zero, err }
 	r := &wireReader{data: bytes}
-	if r.readU8() != 0 { return zero, dec_ledger_error(r) }
+	if r.readU8() != 0 { e := dec_ledger_error(r); if r.err != nil { return zero, r.err }; return zero, e }
 	var res int64
 	res = r.readI64()
+	if r.err != nil { return zero, r.err }
 	return res, nil
 }
 
+// Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`.
 func (o *Ledger) Withdraw(amount int64, memo string) (int64, error) {
 	w := &wireWriter{}
 	w.writeI64(amount)
 	w.writeStr(memo)
+	var zero int64
+	if w.err != nil { return zero, w.err }
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.ledger_ledger_withdraw(C.uint64_t(o.handle.Load()), inPtr, inLen, outP, cap, wr, sp)
 	})
-	var zero int64
 	if err != nil { return zero, err }
 	r := &wireReader{data: bytes}
-	if r.readU8() != 0 { return zero, dec_ledger_error(r) }
+	if r.readU8() != 0 { e := dec_ledger_error(r); if r.err != nil { return zero, r.err }; return zero, e }
 	var res int64
 	res = r.readI64()
+	if r.err != nil { return zero, r.err }
 	return res, nil
 }
 
+// Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding.
 func (o *Ledger) Snapshot() (AccountSnapshot, error) {
 	w := &wireWriter{}
+	var zero AccountSnapshot
+	if w.err != nil { return zero, w.err }
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.ledger_ledger_snapshot(C.uint64_t(o.handle.Load()), inPtr, inLen, outP, cap, wr, sp)
 	})
-	var zero AccountSnapshot
 	if err != nil { return zero, err }
 	r := &wireReader{data: bytes}
 	var res AccountSnapshot
 	res = dec_account_snapshot(r)
+	if r.err != nil { return zero, r.err }
 	return res, nil
 }
 
+// Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB).
 func (o *Ledger) LargeReport(repeats uint32) (string, error) {
 	w := &wireWriter{}
 	w.writeU32(repeats)
+	var zero string
+	if w.err != nil { return zero, w.err }
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.ledger_ledger_large_report(C.uint64_t(o.handle.Load()), inPtr, inLen, outP, cap, wr, sp)
 	})
-	var zero string
 	if err != nil { return zero, err }
 	r := &wireReader{data: bytes}
 	var res string
 	res = r.readStr()
+	if r.err != nil { return zero, r.err }
 	return res, nil
 }
 
+// Read-only index lookup into recorded memo notes (traps with `bounds_check` when `idx >= notes.len()`).
 func (o *Ledger) NoteAt(idx uint64) (string, error) {
 	w := &wireWriter{}
 	w.writeU64(idx)
+	var zero string
+	if w.err != nil { return zero, w.err }
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.ledger_ledger_note_at(C.uint64_t(o.handle.Load()), inPtr, inLen, outP, cap, wr, sp)
 	})
-	var zero string
 	if err != nil { return zero, err }
 	r := &wireReader{data: bytes}
 	var res string
 	res = r.readStr()
+	if r.err != nil { return zero, r.err }
 	return res, nil
 }
 
+// Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+// re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
 func (o *Ledger) DepositAudited(amount int64, memo string, auditSink AuditSink) (string, error) {
 	h_auditSink := cgo.NewHandle(auditSink)
 	defer h_auditSink.Delete()
@@ -918,30 +989,36 @@ func (o *Ledger) DepositAudited(amount int64, memo string, auditSink AuditSink) 
 	w := &wireWriter{}
 	w.writeI64(amount)
 	w.writeStr(memo)
+	var zero string
+	if w.err != nil { return zero, w.err }
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.ledger_ledger_deposit_audited(C.uint64_t(o.handle.Load()), &vt_auditSink, inPtr, inLen, outP, cap, wr, sp)
 	})
-	var zero string
 	if err != nil { return zero, err }
 	r := &wireReader{data: bytes}
-	if r.readU8() != 0 { return zero, dec_ledger_error(r) }
+	if r.readU8() != 0 { e := dec_ledger_error(r); if r.err != nil { return zero, r.err }; return zero, e }
 	var res string
 	res = r.readStr()
+	if r.err != nil { return zero, r.err }
 	return res, nil
 }
 
+// Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+// immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
 func (o *Ledger) Events() (AccountSnapshot, error) {
 	w := &wireWriter{}
+	var zero AccountSnapshot
+	if w.err != nil { return zero, w.err }
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.ledger_ledger_events(C.uint64_t(o.handle.Load()), inPtr, inLen, outP, cap, wr, sp)
 	})
-	var zero AccountSnapshot
 	if err != nil { return zero, err }
 	r := &wireReader{data: bytes}
 	var res AccountSnapshot
 	res = dec_account_snapshot(r)
+	if r.err != nil { return zero, r.err }
 	return res, nil
 }
 

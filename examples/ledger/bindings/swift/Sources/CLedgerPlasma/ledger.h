@@ -53,6 +53,7 @@ extern "C" {
 #define PLASMA_STREAM_POLL_ERROR 3u
 #endif
 
+/** Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`). */
 typedef struct ledger_Candle {
     int64_t ts;
     double open;
@@ -64,6 +65,10 @@ PLASMA_STATIC_ASSERT(offsetof(ledger_Candle, ts) == 0u, "Blood Plasma offset mis
 PLASMA_STATIC_ASSERT(offsetof(ledger_Candle, open) == 8u, "Blood Plasma offset mismatch for ledger_Candle.open");
 PLASMA_STATIC_ASSERT(offsetof(ledger_Candle, close) == 16u, "Blood Plasma offset mismatch for ledger_Candle.close");
 
+/**
+ * Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+ * Kotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc.
+ */
 /* Wire error tags for LedgerError */
 #define LEDGER_LEDGER_ERROR_INSUFFICIENT_FUNDS 0u
 #define LEDGER_LEDGER_ERROR_INVALID_AMOUNT 1u
@@ -71,15 +76,22 @@ PLASMA_STATIC_ASSERT(offsetof(ledger_Candle, close) == 16u, "Blood Plasma offset
 #if UINTPTR_MAX != UINT64_MAX
 #error "Blood Plasma native service vtables require a 64-bit host (UINTPTR_MAX == UINT64_MAX)"
 #endif
+/** Foreign host audit capability (`needs { AuditSink }`). */
 typedef struct ledger_AuditSink_vtable {
     uint64_t ctx;
     void (*drop_fn)(uint64_t ctx);
+    /** Tier 0 direct register callback into the foreign host. */
     int64_t (*fn_fee_override)(uint64_t ctx, int64_t p_amount_cents);
+    /** Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`. */
     uint32_t (*fn_on_tx)(uint64_t ctx, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
 } ledger_AuditSink_vtable;
 PLASMA_STATIC_ASSERT(sizeof(ledger_AuditSink_vtable) == 32u, "Blood Plasma vtable size mismatch for ledger_AuditSink_vtable");
 PLASMA_STATIC_ASSERT(PLASMA_ALIGNOF(ledger_AuditSink_vtable) == 8u, "Blood Plasma vtable align mismatch for ledger_AuditSink_vtable");
 
+/**
+ * Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+ * `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
+ */
 typedef uint64_t ledger_Ledger_handle;
 
 /* Blood embedding runtime hooks (prefixed by --rt-prefix blood) */
@@ -104,26 +116,66 @@ uint32_t ledger_stream_free(uint64_t sub_handle);
 uint64_t ledger_watch_next(uint64_t watch_handle);
 uint64_t ledger_watch_try_next(uint64_t watch_handle);
 
+/** Tier 0 direct register call: adds two cent amounts. */
 int64_t ledger_add_cents(int64_t a, int64_t b);
+/** Tier 0 direct register call: computes basis-point fee. */
 int64_t ledger_fee_bps(int64_t amount_cents, uint32_t bps);
+/** Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation` when `n <= 0`). */
 int64_t ledger_checked_positive(int64_t n);
+/** Tier 1 blittable POD struct by value. */
 double ledger_candle_mid(ledger_Candle c);
+/** Tier 1 zero-copy contiguous `[Candle]` slice summation. */
 double ledger_sum_candles(const ledger_Candle *candles_ptr, size_t candles_len);
+/** Tier 2 string roundtrip. */
 uint32_t ledger_greet_owner(const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/**
+ * Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+ * and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
+ */
 uint32_t ledger_audited_transfer(const ledger_AuditSink_vtable *vt_audit_sink, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/**
+ * Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+ * Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+ * Passing `symbol == "__TRAP__"` triggers an `integer_overflow` trap on the worker thread
+ * to exercise cross-thread trap propagation into caller TLS.
+ */
 uint64_t ledger_fetch_quote_async_start(const uint8_t *in_ptr, size_t in_len);
+/**
+ * Push-driven bounded candle stream with backpressure and immediate foreign wakeups.
+ * Passing `symbol == "__TRAP__"` emits `count` candles and then triggers an `integer_overflow`
+ * trap on the producer worker thread to exercise buffered-drain + mid-stream trap propagation.
+ */
 uint64_t ledger_stream_ticks_subscribe(const uint8_t *in_ptr, size_t in_len, uint32_t capacity);
+/**
+ * Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+ * `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
+ */
 uint32_t ledger_ledger_drop(uint64_t handle);
 uint64_t ledger_ledger_watch(uint64_t handle);
 uint32_t ledger_ledger_unwatch(uint64_t handle, uint64_t watch_handle);
+/** Constructs a new `Ledger` handle (validates initial balance >= 0). */
 uint32_t ledger_ledger_new(const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/** Tier 0 direct handle read: returns current balance in cents. */
 int64_t ledger_ledger_balance(uint64_t handle);
+/** Deposits positive cents and records a memo note. */
 uint32_t ledger_ledger_deposit(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/** Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`. */
 uint32_t ledger_ledger_withdraw(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/** Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding. */
 uint32_t ledger_ledger_snapshot(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/** Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB). */
 uint32_t ledger_ledger_large_report(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/** Read-only index lookup into recorded memo notes (traps with `bounds_check` when `idx >= notes.len()`). */
 uint32_t ledger_ledger_note_at(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/**
+ * Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+ * re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
+ */
 uint32_t ledger_ledger_deposit_audited(uint64_t handle, const ledger_AuditSink_vtable *vt_audit_sink, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+/**
+ * Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+ * immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
+ */
 uint32_t ledger_ledger_events(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
 
 #ifdef __cplusplus

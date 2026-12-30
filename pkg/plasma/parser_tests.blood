@@ -438,3 +438,368 @@ test "lexer and parser handle UTF-8 strings, string interpolation, non-exported 
     err_changed.finalize()
     assert has_breaking_changes(diff_contracts(c, err_changed)) == true
 }
+
+test "Issue #6 parser: SoA, OwnedSlice, rich std types, multi-fails unions, refinements, defaults, and doc comments" {
+    let src = """
+        namespace rich.demo
+
+        /// Network port number (1..=65535).
+        pub type Port = u16 where self > 0 && self <= 65535
+
+        /// Normalized ratio in [0.0, 1.0].
+        pub type Ratio = f64 where self >= 0.0 && self <= 1.0
+
+        /// Log severity level.
+        @repr(u32) @derive(Copy, Eq, plasma_rt.Data)
+        pub enum Level {
+            /// Informational message.
+            Info
+            /// Critical failure.
+            Error
+        }
+
+        /// Particle physics state stored in Structure-of-Arrays layout.
+        @repr(C) @derive(Copy, Eq, std.SoA, plasma_rt.Data)
+        pub struct Particle {
+            /// X coordinate in meters.
+            pub x: f64
+            /// Y coordinate in meters.
+            pub y: f64
+            /// Mass in kilograms.
+            pub mass: f32
+        }
+
+        /// Configuration with default field values and rich stdlib types.
+        @derive(plasma_rt.Data)
+        pub struct RichConfig {
+            /// Server port.
+            pub port: Port = 8080
+            /// Timeout duration.
+            pub timeout: std.time.Duration
+            /// Creation timestamp.
+            pub created_at: std.time.Timestamp
+            /// Monotonic start instant.
+            pub started: std.time.Instant
+            /// Correlation UUID.
+            pub trace_id: std.Uuid
+            /// Target endpoint URL.
+            pub endpoint: std.url.Url
+            /// Enabled feature flags.
+            pub flags: Set<str> = []
+            /// Primary (id, label) pair.
+            pub tag: (i64, str)
+            /// Verbosity level.
+            pub level: Level = .Info
+            /// Optional note.
+            pub note: Option<str> = .None
+            /// Dry-run switch.
+            pub dry_run: bool = false
+        }
+
+        /// Recursive arithmetic expression tree.
+        @derive(plasma_rt.Data)
+        pub enum Expr {
+            /// Numeric literal.
+            Lit(i64)
+            /// Negation node.
+            Neg(Box<Expr>)
+            /// Addition node.
+            Add { left: Box<Expr>, right: Box<Expr> }
+        }
+
+        /// I/O subsystem failure.
+        @derive(plasma_rt.Error)
+        pub enum IoErr {
+            /// Generic invalid state.
+            Invalid { detail: str }
+            /// Connection closed.
+            Closed
+        }
+
+        /// Input parser failure.
+        @derive(plasma_rt.Error)
+        pub enum ParseErr {
+            /// Syntax invalid.
+            Invalid { line: u32 }
+        }
+
+        /// Evaluates an expression tree with an optional scale factor.
+        @derive(plasma_rt.Export)
+        pub fn eval_expr(expr: Expr, scale: i64 = 1) -> i64 { 0 }
+
+        /// Validates and echoes a rich configuration.
+        @derive(plasma_rt.Export)
+        pub fn echo_config(cfg: RichConfig) -> RichConfig { cfg }
+
+        /// Generates a zero-copy owned slice of f64 values.
+        @derive(plasma_rt.Export)
+        pub fn make_samples(n: u32 = 16) -> plasma_rt.OwnedSlice<f64> {
+            plasma_rt.OwnedSlice.from_vec([])
+        }
+
+        /// Builds a zero-copy SoA particle batch.
+        @derive(plasma_rt.Export)
+        pub fn build_particles(count: u32) -> Particle.SoA {
+            Particle.SoA.new()
+        }
+
+        /// Sums particle kinetic masses from a zero-copy SoA view.
+        @derive(plasma_rt.Export)
+        pub fn sum_particle_x(particles: Particle.SoA.View) -> f64 { 0.0 }
+
+        /// Calls an operation that can fail with either ParseErr or IoErr.
+        @derive(plasma_rt.Export)
+        pub fn load_item(id: u64, port: Port = 443) -> str fails { ParseErr, IoErr } { "" }
+
+        /// Same error set in reversed order must reuse the same canonical sorted union!
+        @derive(plasma_rt.Export)
+        pub fn save_item(id: u64) -> bool fails { IoErr, ParseErr } { true }
+        """
+
+    let c = parse_blood_source(src, "rich")?
+    assert c.module_name == "demo"
+
+    // Refinements + doc comments
+    assert c.refined_types.len() == 2
+    assert c.refined_types[0].name == "Port"
+    assert c.refined_types[0].base.kind == .U16
+    assert c.refined_types[0].predicate == "self > 0 && self <= 65535"
+    assert c.refined_types[0].doc == "Network port number (1..=65535)."
+    assert c.refined_types[1].name == "Ratio"
+    assert c.refined_types[1].base.kind == .F64
+
+    // @derive(std.SoA) record
+    let .Some(part) = c.find_record("Particle") else { assert false; return }
+    assert part.has_soa == true
+    assert part.blittable == true
+    assert part.doc == "Particle physics state stored in Structure-of-Arrays layout."
+    assert part.fields[0].doc == "X coordinate in meters."
+
+    // RichConfig fields & defaults
+    let .Some(rc) = c.find_record("RichConfig") else { assert false; return }
+    assert rc.fields[0].ty.kind == .Refined && rc.fields[0].ty.name == "Port"
+    assert rc.fields[0].default_val.kind == .Int && rc.fields[0].default_val.raw == "8080"
+    assert rc.fields[1].ty.kind == .Duration
+    assert rc.fields[2].ty.kind == .Timestamp
+    assert rc.fields[3].ty.kind == .Instant
+    assert rc.fields[4].ty.kind == .Uuid
+    assert rc.fields[5].ty.kind == .Url
+    assert rc.fields[6].ty.kind == .SetOf
+    assert rc.fields[6].default_val.kind == .EmptyList || rc.fields[6].default_val.kind == .EmptySet
+    assert rc.fields[7].ty.kind == .Tuple && rc.fields[7].ty.args.len() == 2
+    assert rc.fields[8].default_val.kind == .EnumVariant && rc.fields[8].default_val.raw == "Info"
+    assert rc.fields[9].default_val.kind == .OptNone
+    assert rc.fields[10].default_val.kind == .Bool && rc.fields[10].default_val.raw == "false"
+
+    // Recursive enum detection
+    let .Some(expr_e) = c.find_enum("Expr") else { assert false; return }
+    assert expr_e.is_recursive == true
+    assert expr_e.variants[1].fields[0].ty.kind == .BoxOf
+
+    // Multi-error canonical sorted union synthesis & deduplication
+    assert c.errors.len() == 3 // IoErr, ParseErr, IoErrOrParseErr
+    let .Some(union_err) = c.find_error("IoErrOrParseErr") else { assert false; return }
+    assert union_err.is_synthetic_union == true
+    assert union_err.union_members.len() == 2
+    assert union_err.union_members[0] == "IoErr"
+    assert union_err.union_members[1] == "ParseErr"
+
+    // Function pass modes & defaults
+    assert c.functions[2].name == "make_samples"
+    assert c.functions[2].ret.kind == .OwnedSlice
+    assert c.functions[2].pass_mode == .Wire
+    assert c.functions[2].params[0].default_val.kind == .Int && c.functions[2].params[0].default_val.raw == "16"
+    assert c.functions[3].name == "build_particles"
+    assert c.functions[3].ret.kind == .SoA
+    assert c.functions[3].pass_mode == .Wire
+    assert c.functions[4].name == "sum_particle_x"
+    assert c.functions[4].params[0].ty.kind == .SoAView
+    assert c.functions[4].pass_mode == .Blittable
+    assert c.functions[5].error_type == "IoErrOrParseErr"
+    assert c.functions[6].error_type == "IoErrOrParseErr"
+
+    // Lowering discovers OwnedSlice elements & SoA records
+    let m = lower_contract(c)
+    assert m.has_owned_slices == true
+    assert m.has_soa == true
+    assert m.has_duration == true && m.has_timestamp == true && m.has_instant == true
+    assert m.has_uuid == true && m.has_url == true && m.has_sets == true
+    assert m.has_tuples == true && m.has_box == true && m.has_refined == true
+    assert m.soa_records.len() == 1
+    assert m.soa_records[0].name == "Particle"
+    assert m.soa_records[0].view_size == 40 // (2 + 3) * 8
+
+    // ABI diff detects refinement predicate changes
+    let mod_c = c.clone()
+    mod_c.refined_types[0].predicate = "self >= 1024"
+    mod_c.finalize()
+    assert mod_c.abi_hash != c.abi_hash
+    assert has_breaking_changes(diff_contracts(c, mod_c)) == true
+}
+
+test "Issue #6 adversarial validation: OwnedSlice/SoA restrictions, tuple arity cap, hashable keys, union collisions" {
+    // 1. Non-blittable OwnedSlice<str> rejected
+    let r1 = try parse_blood_source("""
+        namespace bad_os_str
+        @derive(plasma_rt.Export)
+        pub fn bad() -> plasma_rt.OwnedSlice<str> { plasma_rt.OwnedSlice.from_vec([]) }
+        """, "bad_os_str")
+    assert r1.is_err()
+
+    // 2. Non-blittable OwnedSlice<Duration> rejected
+    let r2 = try parse_blood_source("""
+        namespace bad_os_dur
+        @derive(plasma_rt.Export)
+        pub fn bad() -> plasma_rt.OwnedSlice<std.time.Duration> { plasma_rt.OwnedSlice.from_vec([]) }
+        """, "bad_os_dur")
+    assert r2.is_err()
+
+    // 3. OwnedSlice in record field rejected
+    let r3 = try parse_blood_source("""
+        namespace bad_os_field
+        @derive(plasma_rt.Data)
+        pub struct Holder { pub xs: plasma_rt.OwnedSlice<f64> }
+        @derive(plasma_rt.Export)
+        pub fn f(h: Holder) {}
+        """, "bad_os_field")
+    assert r3.is_err()
+
+    // 4. OwnedSlice in function param rejected
+    let r4 = try parse_blood_source("""
+        namespace bad_os_param
+        @derive(plasma_rt.Export)
+        pub fn f(xs: plasma_rt.OwnedSlice<f64>) {}
+        """, "bad_os_param")
+    assert r4.is_err()
+
+    // 5. OwnedSlice in async return rejected
+    let r5 = try parse_blood_source("""
+        namespace bad_os_async
+        @derive(plasma_rt.Async)
+        pub fn f() -> plasma_rt.OwnedSlice<f64> needs { std.tasks.Tasks } { plasma_rt.OwnedSlice.from_vec([]) }
+        """, "bad_os_async")
+    assert r5.is_err()
+
+    // 6. SoA in record field / param / async return rejected; SoA.View in return rejected
+    let r6 = try parse_blood_source("""
+        namespace bad_soa_pos
+        @repr(C) @derive(Copy, Eq, std.SoA, plasma_rt.Data)
+        pub struct P { pub x: f64 }
+        @derive(plasma_rt.Export)
+        pub fn f(s: P.SoA) {}
+        """, "bad_soa_pos")
+    assert r6.is_err()
+
+    let r7 = try parse_blood_source("""
+        namespace bad_soaview_ret
+        @repr(C) @derive(Copy, Eq, std.SoA, plasma_rt.Data)
+        pub struct P { pub x: f64 }
+        @derive(plasma_rt.Export)
+        pub fn f() -> P.SoA.View { P.SoA.new().view_of() }
+        """, "bad_soaview_ret")
+    assert r7.is_err()
+
+    // 7. Tuple arity 5 rejected, while arity 4 accepted
+    let r8 = try parse_blood_source("""
+        namespace bad_tup5
+        @derive(plasma_rt.Export)
+        pub fn f() -> (i64, i64, i64, i64, i64) { (1, 2, 3, 4, 5) }
+        """, "bad_tup5")
+    assert r8.is_err()
+
+    let ok_tup4 = parse_blood_source("""
+        namespace ok_tup4
+        @derive(plasma_rt.Export)
+        pub fn f() -> (i64, i64, i64, i64) { (1, 2, 3, 4) }
+        """, "ok_tup4")?
+    assert ok_tup4.functions[0].ret.args.len() == 4
+
+    // 8. Non-portable float Set/Map keys rejected; struct Map key rejected
+    let r9 = try parse_blood_source("""
+        namespace bad_set_f64
+        @derive(plasma_rt.Export)
+        pub fn f(s: Set<f64>) {}
+        """, "bad_set_f64")
+    assert r9.is_err()
+
+    let r10 = try parse_blood_source("""
+        namespace bad_map_rec
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct K { pub a: i64 }
+        @derive(plasma_rt.Export)
+        pub fn f(m: Map<K, str>) {}
+        """, "bad_map_rec")
+    assert r10.is_err()
+
+    // 9. Synthetic union name collision disambiguation:
+    //    `fails { AOrB, C }` vs `fails { A, BOrC }` vs user-defined `AOrB`
+    let cu = parse_blood_source("""
+        namespace ucoll
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum A { X }
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum B { Y }
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum C { Z }
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum AOrB { UserVariant }
+        @derive(Copy, Eq, Show, plasma_rt.Error)
+        pub enum BOrC { UserVariant2 }
+
+        @derive(plasma_rt.Export)
+        pub fn f1() fails { A, B } { fail A.X }
+        @derive(plasma_rt.Export)
+        pub fn f2() fails { AOrB, C } { fail C.Z }
+        @derive(plasma_rt.Export)
+        pub fn f3() fails { A, BOrC } { fail A.X }
+        @derive(plasma_rt.Export)
+        pub fn f4() fails { B, A } { fail B.Y }
+        """, "ucoll")?
+    // f1 ({A, B}) must NOT collide with user error `AOrB`, and f4 ({B, A}) must reuse f1's union!
+    assert cu.functions[0].error_type != "AOrB"
+    assert cu.functions[0].error_type == cu.functions[3].error_type
+    // f2 ({AOrB, C}) and f3 ({A, BOrC}) must produce DISTINCT synthetic union error names!
+    assert cu.functions[1].error_type != cu.functions[2].error_type
+
+    // 10. elem_type_key separates primitive `u8` from `@repr(C) struct U8`
+    let ck = parse_blood_source("""
+        namespace keycoll
+        @repr(C) @derive(Copy, Eq, plasma_rt.Data)
+        pub struct U8 { pub val: u64 }
+        @derive(plasma_rt.Export)
+        pub fn raw_bytes() -> plasma_rt.OwnedSlice<u8> { plasma_rt.OwnedSlice.from_vec([]) }
+        @derive(plasma_rt.Export)
+        pub fn struct_u8() -> plasma_rt.OwnedSlice<U8> { plasma_rt.OwnedSlice.from_vec([]) }
+        """, "keycoll")?
+    let mk = lower_contract(ck)
+    assert mk.owned_slice_elems.len() == 2
+    assert mk.owned_slice_elems[0].key != mk.owned_slice_elems[1].key
+
+    // 11. Single-level Option<OwnedSlice<T>> / Option<P.SoA> accepted; nested Option<Option<...>> rejected
+    let ok_opt_zc = parse_blood_source("""
+        namespace optzc_ok
+        @repr(C) @derive(Copy, Eq, std.SoA, plasma_rt.Data)
+        pub struct P { pub x: f64 }
+        @derive(plasma_rt.Export)
+        pub fn maybe_slice() -> Option<plasma_rt.OwnedSlice<f64>> { .None }
+        @derive(plasma_rt.Export)
+        pub fn maybe_soa() -> Option<P.SoA> { .None }
+        """, "optzc_ok")?
+    assert ok_opt_zc.functions.len() == 2
+
+    let bad_opt2_slice = try parse_blood_source("""
+        namespace optzc_bad1
+        @derive(plasma_rt.Export)
+        pub fn bad() -> Option<Option<plasma_rt.OwnedSlice<f64>>> { .None }
+        """, "optzc_bad1")
+    assert bad_opt2_slice.is_err()
+
+    let bad_opt2_soa = try parse_blood_source("""
+        namespace optzc_bad2
+        @repr(C) @derive(Copy, Eq, std.SoA, plasma_rt.Data)
+        pub struct P { pub x: f64 }
+        @derive(plasma_rt.Export)
+        pub fn bad() -> Option<Option<P.SoA>> { .None }
+        """, "optzc_bad2")
+    assert bad_opt2_soa.is_err()
+}

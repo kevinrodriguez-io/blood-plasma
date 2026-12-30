@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const PLASMA_ABI_HASH: u64 = 0xdf9431b2297b3890_u64;
 pub const PLASMA_WIRE_VERSION: u32 = 1;
 
+/// Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MetricSample {
@@ -27,6 +28,7 @@ const _: () = {
     assert!(std::mem::offset_of!(MetricSample, load) == 16);
 };
 
+/// Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskItem {
     pub id: u64,
@@ -37,6 +39,7 @@ pub struct TaskItem {
     pub latency_us: f64,
 }
 
+/// Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoardSnapshot {
     pub board_name: String,
@@ -45,14 +48,16 @@ pub struct BoardSnapshot {
     pub avg_latency_us: f64,
 }
 
+/// Lifecycle state of a Pulse task.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TaskStatus {
     Todo = 0,
     Running = 1,
     Done = 2,
 }
 
+/// Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PulseError {
     EmptyTitle,
@@ -290,9 +295,14 @@ impl WireWriter {
     fn write_str(&mut self, s: &str) { self.write_u32(s.len() as u32); self.buf.extend_from_slice(s.as_bytes()); }
     fn write_bytes(&mut self, b: &[u8]) { self.write_u32(b.len() as u32); self.buf.extend_from_slice(b); }
 }
-struct WireReader<'a> { data: &'a [u8], pos: usize }
+struct WireReader<'a> { data: &'a [u8], pos: usize, depth: u32 }
 impl<'a> WireReader<'a> {
-    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
+    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0, depth: 0 } }
+    fn enter_depth(&mut self) {
+        self.depth += 1;
+        if self.depth > 64 { panic!("plasma wire max depth exceeded"); }
+    }
+    fn leave_depth(&mut self) { self.depth = self.depth.saturating_sub(1); }
     fn take(&mut self, n: usize) -> &'a [u8] { let s = &self.data[self.pos..self.pos + n]; self.pos += n; s }
     fn read_u8(&mut self) -> u8 { self.take(1)[0] }
     fn read_i8(&mut self) -> i8 { self.read_u8() as i8 }
@@ -371,7 +381,7 @@ fn dec_task_item(r: &mut WireReader<'_>) -> TaskItem {
         title: r.read_str(),
         status: dec_task_status(r),
         priority: r.read_u32(),
-        assignee: if r.read_u8() != 0 { Some(r.read_str()) } else { None },
+        assignee: if r.read_u8() != 0 { r.enter_depth(); let v = r.read_str(); r.leave_depth(); Some(v) } else { None },
         latency_us: r.read_f64(),
     }
 }
@@ -381,7 +391,7 @@ fn enc_board_snapshot(w: &mut WireWriter, v: &BoardSnapshot) {
     w.write_u64(v.revision);
     w.write_u32(v.tasks.len() as u32);
     for it_0 in v.tasks.iter() {
-        enc_task_item(w, &it_0);
+        enc_task_item(w, it_0);
     }
     w.write_f64(v.avg_latency_us);
 }
@@ -389,7 +399,7 @@ fn dec_board_snapshot(r: &mut WireReader<'_>) -> BoardSnapshot {
     BoardSnapshot {
         board_name: r.read_str(),
         revision: r.read_u64(),
-        tasks: { let n = r.read_u32() as usize; (0..n).map(|_| dec_task_item(r)).collect::<Vec<_>>() },
+        tasks: { r.enter_depth(); let n = r.read_u32() as usize; let v = (0..n).map(|_| dec_task_item(r)).collect::<Vec<_>>(); r.leave_depth(); v },
         avg_latency_us: r.read_f64(),
     }
 }
@@ -438,6 +448,7 @@ fn dec_pulse_error(r: &mut WireReader<'_>) -> PulseError {
     }
 }
 
+/// Tier 0 direct register call: computes weighted priority score (0..100).
 pub fn priority_score(urgency: u32, impact: u32) -> u32 {
     ensure_thread_registered();
     let _res = unsafe { ffi::pulse_priority_score(urgency, impact) };
@@ -451,6 +462,8 @@ pub fn try_priority_score(urgency: u32, impact: u32) -> Result<u32, PlasmaTrapEr
     Ok(_res)
 }
 
+/// Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation`
+/// when `urgency == 0 || urgency > 10`; used to verify bidirectional dual-staticlib TLS isolation).
 pub fn checked_urgency(urgency: u32) -> u32 {
     ensure_thread_registered();
     let _res = unsafe { ffi::pulse_checked_urgency(urgency) };
@@ -464,6 +477,7 @@ pub fn try_checked_urgency(urgency: u32) -> Result<u32, PlasmaTrapError> {
     Ok(_res)
 }
 
+/// Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds.
 pub fn summarize_samples(samples: &[MetricSample]) -> f64 {
     ensure_thread_registered();
     let _res = unsafe { ffi::pulse_summarize_samples(samples.as_ptr(), samples.len()) };
@@ -477,10 +491,11 @@ pub fn try_summarize_samples(samples: &[MetricSample]) -> Result<f64, PlasmaTrap
     Ok(_res)
 }
 
+/// Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust.
 pub fn format_badge(title: &str, urgency: u32, impact: u32) -> Result<String, PulseError> {
     let mut w_buf = WireWriter::new();
     let w = &mut w_buf;
-    w.write_str(&title);
+    w.write_str(title);
     w.write_u32(urgency);
     w.write_u32(impact);
     let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_format_badge(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
@@ -492,7 +507,7 @@ pub fn format_badge(title: &str, urgency: u32, impact: u32) -> Result<String, Pu
 pub fn try_format_badge(title: &str, urgency: u32, impact: u32) -> Result<String, PlasmaCallError<PulseError>> {
     let mut w_buf = WireWriter::new();
     let w = &mut w_buf;
-    w.write_str(&title);
+    w.write_str(title);
     w.write_u32(urgency);
     w.write_u32(impact);
     let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::pulse_format_badge(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
@@ -532,6 +547,8 @@ impl Drop for PulseBoardWatcher {
     fn drop(&mut self) { self.close(); }
 }
 
+/// Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+/// SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
 pub struct PulseBoard { handle: u64 }
 unsafe impl Send for PulseBoard {}
 unsafe impl Sync for PulseBoard {}
@@ -545,10 +562,11 @@ impl PulseBoard {
         ensure_thread_registered();
         PulseBoardWatcher { obj_handle: self.handle, watch_handle: AtomicU64::new(unsafe { ffi::pulse_pulse_board_watch(self.handle) }) }
     }
+    /// Creates a new `PulseBoard` handle.
     pub fn new(name: &str) -> Self {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
-        w.write_str(&name);
+        w.write_str(name);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_new(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
         Self { handle: r.read_u64() }
@@ -556,7 +574,7 @@ impl PulseBoard {
     pub fn try_new(name: &str) -> Result<Self, PlasmaCallError<NoError>> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
-        w.write_str(&name);
+        w.write_str(name);
         let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_new(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
             Ok(b) => b,
             Err(PlasmaCallError::Trap(t)) => return Err(PlasmaCallError::Trap(t)),
@@ -566,6 +584,7 @@ impl PulseBoard {
         let mut r = WireReader::new(&bytes);
         Ok(Self { handle: r.read_u64() })
     }
+    /// Tier 0 direct handle read: returns current board revision.
     pub fn revision(&self) -> u64 {
         ensure_thread_registered();
         let _res = unsafe { ffi::pulse_pulse_board_revision(self.handle) };
@@ -578,6 +597,7 @@ impl PulseBoard {
         check_trap()?;
         Ok(_res)
     }
+    /// Tier 0 direct handle read: returns total task count.
     pub fn task_count(&self) -> u64 {
         ensure_thread_registered();
         let _res = unsafe { ffi::pulse_pulse_board_task_count(self.handle) };
@@ -590,10 +610,11 @@ impl PulseBoard {
         check_trap()?;
         Ok(_res)
     }
+    /// Adds a validated task to the board and returns the created `TaskItem`.
     pub fn add_task(&mut self, title: &str, urgency: u32, impact: u32) -> Result<TaskItem, PulseError> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
-        w.write_str(&title);
+        w.write_str(title);
         w.write_u32(urgency);
         w.write_u32(impact);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_add_task(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
@@ -605,7 +626,7 @@ impl PulseBoard {
     pub fn try_add_task(&mut self, title: &str, urgency: u32, impact: u32) -> Result<TaskItem, PlasmaCallError<PulseError>> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
-        w.write_str(&title);
+        w.write_str(title);
         w.write_u32(urgency);
         w.write_u32(impact);
         let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_add_task(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
@@ -619,19 +640,20 @@ impl PulseBoard {
         let r = &mut r;
         Ok(dec_task_item(r))
     }
+    /// Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server).
     pub fn claim_next(&mut self, worker_name: &str) -> Option<TaskItem> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
-        w.write_str(&worker_name);
+        w.write_str(worker_name);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_claim_next(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
         let r = &mut r;
-        if r.read_u8() != 0 { Some(dec_task_item(r)) } else { None }
+        if r.read_u8() != 0 { r.enter_depth(); let v = dec_task_item(r); r.leave_depth(); Some(v) } else { None }
     }
     pub fn try_claim_next(&mut self, worker_name: &str) -> Result<Option<TaskItem>, PlasmaCallError<NoError>> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
-        w.write_str(&worker_name);
+        w.write_str(worker_name);
         let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_claim_next(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
             Ok(b) => b,
             Err(PlasmaCallError::Trap(t)) => return Err(PlasmaCallError::Trap(t)),
@@ -640,8 +662,9 @@ impl PulseBoard {
         };
         let mut r_obj = WireReader::new(&bytes);
         let r = &mut r_obj;
-        Ok(if r.read_u8() != 0 { Some(dec_task_item(r)) } else { None })
+        Ok(if r.read_u8() != 0 { r.enter_depth(); let v = dec_task_item(r); r.leave_depth(); Some(v) } else { None })
     }
+    /// Marks a task `Done` with measured execution latency (in microseconds).
     pub fn complete_task(&mut self, id: u64, latency_us: f64) -> Result<TaskItem, PulseError> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
@@ -669,6 +692,7 @@ impl PulseBoard {
         let r = &mut r;
         Ok(dec_task_item(r))
     }
+    /// Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`).
     pub fn snapshot(&self) -> BoardSnapshot {
         let w = WireWriter::new();
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_snapshot(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
@@ -688,6 +712,7 @@ impl PulseBoard {
         let r = &mut r_obj;
         Ok(dec_board_snapshot(r))
     }
+    /// Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport.
     pub fn snapshot_json(&self) -> String {
         let w = WireWriter::new();
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_snapshot_json(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });

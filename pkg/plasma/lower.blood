@@ -13,6 +13,27 @@ pub struct LoweredRecord {
     pub is_overaligned: bool
 }
 
+/// Unique POD element type used by zero-copy `OwnedSlice<T>` returns or `T.SoA` column views.
+pub struct OwnedSliceElem {
+    pub ty: TypeRef
+    pub key: str
+    pub elem_size: u64
+    pub elem_align: u64
+    pub ptr_sym: str
+    pub drop_sym: str
+    pub used_as_owned_slice: bool
+}
+
+/// Lowered metadata for a `@derive(std.SoA)` blittable record exposed across FFI.
+pub struct LoweredSoA {
+    pub def: RecordDef
+    pub name: str
+    pub snake: str
+    pub c_view: str
+    pub drop_sym: str
+    pub view_size: u64
+}
+
 pub struct LoweredService {
     pub def: ServiceDef
     pub name: str
@@ -97,6 +118,8 @@ pub struct LoweredModule {
     pub sym_watch_next: str
     pub sym_watch_try_next: str
     pub records: Vec<LoweredRecord>
+    pub soa_records: Vec<LoweredSoA>
+    pub owned_slice_elems: Vec<OwnedSliceElem>
     pub services: Vec<LoweredService>
     pub functions: Vec<LoweredFn>
     pub objects: Vec<LoweredObject>
@@ -106,6 +129,18 @@ pub struct LoweredModule {
     pub has_streams: bool
     pub has_sink_streams: bool
     pub has_watch_objects: bool
+    pub has_owned_slices: bool
+    pub has_soa: bool
+    pub has_duration: bool
+    pub has_timestamp: bool
+    pub has_instant: bool
+    pub has_uuid: bool
+    pub has_url: bool
+    pub has_sets: bool
+    pub has_tuples: bool
+    pub has_box: bool
+    pub has_refined: bool
+    pub max_tuple_arity: u64
 }
 
 /// Filters and deduplicates a `needs { ... }` list down to `@derive(plasma_rt.Service)`
@@ -165,7 +200,7 @@ priv fn params_blittable_info(pass_mode: PassMode, params: Vec<ParamDef>) -> (bo
     }
     for i in 0..params.len() {
         let k = params[i].ty.kind
-        if k == .Slice {
+        if k == .Slice || k == .SoAView {
             has_blit = true
             slice_indices.push(i)
         } else if k == .Record {
@@ -173,6 +208,115 @@ priv fn params_blittable_info(pass_mode: PassMode, params: Vec<ParamDef>) -> (bo
         }
     }
     (has_blit, slice_indices)
+}
+
+/// Canonical identifier key for a blittable element type `T` (used in `ptr_<key>` and `slice_drop_<key>`).
+pub fn elem_type_key(t: TypeRef) -> str {
+    match t.kind {
+        .Bool => "bool"
+        .I8 => "i8"
+        .I16 => "i16"
+        .I32 => "i32"
+        .I64 => "i64"
+        .U8 => "u8"
+        .U16 => "u16"
+        .U32 => "u32"
+        .U64 => "u64"
+        .F32 => "f32"
+        .F64 => "f64"
+        .Record => "rec_${to_snake(t.name)}"
+        .Enum => "enum_${to_snake(t.name)}"
+        _ => "unsupported"
+    }
+}
+
+priv struct TypeFlags {
+    has_owned_slices: bool
+    has_soa: bool
+    has_duration: bool
+    has_timestamp: bool
+    has_instant: bool
+    has_uuid: bool
+    has_url: bool
+    has_sets: bool
+    has_tuples: bool
+    has_box: bool
+    has_refined: bool
+    max_tuple_arity: u64
+}
+
+priv fn register_slice_elem(
+    c: Contract,
+    pfx: str,
+    elem: TypeRef,
+    as_owned: bool,
+    mut elems: Vec<OwnedSliceElem>,
+) {
+    let (esz, eal) = c.c_type_layout(elem)
+    if esz == 0 { return }
+    let key = elem_type_key(elem)
+    for i in 0..elems.len() {
+        if elems[i].key == key {
+            if as_owned { elems[i].used_as_owned_slice = true }
+            return
+        }
+    }
+    elems.push(OwnedSliceElem {
+        ty: elem.clone()
+        ptr_sym: "${pfx}_ptr_${key}"
+        drop_sym: "${pfx}_slice_drop_${key}"
+        key
+        elem_size: esz
+        elem_align: eal
+        used_as_owned_slice: as_owned
+    })
+}
+
+priv fn scan_type_features(
+    c: Contract,
+    pfx: str,
+    t: TypeRef,
+    mut flags: TypeFlags,
+    mut slice_elems: Vec<OwnedSliceElem>,
+    mut soa_names: Vec<str>,
+) {
+    match t.kind {
+        .Duration => { flags.has_duration = true }
+        .Timestamp => { flags.has_timestamp = true }
+        .Instant => { flags.has_instant = true }
+        .Uuid => { flags.has_uuid = true }
+        .Url => { flags.has_url = true }
+        .SetOf => { flags.has_sets = true }
+        .BoxOf => { flags.has_box = true }
+        .Refined => { flags.has_refined = true }
+        .Tuple => {
+            flags.has_tuples = true
+            if t.args.len() > flags.max_tuple_arity {
+                flags.max_tuple_arity = t.args.len()
+            }
+        }
+        .OwnedSlice => {
+            flags.has_owned_slices = true
+            if t.args.len() > 0 {
+                register_slice_elem(c, pfx, t.args[0], true, mut slice_elems)
+            }
+        }
+        .SoA | .SoAView => {
+            flags.has_soa = true
+            if c.find_record(t.name) is .Some(r) && r.blittable && r.has_soa {
+                let dup = false
+                for ex in soa_names { if ex == r.name { dup = true } }
+                if !dup { soa_names.push(r.name.clone()) }
+                for f in r.fields {
+                    register_slice_elem(c, pfx, f.ty, false, mut slice_elems)
+                }
+            }
+        }
+        _ => {}
+    }
+    for a in t.args {
+        scan_type_features(c, pfx, a, mut flags, mut slice_elems, mut soa_names)
+    }
 }
 
 /// Lowers a finalized `Contract` into a backend-ready `LoweredModule`.
@@ -311,6 +455,76 @@ pub fn lower_contract(c: Contract) -> LoweredModule {
     }
 
     let has_services = !services.is_empty()
+    let flags = TypeFlags {
+        has_owned_slices: false
+        has_soa: false
+        has_duration: false
+        has_timestamp: false
+        has_instant: false
+        has_uuid: false
+        has_url: false
+        has_sets: false
+        has_tuples: false
+        has_box: false
+        has_refined: !c.refined_types.is_empty()
+        max_tuple_arity: 0
+    }
+    let owned_slice_elems: Vec<OwnedSliceElem> = []
+    let soa_names: Vec<str> = []
+    for r in c.records {
+        if r.has_soa && r.blittable {
+            flags.has_soa = true
+            let dup = false
+            for ex in soa_names { if ex == r.name { dup = true } }
+            if !dup { soa_names.push(r.name.clone()) }
+            for f in r.fields {
+                register_slice_elem(c, pfx, f.ty, false, mut owned_slice_elems)
+            }
+        }
+        for f in r.fields { scan_type_features(c, pfx, f.ty, mut flags, mut owned_slice_elems, mut soa_names) }
+    }
+    for e in c.enums {
+        for v in e.variants {
+            for f in v.fields { scan_type_features(c, pfx, f.ty, mut flags, mut owned_slice_elems, mut soa_names) }
+        }
+    }
+    for e in c.errors {
+        for v in e.variants {
+            for f in v.fields { scan_type_features(c, pfx, f.ty, mut flags, mut owned_slice_elems, mut soa_names) }
+        }
+    }
+    for f in c.functions {
+        for p in f.params { scan_type_features(c, pfx, p.ty, mut flags, mut owned_slice_elems, mut soa_names) }
+        scan_type_features(c, pfx, f.ret, mut flags, mut owned_slice_elems, mut soa_names)
+    }
+    for o in c.objects {
+        for md in o.methods {
+            for p in md.params { scan_type_features(c, pfx, p.ty, mut flags, mut owned_slice_elems, mut soa_names) }
+            scan_type_features(c, pfx, md.ret, mut flags, mut owned_slice_elems, mut soa_names)
+        }
+    }
+    for s in c.services {
+        for op in s.ops {
+            for p in op.params { scan_type_features(c, pfx, p.ty, mut flags, mut owned_slice_elems, mut soa_names) }
+            scan_type_features(c, pfx, op.ret, mut flags, mut owned_slice_elems, mut soa_names)
+        }
+    }
+
+    let soa_records: Vec<LoweredSoA> = []
+    for sname in soa_names {
+        if c.find_record(sname) is .Some(r) && r.blittable && r.has_soa {
+            let rsn = to_snake(r.name)
+            soa_records.push(LoweredSoA {
+                def: r.to_owned()
+                name: r.name.clone()
+                snake: rsn.clone()
+                c_view: "${pfx}_${r.name}_SoAView"
+                drop_sym: "${pfx}_${rsn}_soa_drop"
+                view_size: (2 + r.fields.len()) * 8
+            })
+        }
+    }
+
     LoweredModule {
         abi_hash_hex: c.abi_hash_hex.clone()
         c: c.clone()
@@ -342,6 +556,8 @@ pub fn lower_contract(c: Contract) -> LoweredModule {
         mod_kebab
         c_mod
         records
+        soa_records
+        owned_slice_elems
         services
         functions
         objects
@@ -351,6 +567,18 @@ pub fn lower_contract(c: Contract) -> LoweredModule {
         has_streams
         has_sink_streams
         has_watch_objects
+        has_owned_slices: flags.has_owned_slices
+        has_soa: !soa_records.is_empty()
+        has_duration: flags.has_duration
+        has_timestamp: flags.has_timestamp
+        has_instant: flags.has_instant
+        has_uuid: flags.has_uuid
+        has_url: flags.has_url
+        has_sets: flags.has_sets
+        has_tuples: flags.has_tuples
+        has_box: flags.has_box
+        has_refined: flags.has_refined
+        max_tuple_arity: flags.max_tuple_arity
     }
 }
 
@@ -395,7 +623,37 @@ pub fn LoweredModule.base_vars(m: LoweredModule) -> Map<str, str> {
     vars.insert("has_streams", if m.has_streams { "true" } else { "" })
     vars.insert("has_sink_streams", if m.has_sink_streams { "true" } else { "" })
     vars.insert("has_watch_objects", if m.has_watch_objects { "true" } else { "" })
+    vars.insert("has_owned_slices", if m.has_owned_slices { "true" } else { "" })
+    vars.insert("has_soa", if m.has_soa { "true" } else { "" })
+    vars.insert("has_zero_copy", if m.has_owned_slices || m.has_soa { "true" } else { "" })
+    vars.insert("has_duration", if m.has_duration { "true" } else { "" })
+    vars.insert("has_timestamp", if m.has_timestamp { "true" } else { "" })
+    vars.insert("has_instant", if m.has_instant { "true" } else { "" })
+    vars.insert("has_time", if m.has_duration || m.has_timestamp { "true" } else { "" })
+    vars.insert("has_uuid", if m.has_uuid { "true" } else { "" })
+    vars.insert("has_url", if m.has_url { "true" } else { "" })
+    vars.insert("has_sets", if m.has_sets { "true" } else { "" })
+    vars.insert("has_tuples", if m.has_tuples { "true" } else { "" })
+    vars.insert("has_box", if m.has_box { "true" } else { "" })
+    vars.insert("has_refined", if m.has_refined { "true" } else { "" })
     vars
+}
+
+/// Looks up a lowered SoA record by its Blood type name.
+pub fn LoweredModule.find_soa(m: LoweredModule, name: str) -> Option<LoweredSoA> {
+    for ls in m.soa_records {
+        if ls.name == name { return .Some(ls.clone()) }
+    }
+    .None
+}
+
+/// Looks up a lowered OwnedSlice element descriptor by its TypeRef.
+pub fn LoweredModule.find_slice_elem(m: LoweredModule, elem: TypeRef) -> Option<OwnedSliceElem> {
+    let key = elem_type_key(elem)
+    for oe in m.owned_slice_elems {
+        if oe.key == key { return .Some(oe.clone()) }
+    }
+    .None
 }
 
 /// Looks up a lowered record by its Blood type name.

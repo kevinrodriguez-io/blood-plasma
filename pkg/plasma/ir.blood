@@ -39,6 +39,40 @@ pub enum TypeKind {
     Enum
     Object
     Error
+    Duration
+    Timestamp
+    Instant
+    Uuid
+    Url
+    SetOf
+    Tuple
+    BoxOf
+    OwnedSlice
+    SoA
+    SoAView
+    Refined
+}
+
+/// Kind of literal / constant default value captured from Blood struct fields or parameters.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DefaultKind {
+    None
+    Bool
+    Int
+    Float
+    Str
+    OptNone
+    EmptyList
+    EmptyMap
+    EmptySet
+    EnumVariant
+}
+
+/// Portable default value attached to a Blood struct field or function/method parameter.
+@derive(Eq, Show, std.Json)
+pub struct DefaultVal {
+    pub kind: DefaultKind = .None
+    pub raw: str = ""
 }
 
 /// Structured type reference used across all Plasma IR definitions.
@@ -68,6 +102,10 @@ pub fn TypeRef.map_of(move key: TypeRef, move val: TypeRef) -> TypeRef {
     args.push(move key)
     args.push(move val)
     TypeRef { kind: .MapOf, args }
+}
+
+pub fn TypeRef.tuple(move items: Vec<TypeRef>) -> TypeRef {
+    TypeRef { kind: .Tuple, args: items }
 }
 
 pub fn TypeRef.is_primitive(t: TypeRef) -> bool {
@@ -102,7 +140,37 @@ pub fn TypeRef.signature_key(t: TypeRef) -> str {
         .Enum => "enum:${t.name}"
         .Object => "object:${t.name}"
         .Error => "error:${t.name}"
+        .Duration => "std.time.Duration"
+        .Timestamp => "std.time.Timestamp"
+        .Instant => "std.time.Instant"
+        .Uuid => "std.Uuid"
+        .Url => "std.url.Url"
+        .SetOf => if t.args.len() > 0 { "Set<${t.args[0].signature_key()}>" } else { "Set<?>" }
+        .BoxOf => if t.args.len() > 0 { "Box<${t.args[0].signature_key()}>" } else { "Box<?>" }
+        .OwnedSlice => if t.args.len() > 0 { "OwnedSlice<${t.args[0].signature_key()}>" } else { "OwnedSlice<?>" }
+        .SoA => "soa:${t.name}"
+        .SoAView => "soaview:${t.name}"
+        .Refined => "refined:${t.name}"
+        .Tuple => {
+            let b = std.text.Builder.new()
+            b.push_str("(")
+            for i in 0..t.args.len() {
+                if i > 0 { b.push_str(",") }
+                b.push_str(t.args[i].signature_key())
+            }
+            b.push_str(")")
+            b.finish()
+        }
     }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RefinedDef {
+    pub name: str
+    pub base: TypeRef
+    pub predicate: str
+    pub has_derive_data: bool = false
+    pub doc: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -117,6 +185,7 @@ pub struct FieldDef {
     pub name: str
     pub ty: TypeRef
     pub offset: u64 = 0
+    pub default_val: DefaultVal = DefaultVal {}
     pub doc: str = ""
 }
 
@@ -127,6 +196,8 @@ pub struct RecordDef {
     pub repr_c: bool = false
     pub repr_packed: bool = false
     pub repr_align: u64 = 0
+    pub has_soa: bool = false
+    pub is_recursive: bool = false
     pub blittable: bool = false
     pub c_size: u64 = 0
     pub c_align: u64 = 0
@@ -149,6 +220,9 @@ pub struct EnumDef {
     pub is_c_style: bool = true
     pub repr_u32: bool = false
     pub is_error: bool = false
+    pub is_recursive: bool = false
+    pub is_synthetic_union: bool = false
+    pub union_members: Vec<str> = []
     pub doc: str = ""
 }
 
@@ -158,6 +232,7 @@ pub struct ParamDef {
     pub ty: TypeRef
     pub is_mut: bool = false
     pub is_byte_slice: bool = false
+    pub default_val: DefaultVal = DefaultVal {}
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -175,6 +250,7 @@ pub struct FnDef {
     pub params: Vec<ParamDef> = []
     pub ret: TypeRef
     pub error_type: str = ""
+    pub error_types: Vec<str> = []
     pub needs_services: Vec<str> = []
     pub is_async: bool = false
     pub is_stream: bool = false
@@ -196,6 +272,7 @@ pub struct MethodDef {
     pub params: Vec<ParamDef> = []
     pub ret: TypeRef
     pub error_type: str = ""
+    pub error_types: Vec<str> = []
     pub needs_services: Vec<str> = []
     pub is_async: bool = false
     pub uses_stream_sink: bool = false
@@ -222,6 +299,7 @@ pub struct ServiceOpDef {
     pub params: Vec<ParamDef> = []
     pub ret: TypeRef
     pub error_type: str = ""
+    pub error_types: Vec<str> = []
     pub bare_cancelled_fail: bool = false
     pub pass_mode: PassMode = .Wire
     pub wasm_import: str = ""
@@ -246,12 +324,21 @@ pub struct Contract {
     pub abi_hash: u64 = 0
     pub abi_hash_hex: str = ""
     pub aliases: Vec<AliasDef> = []
+    pub refined_types: Vec<RefinedDef> = []
     pub records: Vec<RecordDef> = []
     pub enums: Vec<EnumDef> = []
     pub errors: Vec<EnumDef> = []
     pub objects: Vec<ObjectDef> = []
     pub services: Vec<ServiceDef> = []
     pub functions: Vec<FnDef> = []
+}
+
+/// Looks up a refinement type definition by name.
+pub fn Contract.find_refined(c: Contract, name: str) -> Option<view RefinedDef> {
+    for i in 0..c.refined_types.len() {
+        if c.refined_types[i].name == name { return c.refined_types.get_view(i) }
+    }
+    .None
 }
 
 /// Validates that a runtime symbol prefix (e.g. `--rt-prefix ledger_rt`) is a valid ASCII C identifier.
@@ -422,6 +509,14 @@ pub fn Contract.type_pass_mode(c: Contract, t: TypeRef, is_return: bool) -> Pass
             if t.args.len() > 0 && c.is_blittable_type(t.args[0]) { return .Blittable }
             .Wire
         }
+        .OwnedSlice => .Wire
+        .SoA => .Wire
+        .SoAView => {
+            if !is_return {
+                if c.find_record(t.name) is .Some(r) && r.blittable && r.has_soa { return .Blittable }
+            }
+            .Wire
+        }
         _ => .Wire
     }
 }
@@ -447,7 +542,7 @@ priv fn resolve_type_ref(c: Contract, mut t: TypeRef, depth: u64) {
 
 priv fn resolve_type_ref_inner(c: Contract, mut t: TypeRef, depth: u64, collapse_top_u8_slice: bool) {
     if depth >= 16 { return }
-    if t.kind == .Record || t.kind == .Enum || t.kind == .Object || t.kind == .Error {
+    if t.kind == .Record || t.kind == .Enum || t.kind == .Object || t.kind == .Error || t.kind == .Refined {
         let leaf = leaf_name(t.name)
         if c.find_alias(leaf) is .Some(al) {
             let expanded = al.target.clone()
@@ -456,7 +551,9 @@ priv fn resolve_type_ref_inner(c: Contract, mut t: TypeRef, depth: u64, collapse
             return
         }
         t.name = leaf.clone()
-        if c.find_object(leaf) is .Some(_) {
+        if c.find_refined(leaf) is .Some(_) {
+            t.kind = .Refined
+        } else if c.find_object(leaf) is .Some(_) {
             t.kind = .Object
         } else if c.find_error(leaf) is .Some(_) {
             t.kind = .Error
@@ -464,9 +561,25 @@ priv fn resolve_type_ref_inner(c: Contract, mut t: TypeRef, depth: u64, collapse
             t.kind = .Enum
         } else if c.find_record(leaf) is .Some(_) {
             t.kind = .Record
+        } else if leaf == "Duration" {
+            t = TypeRef.prim(.Duration)
+            return
+        } else if leaf == "Timestamp" {
+            t = TypeRef.prim(.Timestamp)
+            return
+        } else if leaf == "Instant" {
+            t = TypeRef.prim(.Instant)
+            return
+        } else if leaf == "Uuid" {
+            t = TypeRef.prim(.Uuid)
+            return
+        } else if leaf == "Url" {
+            t = TypeRef.prim(.Url)
+            return
         }
     }
     for i in 0..t.args.len() {
+        // Keep `OwnedSlice<u8>` as `OwnedSlice<u8>` (do not collapse inner u8)
         resolve_type_ref_inner(c, mut t.args[i], depth + 1, true)
     }
     // Normalize `Vec<u8>` (and `[u8]` when requested) after alias expansion (e.g. `type Byte = u8; [Byte]`)
@@ -552,14 +665,138 @@ priv fn type_record_deps_emitted(t: TypeRef, records: Vec<RecordDef>, emitted: V
     true
 }
 
+priv fn sort_dedup_strs(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in raw {
+        if s.is_empty() { continue }
+        let dup = false
+        for ex in out {
+            if ex == s { dup = true }
+        }
+        if !dup { out.push(s.clone()) }
+    }
+    // Insertion sort for deterministic canonical union naming
+    let i: u64 = 1
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0 && out[j - 1] > key {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    out
+}
+
+priv fn name_taken_in_contract(c: Contract, name: str) -> bool {
+    c.find_error(name).is_some()
+        || c.find_enum(name).is_some()
+        || c.find_record(name).is_some()
+        || c.find_object(name).is_some()
+        || c.find_refined(name).is_some()
+}
+
+priv fn ensure_union_error(mut c: Contract, raw_errs: Vec<str>) -> (str, Vec<str>) {
+    let resolved: Vec<str> = []
+    for re in raw_errs {
+        resolved.push(resolve_error_alias(c, re))
+    }
+    let members = sort_dedup_strs(resolved)
+    if members.is_empty() { return ("", members) }
+    if members.len() == 1 { return (members[0].clone(), members) }
+
+    // Reuse an already-synthesized union ONLY if its canonical sorted member list matches exactly.
+    for e in c.errors {
+        if e.is_synthetic_union && e.union_members == members {
+            return (e.name.clone(), members)
+        }
+    }
+
+    // Disambiguate against any user-defined error/type or previously synthesized union with different members
+    // (e.g. `{ AOrB, C }` vs `{ A, BOrC }`).
+    let base_name = std.text.join(members, "Or")
+    let union_name = base_name.clone()
+    let suffix: u64 = 2
+    while name_taken_in_contract(c, union_name) {
+        union_name = "${base_name}Union${suffix}"
+        suffix += 1
+    }
+
+    let variants: Vec<VariantDef> = []
+    for idx in 0..members.len() {
+        let m = members[idx]
+        variants.push(VariantDef {
+            name: m.clone()
+            tag: idx.to_u32()
+            fields: [FieldDef {
+                name: "error"
+                ty: TypeRef.named(.Error, m)
+                doc: "Underlying `${m}` failure."
+            }]
+            is_tuple: true
+            doc: "Failure originating from `${m}`."
+        })
+    }
+    let doc_list = std.text.join(members, ", ")
+    c.errors.push(EnumDef {
+        name: union_name.clone()
+        variants
+        is_c_style: false
+        repr_u32: false
+        is_error: true
+        is_synthetic_union: true
+        union_members: members.clone()
+        doc: "Synthesized union error for Blood multi-error row `fails { ${doc_list} }`."
+    })
+    (union_name, members)
+}
+
+priv fn type_reaches_name(c: Contract, t: TypeRef, target: str, mut visited: Vec<str>) -> bool {
+    if t.kind is .Record | .Enum | .Error {
+        if t.name == target { return true }
+        if !vec_contains_str(visited, t.name) {
+            visited.push(t.name.clone())
+            if c.find_record(t.name) is .Some(r) {
+                for f in r.fields {
+                    if type_reaches_name(c, f.ty, target, mut visited) { return true }
+                }
+            }
+            if c.find_enum(t.name) is .Some(e) {
+                for v in e.variants {
+                    for f in v.fields {
+                        if type_reaches_name(c, f.ty, target, mut visited) { return true }
+                    }
+                }
+            }
+        }
+    }
+    for a in t.args {
+        if type_reaches_name(c, a, target, mut visited) { return true }
+    }
+    false
+}
+
 /// Resolves type aliases (including error aliases) and user type references, topologically sorts
 /// records, computes blittability & exact C11 layout (`c_size`, `c_align`, per-field `offset`),
+/// synthesizes canonical union error enums for multi-`fails` rows, detects recursive types,
 /// assigns canonical C symbols & 3-tier pass modes, and calculates the deterministic 64-bit ABI hash.
 pub fn Contract.finalize(mut c: Contract) {
+    // 0. Strip any previously synthesized union errors so finalize() is idempotent
+    let base_errors: Vec<EnumDef> = []
+    for e in c.errors {
+        if !e.is_synthetic_union { base_errors.push(e.clone()) }
+    }
+    c.errors = base_errors
+
     // 1. Expand aliases and resolve named types across all items
     let snap = c.clone()
     for i in 0..c.aliases.len() {
         resolve_type_ref_inner(snap, mut c.aliases[i].target, 0, false)
+    }
+    for i in 0..c.refined_types.len() {
+        resolve_type_ref_inner(snap, mut c.refined_types[i].base, 0, false)
     }
     let snap2 = c.clone()
     for i in 0..c.records.len() {
@@ -595,19 +832,20 @@ pub fn Contract.finalize(mut c: Contract) {
             resolve_param_def(snap2, mut c.functions[i].params[j])
         }
         resolve_type_ref(snap2, mut c.functions[i].ret, 0)
+        if c.functions[i].error_types.is_empty() && !c.functions[i].error_type.is_empty() {
+            c.functions[i].error_types.push(c.functions[i].error_type.clone())
+        }
         if c.functions[i].bare_cancelled_fail {
             if has_local_cancelled {
-                if c.functions[i].error_type.is_empty() {
-                    c.functions[i].error_type = local_cancelled_err.clone()
-                }
+                c.functions[i].error_types.push(local_cancelled_err.clone())
             } else {
                 c.functions[i].fails_cancelled = true
             }
             c.functions[i].bare_cancelled_fail = false
         }
-        if !c.functions[i].error_type.is_empty() {
-            c.functions[i].error_type = resolve_error_alias(snap2, c.functions[i].error_type)
-        }
+        let (eff_err, norm_errs) = ensure_union_error(mut c, c.functions[i].error_types.clone())
+        c.functions[i].error_type = eff_err
+        c.functions[i].error_types = norm_errs
         c.functions[i].needs_services = filter_contract_services(snap2, c.functions[i].needs_services)
     }
     for i in 0..c.objects.len() {
@@ -616,19 +854,20 @@ pub fn Contract.finalize(mut c: Contract) {
                 resolve_param_def(snap2, mut c.objects[i].methods[j].params[k])
             }
             resolve_type_ref(snap2, mut c.objects[i].methods[j].ret, 0)
+            if c.objects[i].methods[j].error_types.is_empty() && !c.objects[i].methods[j].error_type.is_empty() {
+                c.objects[i].methods[j].error_types.push(c.objects[i].methods[j].error_type.clone())
+            }
             if c.objects[i].methods[j].bare_cancelled_fail {
                 if has_local_cancelled {
-                    if c.objects[i].methods[j].error_type.is_empty() {
-                        c.objects[i].methods[j].error_type = local_cancelled_err.clone()
-                    }
+                    c.objects[i].methods[j].error_types.push(local_cancelled_err.clone())
                 } else {
                     c.objects[i].methods[j].fails_cancelled = true
                 }
                 c.objects[i].methods[j].bare_cancelled_fail = false
             }
-            if !c.objects[i].methods[j].error_type.is_empty() {
-                c.objects[i].methods[j].error_type = resolve_error_alias(snap2, c.objects[i].methods[j].error_type)
-            }
+            let (eff_err, norm_errs) = ensure_union_error(mut c, c.objects[i].methods[j].error_types.clone())
+            c.objects[i].methods[j].error_type = eff_err
+            c.objects[i].methods[j].error_types = norm_errs
             c.objects[i].methods[j].needs_services = filter_contract_services(snap2, c.objects[i].methods[j].needs_services)
         }
     }
@@ -638,16 +877,61 @@ pub fn Contract.finalize(mut c: Contract) {
                 resolve_param_def(snap2, mut c.services[i].ops[j].params[k])
             }
             resolve_type_ref(snap2, mut c.services[i].ops[j].ret, 0)
+            if c.services[i].ops[j].error_types.is_empty() && !c.services[i].ops[j].error_type.is_empty() {
+                c.services[i].ops[j].error_types.push(c.services[i].ops[j].error_type.clone())
+            }
             if c.services[i].ops[j].bare_cancelled_fail {
-                if has_local_cancelled && c.services[i].ops[j].error_type.is_empty() {
-                    c.services[i].ops[j].error_type = local_cancelled_err.clone()
+                if has_local_cancelled {
+                    c.services[i].ops[j].error_types.push(local_cancelled_err.clone())
                 }
                 c.services[i].ops[j].bare_cancelled_fail = false
             }
-            if !c.services[i].ops[j].error_type.is_empty() {
-                c.services[i].ops[j].error_type = resolve_error_alias(snap2, c.services[i].ops[j].error_type)
+            let (eff_err, norm_errs) = ensure_union_error(mut c, c.services[i].ops[j].error_types.clone())
+            c.services[i].ops[j].error_type = eff_err
+            c.services[i].ops[j].error_types = norm_errs
+        }
+    }
+
+    // 1b. Detect recursive records & enums (e.g. `enum Expr { Add { lhs: Box<Expr>, rhs: Box<Expr> } }`)
+    let rec_snap = c.clone()
+    for i in 0..c.records.len() {
+        let is_rec = false
+        for f in c.records[i].fields {
+            let vis: Vec<str> = []
+            if type_reaches_name(rec_snap, f.ty, c.records[i].name, mut vis) {
+                is_rec = true
+                break
             }
         }
+        c.records[i].is_recursive = is_rec
+    }
+    for i in 0..c.enums.len() {
+        let is_rec = false
+        for v in c.enums[i].variants {
+            for f in v.fields {
+                let vis: Vec<str> = []
+                if type_reaches_name(rec_snap, f.ty, c.enums[i].name, mut vis) {
+                    is_rec = true
+                    break
+                }
+            }
+            if is_rec { break }
+        }
+        c.enums[i].is_recursive = is_rec
+    }
+    for i in 0..c.errors.len() {
+        let is_rec = false
+        for v in c.errors[i].variants {
+            for f in v.fields {
+                let vis: Vec<str> = []
+                if type_reaches_name(rec_snap, f.ty, c.errors[i].name, mut vis) {
+                    is_rec = true
+                    break
+                }
+            }
+            if is_rec { break }
+        }
+        c.errors[i].is_recursive = is_rec
     }
 
     // 2. Topologically sort records so C/C++/Python declarations always precede dependents
@@ -773,8 +1057,8 @@ pub fn Contract.finalize(mut c: Contract) {
             } else if !c.objects[i].methods[j].needs_services.is_empty() {
                 // Constructors & methods with foreign services always use Wire so callback failures, traps & STATUS_REENTRANT surface cleanly
                 c.objects[i].methods[j].pass_mode = .Wire
-            } else if c.objects[i].methods[j].kind != .Constructor && c.objects[i].methods[j].ret.kind == .Record {
-                // Instance methods returning records use Wire so bad-handle returns STATUS_BAD_HANDLE cleanly
+            } else if c.objects[i].methods[j].kind != .Constructor && (c.objects[i].methods[j].ret.kind is .Record | .OwnedSlice | .SoA) {
+                // Instance methods returning records/slices/SoA use Wire so bad-handle returns STATUS_BAD_HANDLE cleanly
                 c.objects[i].methods[j].pass_mode = .Wire
             } else {
                 c.objects[i].methods[j].pass_mode = classify_sig(
@@ -820,11 +1104,18 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
         h.write_str("RT")
         h.write_str(c.effective_rt_prefix())
     }
+    for rf in c.refined_types {
+        h.write_str("REF")
+        h.write_str(rf.name)
+        h.write_str(rf.base.signature_key())
+        h.write_str(rf.predicate)
+    }
     for r in c.records {
         h.write_str("R")
         h.write_str(r.name)
         h.write_byte(if r.repr_c { 1 } else { 0 })
         h.write_byte(if r.blittable { 1 } else { 0 })
+        if r.has_soa { h.write_str("SOA") }
         h.write_u64(r.repr_align)
         h.write_u64(r.c_size)
         h.write_u64(r.c_align)
@@ -959,8 +1250,18 @@ priv fn variants_abi_equal(a: Vec<VariantDef>, b: Vec<VariantDef>) -> bool {
     true
 }
 
+priv fn params_abi_equal(a: Vec<ParamDef>, b: Vec<ParamDef>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].ty != b[i].ty || a[i].is_mut != b[i].is_mut {
+            return false
+        }
+    }
+    true
+}
+
 /// Compares two canonical `Contract` snapshots for CI breaking-change detection
-/// (ignoring documentation-only changes).
+/// (ignoring documentation-only and default-value-only changes).
 pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
     let changes: Vec<AbiChange> = []
 
@@ -971,13 +1272,27 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
             detail: "runtime symbol prefix changed from '${old.effective_rt_prefix()}' to '${new.effective_rt_prefix()}'"
         })
     }
+    for rf in old.refined_types {
+        let .Some(nrf) = new.find_refined(rf.name) else {
+            changes.push(AbiChange { kind: .Breaking, symbol: rf.name.clone(), detail: "refined type removed" })
+            continue
+        }
+        if nrf.base != rf.base || nrf.predicate != rf.predicate {
+            changes.push(AbiChange { kind: .Breaking, symbol: rf.name.clone(), detail: "refined type base or predicate changed" })
+        }
+    }
+    for nrf in new.refined_types {
+        if old.find_refined(nrf.name).is_none() {
+            changes.push(AbiChange { kind: .Compatible, symbol: nrf.name.clone(), detail: "refined type added" })
+        }
+    }
 
     for f in old.functions {
         let found = false
         for nf in new.functions {
             if nf.c_symbol == f.c_symbol {
                 found = true
-                if nf.ret != f.ret || nf.params != f.params || nf.error_type != f.error_type
+                if nf.ret != f.ret || !params_abi_equal(nf.params, f.params) || nf.error_type != f.error_type
                     || nf.pass_mode != f.pass_mode || nf.is_async != f.is_async
                     || nf.is_stream != f.is_stream || nf.uses_stream_sink != f.uses_stream_sink
                     || nf.needs_services != f.needs_services
@@ -1017,8 +1332,8 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
             changes.push(AbiChange { kind: .Breaking, symbol: r.name.clone(), detail: "record removed" })
             continue
         }
-        if !fields_abi_equal(nr.fields, r.fields) || nr.blittable != r.blittable || nr.c_size != r.c_size || nr.c_align != r.c_align {
-            changes.push(AbiChange { kind: .Breaking, symbol: r.name.clone(), detail: "record fields or C11 ABI layout changed" })
+        if !fields_abi_equal(nr.fields, r.fields) || nr.blittable != r.blittable || nr.c_size != r.c_size || nr.c_align != r.c_align || nr.has_soa != r.has_soa {
+            changes.push(AbiChange { kind: .Breaking, symbol: r.name.clone(), detail: "record fields, SoA layout, or C11 ABI layout changed" })
         }
     }
     for nr in new.records {
@@ -1121,7 +1436,7 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
             for nm in no.methods {
                 if nm.c_symbol == m.c_symbol {
                     found = true
-                    if nm.kind != m.kind || nm.pass_mode != m.pass_mode || nm.params != m.params
+                    if nm.kind != m.kind || nm.pass_mode != m.pass_mode || !params_abi_equal(nm.params, m.params)
                         || nm.ret != m.ret || nm.error_type != m.error_type
                         || nm.is_async != m.is_async || nm.uses_stream_sink != m.uses_stream_sink
                         || nm.needs_services != m.needs_services

@@ -286,15 +286,22 @@ JNIEXPORT jint JNICALL Java_blood_pulse_PulseNative_pulse_1checked_1urgency(JNIE
 JNIEXPORT jdouble JNICALL Java_blood_pulse_PulseNative_pulse_1summarize_1samples(JNIEnv *env, jclass cls, jbyteArray samples) {
     (void)cls;
     plasma_jni_ensure_thread();
-    jbyte *samples_raw = NULL;
+    void *samples_buf = NULL;
     jsize samples_blen = samples ? (*env)->GetArrayLength(env, samples) : 0;
-    samples_raw = (samples && samples_blen > 0) ? (*env)->GetByteArrayElements(env, samples, NULL) : NULL;
-    if (samples_blen > 0 && !samples_raw) {
-        if (samples_raw) (*env)->ReleaseByteArrayElements(env, samples, samples_raw, JNI_ABORT);
-        return (jdouble)0;
+    if (samples_blen > 0) {
+        samples_buf = malloc((size_t)samples_blen);
+        if (!samples_buf) {
+            free(samples_buf);
+            return (jdouble)0;
+        }
+        (*env)->GetByteArrayRegion(env, samples, 0, samples_blen, (jbyte *)samples_buf);
+        if ((*env)->ExceptionCheck(env)) {
+            free(samples_buf);
+            return (jdouble)0;
+        }
     }
-    jdouble res = (jdouble)pulse_summarize_samples((const pulse_MetricSample *)samples_raw, (size_t)samples_blen / sizeof(pulse_MetricSample));
-    if (samples_raw) (*env)->ReleaseByteArrayElements(env, samples, samples_raw, JNI_ABORT);
+    jdouble res = (jdouble)pulse_summarize_samples((const pulse_MetricSample *)samples_buf, (size_t)samples_blen / sizeof(pulse_MetricSample));
+    free(samples_buf);
     if (plasma_jni_check_trap(env)) return (jdouble)0;
     return res;
 }

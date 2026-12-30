@@ -8,6 +8,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Blood.Pulse;
 
@@ -64,6 +65,7 @@ public static partial class PulsePlasma
         [LibraryImport(LibName)] internal static partial uint pulse_pulse_board_snapshot_json(ulong handle, byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong outWritten, out ulong outHandle);
     }
 
+    /// <summary>Tier 0 direct register call: computes weighted priority score (0..100).</summary>
     public static unsafe uint PriorityScore(uint urgency, uint impact)
     {
         PlasmaThreadHook.EnsureRegistered();
@@ -72,6 +74,10 @@ public static partial class PulsePlasma
         return _res;
     }
 
+    /// <summary>
+    /// Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation`
+    /// when `urgency == 0 || urgency &gt; 10`; used to verify bidirectional dual-staticlib TLS isolation).
+    /// </summary>
     public static unsafe uint CheckedUrgency(uint urgency)
     {
         PlasmaThreadHook.EnsureRegistered();
@@ -80,6 +86,7 @@ public static partial class PulsePlasma
         return _res;
     }
 
+    /// <summary>Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds.</summary>
     public static unsafe double SummarizeSamples(ReadOnlySpan<MetricSample> samples)
     {
         PlasmaThreadHook.EnsureRegistered();
@@ -91,6 +98,7 @@ public static partial class PulsePlasma
         }
     }
 
+    /// <summary>Tier 2 validation &amp; formatting shared identically by Web, Swift, Kotlin, Node, and Rust.</summary>
     public static unsafe string FormatBadge(string title, uint urgency, uint impact)
     {
         var w = new PlasmaWireWriter();
@@ -123,6 +131,7 @@ internal sealed class PlasmaWireWriter
     public void WriteF64(double v) => WriteI64(BitConverter.DoubleToInt64Bits(v));
     public void WriteStr(string s) { var b = Encoding.UTF8.GetBytes(s); WriteU32((uint)b.Length); Ensure(b.Length); b.CopyTo(_buf, _pos); _pos += b.Length; }
     public void WriteBytes(byte[] b) { WriteU32((uint)b.Length); Ensure(b.Length); b.CopyTo(_buf, _pos); _pos += b.Length; }
+    public void WriteUuid(Guid g) { Ensure(16); g.TryWriteBytes(_buf.AsSpan(_pos, 16), bigEndian: true, out _); _pos += 16; }
     public ReadOnlySpan<byte> AsSpan() => _buf.AsSpan(0, _pos);
 }
 
@@ -130,6 +139,9 @@ internal ref struct PlasmaWireReader(ReadOnlySpan<byte> data)
 {
     private readonly ReadOnlySpan<byte> _data = data;
     private int _pos = 0;
+    private int _depth = 0;
+    public void EnterDepth() { if (++_depth > 64) throw new InvalidOperationException("Blood Plasma max wire depth exceeded"); }
+    public void LeaveDepth() { if (_depth > 0) _depth--; }
     public byte ReadU8() => _data[_pos++];
     public sbyte ReadI8() => (sbyte)_data[_pos++];
     public bool ReadBool() => ReadU8() != 0;
@@ -143,6 +155,7 @@ internal ref struct PlasmaWireReader(ReadOnlySpan<byte> data)
     public double ReadF64() => BitConverter.Int64BitsToDouble(ReadI64());
     public string ReadStr() { int n = (int)ReadU32(); var s = Encoding.UTF8.GetString(_data.Slice(_pos, n)); _pos += n; return s; }
     public byte[] ReadBytes() { int n = (int)ReadU32(); var b = _data.Slice(_pos, n).ToArray(); _pos += n; return b; }
+    public Guid ReadUuid() { var g = new Guid(_data.Slice(_pos, 16), bigEndian: true); _pos += 16; return g; }
 }
 
 internal static class PlasmaHelpers
@@ -150,17 +163,45 @@ internal static class PlasmaHelpers
     public delegate T ElemReader<T>(ref PlasmaWireReader r);
     public static List<T> ReadList<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
     {
-        int n = (int)r.ReadU32();
-        var list = new List<T>(Math.Min(n, 4096));
-        for (int i = 0; i < n; i++) list.Add(readElem(ref r));
-        return list;
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var list = new List<T>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) list.Add(readElem(ref r));
+            return list;
+        }
+        finally { r.LeaveDepth(); }
+    }
+    public static HashSet<T> ReadSet<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
+    {
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var set = new HashSet<T>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) set.Add(readElem(ref r));
+            return set;
+        }
+        finally { r.LeaveDepth(); }
     }
     public static Dictionary<K, V> ReadDict<K, V>(ref PlasmaWireReader r, ElemReader<K> readKey, ElemReader<V> readVal) where K : notnull
     {
-        int n = (int)r.ReadU32();
-        var dict = new Dictionary<K, V>(Math.Min(n, 4096));
-        for (int i = 0; i < n; i++) { var k = readKey(ref r); dict[k] = readVal(ref r); }
-        return dict;
+        r.EnterDepth();
+        try
+        {
+            int n = checked((int)r.ReadU32());
+            var dict = new Dictionary<K, V>(Math.Min(n, 4096));
+            for (int i = 0; i < n; i++) { var k = readKey(ref r); dict[k] = readVal(ref r); }
+            return dict;
+        }
+        finally { r.LeaveDepth(); }
+    }
+    public static T ReadBox<T>(ref PlasmaWireReader r, ElemReader<T> readElem)
+    {
+        r.EnterDepth();
+        try { return readElem(ref r); }
+        finally { r.LeaveDepth(); }
     }
 }
 
@@ -288,17 +329,22 @@ internal static class PlasmaTransport
         Task.Factory.StartNew(fn, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 }
 
+/// <summary>Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1).</summary>
 [StructLayout(LayoutKind.Sequential)]
 public readonly record struct MetricSample(long TsMs, double LatencyUs, double Load);
+/// <summary>Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire).</summary>
 public sealed record TaskItem(ulong Id, string Title, TaskStatus Status, uint Priority, string? Assignee, double LatencyUs);
+/// <summary>Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync.</summary>
 public sealed record BoardSnapshot(string BoardName, ulong Revision, List<TaskItem> Tasks, double AvgLatencyUs);
 
+/// <summary>Lifecycle state of a Pulse task.</summary>
 public enum TaskStatus : uint {
     Todo = 0u,
     Running = 1u,
     Done = 2u,
 }
 
+/// <summary>Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc.</summary>
 public class PulseErrorException : Exception
 {
     public uint Tag { get; }
@@ -353,7 +399,7 @@ internal static class PlasmaCodecs
         r.ReadStr(),
         PlasmaCodecs.Dec_task_status(ref r),
         r.ReadU32(),
-        (r.ReadU8() != 0 ? (string?) r.ReadStr() : (string?) null),
+        (r.ReadU8() != 0 ? (string?) PlasmaHelpers.ReadBox(ref r, (ref PlasmaWireReader rr) => rr.ReadStr()) : (string?) null),
         r.ReadF64()
     );
     public static void Enc_board_snapshot(PlasmaWireWriter w, BoardSnapshot v) {
@@ -396,6 +442,10 @@ internal static class PlasmaCodecs
     }
 }
 
+/// <summary>
+/// Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+/// SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
+/// </summary>
 public sealed class PulseBoard : IDisposable
 {
     private long _handle;
@@ -409,6 +459,7 @@ public sealed class PulseBoard : IDisposable
     }
     ~PulseBoard() => Dispose();
 
+    /// <summary>Creates a new `PulseBoard` handle.</summary>
     public static unsafe PulseBoard Create(string name)
     {
         var w = new PlasmaWireWriter();
@@ -417,6 +468,7 @@ public sealed class PulseBoard : IDisposable
         var r = new PlasmaWireReader(bytes);
         return new PulseBoard(r.ReadU64());
     }
+    /// <summary>Tier 0 direct handle read: returns current board revision.</summary>
     public unsafe ulong Revision()
     {
         ulong h = RawHandle;
@@ -426,6 +478,7 @@ public sealed class PulseBoard : IDisposable
         PlasmaTransport.CheckTrap();
         return _res;
     }
+    /// <summary>Tier 0 direct handle read: returns total task count.</summary>
     public unsafe ulong TaskCount()
     {
         ulong h = RawHandle;
@@ -435,6 +488,7 @@ public sealed class PulseBoard : IDisposable
         PlasmaTransport.CheckTrap();
         return _res;
     }
+    /// <summary>Adds a validated task to the board and returns the created `TaskItem`.</summary>
     public unsafe TaskItem AddTask(string title, uint urgency, uint impact)
     {
         ulong h = RawHandle;
@@ -448,6 +502,7 @@ public sealed class PulseBoard : IDisposable
         if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_pulse_error(ref r);
         return PlasmaCodecs.Dec_task_item(ref r);
     }
+    /// <summary>Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server).</summary>
     public unsafe TaskItem? ClaimNext(string workerName)
     {
         ulong h = RawHandle;
@@ -456,8 +511,9 @@ public sealed class PulseBoard : IDisposable
         w.WriteStr(workerName);
         var bytes = PlasmaTransport.CallWire(w.AsSpan(), (byte* ip, nuint il, byte* op, nuint oc, out ulong wr, out ulong sp) => PulsePlasma.Native.pulse_pulse_board_claim_next(h, ip, il, op, oc, out wr, out sp));
         var r = new PlasmaWireReader(bytes);
-        return (r.ReadU8() != 0 ? (TaskItem?) PlasmaCodecs.Dec_task_item(ref r) : (TaskItem?) null);
+        return (r.ReadU8() != 0 ? (TaskItem?) PlasmaHelpers.ReadBox(ref r, (ref PlasmaWireReader rr) => PlasmaCodecs.Dec_task_item(ref rr)) : (TaskItem?) null);
     }
+    /// <summary>Marks a task `Done` with measured execution latency (in microseconds).</summary>
     public unsafe TaskItem CompleteTask(ulong id, double latencyUs)
     {
         ulong h = RawHandle;
@@ -470,6 +526,7 @@ public sealed class PulseBoard : IDisposable
         if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_pulse_error(ref r);
         return PlasmaCodecs.Dec_task_item(ref r);
     }
+    /// <summary>Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`).</summary>
     public unsafe BoardSnapshot Snapshot()
     {
         ulong h = RawHandle;
@@ -479,6 +536,7 @@ public sealed class PulseBoard : IDisposable
         var r = new PlasmaWireReader(bytes);
         return PlasmaCodecs.Dec_board_snapshot(ref r);
     }
+    /// <summary>Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport.</summary>
     public unsafe string SnapshotJson()
     {
         ulong h = RawHandle;

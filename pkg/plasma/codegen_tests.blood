@@ -1015,6 +1015,471 @@ test "Issue #3 adversarial review hardening: SharedObjectBox, async ctors, watch
     }
 }
 
+test "Issue #6 codegen: doc comments, rich std types, SoA/OwnedSlice zero-copy, multi-fails, refinements, and defaults across all 11 targets" {
+    let src = """
+        namespace rich
+
+        /// Valid TCP/UDP port in 1..=65535.
+        pub type Port = u16 where self > 0 && self <= 65535
+
+        /// Log severity.
+        @repr(u32) @derive(Copy, Eq, plasma_rt.Data)
+        pub enum Level {
+            /// Normal info.
+            Info
+            /// Failure alert.
+            Err
+        }
+
+        /// Particle in SoA layout.
+        @repr(C) @derive(Copy, Eq, std.SoA, plasma_rt.Data)
+        pub struct Particle {
+            /// Position X.
+            pub x: f64
+            /// Position Y.
+            pub y: f64
+        }
+
+        /// Complete rich payload.
+        @derive(plasma_rt.Data)
+        pub struct Envelope {
+            /// Bound port.
+            pub port: Port = 8080
+            /// Timeout budget.
+            pub timeout: std.time.Duration
+            /// UTC creation time.
+            pub created: std.time.Timestamp
+            /// Monotonic clock nanos.
+            pub mono: std.time.Instant
+            /// Request UUID.
+            pub id: std.Uuid
+            /// Callback URL.
+            pub url: std.url.Url
+            /// Unique tags.
+            pub tags: Set<str> = []
+            /// Coordinate pair.
+            pub pair: (i64, str)
+            /// Severity level.
+            pub level: Level = .Info
+        }
+
+        /// Recursive math expression.
+        @derive(plasma_rt.Data)
+        pub enum Expr {
+            /// Integer literal.
+            Lit(i64)
+            /// Addition of two sub-expressions.
+            Add(Box<Expr>, Box<Expr>)
+        }
+
+        /// I/O error.
+        @derive(plasma_rt.Error)
+        pub enum IoErr {
+            /// Invalid I/O state.
+            Invalid
+        }
+
+        /// Parse error.
+        @derive(plasma_rt.Error)
+        pub enum ParseErr {
+            /// Invalid syntax.
+            Invalid
+        }
+
+        /// Round-trips an envelope with optional override port.
+        @derive(plasma_rt.Export)
+        pub fn roundtrip_env(env: Envelope, fallback_port: Port = 443) -> Envelope fails { ParseErr, IoErr } {
+            env
+        }
+
+        /// Evaluates a recursive expression.
+        @derive(plasma_rt.Export)
+        pub fn eval(e: Expr, scale: i64 = 1) -> i64 { 0 }
+
+        /// Returns a zero-copy slice of doubles.
+        @derive(plasma_rt.Export)
+        pub fn get_samples(n: u32 = 4) -> plasma_rt.OwnedSlice<f64> {
+            plasma_rt.OwnedSlice.from_vec([])
+        }
+
+        /// Returns a zero-copy Particle SoA batch.
+        @derive(plasma_rt.Export)
+        pub fn make_particles(n: u32) -> Particle.SoA { Particle.SoA.new() }
+
+        /// Sums X coordinates from a zero-copy SoA view.
+        @derive(plasma_rt.Export)
+        pub fn sum_x(v: Particle.SoA.View) -> f64 { 0.0 }
+        """
+
+    let c = plasma.parse_blood_source(src, "rich")?
+    provide { std.sys.MemFs } {
+        let _ = write_bundle(c, "/richout", ["all"], true)?
+
+        // 1. Blood scaffolding: zero std.Unsafe, layout proofs, _PlasmaZeroCopyPtr, refined Data impl, multi-fails catch
+        let bf = std.sys.Fs.read_text("/richout/blood/rich_plasma_ffi.blood")?
+        assert !bf.contains("std.Unsafe")
+        assert bf.contains("impl plasma_rt.Data for Port")
+        assert bf.contains("extern service _PlasmaZeroCopyPtr")
+        assert bf.contains("@export(\"rich_slice_drop_f64\")")
+        assert bf.contains("@export(\"rich_particle_soa_drop\")")
+        assert bf.contains("IoErr.Invalid =>")
+        assert bf.contains("ParseErr.Invalid =>")
+        assert bf.contains("plasma_rt.PlasmaOwnedSlice")
+        assert bf.contains("Particle_SoAView_C")
+
+        // 2. C11 header: Doxygen docs, Port typedef + check, PlasmaOwnedSlice, Particle_SoAView + static asserts
+        let ch = std.sys.Fs.read_text("/richout/c/rich.h")?
+        assert ch.contains("Valid TCP/UDP port in 1..=65535.")
+        assert ch.contains("/** Round-trips an envelope with optional override port. */")
+        assert ch.contains("typedef uint16_t rich_Port;")
+        assert ch.contains("static inline bool rich_Port_check(uint16_t v)")
+        assert ch.contains("typedef struct rich_PlasmaOwnedSlice")
+        assert ch.contains("typedef struct rich_Particle_SoAView")
+        assert ch.contains("PLASMA_STATIC_ASSERT(sizeof(rich_Particle_SoAView) == 32u")
+        assert ch.contains("uint32_t rich_slice_drop_f64(uint64_t handle);")
+        assert ch.contains("uint32_t rich_particle_soa_drop(uint64_t handle);")
+
+        // 3. C++23: Doxygen, std::chrono, std::set, std::tuple, std::shared_ptr<Expr>, OwnedSlice, ParticleSoA, Port, defaults
+        let cpp = std.sys.Fs.read_text("/richout/cpp/rich.hpp")?
+        assert cpp.contains("/** Round-trips an envelope with optional override port. */")
+        assert cpp.contains("#include <chrono>")
+        assert cpp.contains("#include <set>")
+        assert cpp.contains("#include <tuple>")
+        assert cpp.contains("#include <memory>")
+        assert cpp.contains("class OwnedSlice")
+        assert cpp.contains("class ParticleSoA")
+        assert cpp.contains("struct ParticleSoAView")
+        assert cpp.contains("class Port")
+        assert cpp.contains("std::shared_ptr<Expr>")
+        assert cpp.contains("uint32_t n = 4u")
+
+        // 4. Rust: Rustdoc ///, BTreeSet, Duration/SystemTime, OwnedSlice, ParticleSoA, ParticleSoAView, From<IoErr> for IoErrOrParseErr
+        let rs = std.sys.Fs.read_text("/richout/rust/lib.rs")?
+        assert rs.contains("/// Round-trips an envelope with optional override port.")
+        assert rs.contains("use std::collections::BTreeSet;")
+        assert rs.contains("use std::time::{Duration, SystemTime, UNIX_EPOCH};")
+        assert rs.contains("pub struct OwnedSlice<T>")
+        assert rs.contains("pub struct ParticleSoA")
+        assert rs.contains("pub struct ParticleSoAView<'a>")
+        assert rs.contains("pub struct Port(u16)")
+        assert rs.contains("impl From<IoErr> for IoErrOrParseErr")
+        assert rs.contains("impl From<ParseErr> for IoErrOrParseErr")
+
+        // 5. Go: godoc //, time, net/url, plasma_u64_to_ptr, PlasmaTuple2, OwnedSlice, ParticleSoA, Port
+        let go = std.sys.Fs.read_text("/richout/go/rich.go")?
+        assert go.contains("// Round-trips an envelope with optional override port.")
+        assert go.contains("\"time\"")
+        assert go.contains("\"net/url\"")
+        assert go.contains("static inline void *plasma_u64_to_ptr(uint64_t p)")
+        assert go.contains("type OwnedSlice[T any] struct")
+        assert go.contains("type ParticleSoA struct")
+        assert go.contains("type ParticleSoAView struct")
+        assert go.contains("type PlasmaTuple2[")
+        assert go.contains("type Port struct")
+
+        // 6. Swift 6: DocC ///, Duration, Date, UUID, URL, Set, indirect enum Expr, PlasmaOwnedSlice, ParticleSoA, defaults
+        let sw = std.sys.Fs.read_text("/richout/swift/Sources/RichPlasma/Rich.swift")?
+        assert sw.contains("/// Round-trips an envelope with optional override port.")
+        assert sw.contains("public indirect enum Expr")
+        assert sw.contains("public final class PlasmaOwnedSlice<T>")
+        assert sw.contains("public final class ParticleSoA")
+        assert sw.contains("public struct ParticleSoAView")
+        assert sw.contains("public struct Port:")
+        assert sw.contains("throws(IoErrOrParseErr)")
+        assert sw.contains("scale: Int64 = 1")
+
+        // 7. Kotlin + JNI: KDoc, Duration, Instant, UUID, URI, non-shadowed union, directBuffer, ParticleSoA, defaults
+        let kt = std.sys.Fs.read_text("/richout/kotlin/src/main/kotlin/blood/rich/Rich.kt")?
+        assert kt.contains("/** Round-trips an envelope with optional override port. */")
+        assert kt.contains("import kotlin.time.Duration")
+        assert kt.contains("import java.time.Instant")
+        assert kt.contains("import java.util.UUID")
+        assert kt.contains("import java.net.URI")
+        assert kt.contains("blood.rich.IoErr")
+        assert kt.contains("class ParticleSoA")
+        assert kt.contains("data class Port")
+        assert kt.contains("scale: Long = 1L")
+        let jni = std.sys.Fs.read_text("/richout/kotlin/jni/rich_jni.c")?
+        assert jni.contains("NewDirectByteBuffer")
+        assert jni.contains("Java_blood_rich_RichNative_directBuffer")
+
+        // 8. TS & pure JS ESM: TSDoc, Date, URL, Set, PlasmaOwnedSlice, ParticleSoA, defaults, ZERO TS syntax in .mjs
+        let ts = std.sys.Fs.read_text("/richout/ts/rich.ts")?
+        assert ts.contains("/** Round-trips an envelope with optional override port. */")
+        assert ts.contains("export class PlasmaOwnedSlice<")
+        assert ts.contains("export class ParticleSoA")
+        assert ts.contains("export class Port")
+        assert ts.contains("scale: bigint = 1n")
+        let mjs = std.sys.Fs.read_text("/richout/ts/rich.mjs")?
+        assert mjs.contains("/** Round-trips an envelope with optional override port. */")
+        assert mjs.contains("export class PlasmaOwnedSlice {")
+        assert mjs.contains("export class ParticleSoA {")
+        assert mjs.contains("export class Port {")
+        assert !mjs.contains("export interface ")
+        assert !mjs.contains("export type ")
+        assert !mjs.contains(": number")
+        assert !mjs.contains(": bigint")
+
+        // 9. Python: docstrings, timedelta, datetime, uuid.UUID, memoryview, OwnedSlice, ParticleSoA, defaults
+        let py = std.sys.Fs.read_text("/richout/python/rich.py")?
+        assert py.contains("\"\"\"Round-trips an envelope with optional override port.\"\"\"")
+        assert py.contains("from datetime import datetime, timedelta, timezone")
+        assert py.contains("import uuid")
+        assert py.contains("memoryview(")
+        assert py.contains("class OwnedSlice:")
+        assert py.contains("class ParticleSoA:")
+        assert py.contains("class Port:")
+        assert py.contains("scale: int = 1")
+
+        // 10. C#: XML docs, TimeSpan, DateTimeOffset, Guid, Uri, HashSet, PlasmaOwnedSlice, ParticleSoA, prefixed union subclasses
+        let cs = std.sys.Fs.read_text("/richout/csharp/Rich.cs")?
+        assert cs.contains("/// <summary>Round-trips an envelope with optional override port.</summary>")
+        assert cs.contains("public sealed class PlasmaOwnedSlice<T>")
+        assert cs.contains("public sealed class ParticleSoA")
+        assert cs.contains("public readonly ref struct ParticleSoAView")
+        assert cs.contains("public readonly record struct Port")
+        assert cs.contains("IoErrOrParseErr_IoErrException")
+        assert cs.contains("IoErrOrParseErr_ParseErrException")
+        assert cs.contains("long scale = 1L")
+
+        // 11. WIT: /// docs, refined type, rich types
+        let wit = std.sys.Fs.read_text("/richout/wit/rich.wit")?
+        assert wit.contains("/// Valid TCP/UDP port in 1..=65535.")
+        assert wit.contains("type port = u16;")
+        assert wit.contains("variant io-err-or-parse-err {")
+    }
+}
+
+test "Issue #6 adversarial codegen: non-scalar SoA, @derive(Data) refined, tagged enum defaults, doc escaping, depth guards, TS Record packing, WIT ordering" {
+    let src = """
+        namespace adv6
+
+        /// Port with hex bound and trailing quote "fast"
+        @derive(plasma_rt.Data)
+        pub type HexPort = u16 where self > 0 && self <= 0xFFFF && self / 2 >= 1
+
+        /// Non-Copy refined string
+        pub type NonEmptyName = str where self.len() > 0
+
+        /// Scientific float refinement
+        pub type BigScale = f64 where self >= 0.0 && self <= 1e6
+
+        /// Monotonic cutoff refinement
+        pub type MonotonicCutoff = std.time.Instant where self > 0 && self <= 1000000000000
+
+        /// Doc with */ close, <xml> & chars, and bare code fence:
+        /// ```
+        /// let x = 1;
+        /// ```
+        @repr(u32) @derive(Copy, Eq, Show, plasma_rt.Data)
+        pub enum Tag {
+            Alpha
+            Beta
+        }
+
+        /// Tagged (non-C-style) enum with unit + payload variants.
+        @derive(Eq, Show, plasma_rt.Data)
+        pub enum Mode {
+            Idle
+            Active { speed: i64 }
+        }
+
+        /// Nested @repr(C) POD struct used inside SoA and OwnedSlice.
+        @repr(C) @derive(Copy, Eq, Show, plasma_rt.Data)
+        pub struct Vec2 {
+            /// X coordinate
+            pub x: f64
+            /// Y coordinate
+            pub y: f64
+        }
+
+        /// Non-scalar SoA with nested struct + @repr(u32) enum columns!
+        @repr(C) @derive(Copy, Eq, Show, std.SoA, plasma_rt.Data)
+        pub struct Entity {
+            /// Position vector
+            pub pos: Vec2
+            /// Entity tag enum
+            pub tag: Tag
+            /// Numeric id
+            pub id: u32
+        }
+
+        /// Recursive enum lowered cleanly to opaque list<u8> in WIT.
+        @derive(Eq, Show, plasma_rt.Data)
+        pub enum Node {
+            Leaf(i64)
+            Wrap { child: Box<Node> }
+        }
+
+        /// Record with tagged-enum default, refined default, and empty-list default.
+        @derive(Eq, Show, plasma_rt.Data)
+        pub struct Config {
+            /// Mode field doc <tag>
+            pub mode: Mode = .Idle
+            pub port: HexPort = 443
+            pub items: Vec<i64> = []
+        }
+
+        /// Blittable multi-param function taking @repr(C) Record + slice (tests TS/ESM Record packing!).
+        @derive(plasma_rt.Export)
+        pub fn scale_vec(origin: Vec2, xs: [f64]) -> f64 { origin.x }
+
+        @derive(plasma_rt.Export)
+        pub fn make_entities(n: u32 = 2) -> Entity.SoA { Entity.SoA.new() }
+
+        @derive(plasma_rt.Export)
+        pub fn sum_entities(ents: Entity.SoA.View) -> f64 { 0.0 }
+
+        @derive(plasma_rt.Export)
+        pub fn make_vecs(n: u32 = 2) -> plasma_rt.OwnedSlice<Vec2> { plasma_rt.OwnedSlice.from_vec([]) }
+
+        @derive(plasma_rt.Export)
+        pub fn run_cfg(cfg: Config, mode: Mode = .Idle, port: HexPort = 8080, name: NonEmptyName) -> Node { Node.Leaf(1) }
+
+        /// Object with docstring test
+        @derive(plasma_rt.Object)
+        pub struct Engine { priv tick: i64 }
+
+        @derive(plasma_rt.Export)
+        pub fn Engine.new() -> Engine { Engine { tick: 0 } }
+        """
+
+    let c = plasma.parse_blood_source(src, "adv6")?
+    assert c.refined_types[0].has_derive_data == true
+    assert c.refined_types[1].has_derive_data == false
+
+    provide { std.sys.MemFs } {
+        let _ = write_bundle(c, "/adv6out", ["all"], true)?
+
+        // 1. Blood scaffolding: NO duplicate `impl plasma_rt.Data for HexPort`, delegates `data_is_repr_c`,
+        //    non-scalar SoA keeps `[Tag]` and `[Vec2]`, validates SoAView column length equality, drops handle on ptr==0!
+        let bf = std.sys.Fs.read_text("/adv6out/blood/adv6_plasma_ffi.blood")?
+        assert !bf.contains("std.Unsafe")
+        assert !bf.contains("impl plasma_rt.Data for HexPort")
+        assert bf.contains("impl plasma_rt.Data for NonEmptyName")
+        assert bf.contains("plasma_rt.data_is_repr_c<str>()")
+        assert bf.contains("fn ptr_enum_tag(@ptr xs: [Tag])")
+        assert bf.contains("fn ptr_rec_vec2(@ptr xs: [Vec2])")
+        assert bf.contains("assert ents_tag.len() == ents_pos.len()")
+        assert bf.contains("let _ = std.hot.try_box_drop<Entity.SoA>(handle)")
+
+        // 2. C & C++23: <algorithm>, <compare>, operator<=>, Instant ULL suffix, v.size() > 0, private default ctor, DepthGuard, tagged enum default
+        let ch = std.sys.Fs.read_text("/adv6out/c/adv6.h")?
+        assert ch.contains("1000000000000ULL")
+        let cpp = std.sys.Fs.read_text("/adv6out/cpp/adv6.hpp")?
+        assert !cpp.contains("from_unchecked")
+        assert cpp.contains("#include <algorithm>")
+        assert cpp.contains("#include <compare>")
+        assert cpp.contains("operator<=>")
+        assert cpp.contains("v.size() > 0")
+        assert cpp.contains("1000000000000ULL")
+        assert cpp.contains("struct DepthGuard")
+        assert cpp.contains("Mode(Mode_Idle{})")
+        assert cpp.contains("0xFFFF")
+        assert cpp.contains("1e6")
+
+        // 3. Rust: NonEmptyName does NOT derive Copy, translates value.len() > 0, bare ``` rewritten to ```text, enter_depth
+        let rs = std.sys.Fs.read_text("/adv6out/rust/lib.rs")?
+        assert rs.contains("/// ```text")
+        assert rs.contains("fn enter_depth(&mut self)")
+        assert rs.contains("pub struct NonEmptyName(String)")
+        assert rs.contains("pub fn check(value: &String)")
+        assert rs.contains("value.len() > 0")
+        assert rs.contains("pub fn new(value: String)")
+
+        // 4. Go: dec_hex_port validates CheckHexPort, RWMutex WithSlice/WithView/CopyView, Unsafe* escape hatches, len(v) > 0, capped slice alloc
+        let go = std.sys.Fs.read_text("/adv6out/go/adv6.go")?
+        assert go.contains("if !CheckHexPort(raw)")
+        assert go.contains("sync.RWMutex")
+        assert go.contains("WithView(")
+        assert go.contains("CopyView()")
+        assert go.contains("UnsafeSlice()")
+        assert go.contains("len(v) > 0")
+        assert go.contains("cap_0 > 4096") || go.contains("cap_1 > 4096") || go.contains("r.enterDepth()")
+        assert go.contains("*C.adv6_Vec2")
+
+        // 5. Swift: lock-held withColumns & zero-copy EntitySoA overload, deprecated unsafeBuffer/unsafePos, value.utf8.count > 0, no bare ! on Severity(rawValue:)
+        let sw = std.sys.Fs.read_text("/adv6out/swift/Sources/Adv6Plasma/Adv6.swift")?
+        assert sw.contains("public func withColumns<R>")
+        assert sw.contains("public func sumEntities(ents: EntitySoA)")
+        assert sw.contains("public var unsafeBuffer:")
+        assert sw.contains("value.utf8.count > 0")
+        assert !sw.contains("Tag(rawValue: $0)!")
+        assert sw.contains("UnsafeBufferPointer<adv6_Vec2>")
+        assert sw.contains("UnsafeBufferPointer<UInt32>")
+        assert sw.contains("try r.enterDepth()")
+
+        // 6. Kotlin + JNI: malloc+GetByteArrayRegion, null/length check on Record, ReentrantReadWriteLock, Scope, unsafeByteBuffer deprecated, UTF-8 len check
+        let kt = std.sys.Fs.read_text("/adv6out/kotlin/src/main/kotlin/blood/adv6/Adv6.kt")?
+        assert kt.contains("Mode.Idle")
+        assert kt.contains("ReentrantReadWriteLock")
+        assert kt.contains("r.enterDepth()")
+        assert kt.contains("inner class Scope")
+        assert kt.contains("fun unsafeByteBuffer()")
+        assert kt.contains("value.toByteArray(StandardCharsets.UTF_8).size > 0")
+        let jni = std.sys.Fs.read_text("/adv6out/kotlin/jni/adv6_jni.c")?
+        assert jni.contains("GetByteArrayRegion")
+        assert jni.contains("GetArrayLength(env, origin) < (jsize)sizeof(adv6_Vec2)")
+        assert jni.contains("free(ents_pos_buf);")
+        assert !jni.contains("ReleaseByteArrayElements(env, ents_pos")
+
+        // 7. TS & ESM: typed TypedArray instanceof + alignment check, Uint8Array Record fast path, strict canonical UUID regex, textEncoder.encode(value).length > 0
+        let ts = std.sys.Fs.read_text("/adv6out/ts/adv6.ts")?
+        assert ts.contains("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}")
+        assert ts.contains("this.length * 16")
+        assert ts.contains("l * 16")
+        assert ts.contains("origin.x")
+        assert ts.contains("{ tag: \"Idle\" }")
+        assert ts.contains("r.enterDepth()")
+        assert ts.contains("instanceof Uint8Array")
+        assert ts.contains("instanceof Uint32Array")
+        assert ts.contains("textEncoder.encode(value).length > 0")
+        let mjs = std.sys.Fs.read_text("/adv6out/ts/adv6.mjs")?
+        assert mjs.contains("origin.x")
+        assert !mjs.contains("export interface ")
+        assert !mjs.contains("/** Tagged (non-C-style) enum with unit + payload variants. */")
+
+        // 8. Python: trailing ", "", """, \" all safely escaped, integer //, _PlasmaViewLease deferred drop + .toreadonly(), UTF-8 len check
+        let py = std.sys.Fs.read_text("/adv6out/python/adv6.py")?
+        assert !py.contains("\\\\\"\"\"\"")
+        assert py.contains("// 2")
+        assert py.contains("class _PlasmaViewLease:")
+        assert py.contains("_release_lease")
+        assert py.contains(".toreadonly()")
+        assert py.contains("len(value.encode(\"utf-8\")) > 0")
+        assert py.contains("Mode_Idle()")
+        assert py.contains("def _enter_depth(self)")
+        assert py.contains("\"\"\"Object with docstring test\"\"\"")
+
+        // Verify Python docstring escaping on foo", foo"", foo""", and foo\" directly:
+        let doc_src = "namespace pydoc\n/// foo\"\n@derive(plasma_rt.Export)\npub fn f1() {}\n/// foo\"\"\n@derive(plasma_rt.Export)\npub fn f2() {}\n/// foo\"\"\"\n@derive(plasma_rt.Export)\npub fn f3() {}\n/// foo\\\"\n@derive(plasma_rt.Export)\npub fn f4() {}\n"
+        let doc_c = plasma.parse_blood_source(doc_src, "pydoc")?
+        let doc_py = plasma.gen_python(doc_c)
+        assert doc_py.contains("\"\"\"foo\\\"\"\"\"")
+        assert doc_py.contains("\"\"\"foo\\\"\\\"\"\"\"")
+        assert doc_py.contains("\"\"\"foo\\\"\\\"\\\"\"\"\"")
+        assert doc_py.contains("\"\"\"foo\\\\\\\"\"\"\"")
+
+        // 9. C#: <param>, WithSpan/WithView, [Obsolete] UnsafeSpan/UnsafeAsView, EnterDepth, Config.Create factory, Encoding.UTF8.GetByteCount
+        let cs = std.sys.Fs.read_text("/adv6out/csharp/Adv6.cs")?
+        assert cs.contains("<param name=\"Mode\">Mode field doc &lt;tag&gt;</param>")
+        assert cs.contains("WithSpan<TResult>")
+        assert cs.contains("WithView<TResult>")
+        assert cs.contains("UnsafeSpan")
+        assert cs.contains("UnsafeAsView")
+        assert cs.contains("public static Config Create(")
+        assert cs.contains("Encoding.UTF8.GetByteCount(value) > 0")
+        assert cs.contains("r.EnterDepth();")
+        assert cs.contains("new Mode_Idle()")
+        assert cs.contains("checked(")
+
+        // 10. WIT: recursive `Node` lowered to `type node = list<u8>;`, valid non-recursive declarations
+        let wit = std.sys.Fs.read_text("/adv6out/wit/adv6.wit")?
+        assert wit.contains("type node = list<u8>;")
+        assert !wit.contains("variant node {")
+    }
+}
+
 test "Issue #4: --rt-prefix isolation, trap firewall propagation, thread lifecycle hooks, and requires parsing" {
     assert plasma.is_valid_c_ident("blood")
     assert plasma.is_valid_c_ident("ledger_rt")

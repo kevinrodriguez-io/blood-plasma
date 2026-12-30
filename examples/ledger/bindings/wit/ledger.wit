@@ -3,12 +3,14 @@
 package blood:ledger@0.1.0;
 
 interface ledger {
+  /// Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`).
   record candle {
     ts: s64,
     open: f64,
     close: f64,
   }
 
+  /// Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2).
   record account-snapshot {
     owner: string,
     balance-cents: s64,
@@ -16,37 +18,70 @@ interface ledger {
     last-memo: option<string>,
   }
 
+  /// Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+  /// Kotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc.
   variant ledger-error {
     insufficient-funds(tuple<s64, s64>),
     invalid-amount,
   }
 
+  /// Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+  /// `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
   resource ledger {
+    /// Constructs a new `Ledger` handle (validates initial balance >= 0).
     constructor(owner: string, initial-cents: s64);
+    /// Tier 0 direct handle read: returns current balance in cents.
     balance: func() -> s64;
+    /// Deposits positive cents and records a memo note.
     deposit: func(amount: s64, memo: string) -> result<s64, ledger-error>;
+    /// Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`.
     withdraw: func(amount: s64, memo: string) -> result<s64, ledger-error>;
+    /// Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding.
     snapshot: func() -> account-snapshot;
+    /// Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB).
     large-report: func(repeats: u32) -> string;
+    /// Read-only index lookup into recorded memo notes (traps with `bounds_check` when `idx >= notes.len()`).
     note-at: func(idx: u64) -> string;
+    /// Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+    /// re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
     deposit-audited: func(amount: s64, memo: string) -> result<string, ledger-error>;
+    /// Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+    /// immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
     events: func() -> stream<account-snapshot>;
   }
 
+  /// Tier 0 direct register call: adds two cent amounts.
   add-cents: func(a: s64, b: s64) -> s64;
+  /// Tier 0 direct register call: computes basis-point fee.
   fee-bps: func(amount-cents: s64, bps: u32) -> s64;
+  /// Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation` when `n <= 0`).
   checked-positive: func(n: s64) -> s64;
+  /// Tier 1 blittable POD struct by value.
   candle-mid: func(c: candle) -> f64;
+  /// Tier 1 zero-copy contiguous `[Candle]` slice summation.
   sum-candles: func(candles: list<candle>) -> f64;
+  /// Tier 2 string roundtrip.
   greet-owner: func(name: string) -> string;
+  /// Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+  /// and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
   audited-transfer: func(owner: string, amount: s64) -> result<string, ledger-error>;
+  /// Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+  /// Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+  /// Passing `symbol == "__TRAP__"` triggers an `integer_overflow` trap on the worker thread
+  /// to exercise cross-thread trap propagation into caller TLS.
   fetch-quote-async: async func(symbol: string, delay-ms: u64) -> result<string, ledger-error>;
+  /// Push-driven bounded candle stream with backpressure and immediate foreign wakeups.
+  /// Passing `symbol == "__TRAP__"` emits `count` candles and then triggers an `integer_overflow`
+  /// trap on the producer worker thread to exercise buffered-drain + mid-stream trap propagation.
   stream-ticks: func(symbol: string, count: u32, interval-ms: u64) -> stream<candle>;
 }
 
+/// Foreign host audit capability (`needs { AuditSink }`).
 interface audit-sink {
   use ledger.{ledger-error};
+  /// Tier 0 direct register callback into the foreign host.
   fee-override: func(amount-cents: s64) -> s64;
+  /// Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`.
   on-tx: func(owner: string, delta-cents: s64) -> result<string, ledger-error>;
 }
 

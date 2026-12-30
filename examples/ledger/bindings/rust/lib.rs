@@ -16,6 +16,7 @@ use std::task::{Context, Poll, Waker};
 pub const PLASMA_ABI_HASH: u64 = 0xbaad5ab2af874a7c_u64;
 pub const PLASMA_WIRE_VERSION: u32 = 1;
 
+/// Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Candle {
@@ -31,6 +32,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Candle, close) == 16);
 };
 
+/// Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AccountSnapshot {
     pub owner: String,
@@ -39,6 +41,8 @@ pub struct AccountSnapshot {
     pub last_memo: Option<String>,
 }
 
+/// Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+/// Kotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LedgerError {
     InsufficientFunds { available: i64, requested: i64 },
@@ -300,9 +304,14 @@ impl WireWriter {
     fn write_str(&mut self, s: &str) { self.write_u32(s.len() as u32); self.buf.extend_from_slice(s.as_bytes()); }
     fn write_bytes(&mut self, b: &[u8]) { self.write_u32(b.len() as u32); self.buf.extend_from_slice(b); }
 }
-struct WireReader<'a> { data: &'a [u8], pos: usize }
+struct WireReader<'a> { data: &'a [u8], pos: usize, depth: u32 }
 impl<'a> WireReader<'a> {
-    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
+    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0, depth: 0 } }
+    fn enter_depth(&mut self) {
+        self.depth += 1;
+        if self.depth > 64 { panic!("plasma wire max depth exceeded"); }
+    }
+    fn leave_depth(&mut self) { self.depth = self.depth.saturating_sub(1); }
     fn take(&mut self, n: usize) -> &'a [u8] { let s = &self.data[self.pos..self.pos + n]; self.pos += n; s }
     fn read_u8(&mut self) -> u8 { self.take(1)[0] }
     fn read_i8(&mut self) -> i8 { self.read_u8() as i8 }
@@ -704,8 +713,8 @@ fn dec_account_snapshot(r: &mut WireReader<'_>) -> AccountSnapshot {
     AccountSnapshot {
         owner: r.read_str(),
         balance_cents: r.read_i64(),
-        notes: { let n = r.read_u32() as usize; (0..n).map(|_| r.read_str()).collect::<Vec<_>>() },
-        last_memo: if r.read_u8() != 0 { Some(r.read_str()) } else { None },
+        notes: { r.enter_depth(); let n = r.read_u32() as usize; let v = (0..n).map(|_| r.read_str()).collect::<Vec<_>>(); r.leave_depth(); v },
+        last_memo: if r.read_u8() != 0 { r.enter_depth(); let v = r.read_str(); r.leave_depth(); Some(v) } else { None },
     }
 }
 
@@ -730,8 +739,11 @@ fn dec_ledger_error(r: &mut WireReader<'_>) -> LedgerError {
     }
 }
 
+/// Foreign host audit capability (`needs { AuditSink }`).
 pub trait AuditSink: Send + Sync {
+    /// Tier 0 direct register callback into the foreign host.
     fn fee_override(&self, amount_cents: i64) -> i64;
+    /// Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`.
     fn on_tx(&self, owner: &str, delta_cents: i64) -> Result<String, LedgerError>;
 }
 
@@ -799,6 +811,7 @@ fn make_vt_audit_sink(svc: *const &dyn AuditSink) -> ffi::AuditSink_VTable {
     }
 }
 
+/// Tier 0 direct register call: adds two cent amounts.
 pub fn add_cents(a: i64, b: i64) -> i64 {
     ensure_thread_registered();
     let _res = unsafe { ffi::ledger_add_cents(a, b) };
@@ -812,6 +825,7 @@ pub fn try_add_cents(a: i64, b: i64) -> Result<i64, PlasmaTrapError> {
     Ok(_res)
 }
 
+/// Tier 0 direct register call: computes basis-point fee.
 pub fn fee_bps(amount_cents: i64, bps: u32) -> i64 {
     ensure_thread_registered();
     let _res = unsafe { ffi::ledger_fee_bps(amount_cents, bps) };
@@ -825,6 +839,7 @@ pub fn try_fee_bps(amount_cents: i64, bps: u32) -> Result<i64, PlasmaTrapError> 
     Ok(_res)
 }
 
+/// Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation` when `n <= 0`).
 pub fn checked_positive(n: i64) -> i64 {
     ensure_thread_registered();
     let _res = unsafe { ffi::ledger_checked_positive(n) };
@@ -838,6 +853,7 @@ pub fn try_checked_positive(n: i64) -> Result<i64, PlasmaTrapError> {
     Ok(_res)
 }
 
+/// Tier 1 blittable POD struct by value.
 pub fn candle_mid(c: Candle) -> f64 {
     ensure_thread_registered();
     let _res = unsafe { ffi::ledger_candle_mid(c) };
@@ -851,6 +867,7 @@ pub fn try_candle_mid(c: Candle) -> Result<f64, PlasmaTrapError> {
     Ok(_res)
 }
 
+/// Tier 1 zero-copy contiguous `[Candle]` slice summation.
 pub fn sum_candles(candles: &[Candle]) -> f64 {
     ensure_thread_registered();
     let _res = unsafe { ffi::ledger_sum_candles(candles.as_ptr(), candles.len()) };
@@ -864,10 +881,11 @@ pub fn try_sum_candles(candles: &[Candle]) -> Result<f64, PlasmaTrapError> {
     Ok(_res)
 }
 
+/// Tier 2 string roundtrip.
 pub fn greet_owner(name: &str) -> String {
     let mut w_buf = WireWriter::new();
     let w = &mut w_buf;
-    w.write_str(&name);
+    w.write_str(name);
     let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_greet_owner(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
     let mut r = WireReader::new(&bytes);
     let r = &mut r;
@@ -876,7 +894,7 @@ pub fn greet_owner(name: &str) -> String {
 pub fn try_greet_owner(name: &str) -> Result<String, PlasmaCallError<NoError>> {
     let mut w_buf = WireWriter::new();
     let w = &mut w_buf;
-    w.write_str(&name);
+    w.write_str(name);
     let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::ledger_greet_owner(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
         Ok(b) => b,
         Err(PlasmaCallError::Trap(t)) => return Err(PlasmaCallError::Trap(t)),
@@ -888,12 +906,14 @@ pub fn try_greet_owner(name: &str) -> Result<String, PlasmaCallError<NoError>> {
     Ok(r.read_str())
 }
 
+/// Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+/// and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
 pub fn audited_transfer(owner: &str, amount: i64, audit_sink: &dyn AuditSink) -> Result<String, LedgerError> {
     let svc_ref_audit_sink: &dyn AuditSink = audit_sink;
     let vt_audit_sink = make_vt_audit_sink(std::ptr::addr_of!(svc_ref_audit_sink));
     let mut w_buf = WireWriter::new();
     let w = &mut w_buf;
-    w.write_str(&owner);
+    w.write_str(owner);
     w.write_i64(amount);
     let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_audited_transfer(&vt_audit_sink, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
     let mut r = WireReader::new(&bytes);
@@ -906,7 +926,7 @@ pub fn try_audited_transfer(owner: &str, amount: i64, audit_sink: &dyn AuditSink
     let vt_audit_sink = make_vt_audit_sink(std::ptr::addr_of!(svc_ref_audit_sink));
     let mut w_buf = WireWriter::new();
     let w = &mut w_buf;
-    w.write_str(&owner);
+    w.write_str(owner);
     w.write_i64(amount);
     let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::ledger_audited_transfer(&vt_audit_sink, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
         Ok(b) => b,
@@ -920,11 +940,15 @@ pub fn try_audited_transfer(owner: &str, amount: i64, audit_sink: &dyn AuditSink
     Ok(r.read_str())
 }
 
+/// Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+/// Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+/// Passing `symbol == "__TRAP__"` triggers an `integer_overflow` trap on the worker thread
+/// to exercise cross-thread trap propagation into caller TLS.
 pub fn fetch_quote_async(symbol: &str, delay_ms: u64) -> PlasmaFuture<String, LedgerError> {
     ensure_thread_registered();
     let mut w_buf = WireWriter::new();
     let w = &mut w_buf;
-    w.write_str(&symbol);
+    w.write_str(symbol);
     w.write_u64(delay_ms);
     let decoder: fn(Vec<u8>) -> Result<String, PlasmaAsyncError<LedgerError>> = |bytes| {
         let mut r = WireReader::new(&bytes);
@@ -940,11 +964,14 @@ pub fn fetch_quote_async(symbol: &str, delay_ms: u64) -> PlasmaFuture<String, Le
     PlasmaFuture::new(handle, decoder)
 }
 
+/// Push-driven bounded candle stream with backpressure and immediate foreign wakeups.
+/// Passing `symbol == "__TRAP__"` emits `count` candles and then triggers an `integer_overflow`
+/// trap on the producer worker thread to exercise buffered-drain + mid-stream trap propagation.
 pub fn stream_ticks(symbol: &str, count: u32, interval_ms: u64, capacity: u32) -> PlasmaStream<Candle> {
     ensure_thread_registered();
     let mut w_buf = WireWriter::new();
     let w = &mut w_buf;
-    w.write_str(&symbol);
+    w.write_str(symbol);
     w.write_u32(count);
     w.write_u64(interval_ms);
     let decoder: fn(Vec<u8>) -> Candle = |bytes| {
@@ -985,6 +1012,8 @@ impl Drop for LedgerWatcher {
     fn drop(&mut self) { self.close(); }
 }
 
+/// Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+/// `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
 pub struct Ledger { handle: u64 }
 unsafe impl Send for Ledger {}
 unsafe impl Sync for Ledger {}
@@ -998,10 +1027,11 @@ impl Ledger {
         ensure_thread_registered();
         LedgerWatcher { obj_handle: self.handle, watch_handle: AtomicU64::new(unsafe { ffi::ledger_ledger_watch(self.handle) }) }
     }
+    /// Constructs a new `Ledger` handle (validates initial balance >= 0).
     pub fn new(owner: &str, initial_cents: i64) -> Result<Self, LedgerError> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
-        w.write_str(&owner);
+        w.write_str(owner);
         w.write_i64(initial_cents);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_new(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
@@ -1011,7 +1041,7 @@ impl Ledger {
     pub fn try_new(owner: &str, initial_cents: i64) -> Result<Self, PlasmaCallError<LedgerError>> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
-        w.write_str(&owner);
+        w.write_str(owner);
         w.write_i64(initial_cents);
         let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_new(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
             Ok(b) => b,
@@ -1023,6 +1053,7 @@ impl Ledger {
         if r.read_u8() != 0 { return Err(PlasmaCallError::Error(dec_ledger_error(&mut r))); }
         Ok(Self { handle: r.read_u64() })
     }
+    /// Tier 0 direct handle read: returns current balance in cents.
     pub fn balance(&self) -> i64 {
         ensure_thread_registered();
         let _res = unsafe { ffi::ledger_ledger_balance(self.handle) };
@@ -1035,11 +1066,12 @@ impl Ledger {
         check_trap()?;
         Ok(_res)
     }
+    /// Deposits positive cents and records a memo note.
     pub fn deposit(&mut self, amount: i64, memo: &str) -> Result<i64, LedgerError> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
         w.write_i64(amount);
-        w.write_str(&memo);
+        w.write_str(memo);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_deposit(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
         if r.read_u8() != 0 { return Err(dec_ledger_error(&mut r)); }
@@ -1050,7 +1082,7 @@ impl Ledger {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
         w.write_i64(amount);
-        w.write_str(&memo);
+        w.write_str(memo);
         let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_deposit(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
             Ok(b) => b,
             Err(PlasmaCallError::Trap(t)) => return Err(PlasmaCallError::Trap(t)),
@@ -1062,11 +1094,12 @@ impl Ledger {
         let r = &mut r;
         Ok(r.read_i64())
     }
+    /// Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`.
     pub fn withdraw(&mut self, amount: i64, memo: &str) -> Result<i64, LedgerError> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
         w.write_i64(amount);
-        w.write_str(&memo);
+        w.write_str(memo);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_withdraw(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
         if r.read_u8() != 0 { return Err(dec_ledger_error(&mut r)); }
@@ -1077,7 +1110,7 @@ impl Ledger {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
         w.write_i64(amount);
-        w.write_str(&memo);
+        w.write_str(memo);
         let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_withdraw(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
             Ok(b) => b,
             Err(PlasmaCallError::Trap(t)) => return Err(PlasmaCallError::Trap(t)),
@@ -1089,6 +1122,7 @@ impl Ledger {
         let r = &mut r;
         Ok(r.read_i64())
     }
+    /// Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding.
     pub fn snapshot(&self) -> AccountSnapshot {
         let w = WireWriter::new();
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_snapshot(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
@@ -1108,6 +1142,7 @@ impl Ledger {
         let r = &mut r_obj;
         Ok(dec_account_snapshot(r))
     }
+    /// Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB).
     pub fn large_report(&self, repeats: u32) -> String {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
@@ -1131,6 +1166,7 @@ impl Ledger {
         let r = &mut r_obj;
         Ok(r.read_str())
     }
+    /// Read-only index lookup into recorded memo notes (traps with `bounds_check` when `idx >= notes.len()`).
     pub fn note_at(&self, idx: u64) -> String {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
@@ -1154,13 +1190,15 @@ impl Ledger {
         let r = &mut r_obj;
         Ok(r.read_str())
     }
+    /// Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+    /// re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
     pub fn deposit_audited(&mut self, amount: i64, memo: &str, audit_sink: &dyn AuditSink) -> Result<String, LedgerError> {
         let svc_ref_audit_sink: &dyn AuditSink = audit_sink;
         let vt_audit_sink = make_vt_audit_sink(std::ptr::addr_of!(svc_ref_audit_sink));
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
         w.write_i64(amount);
-        w.write_str(&memo);
+        w.write_str(memo);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_deposit_audited(self.handle, &vt_audit_sink, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
         if r.read_u8() != 0 { return Err(dec_ledger_error(&mut r)); }
@@ -1173,7 +1211,7 @@ impl Ledger {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
         w.write_i64(amount);
-        w.write_str(&memo);
+        w.write_str(memo);
         let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_deposit_audited(self.handle, &vt_audit_sink, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
             Ok(b) => b,
             Err(PlasmaCallError::Trap(t)) => return Err(PlasmaCallError::Trap(t)),
@@ -1185,6 +1223,8 @@ impl Ledger {
         let r = &mut r;
         Ok(r.read_str())
     }
+    /// Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+    /// immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
     pub fn events(&self) -> AccountSnapshot {
         let w = WireWriter::new();
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_events(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });

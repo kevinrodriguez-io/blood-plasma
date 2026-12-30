@@ -7,6 +7,7 @@
   "abi_hash": 13451507385521097340,
   "abi_hash_hex": "baad5ab2af874a7c",
   "aliases": [],
+  "refined_types": [],
   "records": [
     {
       "name": "Candle",
@@ -19,6 +20,10 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -29,6 +34,10 @@
             "args": []
           },
           "offset": 8,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -39,12 +48,18 @@
             "args": []
           },
           "offset": 16,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         }
       ],
       "repr_c": true,
       "repr_packed": false,
       "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
       "blittable": true,
       "c_size": 24,
       "c_align": 8,
@@ -61,6 +76,10 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -71,6 +90,10 @@
             "args": []
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -87,6 +110,10 @@
             ]
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         },
         {
@@ -103,12 +130,18 @@
             ]
           },
           "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
           "doc": ""
         }
       ],
       "repr_c": false,
       "repr_packed": false,
       "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
       "blittable": false,
       "c_size": 0,
       "c_align": 0,
@@ -132,6 +165,10 @@
                 "args": []
               },
               "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
               "doc": ""
             },
             {
@@ -142,6 +179,10 @@
                 "args": []
               },
               "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
               "doc": ""
             }
           ],
@@ -159,6 +200,9 @@
       "is_c_style": false,
       "repr_u32": false,
       "is_error": true,
+      "is_recursive": false,
+      "is_synthetic_union": false,
+      "union_members": [],
       "doc": "Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,\nKotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc."
     }
   ],
@@ -180,7 +224,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             },
             {
               "name": "initial_cents",
@@ -190,7 +238,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -199,6 +251,9 @@
             "args": []
           },
           "error_type": "LedgerError",
+          "error_types": [
+            "LedgerError"
+          ],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -221,6 +276,7 @@
             "args": []
           },
           "error_type": "",
+          "error_types": [],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -245,7 +301,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             },
             {
               "name": "memo",
@@ -255,7 +315,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -264,6 +328,9 @@
             "args": []
           },
           "error_type": "LedgerError",
+          "error_types": [
+            "LedgerError"
+          ],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -288,7 +355,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             },
             {
               "name": "memo",
@@ -298,7 +369,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -307,6 +382,9 @@
             "args": []
           },
           "error_type": "LedgerError",
+          "error_types": [
+            "LedgerError"
+          ],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -329,6 +407,7 @@
             "args": []
           },
           "error_type": "",
+          "error_types": [],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -353,7 +432,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -362,6 +445,7 @@
             "args": []
           },
           "error_type": "",
+          "error_types": [],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -386,7 +470,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -395,6 +483,7 @@
             "args": []
           },
           "error_type": "",
+          "error_types": [],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -419,7 +508,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             },
             {
               "name": "memo",
@@ -429,7 +522,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -438,6 +535,9 @@
             "args": []
           },
           "error_type": "LedgerError",
+          "error_types": [
+            "LedgerError"
+          ],
           "needs_services": [
             "AuditSink"
           ],
@@ -462,6 +562,7 @@
             "args": []
           },
           "error_type": "",
+          "error_types": [],
           "needs_services": [],
           "is_async": false,
           "uses_stream_sink": false,
@@ -492,7 +593,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -501,6 +606,7 @@
             "args": []
           },
           "error_type": "",
+          "error_types": [],
           "bare_cancelled_fail": false,
           "pass_mode": "Direct",
           "wasm_import": "plasma_cb_ledger_audit_sink_fee_override",
@@ -517,7 +623,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             },
             {
               "name": "delta_cents",
@@ -527,7 +637,11 @@
                 "args": []
               },
               "is_mut": false,
-              "is_byte_slice": false
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
             }
           ],
           "ret": {
@@ -536,6 +650,9 @@
             "args": []
           },
           "error_type": "LedgerError",
+          "error_types": [
+            "LedgerError"
+          ],
           "bare_cancelled_fail": false,
           "pass_mode": "Wire",
           "wasm_import": "plasma_cb_ledger_audit_sink_on_tx",
@@ -558,7 +675,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         },
         {
           "name": "b",
@@ -568,7 +689,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -577,6 +702,7 @@
         "args": []
       },
       "error_type": "",
+      "error_types": [],
       "needs_services": [],
       "is_async": false,
       "is_stream": false,
@@ -601,7 +727,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         },
         {
           "name": "bps",
@@ -611,7 +741,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -620,6 +754,7 @@
         "args": []
       },
       "error_type": "",
+      "error_types": [],
       "needs_services": [],
       "is_async": false,
       "is_stream": false,
@@ -644,7 +779,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -653,6 +792,7 @@
         "args": []
       },
       "error_type": "",
+      "error_types": [],
       "needs_services": [],
       "is_async": false,
       "is_stream": false,
@@ -677,7 +817,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -686,6 +830,7 @@
         "args": []
       },
       "error_type": "",
+      "error_types": [],
       "needs_services": [],
       "is_async": false,
       "is_stream": false,
@@ -716,7 +861,11 @@
             ]
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -725,6 +874,7 @@
         "args": []
       },
       "error_type": "",
+      "error_types": [],
       "needs_services": [],
       "is_async": false,
       "is_stream": false,
@@ -749,7 +899,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -758,6 +912,7 @@
         "args": []
       },
       "error_type": "",
+      "error_types": [],
       "needs_services": [],
       "is_async": false,
       "is_stream": false,
@@ -782,7 +937,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         },
         {
           "name": "amount",
@@ -792,7 +951,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -801,6 +964,9 @@
         "args": []
       },
       "error_type": "LedgerError",
+      "error_types": [
+        "LedgerError"
+      ],
       "needs_services": [
         "AuditSink"
       ],
@@ -827,7 +993,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         },
         {
           "name": "delay_ms",
@@ -837,7 +1007,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -846,6 +1020,9 @@
         "args": []
       },
       "error_type": "LedgerError",
+      "error_types": [
+        "LedgerError"
+      ],
       "needs_services": [],
       "is_async": true,
       "is_stream": false,
@@ -870,7 +1047,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         },
         {
           "name": "count",
@@ -880,7 +1061,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         },
         {
           "name": "interval_ms",
@@ -890,7 +1075,11 @@
             "args": []
           },
           "is_mut": false,
-          "is_byte_slice": false
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
         }
       ],
       "ret": {
@@ -899,6 +1088,7 @@
         "args": []
       },
       "error_type": "",
+      "error_types": [],
       "needs_services": [],
       "is_async": false,
       "is_stream": true,
