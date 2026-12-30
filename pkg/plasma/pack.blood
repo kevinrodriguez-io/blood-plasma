@@ -582,11 +582,25 @@ pub fn pack_android(c: Contract, cfg: PackConfig)
     } else {
         []
     }
+    let lowered = lower_contract(c)
+    let needs_coroutines = lowered.has_async || lowered.has_streams
+    let coroutines_jar = if !cfg.android.coroutines_jar.is_empty() {
+        cfg.android.coroutines_jar.clone()
+    } else {
+        match std.sys.Env.var("KOTLINX_COROUTINES_JAR") {
+            .Some(v) => v
+            .None => ""
+        }
+    }
     let kotlinc_opt = std.sys.which("kotlinc", .BinaryOnly)
     let can_build_classes_jar = cfg.dry_run || kotlinc_opt is .Some(_)
 
     if !can_build_classes_jar {
         res.warnings.push("kotlinc not found on PATH; skipping flat .aar assembly to avoid publishing an empty classes.jar — build the full Android AAR via Gradle (`gradle assembleRelease`) in ${out_dir}")
+        return res
+    }
+    if needs_coroutines && coroutines_jar.is_empty() && !cfg.dry_run {
+        res.warnings.push("Kotlin bindings for '${c.module_name}' require kotlinx-coroutines-core; skipping standalone kotlinc .aar assembly — pass --coroutines-jar <path> (or KOTLINX_COROUTINES_JAR) or run `gradle assembleRelease` in ${out_dir}")
         return res
     }
 
@@ -597,7 +611,12 @@ pub fn pack_android(c: Contract, cfg: PackConfig)
         .Some(k) => k
         .None => "kotlinc"
     }
-    let kt_compile = try run_tool(kotlinc_bin, [kt_path.clone(), "-d", classes_jar.clone()], "", java_env, cfg.dry_run, mut res.commands)
+    let kt_args: Vec<str> = [kt_path.clone(), "-d", classes_jar.clone()]
+    if !coroutines_jar.is_empty() {
+        kt_args.push("-cp")
+        kt_args.push(coroutines_jar.clone())
+    }
+    let kt_compile = try run_tool(kotlinc_bin, kt_args, "", java_env, cfg.dry_run, mut res.commands)
     match kt_compile {
         .Err(e) => {
             if !cfg.dry_run { let _ = try std.sys.Fs.remove_tree(aar_stage) }
@@ -635,7 +654,9 @@ pub fn pack_android(c: Contract, cfg: PackConfig)
     if !cfg.dry_run && fs_exists_ok(aar_path) {
         let _ = try std.sys.Fs.remove(aar_path)
     }
-    let zip_args = build_deterministic_zip_args("../maven/${aar_name}", aar_entries)
+    let sorted_aar_entries = sort_str_vec(aar_entries)
+    normalize_staged_mtimes(aar_stage, sorted_aar_entries, cfg.dry_run)
+    let zip_args = build_deterministic_zip_args("../maven/${aar_name}", sorted_aar_entries)
     let zip_res = try run_tool("zip", zip_args, aar_stage, [], cfg.dry_run, mut res.commands)
     if !cfg.dry_run { let _ = try std.sys.Fs.remove_tree(aar_stage) }
     match zip_res {
@@ -926,6 +947,8 @@ pub fn pack_python(c: Contract, cfg: PackConfig)
                 "-l${pfx}_plasma",
             ]
             if std.os.target() == .MacOs {
+                let mac_min = macos_deployment_target_dot()
+                cc_args.push("-mmacosx-version-min=${mac_min}")
                 cc_args.push("-undefined")
                 cc_args.push("dynamic_lookup")
                 cc_args.push("-Wl,-rpath,@loader_path")
@@ -1031,6 +1054,7 @@ pub fn pack_python(c: Contract, cfg: PackConfig)
         if !cfg.dry_run && fs_exists_ok(whl_path) {
             let _ = try std.sys.Fs.remove(whl_path)
         }
+        normalize_staged_mtimes(whl_stage, zip_entries, cfg.dry_run)
         let zip_args = build_deterministic_zip_args("../dist/${whl_name}", zip_entries)
         let zip_res = try run_tool("zip", zip_args, whl_stage, [], cfg.dry_run, mut res.commands)
         if !cfg.dry_run {
@@ -1251,7 +1275,9 @@ pub fn pack_csharp(c: Contract, cfg: PackConfig)
                 if !cfg.dry_run && fs_exists_ok(nupkg_path) {
                     let _ = try std.sys.Fs.remove(nupkg_path)
                 }
-                let zip_args = build_deterministic_zip_args("../${nupkg_name}", sort_str_vec(entries))
+                let sorted_entries = sort_str_vec(entries)
+                normalize_staged_mtimes(nupkg_stage, sorted_entries, cfg.dry_run)
+                let zip_args = build_deterministic_zip_args("../${nupkg_name}", sorted_entries)
                 let zip_res = try run_tool("zip", zip_args, nupkg_stage, [], cfg.dry_run, mut res.commands)
                 if !cfg.dry_run { let _ = try std.sys.Fs.remove_tree(nupkg_stage) }
                 match zip_res {
@@ -1383,7 +1409,7 @@ pub fn discover_wasm_ld(explicit: str) -> Option<(str, bool)> needs { std.sys.En
         "/usr/bin/wasm-ld",
     ]
     for cand in brew_cands {
-        if fs_exists_ok(cand) { return .Some((cand.clone(), false)) }
+        if fs_is_file_ok(cand) { return .Some((cand.clone(), false)) }
     }
     // Probe rustup toolchains deterministically: sorted `stable*` first, then sorted others
     let rustup_home = match std.sys.Env.var("RUSTUP_HOME") {
@@ -1417,10 +1443,10 @@ pub fn discover_wasm_ld(explicit: str) -> Option<(str, bool)> needs { std.sys.En
             }
             for h_name in sort_str_vec(host_names) {
                 let wld = std.path.join(rl_dir, "${h_name}/bin/gcc-ld/wasm-ld")
-                if fs_exists_ok(wld) { return .Some((wld, false)) }
+                if fs_is_file_ok(wld) { return .Some((wld, false)) }
                 if rust_lld_fallback.is_empty() {
                     let rl = std.path.join(rl_dir, "${h_name}/bin/rust-lld")
-                    if fs_exists_ok(rl) { rust_lld_fallback = rl }
+                    if fs_is_file_ok(rl) { rust_lld_fallback = rl }
                 }
             }
         }
@@ -1446,10 +1472,11 @@ priv fn prepare_wasm_linker(out_dir: str, cfg: PackConfig, mut log_cmds: Vec<str
                 if cfg.dry_run {
                     return ([("BLOOD_WASM_LD", wrapper)], "")
                 }
+                let esc_ld = escape_windows_cmd_path(ld_path)
                 let exec_line = if is_rust_lld {
-                    "\"${ld_path}\" -flavor wasm --allow-undefined %*\r\n"
+                    "\"${esc_ld}\" -flavor wasm --allow-undefined %*\r\n"
                 } else {
-                    "\"${ld_path}\" --allow-undefined %*\r\n"
+                    "\"${esc_ld}\" --allow-undefined %*\r\n"
                 }
                 std.sys.write_text(wrapper, "@echo off\r\n${exec_line}")?
                 let abs_wrap = std.sys.Fs.resolve(wrapper) catch { std.sys.IoError { .. } => wrapper.clone() }
@@ -1477,6 +1504,11 @@ priv fn prepare_wasm_linker(out_dir: str, cfg: PackConfig, mut log_cmds: Vec<str
             ([], "")
         }
     }
+}
+
+/// Escapes `%` as `%%` for safe interpolation into Windows `.cmd` wrapper scripts.
+pub fn escape_windows_cmd_path(path: str) -> str {
+    path.replace("%", "%%")
 }
 
 /// If `ld_path` lives inside a rustup toolchain (`.../toolchains/<tc>/lib/rustlib/...`),
@@ -1693,16 +1725,21 @@ priv fn detect_host_arch_str() -> str needs { std.sys.Env } {
     }
 }
 
+priv fn macos_deployment_target_dot() -> str needs { std.sys.Env } {
+    let arch = detect_host_arch_str()
+    match std.sys.Env.var("MACOSX_DEPLOYMENT_TARGET") {
+        .Some(v) => v
+        .None => if arch == "arm64" { "15.0" } else { "13.0" }
+    }
+}
+
 /// Detects an accurate PEP 425 platform tag for the host machine (matching actual macOS minos / Linux arch).
 pub fn detect_python_platform_tag(dry_run: bool, mut log_cmds: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let arch = detect_host_arch_str()
     match std.os.target() {
         .MacOs => {
             // Blood compiles macOS objects targeting macOS 15.0 on arm64
-            let dep = match std.sys.Env.var("MACOSX_DEPLOYMENT_TARGET") {
-                .Some(v) => v.replace(".", "_")
-                .None => if arch == "arm64" { "15_0" } else { "13_0" }
-            }
+            let dep = macos_deployment_target_dot().replace(".", "_")
             let mac_arch = if arch == "x64" { "x86_64" } else { arch }
             "macosx_${dep}_${mac_arch}"
         }
@@ -1757,6 +1794,24 @@ priv fn build_deterministic_zip_args(out_zip: str, entries: Vec<str>) -> Vec<str
         args.push(e.clone())
     }
     args
+}
+
+/// Normalizes staged file modification times to `2020-01-01T00:00:00Z` before zipping so
+/// DOS zip `mtime` headers are reproducible across builds.
+priv fn normalize_staged_mtimes(stage_dir: str, entries: Vec<str>, dry_run: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    if dry_run || entries.is_empty() || std.os.target() == .Windows { return }
+    let .Some(touch_bin) = std.sys.which("touch", .BinaryOnly) else { return }
+    let args: Vec<str> = ["-t", "202001010000.00"]
+    for e in entries { args.push(e.clone()) }
+    let ignored_cmds: Vec<str> = []
+    let _ = try run_tool(touch_bin, args, stage_dir, [("TZ", "UTC")], false, mut ignored_cmds)
+}
+
+priv fn fs_is_file_ok(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .File
 }
 
 priv fn fs_exists_ok(path: str) -> bool needs { std.sys.Fs } {

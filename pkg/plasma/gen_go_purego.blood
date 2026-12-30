@@ -26,9 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-{{#if has_services}}
 	"sync"
-{{/if}}
 	"sync/atomic"
 	"unsafe"
 
@@ -237,6 +235,9 @@ pub fn gen_go_purego_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     // Library struct holding dynamically bound purego function pointers
     w.open("type ${m.mod_pascal}Lib struct {")
     w.line("dlHandle atomic.Uintptr")
+    w.line("closeMu sync.Mutex")
+    w.line("closed bool")
+    w.line("activeOps int64")
     w.line("fnAbiHash func() uint64")
     w.line("fnWireVersion func() uint32")
     w.line("fnTrapCode func() int32")
@@ -306,7 +307,7 @@ pub fn gen_go_purego_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     w.open("func Open(libPath string) (*${m.mod_pascal}Lib, error) {")
     w.line("h, err := openSharedLib(libPath)")
     w.line("if err != nil { return nil, fmt.Errorf(\"purego open %s: %w\", libPath, err) }")
-    w.line("lib := &${m.mod_pascal}Lib{}")
+    w.line("lib := &${m.mod_pascal}Lib{activeOps: 1}")
     w.line("lib.dlHandle.Store(h)")
     if m.has_services {
         for ls in m.services { w.line("lib.reg_${ls.snake} = make(map[uint64]${ls.name})") }
@@ -359,13 +360,41 @@ pub fn gen_go_purego_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     w.close("}")
     w.blank()
 
+    w.open("func (lib *${m.mod_pascal}Lib) acquire() bool {")
+    w.line("lib.closeMu.Lock()")
+    w.line("defer lib.closeMu.Unlock()")
+    w.line("if lib.closed || lib.activeOps <= 0 { return false }")
+    w.line("lib.activeOps++")
+    w.line("return true")
+    w.close("}")
+    w.blank()
+
+    w.open("func (lib *${m.mod_pascal}Lib) release() {")
+    w.line("lib.closeMu.Lock()")
+    w.line("lib.activeOps--")
+    w.line("var h uintptr")
+    w.line("if lib.activeOps == 0 { h = lib.dlHandle.Swap(0) }")
+    w.line("lib.closeMu.Unlock()")
+    w.line("if h != 0 { _ = closeSharedLib(h) }")
+    w.close("}")
+    w.blank()
+
     w.open("func (lib *${m.mod_pascal}Lib) Close() error {")
-    w.line("if h := lib.dlHandle.Swap(0); h != 0 { return closeSharedLib(h) }")
+    w.line("lib.closeMu.Lock()")
+    w.line("if lib.closed { lib.closeMu.Unlock(); return nil }")
+    w.line("lib.closed = true")
+    w.line("lib.activeOps--")
+    w.line("var h uintptr")
+    w.line("if lib.activeOps == 0 { h = lib.dlHandle.Swap(0) }")
+    w.line("lib.closeMu.Unlock()")
+    w.line("if h != 0 { return closeSharedLib(h) }")
     w.line("return nil")
     w.close("}")
     w.blank()
 
     w.open("func (lib *${m.mod_pascal}Lib) VerifyABI() error {")
+    w.line("if !lib.acquire() { return fmt.Errorf(\"blood plasma library is closed\") }")
+    w.line("defer lib.release()")
     w.line("got := lib.fnAbiHash()")
     w.open("if got != PlasmaABIHash {")
     w.line("return fmt.Errorf(\"blood plasma ABI mismatch: expected 0x%016x, got 0x%016x\", PlasmaABIHash, got)")
@@ -401,6 +430,8 @@ pub fn gen_go_purego_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     w.blank()
 
     w.open("func (lib *${m.mod_pascal}Lib) callWire(fn func(outPtr unsafe.Pointer, outCap uintptr, wr *uint64, sp *uint64) uint32) ([]byte, error) {")
+    w.line("if !lib.acquire() { return nil, fmt.Errorf(\"blood plasma library is closed\") }")
+    w.line("defer lib.release()")
     w.line("var scratch [4096]byte")
     w.line("var written, spill uint64")
     w.line("st := fn(unsafe.Pointer(&scratch[0]), uintptr(len(scratch)), &written, &spill)")
@@ -600,7 +631,7 @@ priv fn emit_purego_service_callbacks(mut w: CodeWriter, m: LoweredModule) {
                 if !op.params.is_empty() {
                     w.line("var inBytes []byte")
                     w.open("if inLen > 0 {")
-                    w.line("if inPtr == nil { return 1 }")
+                    w.line("if inPtr == nil || inLen > uintptr(math.MaxInt) { return 1 }")
                     w.line("inBytes = append([]byte(nil), unsafe.Slice(inPtr, int(inLen))...)")
                     w.close("}")
                     w.line("r := &wireReader{data: inBytes}")
@@ -641,7 +672,7 @@ priv fn emit_purego_service_callbacks(mut w: CodeWriter, m: LoweredModule) {
                 w.open("if uintptr(len(w.buf)) <= outCap {")
                 w.open("if len(w.buf) > 0 {")
                 w.line("if outPtr == nil { return 5 }")
-                w.line("copy(unsafe.Slice(outPtr, int(outCap)), w.buf)")
+                w.line("copy(unsafe.Slice(outPtr, len(w.buf)), w.buf)")
                 w.close("}")
                 w.line("*outWritten = uint64(len(w.buf)); *outHandle = 0")
                 w.dedent()
@@ -873,6 +904,14 @@ priv fn purego_vt_prefix(svcs: Vec<str>, handle_expr: str) -> str {
 }
 
 priv fn emit_purego_direct_call(mut w: CodeWriter, lib_expr: str, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, ret: TypeRef, ctor_cls: str) {
+    if !ctor_cls.is_empty() {
+        w.line("if !${lib_expr}.acquire() { return nil }")
+    } else if ret.kind == .Unit {
+        w.line("if !${lib_expr}.acquire() { return }")
+    } else {
+        w.line("if !${lib_expr}.acquire() { var zero ${purego_type(ret)}; return zero }")
+    }
+    w.line("defer ${lib_expr}.release()")
     let args = purego_direct_args(mut w, params, svcs, handle_expr)
     let call = "${lib_expr}.fn_${c_sym}(${args})"
     if !ctor_cls.is_empty() {
@@ -1028,12 +1067,16 @@ priv fn emit_purego_async_body(mut w: CodeWriter, lib_expr: str, c_sym: str, par
     let rt = purego_type(ret)
     if !ctor_cls.is_empty() {
         w.line("if err := ${ctx_p}.Err(); err != nil { return nil, err }")
+        w.line("if !${lib_expr}.acquire() { return nil, fmt.Errorf(\"blood plasma library is closed\") }")
     } else if rt.is_empty() {
         w.line("if err := ${ctx_p}.Err(); err != nil { return err }")
+        w.line("if !${lib_expr}.acquire() { return fmt.Errorf(\"blood plasma library is closed\") }")
     } else {
         w.line("var zero ${rt}")
         w.line("if err := ${ctx_p}.Err(); err != nil { return zero, err }")
+        w.line("if !${lib_expr}.acquire() { return zero, fmt.Errorf(\"blood plasma library is closed\") }")
     }
+    w.line("defer ${lib_expr}.release()")
     w.line("w := &wireWriter{}")
     for p in params { emit_purego_write(mut w, to_camel(p.name), p.ty, 0) }
     w.line("inPtr, inLen := bytesPtr(w.buf)")
@@ -1069,6 +1112,7 @@ priv fn emit_purego_async_body(mut w: CodeWriter, lib_expr: str, c_sym: str, par
 priv fn emit_purego_stream_body(mut w: CodeWriter, lib_expr: str, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef, ctx_p: str, cap_p: str) {
     let elem_t = if item_ty.kind == .Unit { "struct{}" } else { purego_type(item_ty) }
     w.line("if err := ${ctx_p}.Err(); err != nil { return nil, err }")
+    w.line("if !${lib_expr}.acquire() { return nil, fmt.Errorf(\"blood plasma library is closed\") }")
     w.line("if ${cap_p} == 0 { ${cap_p} = 64 }")
     emit_purego_svc_setup(mut w, lib_expr, svcs, false)
     w.line("w := &wireWriter{}")
@@ -1081,11 +1125,13 @@ priv fn emit_purego_stream_body(mut w: CodeWriter, lib_expr: str, c_sym: str, pa
         let sn = to_snake(s)
         w.line("runtime.KeepAlive(vt_${sn}); cleanup_${sn}()")
     }
+    w.line("${lib_expr}.release()")
     w.line("return nil, fmt.Errorf(\"plasma stream subscribe failed\")")
     w.close("}")
     w.line("out := make(chan ${elem_t}, 1)")
     w.open("go func() {")
     w.line("defer close(out)")
+    w.line("defer ${lib_expr}.release()")
     w.line("var closed atomic.Bool")
     w.line("cancelDone := make(chan struct{})")
     w.open("stop := context.AfterFunc(${ctx_p}, func() {")
@@ -1136,19 +1182,27 @@ priv fn emit_purego_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObjec
     w.close("}")
     w.line("func new${lo.name}Handle(lib *${m.mod_pascal}Lib, h uint64) *${lo.name} { o := &${lo.name}{lib: lib}; o.handle.Store(h); return o }")
     w.open("func (o *${lo.name}) Close() error {")
-    w.line("if h := o.handle.Swap(0); h != 0 { o.lib.fn_${lo.drop_sym}(h) }")
+    w.open("if h := o.handle.Swap(0); h != 0 && o.lib.acquire() {")
+    w.line("defer o.lib.release()")
+    w.line("o.lib.fn_${lo.drop_sym}(h)")
+    w.close("}")
     w.line("return nil")
     w.close("}")
     w.blank()
     if lo.has_watch {
         w.open("func (o *${lo.name}) Watch() uint64 {")
+        w.line("if !o.lib.acquire() { return 0 }")
+        w.line("defer o.lib.release()")
         w.line("return o.lib.fn_${lo.watch_sym}(o.handle.Load())")
         w.close("}")
         w.open("func (o *${lo.name}) Unwatch(watchHandle uint64) {")
-        w.line("if watchHandle != 0 { o.lib.fn_${lo.unwatch_sym}(o.handle.Load(), watchHandle) }")
+        w.line("if watchHandle == 0 || !o.lib.acquire() { return }")
+        w.line("defer o.lib.release()")
+        w.line("o.lib.fn_${lo.unwatch_sym}(o.handle.Load(), watchHandle)")
         w.close("}")
         w.open("func (o *${lo.name}) WatchNext(watchHandle uint64) uint64 {")
-        w.line("if watchHandle == 0 { return 0 }")
+        w.line("if watchHandle == 0 || !o.lib.acquire() { return 0 }")
+        w.line("defer o.lib.release()")
         w.line("return o.lib.fnWatchNext(watchHandle)")
         w.close("}")
         w.blank()
@@ -1222,23 +1276,38 @@ priv fn emit_purego_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObjec
                 let ca = call_args.finish()
                 w.open("func (o *${lo.name}) Watch${to_pascal(md.name)}(${ctx_p} context.Context${sep}${ps}) <-chan ${elem_t} {")
                 w.line("out := make(chan ${elem_t}, 1)")
-                w.line("if ${ctx_p}.Err() != nil { close(out); return out }")
+                w.line("if ${ctx_p}.Err() != nil || !o.lib.acquire() { close(out); return out }")
                 w.line("objH := o.handle.Load()")
                 w.line("wh := o.lib.fn_${lo.watch_sym}(objH)")
-                w.line("if wh == 0 { close(out); return out }")
+                w.line("if wh == 0 { o.lib.release(); close(out); return out }")
                 w.open("go func() {")
                 w.line("defer close(out)")
-                w.line("var whAtom atomic.Uint64")
-                w.line("whAtom.Store(wh)")
-                w.line("unwatch := func() { if cur := whAtom.Swap(0); cur != 0 { o.lib.fn_${lo.unwatch_sym}(objH, cur) } }")
+                w.line("defer o.lib.release()")
+                w.line("var whMu sync.Mutex")
+                w.line("whClosed := false")
+                w.line("inWait := false")
+                w.line("unwatched := false")
+                w.open("doUnwatch := func(h uint64) {")
+                w.line("if h != 0 { o.lib.fn_${lo.unwatch_sym}(objH, h) }")
+                w.close("}")
                 w.line("cancelDone := make(chan struct{})")
                 w.open("stop := context.AfterFunc(${ctx_p}, func() {")
                 w.line("defer close(cancelDone)")
-                w.line("unwatch()")
+                w.line("whMu.Lock()")
+                w.line("whClosed = true")
+                w.line("var hToWake uint64")
+                w.line("if inWait && !unwatched { unwatched = true; hToWake = wh }")
+                w.line("whMu.Unlock()")
+                w.line("doUnwatch(hToWake)")
                 w.close("})")
                 w.open("defer func() {")
-                w.line("unwatch()")
+                w.line("whMu.Lock()")
+                w.line("whClosed = true")
+                w.line("var hToDrop uint64")
+                w.line("if !unwatched { unwatched = true; hToDrop = wh }")
+                w.line("whMu.Unlock()")
                 w.line("if !stop() { <-cancelDone }")
+                w.line("doUnwatch(hToDrop)")
                 w.close("}()")
                 if md.pass_mode != .Wire {
                     if md.ret.kind == .Unit {
@@ -1255,23 +1324,30 @@ priv fn emit_purego_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObjec
                         w.close("}")
                     }
                 } else if md.ret.kind == .Unit {
-                    w.open("if err := o.${to_pascal(md.name)}(${ca}); err == nil {")
+                    w.line("if err := o.${to_pascal(md.name)}(${ca}); err != nil { return }")
                     w.open("select {")
                     w.line("case out <- struct{}{}:")
                     w.line("case <-${ctx_p}.Done(): return")
                     w.close("}")
-                    w.close("}")
                 } else {
-                    w.open("if initial, err := o.${to_pascal(md.name)}(${ca}); err == nil {")
+                    w.line("initial, err := o.${to_pascal(md.name)}(${ca})")
+                    w.line("if err != nil { return }")
                     w.open("select {")
                     w.line("case out <- initial:")
                     w.line("case <-${ctx_p}.Done(): return")
                     w.close("}")
-                    w.close("}")
                 }
                 w.open("for {")
-                w.line("curWh := whAtom.Load()")
-                w.line("if curWh == 0 || o.lib.fnWatchNext(curWh) == 0 { return }")
+                w.line("whMu.Lock()")
+                w.line("if whClosed || unwatched { whMu.Unlock(); return }")
+                w.line("inWait = true")
+                w.line("whMu.Unlock()")
+                w.line("rev := o.lib.fnWatchNext(wh)")
+                w.line("whMu.Lock()")
+                w.line("inWait = false")
+                w.line("stopped := whClosed")
+                w.line("whMu.Unlock()")
+                w.line("if stopped || rev == 0 { return }")
                 if md.pass_mode != .Wire {
                     if md.ret.kind == .Unit {
                         w.line("o.${to_pascal(md.name)}(${ca})")

@@ -70,15 +70,21 @@ const PANAMA_WIRE_RUNTIME_TMPL: str = r#"
 "#
 
 const PANAMA_TRANSPORT_TMPL: str = r#"
-    private void acquireLib() {
+    private boolean tryAcquireLib() {
         while (true) {
             int cur = activeOps.get();
             if (cur <= 0) {
-                throw new IllegalStateException("Blood Plasma library is closed");
+                return false;
             }
             if (activeOps.compareAndSet(cur, cur + 1)) {
-                return;
+                return true;
             }
+        }
+    }
+
+    private void acquireLib() {
+        if (!tryAcquireLib()) {
+            throw new IllegalStateException("Blood Plasma library is closed");
         }
     }
 
@@ -167,12 +173,17 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
     }
 {{#if has_async}}
 
-    private byte[] awaitAsyncBlocking(long asyncHandle) {
+    private byte[] awaitAsyncBlocking(long asyncHandle, Runnable onAwaitDone) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment scratch = arena.allocate(4096, 16);
             MemorySegment writtenSeg = arena.allocate(ValueLayout.JAVA_LONG);
             MemorySegment spillSeg = arena.allocate(ValueLayout.JAVA_LONG);
-            int st = (int) mhAsyncAwait.invokeExact(asyncHandle, scratch, 4096L, writtenSeg, spillSeg);
+            int st;
+            try {
+                st = (int) mhAsyncAwait.invokeExact(asyncHandle, scratch, 4096L, writtenSeg, spillSeg);
+            } finally {
+                onAwaitDone.run();
+            }
             long written = writtenSeg.get(ValueLayout.JAVA_LONG, 0);
             long spill = spillSeg.get(ValueLayout.JAVA_LONG, 0);
             if (st == 6) {
@@ -204,6 +215,14 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
         }
         final Object stateLock = new Object();
         final boolean[] state = new boolean[] { false, false, false }; // [0]=awaitDone, [1]=cancelled, [2]=cancelling
+        final Runnable markAwaitDone = () -> {
+            synchronized (stateLock) {
+                state[0] = true;
+                while (state[2]) {
+                    try { stateLock.wait(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                }
+            }
+        };
         CompletableFuture<T> fut = new CompletableFuture<>() {
             @Override
             public boolean cancel(boolean mayInterruptIfRunning) {
@@ -232,21 +251,10 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
         try {
             Thread.ofVirtual().name("plasma-{{pfx}}-async").start(() -> {
                 try {
-                    byte[] out = awaitAsyncBlocking(asyncHandle);
-                    synchronized (stateLock) {
-                        state[0] = true;
-                        while (state[2]) {
-                            try { stateLock.wait(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
-                        }
-                    }
+                    byte[] out = awaitAsyncBlocking(asyncHandle, markAwaitDone);
                     fut.complete(decoder.apply(out));
                 } catch (Throwable t) {
-                    synchronized (stateLock) {
-                        state[0] = true;
-                        while (state[2]) {
-                            try { stateLock.wait(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
-                        }
-                    }
+                    markAwaitDone.run();
                     fut.completeExceptionally(t);
                 } finally {
                     if (svcArena != null) svcArena.close();
@@ -298,7 +306,7 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
         private final Arena svcArena;
         private final java.util.function.Function<byte[], T> decoder;
         private boolean closing = false;
-        private boolean inNext = false;
+        private int pendingOps = 1; // 1 = owner ref, released only after close()'s mhStreamClose finishes
         private boolean freed = false;
         private T prefetched;
         private boolean hasPrefetched = false;
@@ -338,21 +346,23 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
                     exhausted = true;
                     return;
                 }
-                inNext = true;
+                pendingOps++;
                 h = subHandle;
             }
             byte[] frame = null;
+            boolean closedNow = false;
             try {
                 frame = streamNextBlocking(h);
             } finally {
                 synchronized (lock) {
-                    inNext = false;
-                    if (closing && !freed) {
+                    pendingOps--;
+                    closedNow = closing;
+                    if (closing && pendingOps == 0) {
                         finishFreeLocked();
                     }
                 }
             }
-            if (frame == null) {
+            if (closedNow || frame == null) {
                 exhausted = true;
                 return;
             }
@@ -369,21 +379,20 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
 
         @Override public void close() {
             long hToClose = 0L;
-            boolean freeNow = false;
             synchronized (lock) {
                 if (closing) return;
                 closing = true;
                 hToClose = subHandle;
-                if (!inNext && !freed) {
-                    freeNow = true;
+                // Retain owner ref in pendingOps until mhStreamClose returns so finishFreeLocked cannot race it
+            }
+            try {
+                if (hToClose != 0L) {
+                    try { int _c = (int) mhStreamClose.invokeExact(hToClose); } catch (Throwable ignored) {}
                 }
-            }
-            if (hToClose != 0L) {
-                try { int _c = (int) mhStreamClose.invokeExact(hToClose); } catch (Throwable ignored) {}
-            }
-            if (freeNow) {
+            } finally {
                 synchronized (lock) {
-                    if (!inNext && !freed) {
+                    pendingOps--;
+                    if (pendingOps == 0) {
                         finishFreeLocked();
                     }
                 }
@@ -400,8 +409,8 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
         private final java.util.function.Supplier<T> snapshotFn;
         private boolean firstEmit = true;
         private boolean closing = false;
-        private boolean inWait = false;
-        private boolean unwatched = false;
+        private int pendingOps = 1; // 1 = owner ref, released only after close()'s unwatchFn completes
+        private boolean freed = false;
         private T prefetched;
         private boolean hasPrefetched = false;
         private boolean exhausted = false;
@@ -412,43 +421,62 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
             this.snapshotFn = snapshotFn;
         }
 
+        private void finishFreeLocked() {
+            if (freed) return;
+            watchHandle = 0L;
+            freed = true;
+            releaseLib();
+        }
+
         private void advance() {
             if (exhausted || hasPrefetched) return;
-            if (firstEmit) {
-                firstEmit = false;
-                synchronized (lock) {
-                    if (closing || watchHandle == 0L) { exhausted = true; return; }
-                }
-                prefetched = snapshotFn.get();
-                hasPrefetched = true;
-                return;
-            }
             long wh;
+            boolean doFirst;
             synchronized (lock) {
-                if (closing || unwatched || watchHandle == 0L) { exhausted = true; return; }
-                inWait = true;
+                if (closing || freed || watchHandle == 0L) { exhausted = true; return; }
+                pendingOps++;
                 wh = watchHandle;
+                doFirst = firstEmit;
+                if (doFirst) firstEmit = false;
             }
-            long rev = 0L;
+            T snap = null;
+            boolean gotItem = false;
             try {
-                rev = (long) mhWatchNext.invokeExact(wh);
-            } catch (Throwable t) {
-                rev = 0L;
+                if (doFirst) {
+                    snap = snapshotFn.get();
+                    gotItem = true;
+                } else {
+                    long rev = 0L;
+                    try {
+                        rev = (long) mhWatchNext.invokeExact(wh);
+                    } catch (Throwable t) {
+                        rev = 0L;
+                    }
+                    if (rev != 0L) {
+                        boolean stillOpen;
+                        synchronized (lock) { stillOpen = !closing && !freed; }
+                        if (stillOpen) {
+                            snap = snapshotFn.get();
+                            gotItem = true;
+                        }
+                    }
+                }
             } finally {
                 synchronized (lock) {
-                    inWait = false;
-                    if (closing && !unwatched) {
-                        unwatched = true;
-                        watchHandle = 0L;
-                        releaseLib();
+                    pendingOps--;
+                    if (closing) {
+                        gotItem = false;
+                        if (pendingOps == 0) {
+                            finishFreeLocked();
+                        }
                     }
                 }
             }
-            if (rev == 0L) {
+            if (!gotItem) {
                 exhausted = true;
                 return;
             }
-            prefetched = snapshotFn.get();
+            prefetched = snap;
             hasPrefetched = true;
         }
 
@@ -461,22 +489,23 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
 
         @Override public void close() {
             long wh = 0L;
-            boolean releaseNow = false;
             synchronized (lock) {
                 if (closing) return;
                 closing = true;
                 wh = watchHandle;
-                if (!inWait && !unwatched) {
-                    unwatched = true;
-                    watchHandle = 0L;
-                    releaseNow = true;
+                // Retain owner ref in pendingOps until unwatchFn completes so libArena stays alive
+            }
+            try {
+                if (wh != 0L) {
+                    try { unwatchFn.accept(wh); } catch (Throwable ignored) {}
                 }
-            }
-            if (wh != 0L) {
-                try { unwatchFn.accept(wh); } catch (Throwable ignored) {}
-            }
-            if (releaseNow) {
-                releaseLib();
+            } finally {
+                synchronized (lock) {
+                    pendingOps--;
+                    if (pendingOps == 0) {
+                        finishFreeLocked();
+                    }
+                }
             }
         }
     }
@@ -627,6 +656,17 @@ pub fn gen_java_panama_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     w.open("if (actual != EXPECTED_ABI_HASH) {")
     w.line("throw new IllegalStateException(String.format(\"Blood Plasma ABI mismatch: expected 0x%016x, got 0x%016x\", EXPECTED_ABI_HASH, actual));")
     w.close("}")
+    w.dedent()
+    w.line("} catch (RuntimeException e) { throw e; }")
+    w.line("catch (Throwable t) { throw new RuntimeException(t); }")
+    w.line("finally { releaseLib(); }")
+    w.close("}")
+    w.blank()
+
+    w.open("public int wireVersion() {")
+    w.line("acquireLib();")
+    w.open("try {")
+    w.line("return (int) mhWireVersion.invokeExact();")
     w.dedent()
     w.line("} catch (RuntimeException e) { throw e; }")
     w.line("catch (Throwable t) { throw new RuntimeException(t); }")
@@ -792,10 +832,18 @@ priv fn emit_panama_record(mut w: CodeWriter, c: Contract, r: RecordDef) {
                 first_item = false
             }
             if !first_item { w.line(",") }
-            let fl = if r.repr_packed { panama_unaligned_value_layout(f.ty) } else { panama_value_layout(f.ty) }
+            let (fsz, _) = c.c_type_layout(f.ty)
+            let fl = if r.repr_packed {
+                if f.ty.kind == .Record {
+                    "MemoryLayout.sequenceLayout(${fsz}L, ValueLayout.JAVA_BYTE)"
+                } else {
+                    panama_unaligned_value_layout(f.ty)
+                }
+            } else {
+                panama_value_layout(f.ty)
+            }
             w.line("${fl}.withName(\"${f.name}\")")
             first_item = false
-            let (fsz, _) = c.c_type_layout(f.ty)
             cur_off = f.offset + fsz
         }
         if r.c_size > cur_off {
@@ -813,14 +861,14 @@ priv fn emit_panama_record(mut w: CodeWriter, c: Contract, r: RecordDef) {
         w.open("void packInto(MemorySegment seg, long base) {")
         for f in r.fields {
             let fnm = to_camel(f.name)
-            emit_panama_seg_store(mut w, "seg", "base + ${f.offset}L", fnm, f.ty, r.repr_packed)
+            emit_panama_seg_store(mut w, "seg", "base + ${f.offset}L", fnm, f.ty, true)
         }
         w.close("}")
         w.open("static ${r.name} unpackFrom(MemorySegment seg, long base) {")
         let uargs = std.text.Builder.new()
         for i in 0..r.fields.len() {
             if i > 0 { uargs.push_str(", ") }
-            uargs.push_str(panama_seg_load("seg", "base + ${r.fields[i].offset}L", r.fields[i].ty, r.repr_packed))
+            uargs.push_str(panama_seg_load("seg", "base + ${r.fields[i].offset}L", r.fields[i].ty, true))
         }
         w.line("return new ${r.name}(${uargs.finish()});")
         w.close("}")
@@ -1229,7 +1277,10 @@ priv fn emit_panama_service_vtable(mut w: CodeWriter, ls: LoweredService) {
         match op.ret.kind {
             .Unit => w.line("${call_expr};")
             .Enum => w.line("return ${call_expr}.tag;")
-            .Object => w.line("return ${call_expr}.rawHandle();")
+            .Object => {
+                w.line("${op.ret.name} res = ${call_expr};")
+                w.line("return res != null ? res.rawHandle() : 0L;")
+            }
             .Record => {
                 w.line("${op.ret.name} res = ${call_expr};")
                 w.line("MemorySegment outSeg = Arena.ofAuto().allocate(${op.ret.name}.LAYOUT);")
@@ -1366,8 +1417,7 @@ priv fn emit_panama_object(mut w: CodeWriter, c: Contract, lo: LoweredObject) {
     w.line("public long rawHandle() { return handle.get(); }")
     w.open("@Override public void close() {")
     w.line("long h = handle.getAndSet(0L);")
-    w.open("if (h != 0L) {")
-    w.line("acquireLib();")
+    w.open("if (h != 0L && tryAcquireLib()) {")
     w.line("try { int _r = (int) mh_${lo.drop_sym}.invokeExact(h); } catch (Throwable ignored) {} finally { releaseLib(); }")
     w.close("}")
     w.close("}")
@@ -1437,9 +1487,9 @@ priv fn emit_panama_object(mut w: CodeWriter, c: Contract, lo: LoweredObject) {
                 let ca = call_args.finish()
                 w.open("public PlasmaWatchStream<${rt}> ${mname}Stream(${ps}) {")
                 w.line("acquireLib();")
+                w.open("try {")
                 w.line("long wh = watch();")
                 w.open("if (wh == 0L) {")
-                w.line("releaseLib();")
                 w.line("throw new IllegalStateException(\"Blood Plasma watch failed\");")
                 w.close("}")
                 if md.ret.kind == .Unit {
@@ -1447,6 +1497,11 @@ priv fn emit_panama_object(mut w: CodeWriter, c: Contract, lo: LoweredObject) {
                 } else {
                     w.line("return new PlasmaWatchStream<>(wh, this::unwatch, () -> ${mname}(${ca}));")
                 }
+                w.dedent()
+                w.open("} catch (Throwable t) {")
+                w.line("releaseLib();")
+                w.line("throw t;")
+                w.close("}")
                 w.close("}")
             }
         }

@@ -462,7 +462,7 @@ priv fn is_pack_value_flag(flag: str) -> bool {
     flag == "--opt" || flag == "--slices" || flag == "--rt-prefix" || flag == "--sign" ||
     flag == "--remote-url" || flag == "--wasm-ld" || flag == "--npm-name" || flag == "--abis" ||
     flag == "--ndk" || flag == "--backend" || flag == "--go-module" || flag == "--link" ||
-    flag == "--rid" || flag == "--java-home"
+    flag == "--rid" || flag == "--java-home" || flag == "--coroutines-jar"
 }
 
 priv fn parse_csv_items(raw: str) -> Option<Vec<str>> {
@@ -583,6 +583,7 @@ priv fn run_pack_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         }
         else if flag == "--ndk" { cfg.android.ndk_path = args[i + 1].clone(); i += 2 }
         else if flag == "--java-home" { cfg.android.java_home = args[i + 1].clone(); i += 2 }
+        else if flag == "--coroutines-jar" { cfg.android.coroutines_jar = args[i + 1].clone(); i += 2 }
         else if flag == "--panama" { cfg.android.include_panama = true; cfg.kmp.include_panama = true; i += 1 }
         else if flag == "--no-panama" { cfg.android.include_panama = false; cfg.kmp.include_panama = false; i += 1 }
         else if flag == "--jvm-host" { cfg.android.include_jvm_host = true; i += 1 }

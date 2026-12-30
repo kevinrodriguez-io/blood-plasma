@@ -917,27 +917,61 @@ pub fn gen_python_abi3_init(c: Contract) -> str {
         w.blank()
     }
 
-    // Override non-service Tier 0 & Tier 1 standalone functions for zero-ctypes native abi3 execution
+    // Override non-service Tier 0 & Tier 1 standalone functions for zero-ctypes native abi3 execution,
+    // and ensure any standalone function returning an Object returns the abi3-accelerated subclass.
     for lf in m.functions {
-        if lf.has_services || lf.is_async || lf.uses_stream_sink || lf.def.pass_mode == .Wire { continue }
         let f = lf.def
+        let can_abi3_direct = !lf.has_services && !lf.is_async && !lf.uses_stream_sink && f.pass_mode != .Wire
+        if !can_abi3_direct && f.ret.kind != .Object { continue }
         let ps = std.text.Builder.new()
         let fwd = std.text.Builder.new()
         let nat_args = std.text.Builder.new()
-        for i in 0..f.params.len() {
-            let p = f.params[i]
+        let cnt: u64 = 0
+        for p in f.params {
             ps.push_str(", ${p.name}: Any")
-            if i > 0 { fwd.push_str(", "); nat_args.push_str(", ") }
+            if cnt > 0 { fwd.push_str(", "); nat_args.push_str(", ") }
             fwd.push_str(p.name)
             nat_args.push_str(py_abi3_arg_expr(p))
+            cnt += 1
         }
-        w.open("def ${f.name}(self${ps.finish()}) -> Any:")
-        w.open("if self._native is not None:")
-        emit_py_abi3_return(mut w, "self", "self._native.${f.c_symbol}(${nat_args.finish()})", f.ret)
-        w.dedent()
-        w.line("return super().${f.name}(${fwd.finish()})")
-        w.dedent()
-        w.blank()
+        for s in lf.svcs {
+            let sn = to_snake(s)
+            ps.push_str(", ${sn}: Any")
+            if cnt > 0 { fwd.push_str(", ") }
+            fwd.push_str(sn)
+            cnt += 1
+        }
+        if lf.is_async {
+            w.open("async def ${f.name}(self${ps.finish()}) -> Any:")
+            w.line("obj = await super().${f.name}(${fwd.finish()})")
+            w.line("if isinstance(obj, _Ctypes${f.ret.name}): obj.__class__ = ${f.ret.name}")
+            w.line("return obj")
+            w.dedent()
+            w.blank()
+        } else if lf.uses_stream_sink {
+            continue
+        } else if can_abi3_direct {
+            w.open("def ${f.name}(self${ps.finish()}) -> Any:")
+            w.open("if self._native is not None:")
+            emit_py_abi3_return(mut w, "self", "self._native.${f.c_symbol}(${nat_args.finish()})", f.ret)
+            w.dedent()
+            if f.ret.kind == .Object {
+                w.line("obj = super().${f.name}(${fwd.finish()})")
+                w.line("if isinstance(obj, _Ctypes${f.ret.name}): obj.__class__ = ${f.ret.name}")
+                w.line("return obj")
+            } else {
+                w.line("return super().${f.name}(${fwd.finish()})")
+            }
+            w.dedent()
+            w.blank()
+        } else {
+            w.open("def ${f.name}(self${ps.finish()}) -> Any:")
+            w.line("obj = super().${f.name}(${fwd.finish()})")
+            w.line("if isinstance(obj, _Ctypes${f.ret.name}): obj.__class__ = ${f.ret.name}")
+            w.line("return obj")
+            w.dedent()
+            w.blank()
+        }
     }
 
     // Override object constructors so instances use our abi3-accelerated object subclasses

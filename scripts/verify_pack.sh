@@ -8,6 +8,12 @@ TARGET="$ROOT/target"
 PACK="$TARGET/pack_ci"
 PLASMA="$TARGET/plasma"
 UNAME_S="$(uname -s)"
+SKIPPED=""
+
+note_skip() {
+  SKIPPED="${SKIPPED}
+  - $1"
+}
 
 cleanup() {
   rm -rf "$PACK"
@@ -24,7 +30,7 @@ echo "==> 2. Packing platforms for examples/ledger (host: $UNAME_S)..."
 if [ "$UNAME_S" = "Darwin" ]; then
   "$PLASMA" pack apple "$ROOT/examples/ledger" --out "$PACK/apple" --zip
 else
-  echo "  (skipping Apple XCFramework on non-macOS host)"
+  note_skip "Apple XCFramework build & swift build (non-macOS host)"
   "$PLASMA" pack apple "$ROOT/examples/ledger" --out "$PACK/apple" --skip-build
 fi
 "$PLASMA" pack web "$ROOT/examples/ledger" --out "$PACK/web"
@@ -32,6 +38,7 @@ fi
 if [ "$UNAME_S" = "Darwin" ]; then
   "$PLASMA" pack kmp "$ROOT/examples/ledger" --out "$PACK/kmp"
 else
+  note_skip "KMP iOS staticlib slices (non-macOS host)"
   "$PLASMA" pack kmp "$ROOT/examples/ledger" --out "$PACK/kmp" --skip-build
 fi
 "$PLASMA" pack python "$ROOT/examples/ledger" --out "$PACK/python"
@@ -47,7 +54,7 @@ if [ "$UNAME_S" = "Darwin" ]; then
   (cd "$PACK/apple" && shasum -a 256 -c LedgerPlasma.xcframework.sha256)
 fi
 
-echo "==> 4. Verifying Web npm package (zero-bundler Node, browser-safe ESM, TS execution)..."
+echo "==> 4. Verifying Web npm package (zero-bundler Node, browser-safe ESM, TS)..."
 node --input-type=module -e "
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -70,9 +77,11 @@ console.log('PASS: Web npm package (.mjs + browser-safe loadDefault)');
 if command -v tsc >/dev/null 2>&1; then
   tsc --noEmit --target es2022 --module esnext --moduleResolution bundler "$PACK/web/ledger.ts"
   echo "PASS: Web TypeScript tsc --noEmit"
+else
+  note_skip "Web TypeScript tsc --noEmit (tsc not installed)"
 fi
 
-echo "==> 5. Verifying Python abi3 C-extension, unaligned buffer protocol, PEP 427 RECORD digests, and wheel install..."
+echo "==> 5. Verifying Python abi3 C-extension, unaligned buffer protocol, PEP 427 RECORD digests, wheel install, and negative i8..."
 PYTHONPATH="$PACK/python" python3 -c "
 import asyncio, base64, glob, hashlib, struct, zipfile
 import ledger
@@ -116,6 +125,8 @@ if command -v pip3 >/dev/null 2>&1; then
   WHL_FILE="$(ls "$PACK/python/dist/"*.whl)"
   pip3 install --quiet --no-deps --force-reinstall --target "$PACK/py_site" "$WHL_FILE"
   PYTHONPATH="$PACK/py_site" python3 -c "import ledger; lib = ledger.load(); assert lib.abi3_enabled and lib.add_cents(7, 8) == 15; print('PASS: pip3 install .whl')"
+else
+  note_skip "Python pip3 wheel install (pip3 not installed)"
 fi
 
 # Live negative i8 + OverflowError verification on compiled CPython abi3 C-extension
@@ -136,7 +147,7 @@ uint32_t i8demo_buf_free(uint64_t h) { (void)h; return 1; }
 uint64_t i8demo_buf_create(const uint8_t *d, size_t n) { (void)d; (void)n; return 0; }
 int32_t blood_last_trap_code(void) { return 0; }
 const char *blood_last_trap_msg(void) { return ""; }
-int8_t i8demo_negate_i8(int8_t x) { return (int8_t)(-x); }
+int8_t i8demo_negate_i8(int8_t x) { return (int8_t)(-(int)x); }
 EOF
 PY_INC="$(python3 -c "import sysconfig; print(sysconfig.get_path('include') or '')")"
 if [ -n "$PY_INC" ] && [ -f "$PY_INC/Python.h" ]; then
@@ -166,12 +177,14 @@ for bad in (-129, 128, 255):
         pass
 print('PASS: Python abi3 negative i8 + OverflowError bounds check')
 "
+else
+  note_skip "Python abi3 negative i8 compile (Python.h not found)"
 fi
 
 echo "==> 6. Verifying Rust Cargo crate (cargo check + live build.rs atomic staging)..."
 cargo check --manifest-path "$PACK/rust/Cargo.toml"
 
-echo "==> 7. Verifying Go cgo auto-link & purego split-file layout..."
+echo "==> 7. Verifying Go cgo auto-link & Go purego (CGO_ENABLED=0 live test + Windows cross-compile)..."
 (cd "$PACK/go" && go build . && go vet .)
 gofmt -e "$PACK/go_purego/ledger.go" >/dev/null
 gofmt -e "$PACK/go_purego/open_unix.go" >/dev/null
@@ -181,6 +194,44 @@ grep -q "//go:build windows" "$PACK/go_purego/open_windows.go"
 if grep -q "purego.Dlopen" "$PACK/go_purego/ledger.go"; then
   echo "FAIL: purego.Dlopen must live only in open_unix.go" >&2
   exit 1
+fi
+cat > "$PACK/go_purego/pack_live_test.go" <<'EOF'
+package ledger
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+)
+
+type ciSink struct{}
+func (ciSink) FeeOverride(a int64) int64 { return a / 20 }
+func (ciSink) OnTx(owner string, delta int64) (string, error) { return "purego:" + owner, nil }
+
+func TestPackPuregoLive(t *testing.T) {
+	lib, err := Open(filepath.Join("native", defaultLibFilename()))
+	if err != nil { t.Fatal(err) }
+	defer lib.Close()
+	if got := lib.AddCents(150, 275); got != 425 { t.Fatalf("AddCents=%d", got) }
+	if got := lib.SumCandles([]Candle{{Ts: 1, Open: 10, Close: 12.5}, {Ts: 2, Open: 12.5, Close: 15}}); got != 5.0 {
+		t.Fatalf("SumCandles=%v", got)
+	}
+	res, err := lib.AuditedTransfer("CI", 1000, ciSink{})
+	if err != nil || res != "purego:CI|net=950|fee=50" { t.Fatalf("AuditedTransfer=%q err=%v", res, err) }
+	q, err := lib.FetchQuoteAsync(context.Background(), "BTC", 0)
+	if err != nil || q != "QUOTE:BTC@0ms" { t.Fatalf("FetchQuoteAsync=%q err=%v", q, err) }
+	acct, err := lib.NewLedger("PG", 500)
+	if err != nil { t.Fatal(err) }
+	defer acct.Close()
+	bal, err := acct.Deposit(250, "ok")
+	if err != nil || bal != 750 { t.Fatalf("Deposit=%d err=%v", bal, err) }
+}
+EOF
+if (cd "$PACK/go_purego" && go mod tidy 2>/dev/null); then
+  (cd "$PACK/go_purego" && CGO_ENABLED=0 go build -gcflags=all=-d=checkptr . && CGO_ENABLED=0 go vet . && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build . && CGO_ENABLED=0 go test -gcflags=all=-d=checkptr .)
+  echo "PASS: Go purego (CGO_ENABLED=0 -d=checkptr live test + go vet + GOOS=windows cross-compile)"
+else
+  note_skip "Go purego live compile/run (ebitengine/purego module not cached and network unavailable)"
 fi
 
 echo "==> 8. Verifying Android Gradle/JNI/Panama, KMP, C# NuGet structure, and C++ consumer..."
@@ -196,6 +247,8 @@ for ln in src.splitlines():
     if 'mhBufFree.invokeExact(' in ln:
         assert '(int) mhBufFree.invokeExact(' in ln, f'uncast mhBufFree: {ln}'
 assert 'Arena.ofShared()' in src
+assert 'pendingOps' in src
+assert 'tryAcquireLib()' in src
 print('PASS: Panama FFM static invariants')
 "
 if command -v javac >/dev/null 2>&1; then
@@ -204,7 +257,28 @@ if command -v javac >/dev/null 2>&1; then
     mkdir -p "$PACK/panama_classes"
     javac --release 22 -d "$PACK/panama_classes" "$PACK/android/panama/src/main/java/blood/ledger/panama/LedgerPanama.java"
     echo "PASS: Panama FFM compiled with javac --release 22"
+  else
+    note_skip "Panama FFM javac --release 22 compile (installed JDK is $JAVA_MAJ < 22)"
   fi
+else
+  note_skip "Panama FFM javac --release 22 compile (javac not installed)"
+fi
+
+if command -v kotlinc >/dev/null 2>&1; then
+  if [ -f "$PACK/android/maven/ledger-plasma-0.1.0.aar" ]; then
+    unzip -tq "$PACK/android/maven/ledger-plasma-0.1.0.aar"
+    python3 -c "
+import zipfile, io
+with zipfile.ZipFile('$PACK/android/maven/ledger-plasma-0.1.0.aar') as aar:
+    with zipfile.ZipFile(io.BytesIO(aar.read('classes.jar'))) as jar:
+        assert any(n.endswith('.class') for n in jar.namelist()), 'empty classes.jar'
+print('PASS: Android AAR classes.jar bytecode verified')
+"
+  else
+    note_skip "Android standalone AAR classes.jar (requires KOTLINX_COROUTINES_JAR or Gradle)"
+  fi
+else
+  note_skip "Android standalone kotlinc AAR bytecode compile (kotlinc not installed)"
 fi
 
 test -f "$PACK/kmp/src/nativeInterop/cinterop/ledger.def"
@@ -215,6 +289,8 @@ if [ "$UNAME_S" = "Darwin" ]; then
 fi
 
 NUPKG="$PACK/csharp/Blood.LedgerPlasma.0.1.0.nupkg"
+grep -q 'PackagePath="runtimes/%(RecursiveDir)native/"' "$PACK/csharp/Blood.LedgerPlasma.csproj"
+grep -q '<Link>runtimes/%(RecursiveDir)native/%(Filename)%(Extension)</Link>' "$PACK/csharp/buildTransitive/Blood.LedgerPlasma.targets"
 unzip -tq "$NUPKG"
 python3 -c "
 import zipfile
@@ -229,6 +305,9 @@ with zipfile.ZipFile('$NUPKG') as zf:
         assert '<contentFiles>' in nuspec and 'cs/any/net9.0/*.cs' in nuspec
 print('PASS: C# NuGet .nupkg structure verified')
 "
+if ! command -v dotnet >/dev/null 2>&1; then
+  note_skip "C# dotnet pack / lib/<tfm>/*.dll compilation (dotnet SDK not installed)"
+fi
 
 clang++ -std=c++23 -Wall -Wextra -Werror -I"$PACK/cpp/include/ledger" \
   "$ROOT/examples/ledger/tests/test_cpp.cpp" \
@@ -252,7 +331,13 @@ EOF
   cmake --build "$PACK/cpp_consumer_build"
   "$PACK/cpp_consumer_build/app"
   echo "PASS: C++ CMake install + find_package(LedgerPlasma)"
+else
+  note_skip "C++ CMake configure/install/find_package (cmake not installed)"
 fi
 
 echo ""
-echo "ALL PLASMA PACK END-TO-END CHECKS PASSED!"
+if [ -n "$SKIPPED" ]; then
+  echo "PLASMA PACK CHECKS PASSED (with optional host toolchains skipped):$SKIPPED"
+else
+  echo "ALL PLASMA PACK END-TO-END CHECKS PASSED (0 skipped)!"
+fi

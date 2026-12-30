@@ -236,11 +236,13 @@ test "package.blood and plasma.toml config schema parsing, strict validation, an
         assert r.is_err()
     }
 
-    // Security validation rejects path traversal and invalid C identifiers (Review #15)
+    // Security validation rejects path traversal, leading '-', and invalid C identifiers (Reviews #15, R2 #4)
     let sec_cases: Vec<str> = [
         "[pack.apple]\nxcframework_name = \"../escape\"",
+        "[pack.apple]\nxcframework_name = \"-e\"",
         "[pack.apple]\nrt_prefix = \"1bad;ident\"",
         "[pack]\nversion = \"1.0/../../etc\"",
+        "[pack]\nversion = \"-v\"",
         "[pack.android]\nmaven_artifact = \"foo\\\\bar\"",
         "[pack.csharp]\npackage_id = \"..\"",
         "[pack.python]\ndist_name = \"a/b\"",
@@ -266,11 +268,12 @@ test "SHA-256 hex, base64url, safe rustup linker export, and numeric version com
     let f1: [u8; 1] = ['f']
     assert plasma.base64url_nopad(f1) == "Zg"
 
-    // Safe DYLD/LD_LIBRARY_PATH export never appends empty CWD entry (Review #9)
+    // Safe DYLD/LD_LIBRARY_PATH export never appends empty CWD entry (Review #9) & Windows cmd % escaping
     let exp = plasma.rustup_lib_export_lines("/Users/dev/.rustup/toolchains/stable/lib/rustlib/aarch64-apple-darwin/bin/rust-lld")
     assert exp.contains("DYLD_LIBRARY_PATH='/Users/dev/.rustup/toolchains/stable/lib'$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH}")
     assert exp.contains("LD_LIBRARY_PATH='/Users/dev/.rustup/toolchains/stable/lib'$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}")
     assert !exp.contains(":$${DYLD_LIBRARY_PATH:-}")
+    assert plasma.escape_windows_cmd_path("C:\\100%\\wasm-ld.exe") == "C:\\100%%\\wasm-ld.exe"
 
     // Numeric semver comparison fixes "9.0.0" > "28.2.13676358" bug (Review #19)
     assert plasma.compare_version_str("28.2.13676358", "9.0.0") > 0
@@ -331,6 +334,8 @@ test "new packaging backends emit sound Panama FFM, Python abi3 + .pyi, Go pureg
     let sw = plasma.gen_swift_with_rt_prefix(c, "ledger")
     assert sw.contains("ledger_last_trap_code()")
     assert sw.contains("ledger_last_trap_msg()")
+    let sw_base_pkg = plasma.gen_swift_package(c)
+    assert sw_base_pkg.contains(".macOS(.v15)")
     let sw_pkg = plasma.gen_swift_xcframework_package(c, "LedgerPlasma", "", "", "", ".v17", ".v1")
     assert sw_pkg.contains(".binaryTarget(")
     assert sw_pkg.contains(".macOS(.v15)")
@@ -365,8 +370,11 @@ test "new packaging backends emit sound Panama FFM, Python abi3 + .pyi, Go pureg
         }
     }
     assert panama.contains("Arena.ofShared()")
+    assert panama.contains("tryAcquireLib()")
     assert panama.contains("acquireLib()")
     assert panama.contains("releaseLib()")
+    assert panama.contains("public int wireVersion()")
+    assert panama.contains("private int pendingOps = 1;")
     assert panama.contains("extractWireResult(")
     assert panama.contains("checkTrap(spill);")
     assert panama.contains("private long cb_audit_sink_fee_override(AuditSink impl, long ctx, long amountCents)")
@@ -374,6 +382,7 @@ test "new packaging backends emit sound Panama FFM, Python abi3 + .pyi, Go pureg
     assert panama.contains(".withByteAlignment(8L);")
     assert panama.contains("public long watch()")
     assert panama.contains("public PlasmaWatchStream<AccountSnapshot> snapshotStream(")
+    assert panama.contains("if (h != 0L && tryAcquireLib())")
     assert panama.contains("outWritten == null || outWritten.address() == 0L")
 
     // Verify Panama & PureGo Direct upcalls handle Enum, Object, and Record carrier types cleanly
@@ -421,7 +430,13 @@ test "new packaging backends emit sound Panama FFM, Python abi3 + .pyi, Go pureg
     assert !pgo.contains("import \"C\"")
     assert !pgo.contains("purego.Dlopen(")
     assert pgo.contains("openSharedLib(libPath)")
+    assert pgo.contains("func (lib *LedgerLib) acquire() bool")
+    assert pgo.contains("func (lib *LedgerLib) release()")
     assert pgo.contains("func (lib *LedgerLib) Close() error")
+    assert pgo.contains("inLen > uintptr(math.MaxInt)")
+    assert pgo.contains("copy(unsafe.Slice(outPtr, len(w.buf)), w.buf)")
+    assert !pgo.contains("unsafe.Slice(outPtr, int(outCap))")
+    assert pgo.contains("var whMu sync.Mutex")
     assert pgo.contains("ledger_last_trap_code")
     assert pgo.contains("runtime.KeepAlive(")
     assert pgo.contains("return newLedgerHandle(lib, rawH)")
@@ -455,15 +470,24 @@ test "new packaging backends emit sound Panama FFM, Python abi3 + .pyi, Go pureg
 
     let rs_build = plasma.gen_rust_build_rs(c, "dylib")
     assert rs_build.contains("fn copy_atomic(")
+    assert rs_build.contains("#[cfg(not(unix))]")
     assert rs_build.contains("target == host")
     assert rs_build.contains("-Wl,-rpath,")
 
     let csproj = plasma.gen_csharp_csproj(c, "Blood.LedgerPlasma", "0.1.0", "net9.0")
     assert csproj.contains("runtimes/**/native/*")
-    assert csproj.contains("PackagePath=\"runtimes/%(RecursiveDir)\"")
+    assert csproj.contains("PackagePath=\"runtimes/%(RecursiveDir)native/\"")
+    assert csproj.contains("Link=\"runtimes/%(RecursiveDir)native/%(Filename)%(Extension)\"")
+    let cstargets = plasma.gen_csharp_nuget_targets()
+    assert cstargets.contains("<Link>runtimes/%(RecursiveDir)native/%(Filename)%(Extension)</Link>")
     let nuspec = plasma.gen_csharp_nuspec(c, "Blood.LedgerPlasma", "0.1.0", "net9.0")
     assert nuspec.contains("<contentFiles>")
     assert nuspec.contains("cs/any/net9.0/*.cs")
+    let and_set = plasma.gen_android_settings_gradle("ledger-plasma")
+    assert and_set.contains("dependencyResolutionManagement")
+    let and_gr_str = plasma.gen_android_gradle(c, plasma.AndroidPackConfig {}, "0.1.0")
+    assert !and_gr_str.contains("repositories {")
+    assert !kmp_gr.contains("repositories {")
 }
 
 test "plasma pack all dry-run, --skip-build, --sign -, and --remote-url behave safely in MemFs" {
