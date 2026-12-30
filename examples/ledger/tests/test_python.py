@@ -108,13 +108,24 @@ with lib.create_ledger("Dave", 1000) as acct:
     assert dep == "py:Dave:400|bal=1700"
     assert acct.balance() == 1700
 
-    # Unexpected non-contract Python exception -> Blood trap surfaced via blood_last_trap_code()
+    # Unexpected non-contract Python exception -> clean STATUS_CALLBACK_FAILED (5) with handle restoration!
     sink.crash_next = True
     try:
         lib.audited_transfer("Dave", 1000, sink)
         raise AssertionError("expected RuntimeError on callback crash")
     except RuntimeError as e:
-        assert "trap" in str(e)
+        assert "status 5" in str(e), f"unexpected error: {e}"
+
+    try:
+        acct.deposit_audited(999, "crash", sink)
+        raise AssertionError("expected RuntimeError on stateful method callback crash")
+    except RuntimeError as e:
+        assert "status 5" in str(e), f"unexpected error: {e}"
+    assert acct.balance() == 1700
     sink.crash_next = False
+
+    recovered = acct.deposit_audited(100, "after-crash", sink)
+    assert recovered == "py:Dave:100|bal=1800"
+    assert acct.balance() == 1800
 
 print("PASS: Python 3 ctypes live test (with bidirectional services, reverse spill, errors & re-entrancy)!")

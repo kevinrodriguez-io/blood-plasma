@@ -162,14 +162,22 @@ JNIEXPORT jdouble JNICALL Java_blood_ledger_LedgerNative_ledger_1candle_1mid(JNI
     (void)cls;
     ledger_Candle c_val;
     (*env)->GetByteArrayRegion(env, c, 0, (jsize)sizeof(ledger_Candle), (jbyte *)&c_val);
+    if ((*env)->ExceptionCheck(env)) {
+        return (jdouble)0;
+    }
     jdouble res = (jdouble)ledger_candle_mid(c_val);
     return res;
 }
 
 JNIEXPORT jdouble JNICALL Java_blood_ledger_LedgerNative_ledger_1sum_1candles(JNIEnv *env, jclass cls, jbyteArray candles) {
     (void)cls;
+    jbyte *candles_raw = NULL;
     jsize candles_blen = candles ? (*env)->GetArrayLength(env, candles) : 0;
-    jbyte *candles_raw = (candles && candles_blen > 0) ? (*env)->GetByteArrayElements(env, candles, NULL) : NULL;
+    candles_raw = (candles && candles_blen > 0) ? (*env)->GetByteArrayElements(env, candles, NULL) : NULL;
+    if (candles_blen > 0 && !candles_raw) {
+        if (candles_raw) (*env)->ReleaseByteArrayElements(env, candles, candles_raw, JNI_ABORT);
+        return (jdouble)0;
+    }
     jdouble res = (jdouble)ledger_sum_candles((const ledger_Candle *)candles_raw, (size_t)candles_blen / sizeof(ledger_Candle));
     if (candles_raw) (*env)->ReleaseByteArrayElements(env, candles, candles_raw, JNI_ABORT);
     return res;
@@ -191,9 +199,29 @@ JNIEXPORT jbyteArray JNICALL Java_blood_ledger_LedgerNative_ledger_1greet_1owner
 
 JNIEXPORT jbyteArray JNICALL Java_blood_ledger_LedgerNative_ledger_1audited_1transfer(JNIEnv *env, jclass cls, jobject j_svc_audit_sink, jbyteArray input) {
     JavaVM *vm = NULL;
-    (*env)->GetJavaVM(env, &vm);
-    jclass g_cls = (jclass)(*env)->NewGlobalRef(env, cls);
-    jobject g_audit_sink = (*env)->NewGlobalRef(env, j_svc_audit_sink);
+    jclass g_cls = NULL;
+    jobject g_audit_sink = NULL;
+    if ((*env)->GetJavaVM(env, &vm) != JNI_OK || !vm) {
+        return NULL;
+    }
+    g_cls = (jclass)(*env)->NewGlobalRef(env, cls);
+    if (!g_cls || (*env)->ExceptionCheck(env)) {
+        if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);
+        return NULL;
+    }
+    if (!j_svc_audit_sink) {
+        jclass npe = (*env)->FindClass(env, "java/lang/NullPointerException");
+        if (npe) (*env)->ThrowNew(env, npe, "Null Blood service capability: AuditSink");
+        if (g_audit_sink) (*env)->DeleteGlobalRef(env, g_audit_sink);
+        if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);
+        return NULL;
+    }
+    g_audit_sink = (*env)->NewGlobalRef(env, j_svc_audit_sink);
+    if (!g_audit_sink || (*env)->ExceptionCheck(env)) {
+        if (g_audit_sink) (*env)->DeleteGlobalRef(env, g_audit_sink);
+        if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);
+        return NULL;
+    }
     plasma_jni_ctx_AuditSink ctx_audit_sink = { vm, g_cls, g_audit_sink };
     ledger_AuditSink_vtable vt_audit_sink = plasma_jni_make_vt_AuditSink(&ctx_audit_sink);
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
@@ -293,9 +321,29 @@ JNIEXPORT jbyteArray JNICALL Java_blood_ledger_LedgerNative_ledger_1ledger_1larg
 
 JNIEXPORT jbyteArray JNICALL Java_blood_ledger_LedgerNative_ledger_1ledger_1deposit_1audited(JNIEnv *env, jclass cls, jlong handle, jobject j_svc_audit_sink, jbyteArray input) {
     JavaVM *vm = NULL;
-    (*env)->GetJavaVM(env, &vm);
-    jclass g_cls = (jclass)(*env)->NewGlobalRef(env, cls);
-    jobject g_audit_sink = (*env)->NewGlobalRef(env, j_svc_audit_sink);
+    jclass g_cls = NULL;
+    jobject g_audit_sink = NULL;
+    if ((*env)->GetJavaVM(env, &vm) != JNI_OK || !vm) {
+        return NULL;
+    }
+    g_cls = (jclass)(*env)->NewGlobalRef(env, cls);
+    if (!g_cls || (*env)->ExceptionCheck(env)) {
+        if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);
+        return NULL;
+    }
+    if (!j_svc_audit_sink) {
+        jclass npe = (*env)->FindClass(env, "java/lang/NullPointerException");
+        if (npe) (*env)->ThrowNew(env, npe, "Null Blood service capability: AuditSink");
+        if (g_audit_sink) (*env)->DeleteGlobalRef(env, g_audit_sink);
+        if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);
+        return NULL;
+    }
+    g_audit_sink = (*env)->NewGlobalRef(env, j_svc_audit_sink);
+    if (!g_audit_sink || (*env)->ExceptionCheck(env)) {
+        if (g_audit_sink) (*env)->DeleteGlobalRef(env, g_audit_sink);
+        if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);
+        return NULL;
+    }
     plasma_jni_ctx_AuditSink ctx_audit_sink = { vm, g_cls, g_audit_sink };
     ledger_AuditSink_vtable vt_audit_sink = plasma_jni_make_vt_AuditSink(&ctx_audit_sink);
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;

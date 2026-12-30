@@ -118,13 +118,24 @@ fn main() {
     assert_eq!(dep, "rs:Carol:300|bal=1600");
     assert_eq!(acct.balance(), 1600);
 
-    // Unexpected Rust callback panic caught by catch_unwind -> Blood trap surfaced via blood_last_trap_code()
+    // Unexpected Rust callback panic caught by catch_unwind -> clean STATUS_CALLBACK_FAILED (5) with handle restoration!
     sink.panic_next.store(true, Ordering::SeqCst);
     let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = ledger_plasma::audited_transfer("Carol", 1000, &sink);
     }));
     assert!(panic_res.is_err());
+
+    // Panic inside stateful Ledger.deposit_audited must restore the leased handle cleanly (no .Busy poisoning)
+    let method_panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = acct.deposit_audited(999, "crash", &sink);
+    }));
+    assert!(method_panic_res.is_err());
+    assert_eq!(acct.balance(), 1600);
     sink.panic_next.store(false, Ordering::SeqCst);
+
+    let recovered = acct.deposit_audited(100, "after-crash", &sink).expect("recovered deposit_audited");
+    assert_eq!(recovered, "rs:Carol:100|bal=1700");
+    assert_eq!(acct.balance(), 1700);
 
     println!("PASS: Rust live test (with bidirectional services, reverse spill & typed errors)!");
 }

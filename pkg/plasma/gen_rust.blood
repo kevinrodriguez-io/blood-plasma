@@ -74,6 +74,11 @@ pub fn gen_rust(c: Contract) -> str {
             }
         }
         out.push_line("    }")
+        let vt_sz = (2 + s.ops.len()) * 8
+        out.push_line("    const _: () = {")
+        out.push_line("        assert!(std::mem::size_of::<${s.name}_VTable>() == ${vt_sz});")
+        out.push_line("        assert!(std::mem::align_of::<${s.name}_VTable>() == 8);")
+        out.push_line("    };")
     }
     out.push_line("    extern \"C\" {")
     out.push_line("        pub fn blood_last_trap_code() -> i32;")

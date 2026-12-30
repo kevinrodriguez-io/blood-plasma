@@ -138,6 +138,7 @@ pub struct VariantDef {
     pub name: str
     pub tag: u32
     pub fields: Vec<FieldDef> = []
+    pub is_tuple: bool = false
     pub doc: str = ""
 }
 
@@ -405,12 +406,16 @@ priv fn classify_sig(c: Contract, params: Vec<ParamDef>, ret: TypeRef, err: str)
 }
 
 priv fn resolve_type_ref(c: Contract, mut t: TypeRef, depth: u64) {
+    resolve_type_ref_inner(c, mut t, depth, true)
+}
+
+priv fn resolve_type_ref_inner(c: Contract, mut t: TypeRef, depth: u64, collapse_top_u8_slice: bool) {
     if depth >= 16 { return }
     if t.kind == .Record || t.kind == .Enum || t.kind == .Object || t.kind == .Error {
         let leaf = leaf_name(t.name)
         if c.find_alias(leaf) is .Some(al) {
             let expanded = al.target.clone()
-            resolve_type_ref(c, mut expanded, depth + 1)
+            resolve_type_ref_inner(c, mut expanded, depth + 1, collapse_top_u8_slice)
             t = expanded
             return
         }
@@ -426,11 +431,21 @@ priv fn resolve_type_ref(c: Contract, mut t: TypeRef, depth: u64) {
         }
     }
     for i in 0..t.args.len() {
-        resolve_type_ref(c, mut t.args[i], depth + 1)
+        resolve_type_ref_inner(c, mut t.args[i], depth + 1, true)
     }
-    // Normalize `[u8]` / `Vec<u8>` after alias expansion (e.g. `type Byte = u8; [Byte]`)
-    if (t.kind == .Slice || t.kind == .VecOf) && t.args.len() == 1 && t.args[0].kind == .U8 {
+    // Normalize `Vec<u8>` (and `[u8]` when requested) after alias expansion (e.g. `type Byte = u8; [Byte]`)
+    if t.kind == .VecOf && t.args.len() == 1 && t.args[0].kind == .U8 {
         t = TypeRef.prim(.Bytes)
+    } else if collapse_top_u8_slice && t.kind == .Slice && t.args.len() == 1 && t.args[0].kind == .U8 {
+        t = TypeRef.prim(.Bytes)
+    }
+}
+
+priv fn resolve_param_def(c: Contract, mut p: ParamDef) {
+    resolve_type_ref_inner(c, mut p.ty, 0, false)
+    if p.ty.kind == .Slice && p.ty.args.len() == 1 && p.ty.args[0].kind == .U8 {
+        p.is_byte_slice = true
+        p.ty = TypeRef.prim(.Bytes)
     }
 }
 
@@ -508,7 +523,7 @@ pub fn Contract.finalize(mut c: Contract) {
     // 1. Expand aliases and resolve named types across all items
     let snap = c.clone()
     for i in 0..c.aliases.len() {
-        resolve_type_ref(snap, mut c.aliases[i].target, 0)
+        resolve_type_ref_inner(snap, mut c.aliases[i].target, 0, false)
     }
     let snap2 = c.clone()
     for i in 0..c.records.len() {
@@ -539,13 +554,7 @@ pub fn Contract.finalize(mut c: Contract) {
     }
     for i in 0..c.functions.len() {
         for j in 0..c.functions[i].params.len() {
-            if c.functions[i].params[j].ty.kind == .Slice
-                && c.functions[i].params[j].ty.args.len() == 1
-                && c.functions[i].params[j].ty.args[0].kind == .U8
-            {
-                c.functions[i].params[j].is_byte_slice = true
-            }
-            resolve_type_ref(snap2, mut c.functions[i].params[j].ty, 0)
+            resolve_param_def(snap2, mut c.functions[i].params[j])
         }
         resolve_type_ref(snap2, mut c.functions[i].ret, 0)
         if !c.functions[i].error_type.is_empty() {
@@ -556,13 +565,7 @@ pub fn Contract.finalize(mut c: Contract) {
     for i in 0..c.objects.len() {
         for j in 0..c.objects[i].methods.len() {
             for k in 0..c.objects[i].methods[j].params.len() {
-                if c.objects[i].methods[j].params[k].ty.kind == .Slice
-                    && c.objects[i].methods[j].params[k].ty.args.len() == 1
-                    && c.objects[i].methods[j].params[k].ty.args[0].kind == .U8
-                {
-                    c.objects[i].methods[j].params[k].is_byte_slice = true
-                }
-                resolve_type_ref(snap2, mut c.objects[i].methods[j].params[k].ty, 0)
+                resolve_param_def(snap2, mut c.objects[i].methods[j].params[k])
             }
             resolve_type_ref(snap2, mut c.objects[i].methods[j].ret, 0)
             if !c.objects[i].methods[j].error_type.is_empty() {
@@ -574,13 +577,7 @@ pub fn Contract.finalize(mut c: Contract) {
     for i in 0..c.services.len() {
         for j in 0..c.services[i].ops.len() {
             for k in 0..c.services[i].ops[j].params.len() {
-                if c.services[i].ops[j].params[k].ty.kind == .Slice
-                    && c.services[i].ops[j].params[k].ty.args.len() == 1
-                    && c.services[i].ops[j].params[k].ty.args[0].kind == .U8
-                {
-                    c.services[i].ops[j].params[k].is_byte_slice = true
-                }
-                resolve_type_ref(snap2, mut c.services[i].ops[j].params[k].ty, 0)
+                resolve_param_def(snap2, mut c.services[i].ops[j].params[k])
             }
             resolve_type_ref(snap2, mut c.services[i].ops[j].ret, 0)
             if !c.services[i].ops[j].error_type.is_empty() {
@@ -678,12 +675,17 @@ pub fn Contract.finalize(mut c: Contract) {
             let fn_sn = to_snake(c.functions[i].name)
             c.functions[i].c_symbol = "${prefix}_${fn_sn}"
         }
-        c.functions[i].pass_mode = classify_sig(
-            resolved,
-            c.functions[i].params,
-            c.functions[i].ret,
-            c.functions[i].error_type,
-        )
+        if !c.functions[i].needs_services.is_empty() {
+            // Standalone functions with foreign services always use Wire so callback failures & traps surface cleanly
+            c.functions[i].pass_mode = .Wire
+        } else {
+            c.functions[i].pass_mode = classify_sig(
+                resolved,
+                c.functions[i].params,
+                c.functions[i].ret,
+                c.functions[i].error_type,
+            )
+        }
     }
     for i in 0..c.objects.len() {
         let obj_sn = to_snake(c.objects[i].name)
@@ -694,8 +696,8 @@ pub fn Contract.finalize(mut c: Contract) {
             }
             if c.objects[i].methods[j].kind == .Stream {
                 c.objects[i].methods[j].pass_mode = .Wire
-            } else if c.objects[i].methods[j].kind != .Constructor && !c.objects[i].methods[j].needs_services.is_empty() {
-                // Instance methods with foreign services always use Wire so STATUS_BAD_HANDLE & STATUS_REENTRANT surface cleanly
+            } else if !c.objects[i].methods[j].needs_services.is_empty() {
+                // Constructors & methods with foreign services always use Wire so callback failures, traps & STATUS_REENTRANT surface cleanly
                 c.objects[i].methods[j].pass_mode = .Wire
             } else if c.objects[i].methods[j].kind != .Constructor && c.objects[i].methods[j].ret.kind == .Record {
                 // Instance methods returning records use Wire so bad-handle returns STATUS_BAD_HANDLE cleanly

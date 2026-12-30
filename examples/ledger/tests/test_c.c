@@ -9,6 +9,7 @@ typedef struct {
     int64_t fee_calls;
     int64_t tx_calls;
     int fail_mode;
+    int crash_mode;
     int big_reply;
     ledger_Ledger_handle reentrant_handle;
     uint32_t reentrant_status;
@@ -73,6 +74,12 @@ static uint32_t c_on_tx(
         ctx->reentrant_status = ledger_ledger_deposit_audited(
             h, ctx->self_vt, sub_in, 14, sub_out, sizeof(sub_out), &sub_w, &sub_h
         );
+    }
+
+    if (ctx->crash_mode) {
+        *out_written = 0;
+        *out_handle = 0;
+        return PLASMA_STATUS_CALLBACK_FAILED;
     }
 
     if (ctx->fail_mode) {
@@ -183,6 +190,16 @@ int main(void) {
     assert(ctx.reentrant_status == PLASMA_STATUS_REENTRANT);
     assert(out_buf[0] == 0);
     assert(ledger_ledger_balance(h) == 1250);
+
+    /* 5. Callback failure inside stateful method restores handle (no leak, no permanent .Busy!) */
+    ctx.crash_mode = 1;
+    assert(ledger_ledger_deposit_audited(h, &vt, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_CALLBACK_FAILED);
+    assert(ledger_ledger_balance(h) == 1250); /* unmutated & NOT poisoned */
+    ctx.crash_mode = 0;
+    assert(ledger_ledger_deposit_audited(h, &vt, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+    assert(out_buf[0] == 0);
+    assert(ledger_ledger_balance(h) == 1500);
+
     assert(ledger_ledger_drop(h) == 1u);
 
     printf("PASS: C11 live test (with bidirectional services, reverse spill, errors & re-entrancy)!\n");

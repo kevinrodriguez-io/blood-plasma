@@ -40,6 +40,15 @@ pub fn gen_csharp(c: Contract) -> str {
             out.push_line("            throw new InvalidOperationException($$\"Blood Plasma layout mismatch for ${r.name}: expected ${r.c_size}B, got {Unsafe.SizeOf<${r.name}>()}B\");")
         }
     }
+    if !c.services.is_empty() {
+        out.push_line("        if (IntPtr.Size != 8)")
+        out.push_line("            throw new InvalidOperationException($$\"Blood Plasma services require a 64-bit pointer ABI, got {IntPtr.Size}B pointers\");")
+        for s in c.services {
+            let vt_sz = (2 + s.ops.len()) * 8
+            out.push_line("        if (Unsafe.SizeOf<${s.name}VTable>() != ${vt_sz})")
+            out.push_line("            throw new InvalidOperationException($$\"Blood Plasma vtable layout mismatch for ${s.name}: expected ${vt_sz}B, got {Unsafe.SizeOf<${s.name}VTable>()}B\");")
+        }
+    }
     out.push_line("    }")
     out.push_line("")
 
@@ -894,7 +903,8 @@ priv fn emit_cs_write(mut out: std.text.Builder, ind: str, expr: str, t: TypeRef
                 out.push_line("${ind}}")
             }
         }
-        _ => {}
+        .Object => out.push_line("${ind}w.WriteU64(${expr}.RawHandle);")
+        .Error => out.push_line("${ind}PlasmaCodecs.Enc_${to_snake(t.name)}(w, ${expr});")
     }
 }
 

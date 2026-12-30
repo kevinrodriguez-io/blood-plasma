@@ -65,7 +65,7 @@ priv fn _cb_dec_audit_sink_on_tx(data: [u8]) -> Result<str, LedgerError> fails {
     .Ok(move val)
 }
 
-pub layer AuditSink.Foreign(_plasma_vt: AuditSink_VTable): AuditSink needs { _PlasmaRaw_AuditSink, _PlasmaWasm_AuditSink } {
+pub layer AuditSink.Foreign(_plasma_vt: AuditSink_VTable, _plasma_cb_st: u64): AuditSink needs { _PlasmaRaw_AuditSink, _PlasmaWasm_AuditSink } {
     fn fee_override(_p_amount_cents: i64) -> i64 {
         if std.os.target() is .Wasm {
             _PlasmaWasm_AuditSink.fee_override(_plasma_vt.ctx, _p_amount_cents)
@@ -88,12 +88,23 @@ pub layer AuditSink.Foreign(_plasma_vt: AuditSink_VTable): AuditSink needs { _Pl
         }
         if _plasma_st != plasma_rt.STATUS_OK {
             if _plasma_handle != 0 { let _ = plasma_rt.free_spill(_plasma_handle) }
-            assert false
+            plasma_rt.cb_status_set(_plasma_cb_st, _plasma_st)
+            fail LedgerError.InvalidAmount
         }
-        let _plasma_resp = plasma_rt.expect_cb_ok<Vec<u8>>(plasma_rt.finish_cb_in(_plasma_scratch, _plasma_written, _plasma_handle))
-        match plasma_rt.expect_cb_ok<Result<str, LedgerError>>(try _cb_dec_audit_sink_on_tx(_plasma_resp)) {
-            .Ok(_plasma_val) => _plasma_val
-            .Err(_plasma_err) => fail _plasma_err
+        let _plasma_resp = match plasma_rt.finish_cb_in(_plasma_scratch, _plasma_written, _plasma_handle) {
+            .Ok(_plasma_v) => _plasma_v
+            .Err(_) => {
+                plasma_rt.cb_status_set(_plasma_cb_st, plasma_rt.STATUS_BAD_INPUT)
+                fail LedgerError.InvalidAmount
+            }
+        }
+        match try _cb_dec_audit_sink_on_tx(_plasma_resp) {
+            .Ok(.Ok(_plasma_val)) => _plasma_val
+            .Ok(.Err(_plasma_err)) => fail _plasma_err
+            .Err(_) => {
+                plasma_rt.cb_status_set(_plasma_cb_st, plasma_rt.STATUS_BAD_INPUT)
+                fail LedgerError.InvalidAmount
+            }
         }
     }
 }
@@ -161,18 +172,32 @@ priv fn _body_ledger_audited_transfer(data: [u8]) -> Vec<u8> needs { AuditSink }
 
 @export("ledger_audited_transfer")
 pub fn ledger_audited_transfer(vt_audit_sink: AuditSink_VTable, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {
-    provide { std.Unsafe } {
-        provide { _PlasmaRaw_AuditSink, _PlasmaWasm_AuditSink } {
-            provide { AuditSink.Foreign(vt_audit_sink) } {
-                match try _body_ledger_audited_transfer(in_buf) {
-                    .Ok(bytes) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
-                    .Err(_) => {
-                        out_written = 0
-                        out_handle = 0
-                        plasma_rt.STATUS_BAD_INPUT
-                    }
+    let _plasma_cb_st = plasma_rt.cb_status_new()
+    if _plasma_cb_st == 0 {
+        out_written = 0
+        out_handle = 0
+        return plasma_rt.STATUS_ALLOC_FAILED
+    }
+    let res =
+        provide { std.Unsafe } {
+            provide { _PlasmaRaw_AuditSink, _PlasmaWasm_AuditSink } {
+                provide { AuditSink.Foreign(vt_audit_sink, _plasma_cb_st) } {
+                    try _body_ledger_audited_transfer(in_buf)
                 }
             }
+        }
+    let _cb_err = plasma_rt.cb_status_take(_plasma_cb_st)
+    if _cb_err != 0 {
+        out_written = 0
+        out_handle = 0
+        return _cb_err
+    }
+    match res {
+        .Ok(bytes) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
+        .Err(_) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_BAD_INPUT
         }
     }
 }
@@ -368,7 +393,7 @@ priv fn _body_ledger_ledger_deposit_audited(mut obj: Ledger, data: [u8]) -> Vec<
 
 @export("ledger_ledger_deposit_audited")
 pub fn ledger_ledger_deposit_audited(handle: u64, vt_audit_sink: AuditSink_VTable, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {
-    match std.hot.try_box_claim<Ledger>(handle) {
+    match std.hot.try_box_lease<Ledger>(handle, std.hot.box_key<Ledger>()) {
         .Invalid => {
             out_written = 0
             out_handle = 0
@@ -379,16 +404,30 @@ pub fn ledger_ledger_deposit_audited(handle: u64, vt_audit_sink: AuditSink_VTabl
             out_handle = 0
             plasma_rt.STATUS_REENTRANT
         }
-        .Claimed { value: obj } => {
+        .Claimed { value: _plasma_pair } => {
+            let (_plasma_lease, obj) = move _plasma_pair
+            let _plasma_cb_st = plasma_rt.cb_status_new()
+            if _plasma_cb_st == 0 {
+                std.hot.box_restore(move _plasma_lease, move obj)
+                out_written = 0
+                out_handle = 0
+                return plasma_rt.STATUS_ALLOC_FAILED
+            }
             let res =
                 provide { std.Unsafe } {
                     provide { _PlasmaRaw_AuditSink, _PlasmaWasm_AuditSink } {
-                        provide { AuditSink.Foreign(vt_audit_sink) } {
+                        provide { AuditSink.Foreign(vt_audit_sink, _plasma_cb_st) } {
                             try _body_ledger_ledger_deposit_audited(mut obj, in_buf)
                         }
                     }
                 }
-            let _ = std.hot.try_box_put(handle, move obj)
+            std.hot.box_restore(move _plasma_lease, move obj)
+            let _cb_err = plasma_rt.cb_status_take(_plasma_cb_st)
+            if _cb_err != 0 {
+                out_written = 0
+                out_handle = 0
+                return _cb_err
+            }
             match res {
                 .Ok(bytes) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)
                 .Err(_) => {

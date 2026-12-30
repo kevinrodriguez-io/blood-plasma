@@ -155,7 +155,13 @@ def _make_vt_audit_sink(lib: Any, impl: AuditSink) -> tuple[_C_AuditSink_VTable,
     fn_fee_override = _CB_AuditSink_fee_override(_cb_fee_override)
     refs.append(fn_fee_override)
     def _cb_on_tx(_ctx: int, in_ptr: int, in_len: int, out_ptr: int, out_cap: int, out_written: Any, out_handle: Any) -> int:
+        if out_written: out_written[0] = 0
+        if out_handle: out_handle[0] = 0
+        if not out_written or not out_handle:
+            return 5
         try:
+            if in_len > 0 and not in_ptr:
+                return 1
             in_bytes = ctypes.string_at(in_ptr, in_len) if (in_ptr and in_len > 0) else b""
             r = PlasmaWireReader(in_bytes)
             p_owner = r.read_str()

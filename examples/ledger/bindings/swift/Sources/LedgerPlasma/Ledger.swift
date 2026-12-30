@@ -58,26 +58,39 @@ private struct PlasmaWireWriter {
 private struct PlasmaWireReader {
     let bytes: [UInt8]
     var pos: Int = 0
-    mutating func readU8() -> UInt8 { defer { pos += 1 }; return bytes[pos] }
-    mutating func readI8() -> Int8 { Int8(bitPattern: readU8()) }
-    mutating func readBool() -> Bool { readU8() != 0 }
-    mutating func readU16() -> UInt16 { let v = UInt16(bytes[pos]) | (UInt16(bytes[pos+1]) << 8); pos += 2; return v }
-    mutating func readI16() -> Int16 { Int16(bitPattern: readU16()) }
-    mutating func readU32() -> UInt32 {
+    @inline(__always) private func ensure(_ n: Int) throws {
+        guard n >= 0, n <= bytes.count - pos else { throw PlasmaRuntimeError.wireDecode("truncated wire buffer") }
+    }
+    mutating func readU8() throws -> UInt8 { try ensure(1); defer { pos += 1 }; return bytes[pos] }
+    mutating func readI8() throws -> Int8 { Int8(bitPattern: try readU8()) }
+    mutating func readBool() throws -> Bool { try readU8() != 0 }
+    mutating func readU16() throws -> UInt16 { try ensure(2); let v = UInt16(bytes[pos]) | (UInt16(bytes[pos+1]) << 8); pos += 2; return v }
+    mutating func readI16() throws -> Int16 { Int16(bitPattern: try readU16()) }
+    mutating func readU32() throws -> UInt32 {
+        try ensure(4)
         let v = UInt32(bytes[pos]) | (UInt32(bytes[pos+1]) << 8) | (UInt32(bytes[pos+2]) << 16) | (UInt32(bytes[pos+3]) << 24)
         pos += 4; return v
     }
-    mutating func readI32() -> Int32 { Int32(bitPattern: readU32()) }
-    mutating func readU64() -> UInt64 { let lo = UInt64(readU32()); let hi = UInt64(readU32()); return lo | (hi << 32) }
-    mutating func readI64() -> Int64 { Int64(bitPattern: readU64()) }
-    mutating func readF32() -> Float { Float(bitPattern: readU32()) }
-    mutating func readF64() -> Double { Double(bitPattern: readU64()) }
-    mutating func readStr() -> String {
-        let n = Int(readU32()); let slice = bytes[pos..<(pos + n)]; pos += n
-        return String(decoding: slice, as: UTF8.self)
+    mutating func readI32() throws -> Int32 { Int32(bitPattern: try readU32()) }
+    mutating func readU64() throws -> UInt64 { let lo = UInt64(try readU32()); let hi = UInt64(try readU32()); return lo | (hi << 32) }
+    mutating func readI64() throws -> Int64 { Int64(bitPattern: try readU64()) }
+    mutating func readF32() throws -> Float { Float(bitPattern: try readU32()) }
+    mutating func readF64() throws -> Double { Double(bitPattern: try readU64()) }
+    mutating func readStr() throws -> String {
+        let n = Int(try readU32()); try ensure(n); let slice = bytes[pos..<(pos + n)]; pos += n
+        guard let s = String(bytes: slice, encoding: .utf8) else { throw PlasmaRuntimeError.wireDecode("invalid UTF-8") }
+        return s
     }
-    mutating func readBytes() -> Data {
-        let n = Int(readU32()); let d = Data(bytes[pos..<(pos + n)]); pos += n; return d
+    mutating func readBytes() throws -> Data {
+        let n = Int(try readU32()); try ensure(n); let d = Data(bytes[pos..<(pos + n)]); pos += n; return d
+    }
+    mutating func readList<T>(_ elem: (inout PlasmaWireReader) throws -> T) throws -> [T] {
+        let n = Int(try readU32()); var a: [T] = []; a.reserveCapacity(min(n, bytes.count - pos))
+        for _ in 0..<n { a.append(try elem(&self)) }; return a
+    }
+    mutating func readMap<K: Hashable, V>(key: (inout PlasmaWireReader) throws -> K, val: (inout PlasmaWireReader) throws -> V) throws -> [K: V] {
+        let n = Int(try readU32()); var m: [K: V] = [:]
+        for _ in 0..<n { let k = try key(&self); m[k] = try val(&self) }; return m
     }
 }
 
@@ -144,10 +157,10 @@ private func enc_candle(_ w: inout PlasmaWireWriter, _ v: Candle) {
     w.writeF64(v.open)
     w.writeF64(v.close)
 }
-private func dec_candle(_ r: inout PlasmaWireReader) -> Candle {
-    let f_ts: Int64 = r.readI64()
-    let f_open: Double = r.readF64()
-    let f_close: Double = r.readF64()
+private func dec_candle(_ r: inout PlasmaWireReader) throws -> Candle {
+    let f_ts: Int64 = try r.readI64()
+    let f_open: Double = try r.readF64()
+    let f_close: Double = try r.readF64()
     return Candle(ts: f_ts, open: f_open, close: f_close)
 }
 
@@ -162,11 +175,11 @@ private func enc_account_snapshot(_ w: inout PlasmaWireWriter, _ v: AccountSnaps
         w.writeStr(ov_0)
     } else { w.writeU8(0) }
 }
-private func dec_account_snapshot(_ r: inout PlasmaWireReader) -> AccountSnapshot {
-    let f_owner: String = r.readStr()
-    let f_balanceCents: Int64 = r.readI64()
-    let f_notes: [String] = { let n = Int(r.readU32()); var a: [String] = []; a.reserveCapacity(n); for _ in 0..<n { a.append(r.readStr()) }; return a }()
-    let f_lastMemo: String? = (r.readU8() != 0 ? r.readStr() : nil)
+private func dec_account_snapshot(_ r: inout PlasmaWireReader) throws -> AccountSnapshot {
+    let f_owner: String = try r.readStr()
+    let f_balanceCents: Int64 = try r.readI64()
+    let f_notes: [String] = try r.readList { r in try r.readStr() }
+    let f_lastMemo: String? = (try r.readU8() != 0 ? try r.readStr() : nil)
     return AccountSnapshot(owner: f_owner, balanceCents: f_balanceCents, notes: f_notes, lastMemo: f_lastMemo)
 }
 
@@ -179,14 +192,14 @@ private func enc_ledger_error(_ w: inout PlasmaWireWriter, _ v: LedgerError) {
     case .invalidAmount: w.writeU32(1)
     }
 }
-private func dec_ledger_error(_ r: inout PlasmaWireReader) -> LedgerError {
-    switch r.readU32() {
+private func dec_ledger_error(_ r: inout PlasmaWireReader) throws -> LedgerError {
+    switch try r.readU32() {
     case 0:
-        let f_available: Int64 = r.readI64()
-        let f_requested: Int64 = r.readI64()
+        let f_available: Int64 = try r.readI64()
+        let f_requested: Int64 = try r.readI64()
         return .insufficientFunds(available: f_available, requested: f_requested)
     case 1: return .invalidAmount
-    default: fatalError("invalid LedgerError wire tag")
+    default: throw PlasmaRuntimeError.wireDecode("invalid LedgerError wire tag")
     }
 }
 
@@ -209,14 +222,25 @@ private func plasmaMakeVTable_AuditSink(_ box: PlasmaServiceBox_AuditSink) -> le
         return b.impl.feeOverride(amountCents: p_amountCents)
     }
     let tramp_on_tx: @convention(c) (UInt64, UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<UInt64>?, UnsafeMutablePointer<UInt64>?) -> UInt32 = { ctx, inPtr, inLen, outPtr, outCap, outWritten, outHandle in
-        guard let rawPtr = UnsafeRawPointer(bitPattern: UInt(ctx)) else {
+        guard let outWritten, let outHandle else {
             outWritten?.pointee = 0; outHandle?.pointee = 0; return 5
         }
+        outWritten.pointee = 0
+        outHandle.pointee = 0
+        guard inLen >= 0, (inLen == 0 || inPtr != nil) else { return 1 }
+        guard let rawPtr = UnsafeRawPointer(bitPattern: UInt(ctx)) else { return 5 }
         let b = Unmanaged<PlasmaServiceBox_AuditSink>.fromOpaque(rawPtr).takeUnretainedValue()
-        let inBytes: [UInt8] = (inPtr != nil && inLen > 0) ? Array(UnsafeBufferPointer(start: inPtr!, count: inLen)) : []
-        var r = PlasmaWireReader(bytes: inBytes)
-        let p_owner: String = r.readStr()
-        let p_deltaCents: Int64 = r.readI64()
+        let p_owner: String
+        let p_deltaCents: Int64
+        do {
+            let inBytes: [UInt8] = inLen > 0 ? Array(UnsafeBufferPointer(start: inPtr!, count: inLen)) : []
+            var r = PlasmaWireReader(bytes: inBytes)
+            p_owner = try r.readStr()
+            p_deltaCents = try r.readI64()
+            guard r.pos == inBytes.count else { throw PlasmaRuntimeError.wireDecode("trailing bytes") }
+        } catch {
+            return 1
+        }
         var w = PlasmaWireWriter()
         do {
             let val = try b.impl.onTx(owner: p_owner, deltaCents: p_deltaCents)
@@ -226,23 +250,21 @@ private func plasmaMakeVTable_AuditSink(_ box: PlasmaServiceBox_AuditSink) -> le
             w.writeU8(1)
             enc_ledger_error(&w, err)
         } catch {
-            outWritten?.pointee = 0
-            outHandle?.pointee = 0
             return 5
         }
         let resp = w.bytes
-        if resp.count <= outCap {
+        if outCap >= 0 && resp.count <= outCap {
             if resp.count > 0 {
-                guard let dst = outPtr else { outWritten?.pointee = 0; outHandle?.pointee = 0; return 5 }
+                guard let dst = outPtr else { return 5 }
                 resp.withUnsafeBufferPointer { src in dst.update(from: src.baseAddress!, count: resp.count) }
             }
-            outWritten?.pointee = UInt64(resp.count)
-            outHandle?.pointee = 0
+            outWritten.pointee = UInt64(resp.count)
+            outHandle.pointee = 0
         } else {
             let h = resp.withUnsafeBufferPointer { src in ledger_buf_create(src.baseAddress, src.count) }
-            if h == 0 { outWritten?.pointee = 0; outHandle?.pointee = 0; return 3 }
-            outWritten?.pointee = UInt64(resp.count)
-            outHandle?.pointee = h
+            if h == 0 { return 3 }
+            outWritten.pointee = UInt64(resp.count)
+            outHandle.pointee = h
         }
         return 0
     }
@@ -275,7 +297,7 @@ public func greetOwner(name: String) -> String {
         plasmaCallWire { o, cap, wr, sp in ledger_greet_owner(inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }
     }
     var r = PlasmaWireReader(bytes: outBytes)
-    return r.readStr()
+    return try! { (r: inout PlasmaWireReader) throws -> String in try r.readStr() }(&r)
 }
 
 public func auditedTransfer(owner: String, amount: Int64, auditSink: any AuditSink) throws(LedgerError) -> String {
@@ -292,8 +314,8 @@ public func auditedTransfer(owner: String, amount: Int64, auditSink: any AuditSi
         }
     }
     var r = PlasmaWireReader(bytes: outBytes)
-    if r.readU8() != 0 { throw dec_ledger_error(&r) }
-    return r.readStr()
+    if try! r.readU8() != 0 { throw try! dec_ledger_error(&r) }
+    return try! { (r: inout PlasmaWireReader) throws -> String in try r.readStr() }(&r)
 }
 
 public final class Ledger: @unchecked Sendable {
@@ -316,8 +338,8 @@ public final class Ledger: @unchecked Sendable {
             plasmaCallWire { o, cap, wr, sp in ledger_ledger_new(inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }
         }
         var r = PlasmaWireReader(bytes: outBytes)
-        if r.readU8() != 0 { throw dec_ledger_error(&r) }
-        self.init(rawHandle: r.readU64())
+        if try! r.readU8() != 0 { throw try! dec_ledger_error(&r) }
+        self.init(rawHandle: try! r.readU64())
     }
 
     public func balance() -> Int64 {
@@ -332,8 +354,8 @@ public final class Ledger: @unchecked Sendable {
             plasmaCallWire { o, cap, wr, sp in ledger_ledger_deposit(rawHandle, inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }
         }
         var r = PlasmaWireReader(bytes: outBytes)
-        if r.readU8() != 0 { throw dec_ledger_error(&r) }
-        return r.readI64()
+        if try! r.readU8() != 0 { throw try! dec_ledger_error(&r) }
+        return try! { (r: inout PlasmaWireReader) throws -> Int64 in try r.readI64() }(&r)
     }
 
     public func withdraw(amount: Int64, memo: String) throws(LedgerError) -> Int64 {
@@ -344,8 +366,8 @@ public final class Ledger: @unchecked Sendable {
             plasmaCallWire { o, cap, wr, sp in ledger_ledger_withdraw(rawHandle, inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }
         }
         var r = PlasmaWireReader(bytes: outBytes)
-        if r.readU8() != 0 { throw dec_ledger_error(&r) }
-        return r.readI64()
+        if try! r.readU8() != 0 { throw try! dec_ledger_error(&r) }
+        return try! { (r: inout PlasmaWireReader) throws -> Int64 in try r.readI64() }(&r)
     }
 
     public func snapshot() -> AccountSnapshot {
@@ -354,7 +376,7 @@ public final class Ledger: @unchecked Sendable {
             plasmaCallWire { o, cap, wr, sp in ledger_ledger_snapshot(rawHandle, inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }
         }
         var r = PlasmaWireReader(bytes: outBytes)
-        return dec_account_snapshot(&r)
+        return try! { (r: inout PlasmaWireReader) throws -> AccountSnapshot in try dec_account_snapshot(&r) }(&r)
     }
 
     public func largeReport(repeats: UInt32) -> String {
@@ -364,7 +386,7 @@ public final class Ledger: @unchecked Sendable {
             plasmaCallWire { o, cap, wr, sp in ledger_ledger_large_report(rawHandle, inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }
         }
         var r = PlasmaWireReader(bytes: outBytes)
-        return r.readStr()
+        return try! { (r: inout PlasmaWireReader) throws -> String in try r.readStr() }(&r)
     }
 
     public func depositAudited(amount: Int64, memo: String, auditSink: any AuditSink) throws(LedgerError) -> String {
@@ -381,8 +403,8 @@ public final class Ledger: @unchecked Sendable {
             }
         }
         var r = PlasmaWireReader(bytes: outBytes)
-        if r.readU8() != 0 { throw dec_ledger_error(&r) }
-        return r.readStr()
+        if try! r.readU8() != 0 { throw try! dec_ledger_error(&r) }
+        return try! { (r: inout PlasmaWireReader) throws -> String in try r.readStr() }(&r)
     }
 
 }

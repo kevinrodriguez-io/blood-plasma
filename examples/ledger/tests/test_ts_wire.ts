@@ -156,13 +156,17 @@ assert.equal(acct.balance(), 1600n);
 
 const bigReport = acct.largeReport(300);
 assert.ok(bigReport.length > 6000 && bigReport.includes("[299] owner=Grace balance=1600"));
-acct.close();
 
-// Unexpected non-contract JS exception in WASM32 callback -> trapped cleanly without corrupting subsequent calls
+// Unexpected non-contract JS exception in WASM32 callback -> clean STATUS_CALLBACK_FAILED (5) with handle restoration!
 crashNext = true;
-assert.throws(() => mod.auditedTransfer("Grace", 1000n), WebAssembly.RuntimeError);
+assert.throws(() => mod.auditedTransfer("Grace", 1000n), /Plasma FFI error 5/);
+assert.throws(() => acct.depositAudited(999n, "crash"), /Plasma FFI error 5/);
+assert.equal(acct.balance(), 1600n);
 crashNext = false;
+assert.equal(acct.depositAudited(100n, "after-crash"), "wasm:Grace:100|bal=1700");
+assert.equal(acct.balance(), 1700n);
 assert.equal(mod.auditedTransfer("Grace", 1000n), "wasm:Grace:950|net=950|fee=50");
+acct.close();
 
 // 4. Verify zero-bundler Browser ESM (`ledger.mjs`) executes live WASM32 bidirectional services too!
 const esmMod = await LedgerModuleEsm.load(wasmBytes, {

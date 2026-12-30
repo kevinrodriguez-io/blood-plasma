@@ -147,11 +147,24 @@ func TestLedgerLive(t *testing.T) {
 		t.Fatalf("DepositAudited = %q err=%v reentrant=%v bal=%d", dep, err, sink.sawReentrant, acct.Balance())
 	}
 
-	// Unexpected Go panic inside callback -> recovered -> Blood trap surfaced cleanly via blood_last_trap_code()
+	// Unexpected Go panic inside callback -> clean STATUS_CALLBACK_FAILED (5) with handle restoration!
 	sink.panicNext = true
 	_, err = AuditedTransfer("Eve", 1000, sink)
-	if err == nil || !strings.Contains(err.Error(), "trap") {
-		t.Fatalf("expected Blood trap error on callback panic, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "status 5") {
+		t.Fatalf("expected status 5 error on callback panic, got: %v", err)
+	}
+
+	_, err = acct.DepositAudited(999, "crash", sink)
+	if err == nil || !strings.Contains(err.Error(), "status 5") {
+		t.Fatalf("expected status 5 error on DepositAudited panic, got: %v", err)
+	}
+	if acct.Balance() != 1650 {
+		t.Fatalf("balance corrupted or poisoned after callback panic: %d", acct.Balance())
 	}
 	sink.panicNext = false
+
+	recovered, err := acct.DepositAudited(100, "after-crash", sink)
+	if err != nil || recovered != "go:Eve:100|bal=1750" || acct.Balance() != 1750 {
+		t.Fatalf("post-crash DepositAudited failed: %q err=%v bal=%d", recovered, err, acct.Balance())
+	}
 }

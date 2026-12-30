@@ -50,6 +50,10 @@ mod ffi {
         pub fn_fee_override: Option<extern "C" fn(u64, i64) -> i64>,
         pub fn_on_tx: Option<extern "C" fn(u64, *const u8, usize, *mut u8, usize, *mut u64, *mut u64) -> u32>,
     }
+    const _: () = {
+        assert!(std::mem::size_of::<AuditSink_VTable>() == 32);
+        assert!(std::mem::align_of::<AuditSink_VTable>() == 8);
+    };
     extern "C" {
         pub fn blood_last_trap_code() -> i32;
         pub fn ledger_abi_hash() -> u64;

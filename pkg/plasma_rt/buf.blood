@@ -108,3 +108,29 @@ pub fn expect_cb_ok<T>(move res: Result<T, WireError>) -> T {
         }
     }
 }
+
+/// Allocates a thread-local per-call status cell (`0` = ok) used by generated
+/// `layer <S>.Foreign` bridges to propagate `STATUS_CALLBACK_FAILED` / `STATUS_ALLOC_FAILED`
+/// / `STATUS_BAD_INPUT` cleanly back to the `@export` boundary without trapping across
+/// a claimed `std.hot.BoxLease<T>`.
+pub fn cb_status_new() -> u64 {
+    match std.hot.try_box_new<u32>(0u32) {
+        .Ok(h) => h
+        .Err(_) => 0
+    }
+}
+
+/// Records the first non-zero foreign callback error status into a per-call status cell.
+pub fn cb_status_set(handle: u64, code: u32) {
+    if handle == 0 || code == 0 { return }
+    let _ = std.hot.try_with_box_mut<u32, ()>(handle, { mut cur: u32 =>
+        if cur == 0 { cur = code }
+    })
+}
+
+/// Consumes and frees a per-call callback status cell, returning `0` if all callbacks succeeded
+/// or the first non-zero `STATUS_*` failure code recorded during the call.
+pub fn cb_status_take(handle: u64) -> u32 {
+    if handle == 0 { return 0 }
+    std.hot.try_box_into_inner<u32>(handle) ?? 0
+}

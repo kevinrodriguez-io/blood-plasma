@@ -181,10 +181,22 @@ export class LedgerModule {
       const impl = mod._reg_audit_sink.get(BigInt.asUintN(64, ctx));
       if (!impl) return 5;
       const e = mod.exports;
-      const inBytes = inLen > 0 ? new Uint8Array(e.memory.buffer, inPtr >>> 0, inLen >>> 0).slice() : new Uint8Array(0);
-      const r = new PlasmaWireReader(inBytes);
-      const p_owner = r.readStr();
-      const p_deltaCents = r.readI64();
+      let p_owner!: string;
+      let p_deltaCents!: bigint;
+      try {
+        const uLen = inLen >>> 0;
+        const uPtr = inPtr >>> 0;
+        if (uLen > 0 && uPtr === 0) throw new Error("null inPtr");
+        const inBytes = uLen > 0 ? new Uint8Array(e.memory.buffer, uPtr, uLen).slice() : new Uint8Array(0);
+        const r = new PlasmaWireReader(inBytes);
+        p_owner = r.readStr();
+        p_deltaCents = r.readI64();
+      } catch {
+        const dv = new DataView(e.memory.buffer);
+        dv.setBigUint64(outWrittenPtr >>> 0, 0n, true);
+        dv.setBigUint64(outHandlePtr >>> 0, 0n, true);
+        return 1;
+      }
       const w = new PlasmaWireWriter();
       try {
         const res = impl.onTx(p_owner, p_deltaCents);
@@ -236,10 +248,13 @@ export class LedgerModule {
     const impl = svc ?? this.defaults.auditSink;
     if (!impl) throw new Error("Missing required Blood service capability: AuditSink");
     const id = this.nextSvcId++;
-    this._reg_audit_sink.set(id, impl);
     const vtPtr = this.exports.blood_alloc(32, 8) >>> 0;
-    new DataView(this.exports.memory.buffer).setBigUint64(vtPtr, id, true);
-    try { return body(vtPtr); } finally {
+    if (vtPtr === 0) throw new Error("Plasma WASM allocation failed (service vtable)");
+    this._reg_audit_sink.set(id, impl);
+    try {
+      new DataView(this.exports.memory.buffer).setBigUint64(vtPtr, id, true);
+      return body(vtPtr);
+    } finally {
       this._reg_audit_sink.delete(id);
       this.exports.blood_free(vtPtr, 32);
     }
@@ -270,7 +285,7 @@ export class LedgerModule {
       let bigPtr = 0;
       try {
         bigPtr = e.blood_alloc(written, 16) >>> 0;
-        if (bigPtr === 0) { e.ledger_buf_free(spill); throw new Error("Plasma WASM allocation failed (spill)"); }
+        if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (spill)");
         e.ledger_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
       } catch (err) { if (bigPtr === 0) e.ledger_buf_free(spill); throw err; }

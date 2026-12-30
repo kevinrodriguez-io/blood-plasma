@@ -358,9 +358,9 @@ test "bidirectional foreign services emit bridges across all 10 targets and trac
     assert saw_fn_needs_break
 
     provide { std.sys.MemFs } {
-        let _ = write_bundle(c1, "/svcout", ["all"], false)?
+        let _ = write_bundle(c1, "/svcout", ["all"], true)?
 
-        // 1. Blood glue: vtable, @indirect, @target(os = "wasm"), layer S.Foreign, nested provide, try_box_claim, buf_create
+        // 1. Blood glue: vtable, @indirect, @target(os = "wasm"), layer S.Foreign, nested provide, try_box_lease, buf_create
         let bf = std.sys.Fs.read_text("/svcout/blood/vault_plasma_ffi.blood")?
         assert bf.contains("@export(\"vault_buf_create\")")
         assert bf.contains("pub struct Clock_VTable")
@@ -368,48 +368,55 @@ test "bidirectional foreign services emit bridges across all 10 targets and trac
         assert bf.contains("@indirect fn authorize(")
         assert bf.contains("@target(os = \"wasm\")")
         assert bf.contains("= \"plasma_cb_vault_policy_authorize\"")
-        assert bf.contains("pub layer Policy.Foreign(_plasma_vt: Policy_VTable): Policy")
+        assert bf.contains("pub layer Policy.Foreign(_plasma_vt: Policy_VTable, _plasma_cb_st: u64): Policy")
         assert bf.contains("if std.os.target() is .Wasm")
-        assert bf.contains("provide { Clock.Foreign(vt_clock), Policy.Foreign(vt_policy) }")
-        assert bf.contains("std.hot.try_box_claim<Safe>(handle)")
+        assert bf.contains("provide { Clock.Foreign(vt_clock, _plasma_cb_st), Policy.Foreign(vt_policy, _plasma_cb_st) }")
+        assert bf.contains("std.hot.try_box_lease<Safe>(handle, std.hot.box_key<Safe>())")
+        assert bf.contains("std.hot.box_restore(move _plasma_lease, move obj)")
+        assert bf.contains("plasma_rt.cb_status_take(_plasma_cb_st)")
         assert bf.contains("plasma_rt.STATUS_REENTRANT")
 
-        // 2. C11 header
+        // 2. C11 header (service-bearing standalone fns promoted to Wire so callback errors & traps surface cleanly)
         let ch = std.sys.Fs.read_text("/svcout/c/vault.h")?
         assert ch.contains("#define PLASMA_STATUS_REENTRANT 4u")
         assert ch.contains("#define PLASMA_STATUS_CALLBACK_FAILED 5u")
         assert ch.contains("typedef struct vault_Policy_vtable")
         assert ch.contains("uint64_t vault_buf_create(const uint8_t *ptr, size_t len);")
-        assert ch.contains("vault_stamp(const vault_Clock_vtable *vt_clock, int64_t x)")
+        assert ch.contains("vault_stamp(const vault_Clock_vtable *vt_clock, const uint8_t *in_ptr,")
         assert ch.contains("vault_safe_withdraw_checked(uint64_t handle, const vault_Clock_vtable *vt_clock, const vault_Policy_vtable *vt_policy,")
 
-        // 3. Swift 6
+        // 3. Swift 6 (bounds-checked wire reader + out-pointer guards in @convention(c) trampolines)
         let sw = std.sys.Fs.read_text("/svcout/swift/Sources/VaultPlasma/Vault.swift")?
         assert sw.contains("public protocol Policy: Sendable")
         assert sw.contains("func authorize(actor: String, amount: Int64) throws(VaultErr) -> String")
         assert sw.contains("@convention(c)")
+        assert sw.contains("guard let outWritten, let outHandle else")
         assert sw.contains("withExtendedLifetime(box_clock)")
         assert sw.contains("withUnsafePointer(to: vt_policy)")
 
-        // 4. Kotlin & JNI
+        // 4. Kotlin & JNI (NULL + ExceptionCheck guards on NewGlobalRef)
         let kt = std.sys.Fs.read_text("/svcout/kotlin/src/main/kotlin/blood/vault/Vault.kt")?
         assert kt.contains("interface Policy")
         assert kt.contains("@JvmStatic fun dispatch_Policy_authorize")
         let jni = std.sys.Fs.read_text("/svcout/kotlin/jni/vault_jni.c")?
         assert jni.contains("AttachCurrentThread(vm, (void **)&env, NULL)")
         assert jni.contains("NewGlobalRef(env, j_svc_policy)")
+        assert jni.contains("if (!g_policy || (*env)->ExceptionCheck(env))")
 
-        // 5. TypeScript & Browser ESM (no TS `!` operator in .mjs!)
+        // 5. TypeScript & Browser ESM (no TS `!` operator in .mjs!, vtPtr === 0 guard, try/catch decode)
         let ts = std.sys.Fs.read_text("/svcout/ts/vault.ts")?
         assert ts.contains("export interface VaultServices")
         assert ts.contains("envImports[\"plasma_cb_vault_policy_authorize\"]")
+        assert ts.contains("if (vtPtr === 0) throw new Error(\"Plasma WASM allocation failed (service vtable)\");")
         let mjs = std.sys.Fs.read_text("/svcout/ts/vault.mjs")?
         assert mjs.contains("envImports[\"plasma_cb_vault_clock_now_ms\"]")
+        assert mjs.contains("if (vtPtr === 0) throw new Error(\"Plasma WASM allocation failed (service vtable)\");")
         assert !mjs.contains("holder.mod!")
 
-        // 6. Rust
+        // 6. Rust (compile-time 64-bit VTable size/align assertion)
         let rs = std.sys.Fs.read_text("/svcout/rust/lib.rs")?
         assert rs.contains("pub struct Policy_VTable")
+        assert rs.contains("assert!(std::mem::size_of::<Policy_VTable>() == 32);")
         assert rs.contains("pub trait Policy: Send + Sync")
         assert rs.contains("std::panic::catch_unwind")
         assert rs.contains("pub fn withdraw_checked(&mut self, actor: &str, amount: i64, clock: &dyn Clock, policy: &dyn Policy)")
@@ -420,15 +427,17 @@ test "bidirectional foreign services emit bridges across all 10 targets and trac
         assert cpp.contains("make_vt_policy")
         assert cpp.contains("catch (const VaultErr &err)")
 
-        // 8. Python 3
+        // 8. Python 3 (upfront out_written/out_handle validation)
         let py = std.sys.Fs.read_text("/svcout/python/vault.py")?
         assert py.contains("class Policy(Protocol):")
         assert py.contains("class _C_Policy_VTable(ctypes.Structure):")
+        assert py.contains("if not out_written or not out_handle:")
         assert py.contains("ctypes.CFUNCTYPE")
 
-        // 9. C# .NET 9
+        // 9. C# .NET 9 (64-bit IntPtr.Size + VTable size verification)
         let cs = std.sys.Fs.read_text("/svcout/csharp/Vault.cs")?
         assert cs.contains("public interface IPolicy")
+        assert cs.contains("if (Unsafe.SizeOf<PolicyVTable>() != 32)")
         assert cs.contains("[UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]")
         assert cs.contains("GCHandle.Alloc(policy)")
 
@@ -437,6 +446,11 @@ test "bidirectional foreign services emit bridges across all 10 targets and trac
         assert go.contains("type Policy interface")
         assert go.contains("//export plasma_go_cb_vault_policy_authorize")
         assert go.contains("cgo.NewHandle(policy)")
+
+        // 11. WIT Component Model (`use vault.{vault-err};` inside service interface)
+        let wit = std.sys.Fs.read_text("/svcout/wit/vault.wit")?
+        assert wit.contains("interface policy {")
+        assert wit.contains("use vault.{vault-err};")
     }
 }
 
@@ -486,4 +500,59 @@ test "IR filters non-contract capabilities, deduplicates needs, and detects serv
         if d.kind == .Breaking && d.detail.contains("reordered") { saw_reorder = true }
     }
     assert saw_reorder
+}
+
+test "service ops preserve [u8] and aliased [Byte] slices, promote service ctors to Wire, and reject .Object service params" {
+    let src = """
+        namespace cryptodemo
+
+        pub type Byte = u8
+        pub type ByteBuf = [u8]
+
+        @derive(plasma_rt.Service)
+        pub service Hasher {
+            fn digest(data: [u8], raw: [Byte], aliased: ByteBuf, owned: Vec<u8>) -> Vec<u8>
+        }
+
+        @derive(plasma_rt.Object)
+        pub struct KeyRing {
+            priv id: i64
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn KeyRing.new(seed: i64) -> KeyRing needs { Hasher } {
+            let _ = Hasher.digest([1u8], [2u8], [3u8], [4u8])
+            KeyRing { id: seed }
+        }
+        """
+
+    let c = plasma.parse_blood_source(src, "cryptodemo")?
+    assert c.services.len() == 1
+    assert c.services[0].ops[0].params[0].is_byte_slice == true
+    assert c.services[0].ops[0].params[1].is_byte_slice == true
+    assert c.services[0].ops[0].params[2].is_byte_slice == true
+    assert c.services[0].ops[0].params[3].is_byte_slice == false
+    // Service-bearing constructor promoted to Wire even with primitive param
+    assert c.objects[0].methods[0].pass_mode == .Wire
+
+    let bf = plasma.gen_blood_scaffolding(c)
+    assert bf.contains("fn digest(_p_data: [u8], _p_raw: [u8], _p_aliased: [u8], _p_owned: Vec<u8>) -> Vec<u8>")
+    assert bf.contains("let _cb_err = plasma_rt.cb_status_take(_plasma_cb_st)")
+
+    // `.Object` in a `@derive(plasma_rt.Service)` op must be rejected at parse/validation time
+    let bad_src = """
+        namespace badsvc
+
+        @derive(plasma_rt.Object)
+        pub struct Boxed {
+            priv n: i64
+        }
+
+        @derive(plasma_rt.Service)
+        pub service BadHooks {
+            fn inspect(b: Boxed)
+        }
+        """
+    let bad_res = try plasma.parse_blood_source(bad_src, "badsvc")
+    assert bad_res.is_err()
 }

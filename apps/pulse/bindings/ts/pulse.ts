@@ -224,7 +224,7 @@ export class PulseModule {
       let bigPtr = 0;
       try {
         bigPtr = e.blood_alloc(written, 16) >>> 0;
-        if (bigPtr === 0) { e.pulse_buf_free(spill); throw new Error("Plasma WASM allocation failed (spill)"); }
+        if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (spill)");
         e.pulse_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
       } catch (err) { if (bigPtr === 0) e.pulse_buf_free(spill); throw err; }

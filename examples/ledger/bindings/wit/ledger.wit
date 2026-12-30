@@ -40,6 +40,7 @@ interface ledger {
 }
 
 interface audit-sink {
+  use ledger.{ledger-error};
   fee-override: func(amount-cents: s64) -> s64;
   on-tx: func(owner: string, delta-cents: s64) -> result<string, ledger-error>;
 }

@@ -489,26 +489,51 @@ priv fn emit_jni_service_trampolines(mut out: std.text.Builder, pfx: str, s: Ser
     out.push_line("")
 }
 
-priv fn emit_jni_svc_setup(mut out: std.text.Builder, pfx: str, svcs: Vec<str>) {
+priv fn emit_jni_svc_setup(mut out: std.text.Builder, pfx: str, svcs: Vec<str>, err_ret: str) {
     if svcs.is_empty() { return }
     out.push_line("    JavaVM *vm = NULL;")
-    out.push_line("    (*env)->GetJavaVM(env, &vm);")
-    out.push_line("    jclass g_cls = (jclass)(*env)->NewGlobalRef(env, cls);")
+    out.push_line("    jclass g_cls = NULL;")
     for s in svcs {
         let sn = to_snake(s)
-        out.push_line("    jobject g_${sn} = (*env)->NewGlobalRef(env, j_svc_${sn});")
+        out.push_line("    jobject g_${sn} = NULL;")
+    }
+    out.push_line("    if ((*env)->GetJavaVM(env, &vm) != JNI_OK || !vm) {")
+    out.push_line("        return${err_ret};")
+    out.push_line("    }")
+    out.push_line("    g_cls = (jclass)(*env)->NewGlobalRef(env, cls);")
+    out.push_line("    if (!g_cls || (*env)->ExceptionCheck(env)) {")
+    out.push_line("        if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);")
+    out.push_line("        return${err_ret};")
+    out.push_line("    }")
+    for s in svcs {
+        let sn = to_snake(s)
+        out.push_line("    if (!j_svc_${sn}) {")
+        out.push_line("        jclass npe = (*env)->FindClass(env, \"java/lang/NullPointerException\");")
+        out.push_line("        if (npe) (*env)->ThrowNew(env, npe, \"Null Blood service capability: ${s}\");")
+        emit_jni_svc_teardown_ind(mut out, "        ", svcs)
+        out.push_line("        return${err_ret};")
+        out.push_line("    }")
+        out.push_line("    g_${sn} = (*env)->NewGlobalRef(env, j_svc_${sn});")
+        out.push_line("    if (!g_${sn} || (*env)->ExceptionCheck(env)) {")
+        emit_jni_svc_teardown_ind(mut out, "        ", svcs)
+        out.push_line("        return${err_ret};")
+        out.push_line("    }")
         out.push_line("    plasma_jni_ctx_${s} ctx_${sn} = { vm, g_cls, g_${sn} };")
         out.push_line("    ${pfx}_${s}_vtable vt_${sn} = plasma_jni_make_vt_${s}(&ctx_${sn});")
     }
 }
 
-priv fn emit_jni_svc_teardown(mut out: std.text.Builder, svcs: Vec<str>) {
+priv fn emit_jni_svc_teardown_ind(mut out: std.text.Builder, ind: str, svcs: Vec<str>) {
     if svcs.is_empty() { return }
     for s in svcs {
         let sn = to_snake(s)
-        out.push_line("    if (g_${sn}) (*env)->DeleteGlobalRef(env, g_${sn});")
+        out.push_line("${ind}if (g_${sn}) (*env)->DeleteGlobalRef(env, g_${sn});")
     }
-    out.push_line("    if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);")
+    out.push_line("${ind}if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);")
+}
+
+priv fn emit_jni_svc_teardown(mut out: std.text.Builder, svcs: Vec<str>) {
+    emit_jni_svc_teardown_ind(mut out, "    ", svcs)
 }
 
 priv fn emit_jni_wire_impl(mut out: std.text.Builder, jni_cls: str, pfx: str, sym: str, svcs: Vec<str>, include_handle: bool) {
@@ -525,7 +550,7 @@ priv fn emit_jni_wire_impl(mut out: std.text.Builder, jni_cls: str, pfx: str, sy
     }
     out.push_line("JNIEXPORT jbyteArray JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls, ${params.finish()}jbyteArray input) {")
     if svcs.is_empty() { out.push_line("    (void)cls;") }
-    emit_jni_svc_setup(mut out, pfx, svcs)
+    emit_jni_svc_setup(mut out, pfx, svcs, " NULL")
     out.push_line("    jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;")
     out.push_line("    jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;")
     out.push_line("    if (in_len > 0 && !in_ptr) {")
@@ -570,9 +595,15 @@ priv fn emit_jni_fn_impl(mut out: std.text.Builder, jni_cls: str, pfx: str, sym:
             }
             pcnt += 1
         }
+        let err_ret = if ret.kind == .Unit { "" } else { " (${rt})0" }
         out.push_line("JNIEXPORT ${rt} JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls, ${ps.finish()}) {")
         if svcs.is_empty() { out.push_line("    (void)cls;") }
-        emit_jni_svc_setup(mut out, pfx, svcs)
+        emit_jni_svc_setup(mut out, pfx, svcs, err_ret)
+        for p in params {
+            if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+                out.push_line("    jbyte *${p.name}_raw = NULL;")
+            }
+        }
         let args = std.text.Builder.new()
         let cnt: u64 = 0
         if include_handle { args.push_str("(uint64_t)handle"); cnt += 1 }
@@ -586,12 +617,30 @@ priv fn emit_jni_fn_impl(mut out: std.text.Builder, jni_cls: str, pfx: str, sym:
             if p.ty.kind == .Slice && p.ty.args.len() > 0 {
                 let elem_c = c_scalar_type(pfx, p.ty.args[0])
                 out.push_line("    jsize ${p.name}_blen = ${p.name} ? (*env)->GetArrayLength(env, ${p.name}) : 0;")
-                out.push_line("    jbyte *${p.name}_raw = (${p.name} && ${p.name}_blen > 0) ? (*env)->GetByteArrayElements(env, ${p.name}, NULL) : NULL;")
+                out.push_line("    ${p.name}_raw = (${p.name} && ${p.name}_blen > 0) ? (*env)->GetByteArrayElements(env, ${p.name}, NULL) : NULL;")
+                out.push_line("    if (${p.name}_blen > 0 && !${p.name}_raw) {")
+                for p2 in params {
+                    if p2.ty.kind == .Slice && p2.ty.args.len() > 0 {
+                        out.push_line("        if (${p2.name}_raw) (*env)->ReleaseByteArrayElements(env, ${p2.name}, ${p2.name}_raw, JNI_ABORT);")
+                    }
+                }
+                emit_jni_svc_teardown_ind(mut out, "        ", svcs)
+                out.push_line("        return${err_ret};")
+                out.push_line("    }")
                 args.push_str("(const ${elem_c} *)${p.name}_raw, (size_t)${p.name}_blen / sizeof(${elem_c})")
             } else if p.ty.kind == .Record {
                 let rec_c = "${pfx}_${p.ty.name}"
                 out.push_line("    ${rec_c} ${p.name}_val;")
                 out.push_line("    (*env)->GetByteArrayRegion(env, ${p.name}, 0, (jsize)sizeof(${rec_c}), (jbyte *)&${p.name}_val);")
+                out.push_line("    if ((*env)->ExceptionCheck(env)) {")
+                for p2 in params {
+                    if p2.ty.kind == .Slice && p2.ty.args.len() > 0 {
+                        out.push_line("        if (${p2.name}_raw) (*env)->ReleaseByteArrayElements(env, ${p2.name}, ${p2.name}_raw, JNI_ABORT);")
+                    }
+                }
+                emit_jni_svc_teardown_ind(mut out, "        ", svcs)
+                out.push_line("        return${err_ret};")
+                out.push_line("    }")
                 args.push_str("${p.name}_val")
             } else {
                 args.push_str("(${c_scalar_type(pfx, p.ty)})${p.name}")
@@ -635,9 +684,10 @@ priv fn emit_jni_fn_impl(mut out: std.text.Builder, jni_cls: str, pfx: str, sym:
         args.push_str("(${c_scalar_type(pfx, p.ty)})${p.name}")
         cnt += 1
     }
+    let err_ret = if ret.kind == .Unit { "" } else { " (${rt})0" }
     out.push_line("JNIEXPORT ${rt} JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls${ps.finish()}) {")
     if svcs.is_empty() { out.push_line("    (void)env; (void)cls;") }
-    emit_jni_svc_setup(mut out, pfx, svcs)
+    emit_jni_svc_setup(mut out, pfx, svcs, err_ret)
     if ret.kind == .Unit {
         out.push_line("    ${sym}(${args.finish()});")
         emit_jni_svc_teardown(mut out, svcs)

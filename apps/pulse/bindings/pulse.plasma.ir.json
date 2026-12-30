@@ -194,18 +194,21 @@
           "name": "Todo",
           "tag": 0,
           "fields": [],
+          "is_tuple": false,
           "doc": ""
         },
         {
           "name": "Running",
           "tag": 1,
           "fields": [],
+          "is_tuple": false,
           "doc": ""
         },
         {
           "name": "Done",
           "tag": 2,
           "fields": [],
+          "is_tuple": false,
           "doc": ""
         }
       ],
@@ -223,6 +226,7 @@
           "name": "EmptyTitle",
           "tag": 0,
           "fields": [],
+          "is_tuple": false,
           "doc": ""
         },
         {
@@ -240,6 +244,7 @@
               "doc": ""
             }
           ],
+          "is_tuple": false,
           "doc": ""
         },
         {
@@ -267,6 +272,7 @@
               "doc": ""
             }
           ],
+          "is_tuple": false,
           "doc": ""
         }
       ],

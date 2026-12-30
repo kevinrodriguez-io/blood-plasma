@@ -24,6 +24,10 @@ public static partial class LedgerPlasma
             throw new InvalidOperationException($"Blood Plasma ABI mismatch: expected 0x{ExpectedAbiHash:x16}, got 0x{actual:x16}");
         if (Unsafe.SizeOf<Candle>() != 24)
             throw new InvalidOperationException($"Blood Plasma layout mismatch for Candle: expected 24B, got {Unsafe.SizeOf<Candle>()}B");
+        if (IntPtr.Size != 8)
+            throw new InvalidOperationException($"Blood Plasma services require a 64-bit pointer ABI, got {IntPtr.Size}B pointers");
+        if (Unsafe.SizeOf<AuditSinkVTable>() != 32)
+            throw new InvalidOperationException($"Blood Plasma vtable layout mismatch for AuditSink: expected 32B, got {Unsafe.SizeOf<AuditSinkVTable>()}B");
     }
 
     internal static unsafe partial class Native

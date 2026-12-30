@@ -144,12 +144,14 @@
               "doc": ""
             }
           ],
+          "is_tuple": false,
           "doc": ""
         },
         {
           "name": "InvalidAmount",
           "tag": 1,
           "fields": [],
+          "is_tuple": false,
           "doc": ""
         }
       ],

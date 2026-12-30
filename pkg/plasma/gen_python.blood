@@ -416,13 +416,22 @@ priv fn emit_py_service(mut out: std.text.Builder, pfx: str, s: ServiceDef) {
             out.push_line("    refs.append(fn_${op.name})")
         } else {
             out.push_line("    def _cb_${op.name}(_ctx: int, in_ptr: int, in_len: int, out_ptr: int, out_cap: int, out_written: Any, out_handle: Any) -> int:")
+            out.push_line("        if out_written: out_written[0] = 0")
+            out.push_line("        if out_handle: out_handle[0] = 0")
+            out.push_line("        if not out_written or not out_handle:")
+            out.push_line("            return 5")
             out.push_line("        try:")
             if !op.params.is_empty() {
+                out.push_line("            if in_len > 0 and not in_ptr:")
+                out.push_line("                return 1")
                 out.push_line("            in_bytes = ctypes.string_at(in_ptr, in_len) if (in_ptr and in_len > 0) else b\"\"")
                 out.push_line("            r = PlasmaWireReader(in_bytes)")
                 for p in op.params {
                     out.push_line("            p_${p.name} = ${py_read_expr(p.ty)}")
                 }
+            } else {
+                out.push_line("            if in_len != 0:")
+                out.push_line("                return 1")
             }
             let args = std.text.Builder.new()
             for i in 0..op.params.len() {

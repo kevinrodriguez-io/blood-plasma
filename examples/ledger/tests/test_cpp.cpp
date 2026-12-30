@@ -131,17 +131,32 @@ int main() {
     assert(dep_res == "cpp:Bob:200|bal=1500");
     assert(acct.balance() == 1500);
 
-    // Unexpected non-contract host exception -> Blood trap detected via blood_last_trap_code()
+    // Unexpected non-contract host exception -> clean STATUS_CALLBACK_FAILED (5) with handle restoration!
     sink.panic_next = true;
-    bool caught_trap = false;
+    bool caught_cb_fail = false;
     try {
         ledger::audited_transfer("Bob", 1000, sink);
     } catch (const std::runtime_error &e) {
         std::string msg = e.what();
-        if (msg.find("trap") != std::string::npos) caught_trap = true;
+        if (msg.find("status 5") != std::string::npos) caught_cb_fail = true;
     }
-    assert(caught_trap);
+    assert(caught_cb_fail);
+
+    // Trigger host exception inside stateful Ledger.deposit_audited and verify NO handle leak / .Busy poisoning!
+    bool caught_method_fail = false;
+    try {
+        acct.deposit_audited(999, "crash", sink);
+    } catch (const std::runtime_error &e) {
+        std::string msg = e.what();
+        if (msg.find("status 5") != std::string::npos) caught_method_fail = true;
+    }
+    assert(caught_method_fail);
+    assert(acct.balance() == 1500); // unmutated & NOT stuck .Busy!
     sink.panic_next = false;
+
+    auto recovered = acct.deposit_audited(100, "after-crash", sink);
+    assert(recovered == "cpp:Bob:100|bal=1600");
+    assert(acct.balance() == 1600);
 
     std::cout << "PASS: C++23 live test (with bidirectional services, reverse spill, errors & re-entrancy)!\n";
     return 0;

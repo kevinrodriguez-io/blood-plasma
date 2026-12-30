@@ -53,8 +53,13 @@ JNIEXPORT jint JNICALL Java_blood_pulse_PulseNative_pulse_1priority_1score(JNIEn
 
 JNIEXPORT jdouble JNICALL Java_blood_pulse_PulseNative_pulse_1summarize_1samples(JNIEnv *env, jclass cls, jbyteArray samples) {
     (void)cls;
+    jbyte *samples_raw = NULL;
     jsize samples_blen = samples ? (*env)->GetArrayLength(env, samples) : 0;
-    jbyte *samples_raw = (samples && samples_blen > 0) ? (*env)->GetByteArrayElements(env, samples, NULL) : NULL;
+    samples_raw = (samples && samples_blen > 0) ? (*env)->GetByteArrayElements(env, samples, NULL) : NULL;
+    if (samples_blen > 0 && !samples_raw) {
+        if (samples_raw) (*env)->ReleaseByteArrayElements(env, samples, samples_raw, JNI_ABORT);
+        return (jdouble)0;
+    }
     jdouble res = (jdouble)pulse_summarize_samples((const pulse_MetricSample *)samples_raw, (size_t)samples_blen / sizeof(pulse_MetricSample));
     if (samples_raw) (*env)->ReleaseByteArrayElements(env, samples, samples_raw, JNI_ABORT);
     return res;

@@ -166,14 +166,28 @@ public final class LedgerNative {
         }
 
         sink.crashNext = true;
-        boolean sawTrap = false;
+        boolean sawCbFail = false;
         try {
             ledger_audited_transfer(sink, packStrI64("Frank", 1000L));
         } catch (IllegalStateException e) {
-            if (e.getMessage() != null && e.getMessage().contains("trap")) sawTrap = true;
+            if (e.getMessage() != null && e.getMessage().contains("status 5")) sawCbFail = true;
         }
-        if (!sawTrap) throw new AssertionError("expected Blood trap on unexpected JNI callback exception");
+        if (!sawCbFail) throw new AssertionError("expected status 5 on unexpected JNI callback exception");
+
+        boolean sawMethodFail = false;
+        try {
+            ledger_ledger_deposit_audited(handle, sink, packI64Str(999L, "crash"));
+        } catch (IllegalStateException e) {
+            if (e.getMessage() != null && e.getMessage().contains("status 5")) sawMethodFail = true;
+        }
+        if (!sawMethodFail) throw new AssertionError("expected status 5 on DepositAudited callback exception");
+        if (ledger_ledger_balance(handle) != 1250L) throw new AssertionError("handle corrupted after callback crash");
         sink.crashNext = false;
+
+        String rec = readOkStr(ledger_ledger_deposit_audited(handle, sink, packI64Str(100L, "after-crash")));
+        if (!"jvm:Frank:100|bal=1350".equals(rec) || ledger_ledger_balance(handle) != 1350L) {
+            throw new AssertionError("post-crash JNI deposit_audited failed: " + rec);
+        }
 
         if (ledger_ledger_drop(handle) != 1) throw new AssertionError("drop failed");
         System.out.println("PASS: JVM/Kotlin JNI native bridge live test (with bidirectional services, reverse spill, errors & re-entrancy)!");

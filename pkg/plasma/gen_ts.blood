@@ -205,10 +205,13 @@ pub fn gen_ts(c: Contract) -> str {
             out.push_line("    const impl = svc ?? this.defaults.${cn};")
             out.push_line("    if (!impl) throw new Error(\"Missing required Blood service capability: ${s.name}\");")
             out.push_line("    const id = this.nextSvcId++;")
-            out.push_line("    this._reg_${sn}.set(id, impl);")
             out.push_line("    const vtPtr = this.exports.blood_alloc(${vt_sz}, 8) >>> 0;")
-            out.push_line("    new DataView(this.exports.memory.buffer).setBigUint64(vtPtr, id, true);")
-            out.push_line("    try { return body(vtPtr); } finally {")
+            out.push_line("    if (vtPtr === 0) throw new Error(\"Plasma WASM allocation failed (service vtable)\");")
+            out.push_line("    this._reg_${sn}.set(id, impl);")
+            out.push_line("    try {")
+            out.push_line("      new DataView(this.exports.memory.buffer).setBigUint64(vtPtr, id, true);")
+            out.push_line("      return body(vtPtr);")
+            out.push_line("    } finally {")
             out.push_line("      this._reg_${sn}.delete(id);")
             out.push_line("      this.exports.blood_free(vtPtr, ${vt_sz});")
             out.push_line("    }")
@@ -247,7 +250,7 @@ pub fn gen_ts(c: Contract) -> str {
     out.push_line("      let bigPtr = 0;")
     out.push_line("      try {")
     out.push_line("        bigPtr = e.blood_alloc(written, 16) >>> 0;")
-    out.push_line("        if (bigPtr === 0) { e.${pfx}_buf_free(spill); throw new Error(\"Plasma WASM allocation failed (spill)\"); }")
+    out.push_line("        if (bigPtr === 0) throw new Error(\"Plasma WASM allocation failed (spill)\");")
     out.push_line("        e.${pfx}_buf_drain(spill, bigPtr, written);")
     out.push_line("        return new Uint8Array(e.memory.buffer, bigPtr, written).slice();")
     out.push_line("      } catch (err) { if (bigPtr === 0) e.${pfx}_buf_free(spill); throw err; }")
@@ -605,10 +608,13 @@ pub fn gen_js_esm(c: Contract) -> str {
             out.push_line("    const impl = svc ?? this.defaults.${cn};")
             out.push_line("    if (!impl) throw new Error(\"Missing required Blood service capability: ${s.name}\");")
             out.push_line("    const id = this.nextSvcId++;")
-            out.push_line("    this._reg_${sn}.set(id, impl);")
             out.push_line("    const vtPtr = this.exports.blood_alloc(${vt_sz}, 8) >>> 0;")
-            out.push_line("    new DataView(this.exports.memory.buffer).setBigUint64(vtPtr, id, true);")
-            out.push_line("    try { return body(vtPtr); } finally {")
+            out.push_line("    if (vtPtr === 0) throw new Error(\"Plasma WASM allocation failed (service vtable)\");")
+            out.push_line("    this._reg_${sn}.set(id, impl);")
+            out.push_line("    try {")
+            out.push_line("      new DataView(this.exports.memory.buffer).setBigUint64(vtPtr, id, true);")
+            out.push_line("      return body(vtPtr);")
+            out.push_line("    } finally {")
             out.push_line("      this._reg_${sn}.delete(id);")
             out.push_line("      this.exports.blood_free(vtPtr, ${vt_sz});")
             out.push_line("    }")
@@ -649,7 +655,7 @@ pub fn gen_js_esm(c: Contract) -> str {
     out.push_line("      let bigPtr = 0;")
     out.push_line("      try {")
     out.push_line("        bigPtr = e.blood_alloc(written, 16) >>> 0;")
-    out.push_line("        if (bigPtr === 0) { e.${pfx}_buf_free(spill); throw new Error(\"Plasma WASM allocation failed (spill)\"); }")
+    out.push_line("        if (bigPtr === 0) throw new Error(\"Plasma WASM allocation failed (spill)\");")
     out.push_line("        e.${pfx}_buf_drain(spill, bigPtr, written);")
     out.push_line("        return new Uint8Array(e.memory.buffer, bigPtr, written).slice();")
     out.push_line("      } catch (err) { if (bigPtr === 0) e.${pfx}_buf_free(spill); throw err; }")
@@ -1069,12 +1075,33 @@ priv fn emit_ts_wasm_cb_imports(mut out: std.text.Builder, pfx: str, services: V
                 out.push_line("      if (!impl) return 5;")
                 out.push_line("      const e = mod.exports;")
                 if !op.params.is_empty() {
-                    out.push_line("      const inBytes = inLen > 0 ? new Uint8Array(e.memory.buffer, inPtr >>> 0, inLen >>> 0).slice() : new Uint8Array(0);")
-                    out.push_line("      const r = new PlasmaWireReader(inBytes);")
+                    for p in op.params {
+                        let decl = if is_ts { "let p_${to_camel(p.name)}!: ${ts_type(p.ty)};" } else { "let p_${to_camel(p.name)};" }
+                        out.push_line("      ${decl}")
+                    }
+                    out.push_line("      try {")
+                    out.push_line("        const uLen = inLen >>> 0;")
+                    out.push_line("        const uPtr = inPtr >>> 0;")
+                    out.push_line("        if (uLen > 0 && uPtr === 0) throw new Error(\"null inPtr\");")
+                    out.push_line("        const inBytes = uLen > 0 ? new Uint8Array(e.memory.buffer, uPtr, uLen).slice() : new Uint8Array(0);")
+                    out.push_line("        const r = new PlasmaWireReader(inBytes);")
                     for p in op.params {
                         let rd = if is_ts { ts_read_expr(p.ty) } else { js_read_expr(p.ty) }
-                        out.push_line("      const p_${to_camel(p.name)} = ${rd};")
+                        out.push_line("        p_${to_camel(p.name)} = ${rd};")
                     }
+                    out.push_line("      } catch {")
+                    out.push_line("        const dv = new DataView(e.memory.buffer);")
+                    out.push_line("        dv.setBigUint64(outWrittenPtr >>> 0, 0n, true);")
+                    out.push_line("        dv.setBigUint64(outHandlePtr >>> 0, 0n, true);")
+                    out.push_line("        return 1;")
+                    out.push_line("      }")
+                } else {
+                    out.push_line("      if ((inLen >>> 0) !== 0) {")
+                    out.push_line("        const dv = new DataView(e.memory.buffer);")
+                    out.push_line("        dv.setBigUint64(outWrittenPtr >>> 0, 0n, true);")
+                    out.push_line("        dv.setBigUint64(outHandlePtr >>> 0, 0n, true);")
+                    out.push_line("        return 1;")
+                    out.push_line("      }")
                 }
                 let args = std.text.Builder.new()
                 for i in 0..op.params.len() {
@@ -1155,6 +1182,8 @@ priv fn ts_wasm_scalar_ty(t: TypeRef) -> str {
 priv fn ts_wasm_ret_convert(expr: str, t: TypeRef) -> str {
     match t.kind {
         .Bool => "(${expr} !== 0)"
+        .I8 => "(((${expr}) << 24) >> 24)"
+        .I16 => "(((${expr}) << 16) >> 16)"
         .U8 => "(${expr} & 0xff)"
         .U16 => "(${expr} & 0xffff)"
         .U32 => "(${expr} >>> 0)"
