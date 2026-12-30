@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PLASMA_ABI_HASH: u64 = 0xee946bd187c30abb_u64;
 pub const PLASMA_WIRE_VERSION: u32 = 1;
@@ -69,10 +70,14 @@ mod ffi {
         pub fn pulse_buf_drain(handle: u64, dst_ptr: *mut u8, dst_len: usize) -> u64;
         pub fn pulse_buf_free(handle: u64) -> u32;
         pub fn pulse_buf_create(ptr: *const u8, len: usize) -> u64;
+        pub fn pulse_watch_next(watch_handle: u64) -> u64;
+        pub fn pulse_watch_try_next(watch_handle: u64) -> u64;
         pub fn pulse_priority_score(urgency: u32, impact: u32) -> u32;
         pub fn pulse_summarize_samples(samples_ptr: *const MetricSample, samples_len: usize) -> f64;
         pub fn pulse_format_badge(in_ptr: *const u8, in_len: usize, out_ptr: *mut u8, out_cap: usize, out_written: *mut u64, out_handle: *mut u64) -> u32;
         pub fn pulse_pulse_board_drop(handle: u64) -> u32;
+        pub fn pulse_pulse_board_watch(handle: u64) -> u64;
+        pub fn pulse_pulse_board_unwatch(handle: u64, watch_handle: u64) -> u32;
         pub fn pulse_pulse_board_new(in_ptr: *const u8, in_len: usize, out_ptr: *mut u8, out_cap: usize, out_written: *mut u64, out_handle: *mut u64) -> u32;
         pub fn pulse_pulse_board_revision(handle: u64) -> u64;
         pub fn pulse_pulse_board_task_count(handle: u64) -> u64;
@@ -267,6 +272,29 @@ pub fn format_badge(title: &str, urgency: u32, impact: u32) -> Result<String, Pu
     Ok(r.read_str())
 }
 
+pub struct PulseBoardWatcher {
+    obj_handle: u64,
+    watch_handle: AtomicU64,
+}
+unsafe impl Send for PulseBoardWatcher {}
+unsafe impl Sync for PulseBoardWatcher {}
+impl PulseBoardWatcher {
+    pub fn wait_next(&self) -> u64 {
+        let wh = self.watch_handle.load(Ordering::Acquire);
+        if wh == 0 { return 0; }
+        unsafe { ffi::pulse_watch_next(wh) }
+    }
+    pub fn close(&self) {
+        let wh = self.watch_handle.swap(0, Ordering::AcqRel);
+        if wh != 0 {
+            unsafe { ffi::pulse_pulse_board_unwatch(self.obj_handle, wh); }
+        }
+    }
+}
+impl Drop for PulseBoardWatcher {
+    fn drop(&mut self) { self.close(); }
+}
+
 pub struct PulseBoard { handle: u64 }
 unsafe impl Send for PulseBoard {}
 unsafe impl Sync for PulseBoard {}
@@ -276,6 +304,9 @@ impl Drop for PulseBoard {
     }
 }
 impl PulseBoard {
+    pub fn watch(&self) -> PulseBoardWatcher {
+        PulseBoardWatcher { obj_handle: self.handle, watch_handle: AtomicU64::new(unsafe { ffi::pulse_pulse_board_watch(self.handle) }) }
+    }
     pub fn new(name: &str) -> Self {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;

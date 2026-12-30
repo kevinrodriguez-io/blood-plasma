@@ -21,5 +21,23 @@ pub const STATUS_REENTRANT: u32 = 4
 /// Status code: foreign host service callback failed unexpectedly or panicked.
 pub const STATUS_CALLBACK_FAILED: u32 = 5
 
+/// Status code: async task or stream was cancelled via structured cancellation (`CancelSource`).
+pub const STATUS_CANCELLED: u32 = 6
+
+/// Status code: non-blocking async poll found the task still running.
+pub const STATUS_PENDING: u32 = 7
+
+/// Push-stream poll status: queue is currently empty and stream is still open.
+pub const STREAM_POLL_EMPTY: u32 = 0
+
+/// Push-stream poll status: a wire-encoded item frame was popped into the output buffer.
+pub const STREAM_POLL_ITEM: u32 = 1
+
+/// Push-stream poll status: stream is closed and all buffered frames have been drained.
+pub const STREAM_POLL_CLOSED: u32 = 2
+
+/// Push-stream poll status: spill buffer allocation failed while marshaling an item frame.
+pub const STREAM_POLL_ERROR: u32 = 3
+
 /// Plasma runtime version.
 pub fn version() -> str { "0.1.0" }

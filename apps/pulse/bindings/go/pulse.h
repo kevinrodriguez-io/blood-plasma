@@ -41,6 +41,8 @@ extern "C" {
 #define PLASMA_STATUS_ALLOC_FAILED 3u
 #define PLASMA_STATUS_REENTRANT 4u
 #define PLASMA_STATUS_CALLBACK_FAILED 5u
+#define PLASMA_STATUS_CANCELLED 6u
+#define PLASMA_STATUS_PENDING 7u
 
 typedef struct pulse_MetricSample {
     int64_t ts_ms;
@@ -73,11 +75,15 @@ uint32_t pulse_wire_version(void);
 uint64_t pulse_buf_drain(uint64_t handle, uint8_t *dst_ptr, size_t dst_len);
 uint32_t pulse_buf_free(uint64_t handle);
 uint64_t pulse_buf_create(const uint8_t *ptr, size_t len);
+uint64_t pulse_watch_next(uint64_t watch_handle);
+uint64_t pulse_watch_try_next(uint64_t watch_handle);
 
 uint32_t pulse_priority_score(uint32_t urgency, uint32_t impact);
 double pulse_summarize_samples(const pulse_MetricSample *samples_ptr, size_t samples_len);
 uint32_t pulse_format_badge(const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
 uint32_t pulse_pulse_board_drop(uint64_t handle);
+uint64_t pulse_pulse_board_watch(uint64_t handle);
+uint32_t pulse_pulse_board_unwatch(uint64_t handle, uint64_t watch_handle);
 uint32_t pulse_pulse_board_new(const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
 uint64_t pulse_pulse_board_revision(uint64_t handle);
 uint64_t pulse_pulse_board_task_count(uint64_t handle);

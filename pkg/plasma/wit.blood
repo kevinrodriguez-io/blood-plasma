@@ -30,8 +30,14 @@ pub fn emit_wit(c: Contract) -> str {
         for lm in lo.methods {
             let md = lm.def
             let p_str = wit_params(md.params)
-            if md.kind == .Constructor {
+            if md.kind == .Constructor && lm.is_async {
+                w.line("${to_kebab(md.name)}: static async func(${p_str})${wit_return(TypeRef.named(.Object, lo.name), md.error_type)};")
+            } else if md.kind == .Constructor {
                 w.line("constructor(${p_str});")
+            } else if lm.is_stream {
+                w.line("${to_kebab(md.name)}: func(${p_str}) -> stream<${wit_type(md.ret)}>;")
+            } else if lm.is_async {
+                w.line("${to_kebab(md.name)}: async func(${p_str})${wit_return(md.ret, md.error_type)};")
             } else {
                 w.line("${to_kebab(md.name)}: func(${p_str})${wit_return(md.ret, md.error_type)};")
             }
@@ -42,7 +48,13 @@ pub fn emit_wit(c: Contract) -> str {
 
     for lf in m.functions {
         let f = lf.def
-        w.line("${to_kebab(f.name)}: func(${wit_params(f.params)})${wit_return(f.ret, f.error_type)};")
+        if lf.is_stream {
+            w.line("${to_kebab(f.name)}: func(${wit_params(f.params)}) -> stream<${wit_type(f.ret)}>;")
+        } else if lf.is_async {
+            w.line("${to_kebab(f.name)}: async func(${wit_params(f.params)})${wit_return(f.ret, f.error_type)};")
+        } else {
+            w.line("${to_kebab(f.name)}: func(${wit_params(f.params)})${wit_return(f.ret, f.error_type)};")
+        }
     }
 
     w.close("}")

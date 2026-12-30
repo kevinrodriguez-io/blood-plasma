@@ -9,6 +9,9 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.Executors
 
 object PulsePlasma {
     const val EXPECTED_ABI_HASH: ULong = 0xee946bd187c30abbuL
@@ -34,10 +37,13 @@ object PulsePlasma {
 internal object PulseNative {
     @JvmStatic external fun abiHash(): Long
     @JvmStatic external fun wireVersion(): Int
+    @JvmStatic external fun watchNext(watchHandle: Long): Long
     @JvmStatic external fun pulse_priority_score(urgency: Int, impact: Int): Int
     @JvmStatic external fun pulse_summarize_samples(samples: ByteArray): Double
     @JvmStatic external fun pulse_format_badge(input: ByteArray): ByteArray
     @JvmStatic external fun pulse_pulse_board_drop(handle: Long): Int
+    @JvmStatic external fun pulse_pulse_board_watch(handle: Long): Long
+    @JvmStatic external fun pulse_pulse_board_unwatch(handle: Long, watchHandle: Long): Int
     @JvmStatic external fun pulse_pulse_board_new(input: ByteArray): ByteArray
     @JvmStatic external fun pulse_pulse_board_revision(handle: Long): Long
     @JvmStatic external fun pulse_pulse_board_task_count(handle: Long): Long
@@ -76,6 +82,10 @@ internal class PlasmaWireReader(data: ByteArray) {
     fun readF64(): Double = java.lang.Double.longBitsToDouble(bb.long)
     fun readStr(): String { val n = bb.int; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
     fun readBytes(): ByteArray { val n = bb.int; val b = ByteArray(n); bb.get(b); return b }
+}
+
+private val plasmaExecutor = Executors.newCachedThreadPool { r ->
+    Thread(r, "plasma-pulse-worker").apply { isDaemon = true }
 }
 
 data class MetricSample(
@@ -290,10 +300,38 @@ class PulseBoard internal constructor(internal val rawHandle: Long) : AutoClosea
 /** First-class Jetpack Compose reactive state holder backed by Blood `PulseBoard`. */
 class PulseBoardStore(val core: PulseBoard) : AutoCloseable {
     private val listeners = CopyOnWriteArrayList<(BoardSnapshot) -> Unit>()
+    private val refreshLock = Any()
     @Volatile var state: BoardSnapshot = core.snapshot()
         private set
     @Volatile var revision: Long = 0L
         private set
+    private val watchHandle = AtomicLong(PulseNative.pulse_pulse_board_watch(core.rawHandle))
+    init {
+        val whAtom = watchHandle
+        val wh = whAtom.get()
+        val objH = core.rawHandle
+        if (wh != 0L) {
+            val weakSelf = WeakReference(this)
+            plasmaExecutor.submit {
+                while (PulseNative.watchNext(wh) != 0L) {
+                    val store = weakSelf.get() ?: break
+                    try { store.refreshFromPush() } catch (_: Throwable) { break }
+                }
+                val cur = whAtom.getAndSet(0L)
+                if (cur != 0L) PulseNative.pulse_pulse_board_unwatch(objH, cur)
+            }
+        }
+    }
+
+    private fun refreshFromPush() {
+        synchronized(refreshLock) {
+            val next = core.snapshot()
+            if (next == state) return
+            state = next
+            revision += 1L
+            for (cb in listeners) cb(next)
+        }
+    }
 
     fun subscribe(listener: (BoardSnapshot) -> Unit): () -> Unit {
         listeners.add(listener)
@@ -302,10 +340,12 @@ class PulseBoardStore(val core: PulseBoard) : AutoCloseable {
     }
 
     fun refresh() {
-        revision += 1L
-        val next = core.snapshot()
-        state = next
-        for (cb in listeners) cb(next)
+        synchronized(refreshLock) {
+            revision += 1L
+            val next = core.snapshot()
+            state = next
+            for (cb in listeners) cb(next)
+        }
     }
     fun addTask(title: String, urgency: UInt, impact: UInt): TaskItem {
         val res = core.addTask(title, urgency, impact)
@@ -322,6 +362,10 @@ class PulseBoardStore(val core: PulseBoard) : AutoCloseable {
         refresh()
         return res
     }
-    override fun close() = core.close()
+    override fun close() {
+        val wh = watchHandle.getAndSet(0L)
+        if (wh != 0L) PulseNative.pulse_pulse_board_unwatch(core.rawHandle, wh)
+        core.close()
+    }
 }
 

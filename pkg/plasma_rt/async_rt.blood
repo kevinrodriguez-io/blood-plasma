@@ -1,0 +1,241 @@
+namespace plasma_rt
+
+// Zero-polling, zero-`std.Unsafe` async execution & structured cancellation runtime.
+//
+// Built strictly on Blood's `std.sys.Thread`, `std.tasks.PoolTasks`, `std.tasks.CancelSource`,
+// `std.sync.Channel`, and `std.hot` cross-thread linear boxes.
+//
+// Native targets (macOS/Linux):
+//   - `<sym>_start` spawns an OS worker thread and returns an opaque `u64` handle immediately
+//     (never blocking Swift `@MainActor`, Android UI thread, or foreign executors).
+//   - `async_cancel(h)` atomically signals `CancelSource` in ~20 ns without holding any
+//     blocking lock (safe concurrently while another thread is parked in `async_await(h)`),
+//     immediately waking `std.tasks.sleep`, `CancelToken.wait`, `Channel`, and `std.sys.Net`.
+//   - `async_await(h, ...)` shares the 1-shot `Shared<Channel>` handle, releases the `std.hot`
+//     box immediately, parks on `ch.recv()` (0% idle CPU, zero polling), then joins the worker
+//     thread and frees the handle cleanly.
+//
+// Single-threaded WASM32 / BIR VM:
+//   - `std.sys.Thread.spawn` returns `.Err` with the job unconsumed; `<sym>_start` runs inline,
+//     pushes the result into the 1-shot channel, and registers the handle (`thread: .None`) so
+//     `async_await` / `async_poll` drains it identically with zero target divergence!
+
+priv struct AsyncOutcome {
+    status: u32
+    bytes: Vec<u8>
+}
+
+/// Worker-side 1-shot completion sender (`std.Portable`, crosses `std.sys.Thread.spawn`).
+pub linear struct AsyncCompleter {
+    priv sink: std.sync.Sink<AsyncOutcome>
+}
+
+/// Pre-spawn owner half paired with an `AsyncCompleter` and worker `CancelSource`.
+pub linear struct AsyncOwner {
+    priv ch: std.sync.Shared<std.sync.Channel<AsyncOutcome>>
+    priv cancel: std.tasks.CancelSource
+}
+
+/// Opaque linear handle stored in `std.hot` for an in-flight or inline-completed async job.
+pub linear struct AsyncHandle {
+    priv ch: std.sync.Shared<std.sync.Channel<AsyncOutcome>>
+    priv cancel: std.tasks.CancelSource
+    priv thread: Option<std.sys.Thread<()>>
+}
+
+priv fn release_async_ch(move ch: std.sync.Shared<std.sync.Channel<AsyncOutcome>>) {
+    std.sync.Shared.release_with(move ch, { move c => std.sync.Channel.release(move c) })
+}
+
+/// Allocates a 1-shot completion channel + `CancelSource` pair for an async FFI call.
+/// Returns `(owner, worker_completer, worker_cancel)`.
+pub fn async_open() -> (AsyncOwner, AsyncCompleter, std.tasks.CancelSource) {
+    let raw_ch = std.sync.Channel.new<AsyncOutcome>(1)
+    let sink = raw_ch.sink()
+    let ch = std.sync.Shared.new(move raw_ch)
+    let owner_cancel = std.tasks.CancelSource.new()
+    let worker_cancel = std.tasks.CancelSource.share(owner_cancel)
+    let owner = AsyncOwner { ch: move ch, cancel: move owner_cancel }
+    let comp = AsyncCompleter { sink: move sink }
+    (move owner, move comp, move worker_cancel)
+}
+
+/// Delivers the final `(status, wire_bytes)` outcome from a worker thread and closes the sink,
+/// immediately waking any foreign host thread parked in `async_await`.
+pub fn AsyncCompleter.complete(move comp: AsyncCompleter, status: u32, move bytes: Vec<u8>) {
+    let AsyncCompleter { sink } = move comp
+    let _ = sink.try_send(AsyncOutcome { status, bytes: move bytes })
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
+/// Registers an async job (with optional spawned OS `Thread<()>`) into a cross-thread `std.hot`
+/// handle. On OOM, cancels, joins, and releases cleanly before returning `0`.
+pub fn async_register(
+    move owner: AsyncOwner,
+    move thread: Option<std.sys.Thread<()>>,
+) -> u64 {
+    let AsyncOwner { ch, cancel } = move owner
+    let h = AsyncHandle {
+        ch: move ch
+        cancel: move cancel
+        thread: move thread
+    }
+    match std.hot.try_box_new_shared<AsyncHandle>(move h) {
+        .Ok(id) => id
+        .Err(returned) => {
+            async_handle_teardown(move returned)
+            0
+        }
+    }
+}
+
+priv fn async_handle_teardown(move h: AsyncHandle) {
+    let AsyncHandle { ch, cancel, thread } = move h
+    std.tasks.CancelSource.cancel(cancel)
+    std.sync.Shared.with(ch, { c => std.sync.Channel.close(c) })
+    std.Option.map_or(move thread, (), { move t => std.sys.Thread.join(move t) })
+    release_async_ch(move ch)
+    std.tasks.CancelSource.close(move cancel)
+}
+
+/// Requests structured cancellation on an in-flight `AsyncHandle` (non-blocking, idempotent,
+/// safe to call concurrently from any thread while another thread is parked in `async_await`).
+pub fn async_cancel(handle: u64) -> bool {
+    if handle == 0 { return false }
+    std.hot.try_with_box<AsyncHandle, bool>(handle, { h =>
+        std.tasks.CancelSource.cancel(h.cancel)
+        true
+    }) ?? false
+}
+
+/// Parks without polling (0% idle CPU) until the async Blood job finishes or is cancelled,
+/// writes the PWF v1 result into `out_buf` (or spills into `out_handle`), joins the worker
+/// thread cleanly, and frees the `AsyncHandle`.
+pub fn async_await(
+    handle: u64,
+    mut out_buf: [u8],
+    mut out_written: u64,
+    mut out_handle: u64,
+) -> u32 {
+    out_written = 0
+    out_handle = 0
+    if handle == 0 { return STATUS_BAD_HANDLE }
+    // Share the atomic-RC channel handle and release the `std.hot` box immediately so
+    // `async_cancel(handle)` can run concurrently without contention!
+    let ch_opt = std.hot.try_with_box<AsyncHandle, std.sync.Shared<std.sync.Channel<AsyncOutcome>>>(
+        handle,
+        { h => std.sync.Shared.share(h.ch) },
+    )
+    let .Some(ch_ref) = move ch_opt else { return STATUS_BAD_HANDLE }
+
+    let outcome = std.sync.Shared.with(ch_ref, { c =>
+        c.recv() catch {
+            std.sync.ChannelClosed { .. } => AsyncOutcome { status: STATUS_CANCELLED, bytes: [] }
+        }
+    })
+    release_async_ch(move ch_ref)
+
+    // Join worker thread and free handle cleanly now that the outcome has been delivered
+    let _ = async_free(handle)
+
+    if outcome.status != STATUS_OK {
+        return outcome.status
+    }
+    finish_out(move outcome.bytes, mut out_buf, mut out_written, mut out_handle)
+}
+
+/// Non-blocking poll of an `AsyncHandle` (useful for single-threaded WASM32 or custom event loops).
+/// Returns `STATUS_PENDING (7)` if still running; otherwise consumes/frees the handle and returns
+/// `STATUS_OK` / `STATUS_CANCELLED` / error status.
+pub fn async_poll(
+    handle: u64,
+    mut out_buf: [u8],
+    mut out_written: u64,
+    mut out_handle: u64,
+) -> u32 {
+    out_written = 0
+    out_handle = 0
+    if handle == 0 { return STATUS_BAD_HANDLE }
+    let ch_opt = std.hot.try_with_box<AsyncHandle, std.sync.Shared<std.sync.Channel<AsyncOutcome>>>(
+        handle,
+        { h => std.sync.Shared.share(h.ch) },
+    )
+    let .Some(ch_ref) = move ch_opt else { return STATUS_BAD_HANDLE }
+
+    let popped: Option<AsyncOutcome> = std.sync.Shared.with(ch_ref, { c =>
+        let r = c.try_recv()
+        if r is .Err(.Empty) { return .None }
+        if r is .Err(.Closed) { return .Some(AsyncOutcome { status: STATUS_CANCELLED, bytes: [] }) }
+        .Some(std.Result.unwrap_or(move r, AsyncOutcome { status: STATUS_CANCELLED, bytes: [] }))
+    })
+    release_async_ch(move ch_ref)
+
+    let .Some(outcome) = move popped else { return STATUS_PENDING }
+    let _ = async_free(handle)
+    if outcome.status != STATUS_OK {
+        return outcome.status
+    }
+    finish_out(move outcome.bytes, mut out_buf, mut out_written, mut out_handle)
+}
+
+/// Cancels (if still running), joins the worker thread, and releases the `AsyncHandle`.
+/// Idempotent and safe to call if the caller drops a task before calling `async_await`.
+pub fn async_free(handle: u64) -> bool {
+    if handle == 0 { return false }
+    let .Some(h) = std.hot.try_box_into_inner<AsyncHandle>(handle) else { return false }
+    async_handle_teardown(move h)
+    true
+}
+
+/// Runs `body` inside `std.tasks.PoolTasks` with `cancel` bridged directly to the active
+/// Blood `scope { ... }` token so `std.tasks.sleep`, `CancelToken.wait`, `Channel`, and
+/// `std.sys.Net` wake immediately when the host calls `async_cancel(h)`.
+pub fn run_cancellable<R: ?Discard>(
+    cancel: std.tasks.CancelSource,
+    threaded: bool,
+    body: () -> R from { body },
+) -> (R, bool) needs { std.tasks.Tasks } {
+    if !threaded {
+        let res = scope { body() }
+        return (move res, std.tasks.CancelSource.is_cancelled(cancel))
+    }
+    scope {
+        let scope_tok = std.tasks.scope_token()
+        let watcher = fork {
+            std.tasks.CancelToken.wait(std.tasks.CancelSource.token(cancel))
+            std.tasks.CancelToken.cancel(scope_tok)
+        }
+        let res = body()
+        let was_cancelled = std.tasks.CancelSource.is_cancelled(cancel)
+        std.tasks.CancelSource.cancel(cancel)
+        std.tasks.Task.join_ok(move watcher)
+        (move res, was_cancelled)
+    }
+}
+
+/// Same as `run_cancellable`, forwarding an owned/linear value `arg` directly into `body`
+/// without capturing it across the closure boundary.
+pub fn run_cancellable_with<A: ?Discard, R: ?Discard>(
+    move arg: A,
+    cancel: std.tasks.CancelSource,
+    threaded: bool,
+    body: (move A) -> R,
+) -> (R, bool) needs { std.tasks.Tasks } {
+    if !threaded {
+        let res = scope { body(move arg) }
+        return (move res, std.tasks.CancelSource.is_cancelled(cancel))
+    }
+    scope {
+        let scope_tok = std.tasks.scope_token()
+        let watcher = fork {
+            std.tasks.CancelToken.wait(std.tasks.CancelSource.token(cancel))
+            std.tasks.CancelToken.cancel(scope_tok)
+        }
+        let res = body(move arg)
+        let was_cancelled = std.tasks.CancelSource.is_cancelled(cancel)
+        std.tasks.CancelSource.cancel(cancel)
+        std.tasks.Task.join_ok(move watcher)
+        (move res, was_cancelled)
+    }
+}

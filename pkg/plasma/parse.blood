@@ -404,6 +404,13 @@ priv fn Parser.parse_type(mut p: Parser, allow_non_ffi: bool) -> TypeRef fails {
     if leaf == "Map" && type_args.len() >= 2 {
         return TypeRef.map_of(type_args[0].clone(), type_args[1].clone())
     }
+    if leaf == "StreamSink" && type_args.len() >= 1 {
+        return TypeRef {
+            kind: .Record
+            name: "__plasma_stream_sink__"
+            args: [type_args[0].clone()]
+        }
+    }
     TypeRef.named(.Record, leaf)
 }
 
@@ -566,16 +573,22 @@ priv fn Parser.parse_braced_name_list(mut p: Parser) -> Vec<str> fails { ParseEr
     out
 }
 
+priv struct ParsedParam {
+    def: ParamDef
+    is_move: bool
+}
+
 /// Parses a parenthesized parameter list `(mut x: i64, y: str = "a", ...)`.
-priv fn Parser.parse_param_list(mut p: Parser) -> Vec<ParamDef> fails { ParseError } {
-    let params: Vec<ParamDef> = []
+priv fn Parser.parse_param_list(mut p: Parser) -> Vec<ParsedParam> fails { ParseError } {
+    let params: Vec<ParsedParam> = []
     let _ = p.expect(.LParen, "expected '(' starting parameter list")?
     while !p.at_eof() && !p.check(.RParen) {
         let is_mut = false
+        let is_move = false
         if p.eat_kw("mut") {
             is_mut = true
         } else if p.eat_kw("move") {
-            let _ = false
+            is_move = true
         } else if p.eat_kw("view") {
             let _ = false
         }
@@ -585,7 +598,7 @@ priv fn Parser.parse_param_list(mut p: Parser) -> Vec<ParamDef> fails { ParseErr
         if p.eat(.Eq) {
             p.skip_default_expr(true)
         }
-        params.push(ParamDef { name: pname, ty: pty, is_mut })
+        params.push(ParsedParam { def: ParamDef { name: pname, ty: pty, is_mut }, is_move })
         if !p.eat(.Comma) { break }
     }
     let _ = p.expect(.RParen, "expected ')' closing parameter list")?
@@ -595,10 +608,13 @@ priv fn Parser.parse_param_list(mut p: Parser) -> Vec<ParamDef> fails { ParseErr
 priv struct ParsedSig {
     owner: str
     name: str
-    params: Vec<ParamDef>
+    params: Vec<ParsedParam>
     ret: TypeRef
     error_type: str
     needs_services: Vec<str>
+    needs_tasks: bool
+    fails_cancelled: bool
+    bare_cancelled_fail: bool
 }
 
 /// Parses a function or method header starting right after `fn`.
@@ -625,24 +641,50 @@ priv fn Parser.parse_fn_sig(mut p: Parser) -> ParsedSig fails { ParseError } {
 
     // Effect clauses in any order: `from { ... }`, `needs { ... }`, `fails { ... }`
     let needs_services: Vec<str> = []
+    let needs_tasks = false
     let error_type = ""
+    let fails_cancelled = false
+    let bare_cancelled_fail = false
     while !p.at_eof() {
         if p.eat_kw("from") {
             if p.check(.LBrace) { p.skip_balanced(.LBrace, .RBrace) }
         } else if p.eat_kw("needs") {
             let svcs = p.parse_braced_name_list()?
-            for s in svcs { needs_services.push(s.clone()) }
+            for s in svcs {
+                if s == "std.tasks.Tasks" || s == "Tasks" {
+                    needs_tasks = true
+                }
+                needs_services.push(s.clone())
+            }
         } else if p.eat_kw("fails") {
             let errs = p.parse_braced_name_list()?
-            if !errs.is_empty() && error_type.is_empty() {
-                error_type = leaf_name(errs[0])
+            for e in errs {
+                let leaf = leaf_name(e)
+                if e == "std.tasks.Cancelled" {
+                    fails_cancelled = true
+                } else if e == "Cancelled" {
+                    fails_cancelled = true
+                    bare_cancelled_fail = true
+                } else if error_type.is_empty() {
+                    error_type = leaf
+                }
             }
         } else {
             break
         }
     }
 
-    ParsedSig { owner, name: fn_name, params, ret, error_type, needs_services }
+    ParsedSig {
+        owner
+        name: fn_name
+        params
+        ret
+        error_type
+        needs_services
+        needs_tasks
+        fails_cancelled
+        bare_cancelled_fail
+    }
 }
 
 /// Parses struct fields inside `{ ... }` (used for `Data` structs and named-field enum variants).
@@ -957,9 +999,11 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                         } else {
                             let _ = p.eat(.Semi)
                         }
+                        let op_params: Vec<ParamDef> = []
+                        for prm in sig.params { op_params.push(prm.def.clone()) }
                         ops.push(ServiceOpDef {
                             name: sig.name
-                            params: sig.params
+                            params: op_params
                             ret: sig.ret
                             error_type: sig.error_type
                             doc: join_docs(op_docs)
@@ -991,25 +1035,62 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
             }
 
             let doc = join_docs(attrs.doc_lines)
+            if attrs.is_async && attrs.is_stream {
+                fail p.err(item_line, "cannot derive both plasma_rt.Async and plasma_rt.Stream on '${sig.name}'")
+            }
+            if !attrs.is_stream {
+                for prm in sig.params {
+                    if prm.def.ty.name == "__plasma_stream_sink__" {
+                        fail p.err(item_line, "plasma_rt.StreamSink<T> parameter on '${sig.name}' requires @derive(plasma_rt.Stream)")
+                    }
+                }
+            }
+            let effective_err = if sig.error_type.is_empty() && sig.bare_cancelled_fail && c.find_error("Cancelled").is_some() {
+                "Cancelled"
+            } else {
+                sig.error_type.clone()
+            }
+            let effective_cancelled = if effective_err == "Cancelled" { false } else { sig.fails_cancelled }
             if !sig.owner.is_empty() {
                 let obj_idx = ensure_object(mut c, sig.owner)
                 let kind = MethodKind.Method
                 let method_params: Vec<ParamDef> = []
+                let method_ret = sig.ret.clone()
+                let uses_stream_sink = false
+                let sink_param_pos: i64 = -1
+                let sink_is_move = false
 
                 if attrs.is_stream {
                     kind = .Stream
-                    for prm in sig.params {
-                        if leaf_name(prm.ty.name) != sig.owner {
-                            method_params.push(prm.clone())
-                        }
+                    if sig.params.is_empty() || leaf_name(sig.params[0].def.ty.name) != sig.owner {
+                        fail p.err(item_line, "@derive(plasma_rt.Stream) method '${sig.owner}.${sig.name}' must take receiver '${sig.owner}' as its first parameter")
                     }
-                } else if sig.params.is_empty() || leaf_name(sig.params[0].ty.name) != sig.owner {
-                    kind = .Constructor
-                    method_params = sig.params
-                } else {
-                    kind = if sig.params[0].is_mut { .MutMethod } else { .Method }
+                    if sig.params[0].def.is_mut {
+                        fail p.err(item_line, "@derive(plasma_rt.Stream) method '${sig.owner}.${sig.name}' cannot take a mutable receiver; use an immutable receiver")
+                    }
+                    let non_recv_idx: i64 = 0
                     for idx in 1..sig.params.len() {
-                        method_params.push(sig.params[idx].clone())
+                        let prm = sig.params[idx]
+                        if prm.def.ty.name == "__plasma_stream_sink__" && prm.def.ty.args.len() >= 1 {
+                            if uses_stream_sink {
+                                fail p.err(item_line, "multiple plasma_rt.StreamSink<T> parameters on '${sig.owner}.${sig.name}' are not supported")
+                            }
+                            uses_stream_sink = true
+                            sink_param_pos = non_recv_idx
+                            sink_is_move = prm.is_move
+                            method_ret = prm.def.ty.args[0].clone()
+                        } else {
+                            method_params.push(prm.def.clone())
+                        }
+                        non_recv_idx += 1
+                    }
+                } else if sig.params.is_empty() || leaf_name(sig.params[0].def.ty.name) != sig.owner {
+                    kind = .Constructor
+                    for prm in sig.params { method_params.push(prm.def.clone()) }
+                } else {
+                    kind = if sig.params[0].def.is_mut { .MutMethod } else { .Method }
+                    for idx in 1..sig.params.len() {
+                        method_params.push(sig.params[idx].def.clone())
                     }
                 }
 
@@ -1017,23 +1098,60 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                     name: sig.name
                     kind
                     params: method_params
-                    ret: sig.ret
-                    error_type: sig.error_type
+                    ret: method_ret
+                    error_type: effective_err
                     needs_services: sig.needs_services
                     is_async: attrs.is_async
+                    uses_stream_sink
+                    sink_param_pos
+                    sink_is_move
+                    needs_tasks: sig.needs_tasks
+                    fails_cancelled: effective_cancelled
                     doc
                 })
             } else {
                 if has_fn_name(c, sig.name) {
                     fail p.err(item_line, "duplicate exported function '${sig.name}' in package")
                 }
+                let fn_params: Vec<ParamDef> = []
+                let fn_ret = sig.ret.clone()
+                let uses_stream_sink = false
+                let sink_param_pos: i64 = -1
+                let sink_is_move = false
+                if attrs.is_stream {
+                    for idx in 0..sig.params.len() {
+                        let prm = sig.params[idx]
+                        if prm.def.ty.name == "__plasma_stream_sink__" && prm.def.ty.args.len() >= 1 {
+                            if uses_stream_sink {
+                                fail p.err(item_line, "multiple plasma_rt.StreamSink<T> parameters on '${sig.name}' are not supported")
+                            }
+                            uses_stream_sink = true
+                            sink_param_pos = idx.to_i64()
+                            sink_is_move = prm.is_move
+                            fn_ret = prm.def.ty.args[0].clone()
+                        } else {
+                            fn_params.push(prm.def.clone())
+                        }
+                    }
+                    if !uses_stream_sink {
+                        fail p.err(item_line, "standalone @derive(plasma_rt.Stream) function '${sig.name}' must accept a plasma_rt.StreamSink<T> parameter")
+                    }
+                } else {
+                    for prm in sig.params { fn_params.push(prm.def.clone()) }
+                }
                 c.functions.push(FnDef {
                     name: sig.name
-                    params: sig.params
-                    ret: sig.ret
-                    error_type: sig.error_type
+                    params: fn_params
+                    ret: fn_ret
+                    error_type: effective_err
                     needs_services: sig.needs_services
                     is_async: attrs.is_async
+                    is_stream: attrs.is_stream
+                    uses_stream_sink
+                    sink_param_pos
+                    sink_is_move
+                    needs_tasks: sig.needs_tasks
+                    fails_cancelled: effective_cancelled
                     doc
                 })
             }
@@ -1079,7 +1197,31 @@ pub fn parse_blood_files(files: Vec<SourceFile>, fallback_module: str) -> Contra
     }
     c.finalize()
     validate_service_ops(c)?
+    validate_async_and_streams(c)?
     c
+}
+
+priv fn validate_async_and_streams(c: Contract) fails { ParseError } {
+    for f in c.functions {
+        if (f.is_async || f.uses_stream_sink) && !f.needs_services.is_empty() {
+            fail ParseError {
+                file: ""
+                line: 0
+                message: "async or StreamSink function '${f.name}' cannot combine with foreign @derive(plasma_rt.Service) needs; host vtables are call-scoped and Blood Thread.spawn workers cannot provide std.Unsafe"
+            }
+        }
+    }
+    for o in c.objects {
+        for m in o.methods {
+            if (m.is_async || m.uses_stream_sink) && !m.needs_services.is_empty() {
+                fail ParseError {
+                    file: ""
+                    line: 0
+                    message: "async or StreamSink method '${o.name}.${m.name}' cannot combine with foreign @derive(plasma_rt.Service) needs; host vtables are call-scoped and Blood Thread.spawn workers cannot provide std.Unsafe"
+                }
+            }
+        }
+    }
 }
 
 priv fn type_contains_object(t: TypeRef) -> bool {

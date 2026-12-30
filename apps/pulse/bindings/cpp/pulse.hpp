@@ -6,14 +6,17 @@
 
 #include "pulse.h"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -280,6 +283,20 @@ public:
     void reset() noexcept { if (handle_ != 0) { ::pulse_pulse_board_drop(handle_); handle_ = 0; } }
     uint64_t raw_handle() const noexcept { return handle_; }
 
+    class Watcher {
+        uint64_t obj_handle_ = 0;
+        std::atomic<uint64_t> watch_handle_{0};
+    public:
+        Watcher(uint64_t obj_h, uint64_t wh) noexcept : obj_handle_(obj_h), watch_handle_(wh) {}
+        Watcher(const Watcher&) = delete;
+        Watcher& operator=(const Watcher&) = delete;
+        Watcher(Watcher&& o) noexcept : obj_handle_(std::exchange(o.obj_handle_, 0)), watch_handle_(o.watch_handle_.exchange(0, std::memory_order_acq_rel)) {}
+        Watcher& operator=(Watcher&& o) noexcept { if (this != &o) { close(); obj_handle_ = std::exchange(o.obj_handle_, 0); watch_handle_.store(o.watch_handle_.exchange(0, std::memory_order_acq_rel), std::memory_order_release); } return *this; }
+        ~Watcher() noexcept { close(); }
+        uint64_t wait_next() const noexcept { uint64_t wh = watch_handle_.load(std::memory_order_acquire); return wh ? ::pulse_watch_next(wh) : 0; }
+        void close() noexcept { uint64_t wh = watch_handle_.exchange(0, std::memory_order_acq_rel); if (wh != 0) { ::pulse_pulse_board_unwatch(obj_handle_, wh); } }
+    };
+    Watcher watch() const noexcept { return Watcher(handle_, ::pulse_pulse_board_watch(handle_)); }
     static PulseBoard create(std::string_view name) {
         detail::WireWriter w;
         w.write_str(name);

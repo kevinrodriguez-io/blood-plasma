@@ -159,3 +159,39 @@ pub fn Ledger.deposit_audited(mut l: Ledger, amount: i64, memo: str) -> str need
     l.notes.push(memo.clone())
     "${receipt}|bal=${l.balance_cents}"
 }
+
+/// Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+/// Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+@derive(plasma_rt.Async)
+pub fn fetch_quote_async(symbol: str, delay_ms: u64) -> str needs { std.tasks.Tasks } fails { LedgerError, std.tasks.Cancelled } {
+    if symbol.is_empty() { fail .InvalidAmount }
+    if delay_ms > 0 {
+        std.tasks.sleep(std.time.millis(delay_ms.to_i64()))?
+    }
+    "QUOTE:${symbol}@${delay_ms}ms"
+}
+
+/// Push-driven bounded candle stream with backpressure and immediate foreign wakeups.
+@derive(plasma_rt.Stream)
+pub fn stream_ticks(symbol: str, count: u32, interval_ms: u64, sink: plasma_rt.StreamSink<Candle>) needs { std.tasks.Tasks } {
+    let base: f64 = if symbol.is_empty() { 10.0 } else { 100.0 }
+    for i in 0..count.to_u64() {
+        let off = i.to_f64()
+        let c = Candle {
+            ts: (i + 1).to_i64()
+            open: base + off
+            close: base + off + 0.5
+        }
+        if !sink.send(c) { break }
+        if interval_ms > 0 && i + 1 < count.to_u64() {
+            std.tasks.sleep(std.time.millis(interval_ms.to_i64())) catch { std.tasks.Cancelled { .. } => break }
+        }
+    }
+}
+
+/// Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+/// immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
+@derive(plasma_rt.Stream)
+pub fn Ledger.events(l: Ledger) -> AccountSnapshot {
+    l.snapshot()
+}

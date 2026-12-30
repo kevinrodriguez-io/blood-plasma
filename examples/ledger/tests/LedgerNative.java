@@ -18,6 +18,17 @@ public final class LedgerNative {
     public static native byte[] ledger_ledger_large_report(long handle, byte[] input);
     public static native byte[] ledger_ledger_deposit_audited(long handle, Object auditSink, byte[] input);
     public static native int ledger_ledger_drop(long handle);
+    public static native int asyncCancel(long handle);
+    public static native byte[] asyncAwait(long handle);
+    public static native int asyncFree(long handle);
+    public static native byte[] streamNext(long subHandle);
+    public static native int streamClose(long subHandle);
+    public static native int streamFree(long subHandle);
+    public static native long watchNext(long watchHandle);
+    public static native long ledger_fetch_quote_async_start(byte[] input);
+    public static native long ledger_stream_ticks_subscribe(byte[] input, int capacity);
+    public static native long ledger_ledger_watch(long handle);
+    public static native int ledger_ledger_unwatch(long handle, long watchHandle);
 
     static final class JavaAuditSink {
         int feeCalls = 0;
@@ -189,7 +200,57 @@ public final class LedgerNative {
             throw new AssertionError("post-crash JNI deposit_audited failed: " + rec);
         }
 
+        // Zero-polling JNI async, CancellationException on cancel, bounded push streams & watch
+        long ah = ledger_fetch_quote_async_start(packStrI64("BTC", 5L));
+        if (ah == 0L) throw new AssertionError("JNI async start failed");
+        String quote = readOkStr(asyncAwait(ah));
+        if (!"QUOTE:BTC@5ms".equals(quote)) throw new AssertionError("JNI async quote mismatch: " + quote);
+
+        long t0 = System.nanoTime();
+        long slowH = ledger_fetch_quote_async_start(packStrI64("SLOW", 10000L));
+        Thread canceller = new Thread(() -> {
+            try { Thread.sleep(25); } catch (InterruptedException ignored) {}
+            asyncCancel(slowH);
+        });
+        canceller.start();
+        boolean sawCancel = false;
+        try {
+            asyncAwait(slowH);
+        } catch (java.util.concurrent.CancellationException e) {
+            sawCancel = true;
+        }
+        try { canceller.join(); } catch (InterruptedException ignored) {}
+        if (!sawCancel) throw new AssertionError("Expected CancellationException from JNI asyncAwait");
+        if ((System.nanoTime() - t0) > 2_000_000_000L) throw new AssertionError("JNI cancel took too long");
+
+        byte[] sb = "BTC".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer sbb = ByteBuffer.allocate(4 + sb.length + 4 + 8).order(ByteOrder.LITTLE_ENDIAN);
+        sbb.putInt(sb.length).put(sb).putInt(5).putLong(0L);
+        long sub = ledger_stream_ticks_subscribe(sbb.array(), 2);
+        if (sub == 0L) throw new AssertionError("JNI stream subscribe failed");
+        int ticks = 0;
+        while (true) {
+            byte[] frame = streamNext(sub);
+            if (frame == null) break;
+            ticks++;
+            long ts = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getLong();
+            if (ts != ticks) throw new AssertionError("JNI stream ts mismatch: " + ts);
+        }
+        if (ticks != 5) throw new AssertionError("JNI stream expected 5 ticks, got " + ticks);
+        if (streamFree(sub) != 1) throw new AssertionError("JNI streamFree failed");
+
+        long wh = ledger_ledger_watch(handle);
+        if (wh == 0L) throw new AssertionError("JNI watch failed");
+        long[] watchRev = new long[] { 0L };
+        Thread wth = new Thread(() -> { watchRev[0] = watchNext(wh); });
+        wth.start();
+        try { Thread.sleep(10); } catch (InterruptedException ignored) {}
+        ledger_ledger_deposit(handle, packI64Str(50L, "jni-watch"));
+        try { wth.join(); } catch (InterruptedException ignored) {}
+        if (watchRev[0] <= 0L) throw new AssertionError("JNI watchNext did not wake on deposit");
+        if (ledger_ledger_unwatch(handle, wh) != 1) throw new AssertionError("JNI unwatch failed");
+
         if (ledger_ledger_drop(handle) != 1) throw new AssertionError("drop failed");
-        System.out.println("PASS: JVM/Kotlin JNI native bridge live test (with bidirectional services, reverse spill, errors & re-entrancy)!");
+        System.out.println("PASS: JVM/Kotlin JNI native bridge live test (with services, async/cancel, push streams & watch)!");
     }
 }

@@ -10,6 +10,23 @@ const TS_WIRE_RUNTIME_TMPL: str = r#"
 
 export const PLASMA_ABI_HASH = 0x{{abi_hash_hex}}n;
 export const PLASMA_WIRE_VERSION = 1;
+{{#if has_async}}
+
+function plasmaAbortError() {
+  return typeof DOMException !== "undefined"
+    ? new DOMException("Blood Plasma operation aborted", "AbortError")
+    : Object.assign(new Error("Blood Plasma operation aborted"), { name: "AbortError" });
+}
+{{else}}
+{{#if has_sink_streams}}
+
+function plasmaAbortError() {
+  return typeof DOMException !== "undefined"
+    ? new DOMException("Blood Plasma operation aborted", "AbortError")
+    : Object.assign(new Error("Blood Plasma operation aborted"), { name: "AbortError" });
+}
+{{/if}}
+{{/if}}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
@@ -114,6 +131,22 @@ export interface {{mod_pascal}}WasmExports {
   {{pfx}}_buf_drain(handle: bigint, dstPtr: number, dstLen: number): bigint;
   {{pfx}}_buf_free(handle: bigint): number;
   {{pfx}}_buf_create(ptr: number, len: number): bigint;
+{{#if has_async}}
+  {{pfx}}_async_cancel(handle: bigint): number;
+  {{pfx}}_async_await(handle: bigint, outPtr: number, outCap: number, outWrittenPtr: number, outHandlePtr: number): number;
+  {{pfx}}_async_poll(handle: bigint, outPtr: number, outCap: number, outWrittenPtr: number, outHandlePtr: number): number;
+  {{pfx}}_async_free(handle: bigint): number;
+{{/if}}
+{{#if has_sink_streams}}
+  {{pfx}}_stream_next(subHandle: bigint, outPtr: number, outCap: number, outWrittenPtr: number, outHandlePtr: number): number;
+  {{pfx}}_stream_try_next(subHandle: bigint, outPtr: number, outCap: number, outWrittenPtr: number, outHandlePtr: number): number;
+  {{pfx}}_stream_close(subHandle: bigint): number;
+  {{pfx}}_stream_free(subHandle: bigint): number;
+{{/if}}
+{{#if has_watch_objects}}
+  {{pfx}}_watch_next(watchHandle: bigint): bigint;
+  {{pfx}}_watch_try_next(watchHandle: bigint): bigint;
+{{/if}}
   [sym: string]: unknown;
 }
 "#
@@ -163,6 +196,140 @@ callWire(sym, input, handle, vtPtrs = []) {
     if (metaPtr !== 0) e.blood_free(metaPtr, 16);
   }
 }
+{{#if has_async}}
+
+{{#if is_ts}}
+callAsyncStart(sym: string, input: Uint8Array, handle?: bigint, vtPtrs: readonly number[] = []): bigint {
+{{else}}
+callAsyncStart(sym, input, handle, vtPtrs = []) {
+{{/if}}
+  const e = this.exports;
+  let inPtr = 0;
+  try {
+    if (input.length > 0) {
+      inPtr = e.blood_alloc(input.length, 16) >>> 0;
+      if (inPtr === 0) throw new Error("Plasma WASM allocation failed (async input)");
+      new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+    }
+    {{#if is_ts}}
+    const fn = e[sym] as (...args: unknown[]) => bigint;
+    {{else}}
+    const fn = e[sym];
+    {{/if}}
+    const h = handle !== undefined
+      ? fn(handle, ...vtPtrs, inPtr, input.length)
+      : fn(...vtPtrs, inPtr, input.length);
+    return BigInt.asUintN(64, h);
+  } finally {
+    if (inPtr !== 0) e.blood_free(inPtr, input.length);
+  }
+}
+
+{{#if is_ts}}
+async drainAsync(asyncHandle: bigint, signal?: AbortSignal): Promise<Uint8Array> {
+{{else}}
+async drainAsync(asyncHandle, signal) {
+{{/if}}
+  const e = this.exports;
+  if (asyncHandle === 0n) throw new Error("Blood Plasma async start failed");
+  if (signal?.aborted) { e.{{pfx}}_async_free(asyncHandle); throw plasmaAbortError(); }
+  const onAbort = () => { e.{{pfx}}_async_cancel(asyncHandle); };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const outCap = 4096;
+  let outPtr = 0, metaPtr = 0;
+  let consumed = false;
+  try {
+    await Promise.resolve();
+    if (signal?.aborted) throw plasmaAbortError();
+    outPtr = e.blood_alloc(outCap, 16) >>> 0;
+    metaPtr = e.blood_alloc(16, 8) >>> 0;
+    if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (async scratch)");
+    consumed = true;
+    const st = e.{{pfx}}_async_await(asyncHandle, outPtr, outCap, metaPtr, metaPtr + 8);
+    const dv = new DataView(e.memory.buffer);
+    const written = Number(dv.getBigUint64(metaPtr, true));
+    const spill = dv.getBigUint64(metaPtr + 8, true);
+    if (st === 6) { if (spill !== 0n) e.{{pfx}}_buf_free(spill); throw plasmaAbortError(); }
+    if (st !== 0) { if (spill !== 0n) e.{{pfx}}_buf_free(spill); throw new Error(`Plasma async FFI error ${st}`); }
+    if (spill === 0n) return new Uint8Array(e.memory.buffer, outPtr, written).slice();
+    let bigPtr = 0;
+    try {
+      bigPtr = e.blood_alloc(written, 16) >>> 0;
+      if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (async spill)");
+      e.{{pfx}}_buf_drain(spill, bigPtr, written);
+      return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
+    } catch (err) { if (bigPtr === 0) e.{{pfx}}_buf_free(spill); throw err; }
+    finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    if (!consumed) e.{{pfx}}_async_free(asyncHandle);
+    if (outPtr !== 0) e.blood_free(outPtr, outCap);
+    if (metaPtr !== 0) e.blood_free(metaPtr, 16);
+  }
+}
+{{/if}}
+{{#if has_sink_streams}}
+
+{{#if is_ts}}
+callStreamSubscribe(sym: string, input: Uint8Array, capacity: number, handle?: bigint, vtPtrs: readonly number[] = []): bigint {
+{{else}}
+callStreamSubscribe(sym, input, capacity, handle, vtPtrs = []) {
+{{/if}}
+  const e = this.exports;
+  let inPtr = 0;
+  try {
+    if (input.length > 0) {
+      inPtr = e.blood_alloc(input.length, 16) >>> 0;
+      if (inPtr === 0) throw new Error("Plasma WASM allocation failed (stream input)");
+      new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+    }
+    {{#if is_ts}}
+    const fn = e[sym] as (...args: unknown[]) => bigint;
+    {{else}}
+    const fn = e[sym];
+    {{/if}}
+    const h = handle !== undefined
+      ? fn(handle, ...vtPtrs, inPtr, input.length, capacity >>> 0)
+      : fn(...vtPtrs, inPtr, input.length, capacity >>> 0);
+    return BigInt.asUintN(64, h);
+  } finally {
+    if (inPtr !== 0) e.blood_free(inPtr, input.length);
+  }
+}
+
+{{#if is_ts}}
+tryNextStreamFrame(subHandle: bigint): { status: number; frame: Uint8Array | null } {
+{{else}}
+tryNextStreamFrame(subHandle) {
+{{/if}}
+  const e = this.exports;
+  const outCap = 4096;
+  let outPtr = 0, metaPtr = 0;
+  try {
+    outPtr = e.blood_alloc(outCap, 16) >>> 0;
+    metaPtr = e.blood_alloc(16, 8) >>> 0;
+    if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (stream scratch)");
+    const st = e.{{pfx}}_stream_try_next(subHandle, outPtr, outCap, metaPtr, metaPtr + 8);
+    const dv = new DataView(e.memory.buffer);
+    const written = Number(dv.getBigUint64(metaPtr, true));
+    const spill = dv.getBigUint64(metaPtr + 8, true);
+    if (st === 3) { if (spill !== 0n) e.{{pfx}}_buf_free(spill); throw new Error("Plasma stream spill allocation failed"); }
+    if (st !== 1) { if (spill !== 0n) e.{{pfx}}_buf_free(spill); return { status: st, frame: null }; }
+    if (spill === 0n) return { status: 1, frame: new Uint8Array(e.memory.buffer, outPtr, written).slice() };
+    let bigPtr = 0;
+    try {
+      bigPtr = e.blood_alloc(written, 16) >>> 0;
+      if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (stream spill)");
+      e.{{pfx}}_buf_drain(spill, bigPtr, written);
+      return { status: 1, frame: new Uint8Array(e.memory.buffer, bigPtr, written).slice() };
+    } catch (err) { if (bigPtr === 0) e.{{pfx}}_buf_free(spill); throw err; }
+    finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+  } finally {
+    if (outPtr !== 0) e.blood_free(outPtr, outCap);
+    if (metaPtr !== 0) e.blood_free(metaPtr, 16);
+  }
+}
+{{/if}}
 "#
 
 const TS_CB_FINISH_TMPL: str = r#"
@@ -443,6 +610,28 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
     // Standalone functions on Module
     for lf in m.functions {
         let f = lf.def
+        if lf.is_async {
+            let base_ps = if is_ts { ts_param_sig_with_svcs(f.params, lf.svcs) } else { js_param_names_with_svcs(f.params, lf.svcs) }
+            let sep = if base_ps.is_empty() { "" } else { ", " }
+            let opt_p = if is_ts { "options?: { signal?: AbortSignal }" } else { "options" }
+            let rt = if is_ts { ": Promise<${ts_type(f.ret)}>" } else { "" }
+            w.open("async ${to_camel(f.name)}(${base_ps}${sep}${opt_p})${rt} {")
+            emit_ts_async_body(mut w, "this", f.c_symbol, f.params, lf.svcs, f.error_type, f.ret, "", is_ts)
+            w.close("}")
+            w.blank()
+            continue
+        }
+        if lf.uses_stream_sink {
+            let base_ps = if is_ts { ts_param_sig_with_svcs(f.params, lf.svcs) } else { js_param_names_with_svcs(f.params, lf.svcs) }
+            let sep = if base_ps.is_empty() { "" } else { ", " }
+            let opt_p = if is_ts { "options?: { signal?: AbortSignal; capacity?: number }" } else { "options" }
+            let rt = if is_ts { ": AsyncGenerator<${ts_type(f.ret)}, void, void>" } else { "" }
+            w.open("async *${to_camel(f.name)}(${base_ps}${sep}${opt_p})${rt} {")
+            emit_ts_sink_stream_body(mut w, m, "this", f.c_symbol, f.params, lf.svcs, f.ret, is_ts)
+            w.close("}")
+            w.blank()
+            continue
+        }
         let ps = if is_ts { ts_param_sig_with_svcs(f.params, lf.svcs) } else { js_param_names_with_svcs(f.params, lf.svcs) }
         let rt = if is_ts { ": ${ts_type(f.ret)}" } else { "" }
         w.open("${to_camel(f.name)}(${ps})${rt} {")
@@ -458,6 +647,16 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         for lm in lo.methods {
             let md = lm.def
             if md.kind != .Constructor { continue }
+            if lm.is_async {
+                let base_ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
+                let sep = if base_ps.is_empty() { "" } else { ", " }
+                let opt_p = if is_ts { "options?: { signal?: AbortSignal }" } else { "options" }
+                let rt = if is_ts { ": Promise<${lo.name}>" } else { "" }
+                w.open("async create${lo.name}(${base_ps}${sep}${opt_p})${rt} {")
+                emit_ts_async_body(mut w, "this", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, lo.name, is_ts)
+                w.close("}")
+                continue
+            }
             let ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
             let rt = if is_ts { ": ${lo.name}" } else { "" }
             w.open("create${lo.name}(${ps})${rt} {")
@@ -481,13 +680,43 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             w.line("if (this.handle !== 0n) { (this.mod.exports.${lo.drop_sym} as (h: bigint) => number)(this.handle); this.handle = 0n; }")
             w.close("}")
             w.line("[Symbol.dispose](): void { this.close(); }")
+            if lo.has_watch {
+                w.line("watch(): bigint { return BigInt.asUintN(64, (this.mod.exports.${lo.watch_sym} as (h: bigint) => bigint)(this.handle)); }")
+                w.line("watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod.exports.${m.sym_watch_try_next}(watchHandle)); }")
+                w.line("unwatch(watchHandle: bigint): void { (this.mod.exports.${lo.unwatch_sym} as (h: bigint, wh: bigint) => number)(this.handle, watchHandle); }")
+            }
         } else {
             w.line("constructor(mod, handle) { this.mod = mod; this.handle = handle; }")
             w.line("close() { if (this.handle !== 0n) { this.mod.exports.${lo.drop_sym}(this.handle); this.handle = 0n; } }")
+            if lo.has_watch {
+                w.line("watch() { return BigInt.asUintN(64, this.mod.exports.${lo.watch_sym}(this.handle)); }")
+                w.line("watchTryNext(watchHandle) { return BigInt.asUintN(64, this.mod.exports.${m.sym_watch_try_next}(watchHandle)); }")
+                w.line("unwatch(watchHandle) { this.mod.exports.${lo.unwatch_sym}(this.handle, watchHandle); }")
+            }
         }
         for lm in lo.methods {
             let md = lm.def
             if md.kind == .Constructor { continue }
+            if lm.is_async {
+                let base_ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
+                let sep = if base_ps.is_empty() { "" } else { ", " }
+                let opt_p = if is_ts { "options?: { signal?: AbortSignal }" } else { "options" }
+                let rt = if is_ts { ": Promise<${ts_type(md.ret)}>" } else { "" }
+                w.open("async ${to_camel(md.name)}(${base_ps}${sep}${opt_p})${rt} {")
+                emit_ts_async_body(mut w, "this.mod", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, "", is_ts)
+                w.close("}")
+                continue
+            }
+            if lm.uses_stream_sink {
+                let base_ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
+                let sep = if base_ps.is_empty() { "" } else { ", " }
+                let opt_p = if is_ts { "options?: { signal?: AbortSignal; capacity?: number }" } else { "options" }
+                let rt = if is_ts { ": AsyncGenerator<${ts_type(md.ret)}, void, void>" } else { "" }
+                w.open("async *${to_camel(md.name)}(${base_ps}${sep}${opt_p})${rt} {")
+                emit_ts_sink_stream_body(mut w, m, "this.mod", md.c_symbol, md.params, lm.svcs, md.ret, is_ts)
+                w.close("}")
+                continue
+            }
             let ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
             let rt = if is_ts { ": ${ts_type(md.ret)}" } else { "" }
             w.open("${to_camel(md.name)}(${ps})${rt} {")
@@ -504,6 +733,101 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
     }
 
     w.finish()
+}
+
+priv fn emit_ts_async_body(
+    mut w: CodeWriter,
+    mod_expr: str,
+    sym: str,
+    params: Vec<ParamDef>,
+    svcs: Vec<str>,
+    error_type: str,
+    ret: TypeRef,
+    ctor_cls: str,
+    is_ts: bool,
+) {
+    let is_method = mod_expr == "this.mod"
+    let vt_list = ts_vt_args_list(svcs)
+    let start_tail = if is_method {
+        if vt_list.is_empty() { ", this.handle" } else { ", this.handle, [${vt_list}]" }
+    } else {
+        if vt_list.is_empty() { "" } else { ", undefined, [${vt_list}]" }
+    }
+    w.line("if (options?.signal?.aborted) throw plasmaAbortError();")
+    w.line("const w = new PlasmaWireWriter();")
+    for p in params { emit_ts_write(mut w, to_camel(p.name), p.ty, 0) }
+    if svcs.is_empty() {
+        w.line("const asyncHandle = ${mod_expr}.callAsyncStart(\"${sym}_start\", w.finish()${start_tail});")
+    } else {
+        w.line("const asyncHandle = (() => {")
+        w.indent()
+        emit_ts_svc_wrap_open(mut w, mod_expr, svcs, true)
+        w.line("return ${mod_expr}.callAsyncStart(\"${sym}_start\", w.finish()${start_tail});")
+        emit_ts_svc_wrap_close(mut w, svcs)
+        w.close("})();")
+    }
+    w.line("const out = await ${mod_expr}.drainAsync(asyncHandle, options?.signal);")
+    if !error_type.is_empty() || !ctor_cls.is_empty() || ret.kind != .Unit {
+        w.line("const r = new PlasmaWireReader(out);")
+        if !error_type.is_empty() { w.line("if (r.readU8() !== 0) throw dec_${to_snake(error_type)}(r);") }
+        if !ctor_cls.is_empty() {
+            w.line("return new ${ctor_cls}(this, r.readU64());")
+        } else if ret.kind != .Unit {
+            w.line("return ${ts_or_js_read_expr(ret, is_ts)};")
+        }
+    } else {
+        w.line("void out;")
+    }
+}
+
+priv fn emit_ts_sink_stream_body(
+    mut w: CodeWriter,
+    m: LoweredModule,
+    mod_expr: str,
+    sym: str,
+    params: Vec<ParamDef>,
+    svcs: Vec<str>,
+    item_ty: TypeRef,
+    is_ts: bool,
+) {
+    let is_method = mod_expr == "this.mod"
+    let vt_list = ts_vt_args_list(svcs)
+    let sub_tail = if is_method {
+        if vt_list.is_empty() { ", this.handle" } else { ", this.handle, [${vt_list}]" }
+    } else {
+        if vt_list.is_empty() { "" } else { ", undefined, [${vt_list}]" }
+    }
+    w.line("if (options?.signal?.aborted) throw plasmaAbortError();")
+    w.line("const w = new PlasmaWireWriter();")
+    for p in params { emit_ts_write(mut w, to_camel(p.name), p.ty, 0) }
+    w.line("const cap = options?.capacity ?? 64;")
+    if svcs.is_empty() {
+        w.line("const sub = ${mod_expr}.callStreamSubscribe(\"${sym}_subscribe\", w.finish(), cap${sub_tail});")
+    } else {
+        w.line("const sub = (() => {")
+        w.indent()
+        emit_ts_svc_wrap_open(mut w, mod_expr, svcs, true)
+        w.line("return ${mod_expr}.callStreamSubscribe(\"${sym}_subscribe\", w.finish(), cap${sub_tail});")
+        emit_ts_svc_wrap_close(mut w, svcs)
+        w.close("})();")
+    }
+    w.line("if (sub === 0n) return;")
+    w.line("const onAbort = () => { ${mod_expr}.exports.${m.sym_stream_close}(sub); };")
+    w.line("options?.signal?.addEventListener(\"abort\", onAbort, { once: true });")
+    w.open("try {")
+    w.open("while (true) {")
+    w.line("if (options?.signal?.aborted) throw plasmaAbortError();")
+    w.line("const polled = ${mod_expr}.tryNextStreamFrame(sub);")
+    w.line("if (polled.status === 2 || polled.status === 0 || polled.frame === null) break;")
+    w.line("const r = new PlasmaWireReader(polled.frame);")
+    w.line("yield ${ts_or_js_read_expr(item_ty, is_ts)};")
+    w.close("}")
+    w.dedent()
+    w.open("} finally {")
+    w.line("options?.signal?.removeEventListener(\"abort\", onAbort);")
+    w.line("${mod_expr}.exports.${m.sym_stream_close}(sub);")
+    w.line("${mod_expr}.exports.${m.sym_stream_free}(sub);")
+    w.close("}")
 }
 
 priv fn emit_ts_call_body(

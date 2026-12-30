@@ -44,6 +44,14 @@ extern "C" {
 #define PLASMA_STATUS_ALLOC_FAILED 3u
 #define PLASMA_STATUS_REENTRANT 4u
 #define PLASMA_STATUS_CALLBACK_FAILED 5u
+#define PLASMA_STATUS_CANCELLED 6u
+#define PLASMA_STATUS_PENDING 7u
+{{#if has_sink_streams}}
+#define PLASMA_STREAM_POLL_EMPTY 0u
+#define PLASMA_STREAM_POLL_ITEM 1u
+#define PLASMA_STREAM_POLL_CLOSED 2u
+#define PLASMA_STREAM_POLL_ERROR 3u
+{{/if}}
 "#
 
 const C_RUNTIME_EXPORTS: str = r#"
@@ -54,6 +62,22 @@ uint32_t {{pfx}}_wire_version(void);
 uint64_t {{pfx}}_buf_drain(uint64_t handle, uint8_t *dst_ptr, size_t dst_len);
 uint32_t {{pfx}}_buf_free(uint64_t handle);
 uint64_t {{pfx}}_buf_create(const uint8_t *ptr, size_t len);
+{{#if has_async}}
+uint32_t {{pfx}}_async_cancel(uint64_t async_handle);
+uint32_t {{pfx}}_async_await(uint64_t async_handle, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+uint32_t {{pfx}}_async_poll(uint64_t async_handle, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+uint32_t {{pfx}}_async_free(uint64_t async_handle);
+{{/if}}
+{{#if has_sink_streams}}
+uint32_t {{pfx}}_stream_next(uint64_t sub_handle, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+uint32_t {{pfx}}_stream_try_next(uint64_t sub_handle, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);
+uint32_t {{pfx}}_stream_close(uint64_t sub_handle);
+uint32_t {{pfx}}_stream_free(uint64_t sub_handle);
+{{/if}}
+{{#if has_watch_objects}}
+uint64_t {{pfx}}_watch_next(uint64_t watch_handle);
+uint64_t {{pfx}}_watch_try_next(uint64_t watch_handle);
+{{/if}}
 "#
 
 const C_MODULEMAP_TMPL: str = r#"
@@ -113,7 +137,7 @@ pub fn gen_c_header(c: Contract) -> str {
         w.blank()
     }
 
-    // Bidirectional Foreign Service VTables (`@derive(plasma_rt.Service)`)
+    // Bidirectional Foreign Service VTables
     if m.has_services {
         w.line("#if UINTPTR_MAX != UINT64_MAX")
         w.line("#error \"Blood Plasma native service vtables require a 64-bit host (UINTPTR_MAX == UINT64_MAX)\"")
@@ -151,17 +175,31 @@ pub fn gen_c_header(c: Contract) -> str {
     w.emit_template(C_RUNTIME_EXPORTS, vars)
     w.blank()
 
-    // Standalone exported functions
+    // Standalone exported functions (sync, async, and push streams)
     for lf in m.functions {
-        emit_c_fn_decl(mut w, m.pfx, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
+        if lf.is_async {
+            emit_c_async_decl(mut w, m.pfx, lf.def.c_symbol, lf.svcs, false)
+        } else if lf.uses_stream_sink {
+            emit_c_stream_sub_decl(mut w, m.pfx, lf.def.c_symbol, lf.svcs, false)
+        } else {
+            emit_c_fn_decl(mut w, m.pfx, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
+        }
     }
 
     // Object lifecycle & methods
     for lo in m.objects {
         w.line("uint32_t ${lo.drop_sym}(uint64_t handle);")
+        if lo.has_watch {
+            w.line("uint64_t ${lo.watch_sym}(uint64_t handle);")
+            w.line("uint32_t ${lo.unwatch_sym}(uint64_t handle, uint64_t watch_handle);")
+        }
         for lm in lo.methods {
             let md = lm.def
-            if md.kind == .Constructor {
+            if lm.is_async {
+                emit_c_async_decl(mut w, m.pfx, md.c_symbol, lm.svcs, md.kind != .Constructor)
+            } else if lm.uses_stream_sink {
+                emit_c_stream_sub_decl(mut w, m.pfx, md.c_symbol, lm.svcs, true)
+            } else if md.kind == .Constructor {
                 if md.pass_mode != .Wire {
                     w.line("uint64_t ${md.c_symbol}(${c_direct_params(m.pfx, md.params, lm.svcs, false)});")
                 } else {
@@ -244,6 +282,26 @@ priv fn emit_c_wire_decl(mut w: CodeWriter, pfx: str, sym: str, svcs: Vec<str>, 
     }
     b.push_str("const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle")
     w.line("uint32_t ${sym}(${b.finish()});")
+}
+
+priv fn emit_c_async_decl(mut w: CodeWriter, pfx: str, sym: str, svcs: Vec<str>, include_handle: bool) {
+    let b = std.text.Builder.new()
+    if include_handle { b.push_str("uint64_t handle, ") }
+    for s in svcs {
+        b.push_str("const ${pfx}_${s}_vtable *vt_${to_snake(s)}, ")
+    }
+    b.push_str("const uint8_t *in_ptr, size_t in_len")
+    w.line("uint64_t ${sym}_start(${b.finish()});")
+}
+
+priv fn emit_c_stream_sub_decl(mut w: CodeWriter, pfx: str, sym: str, svcs: Vec<str>, include_handle: bool) {
+    let b = std.text.Builder.new()
+    if include_handle { b.push_str("uint64_t handle, ") }
+    for s in svcs {
+        b.push_str("const ${pfx}_${s}_vtable *vt_${to_snake(s)}, ")
+    }
+    b.push_str("const uint8_t *in_ptr, size_t in_len, uint32_t capacity")
+    w.line("uint64_t ${sym}_subscribe(${b.finish()});")
 }
 
 priv fn emit_c_fn_decl(

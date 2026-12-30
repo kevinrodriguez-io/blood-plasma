@@ -11,6 +11,13 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+{{#if has_async}}
+using System.Threading.Tasks;
+{{else}}
+{{#if has_streams}}
+using System.Threading.Tasks;
+{{/if}}
+{{/if}}
 
 namespace Blood.{{mod_pascal}};
 "#
@@ -75,10 +82,10 @@ internal static class PlasmaHelpers
     }
 }
 
-internal static unsafe class PlasmaTransport
+internal static class PlasmaTransport
 {
-    public delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
-    public static byte[] CallWire(ReadOnlySpan<byte> input, WireInvoker invoker)
+    public unsafe delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
+    public static unsafe byte[] CallWire(ReadOnlySpan<byte> input, WireInvoker invoker)
     {
         byte* scratch = stackalloc byte[4096];
         fixed (byte* inPtr = input)
@@ -94,6 +101,58 @@ internal static unsafe class PlasmaTransport
             return outArr;
         }
     }
+{{#if has_async}}
+    public unsafe delegate ulong AsyncStarter(byte* inPtr, nuint inLen);
+    public static unsafe ulong StartAsync(ReadOnlySpan<byte> input, AsyncStarter starter)
+    {
+        fixed (byte* inPtr = input)
+        {
+            return starter(inPtr, (nuint)input.Length);
+        }
+    }
+    private static unsafe byte[] AwaitAsyncBlocking(ulong handle, int[] doneFlag, CancellationToken ct)
+    {
+        byte* scratch = stackalloc byte[4096];
+        uint st = {{mod_pascal}}Plasma.Native.{{pfx}}_async_await(handle, scratch, 4096, out ulong written, out ulong spill);
+        Volatile.Write(ref doneFlag[0], 1);
+        if (st == 6u) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new OperationCanceledException(ct); }
+        if (st != 0) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException($"Plasma async FFI failed with status {st}"); }
+        if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
+        byte[] outArr;
+        try { outArr = new byte[(int)written]; } catch { {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw; }
+        fixed (byte* dst = outArr) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_drain(spill, dst, (nuint)outArr.Length);
+        return outArr;
+    }
+    public static async Task<byte[]> AwaitAsync(ulong handle, CancellationToken ct)
+    {
+        if (handle == 0) throw new InvalidOperationException("Blood Plasma async start failed");
+        var doneFlag = new int[1];
+        using var reg = ct.Register(() => { if (Volatile.Read(ref doneFlag[0]) == 0) {{mod_pascal}}Plasma.Native.{{pfx}}_async_cancel(handle); });
+        return await Task.Run(() => AwaitAsyncBlocking(handle, doneFlag, ct)).ConfigureAwait(false);
+    }
+{{/if}}
+{{#if has_sink_streams}}
+    public unsafe delegate ulong StreamSubscriber(byte* inPtr, nuint inLen, uint capacity);
+    public static unsafe ulong SubscribeStream(ReadOnlySpan<byte> input, uint capacity, StreamSubscriber subscriber)
+    {
+        fixed (byte* inPtr = input)
+        {
+            return subscriber(inPtr, (nuint)input.Length, capacity);
+        }
+    }
+    public static unsafe byte[]? StreamNext(ulong subHandle)
+    {
+        byte* scratch = stackalloc byte[4096];
+        uint st = {{mod_pascal}}Plasma.Native.{{pfx}}_stream_next(subHandle, scratch, 4096, out ulong written, out ulong spill);
+        if (st == 3u) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw new InvalidOperationException("Plasma stream spill allocation failed"); }
+        if (st != 1u) { if (spill != 0) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); return null; }
+        if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
+        byte[] outArr;
+        try { outArr = new byte[(int)written]; } catch { {{mod_pascal}}Plasma.Native.{{pfx}}_buf_free(spill); throw; }
+        fixed (byte* dst = outArr) {{mod_pascal}}Plasma.Native.{{pfx}}_buf_drain(spill, dst, (nuint)outArr.Length);
+        return outArr;
+    }
+{{/if}}
 }
 "#
 
@@ -117,7 +176,7 @@ return 0u;
 "#
 
 const CS_OBJECT_HEADER_TMPL: str = r#"
-public sealed unsafe class {{obj}} : IDisposable
+public sealed class {{obj}} : IDisposable
 {
     private long _handle;
     internal {{obj}}(ulong handle) { _handle = (long)handle; }
@@ -188,14 +247,44 @@ pub fn gen_csharp(c: Contract) -> str {
     w.line("[LibraryImport(LibName)] internal static partial ulong ${m.sym_buf_drain}(ulong handle, byte* dstPtr, nuint dstLen);")
     w.line("[LibraryImport(LibName)] internal static partial uint ${m.sym_buf_free}(ulong handle);")
     w.line("[LibraryImport(LibName)] internal static partial ulong ${m.sym_buf_create}(byte* ptr, nuint len);")
+    if m.has_async {
+        w.line("[LibraryImport(LibName)] internal static partial uint ${m.sym_async_cancel}(ulong handle);")
+        w.line("[LibraryImport(LibName)] internal static partial uint ${m.sym_async_await}(ulong handle, byte* outPtr, nuint outCap, out ulong outWritten, out ulong outHandle);")
+        w.line("[LibraryImport(LibName)] internal static partial uint ${m.sym_async_poll}(ulong handle, byte* outPtr, nuint outCap, out ulong outWritten, out ulong outHandle);")
+        w.line("[LibraryImport(LibName)] internal static partial uint ${m.sym_async_free}(ulong handle);")
+    }
+    if m.has_sink_streams {
+        w.line("[LibraryImport(LibName)] internal static partial uint ${m.sym_stream_next}(ulong subHandle, byte* outPtr, nuint outCap, out ulong outWritten, out ulong outHandle);")
+        w.line("[LibraryImport(LibName)] internal static partial uint ${m.sym_stream_try_next}(ulong subHandle, byte* outPtr, nuint outCap, out ulong outWritten, out ulong outHandle);")
+        w.line("[LibraryImport(LibName)] internal static partial uint ${m.sym_stream_close}(ulong subHandle);")
+        w.line("[LibraryImport(LibName)] internal static partial uint ${m.sym_stream_free}(ulong subHandle);")
+    }
+    if m.has_watch_objects {
+        w.line("[LibraryImport(LibName)] internal static partial ulong ${m.sym_watch_next}(ulong watchHandle);")
+        w.line("[LibraryImport(LibName)] internal static partial ulong ${m.sym_watch_try_next}(ulong watchHandle);")
+    }
     for lf in m.functions {
-        emit_cs_pinvoke(mut w, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
+        if lf.is_async {
+            emit_cs_async_pinvoke(mut w, lf.def.c_symbol, lf.svcs, false)
+        } else if lf.uses_stream_sink {
+            emit_cs_stream_pinvoke(mut w, lf.def.c_symbol, lf.svcs, false)
+        } else {
+            emit_cs_pinvoke(mut w, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
+        }
     }
     for lo in m.objects {
         w.line("[LibraryImport(LibName)] internal static partial uint ${lo.drop_sym}(ulong handle);")
+        if lo.has_watch {
+            w.line("[LibraryImport(LibName)] internal static partial ulong ${lo.watch_sym}(ulong handle);")
+            w.line("[LibraryImport(LibName)] internal static partial uint ${lo.unwatch_sym}(ulong handle, ulong watchHandle);")
+        }
         for lm in lo.methods {
             let md = lm.def
-            if md.kind == .Constructor {
+            if lm.is_async {
+                emit_cs_async_pinvoke(mut w, md.c_symbol, lm.svcs, md.kind != .Constructor)
+            } else if lm.uses_stream_sink {
+                emit_cs_stream_pinvoke(mut w, md.c_symbol, lm.svcs, true)
+            } else if md.kind == .Constructor {
                 if md.pass_mode != .Wire {
                     emit_cs_pinvoke(mut w, md.c_symbol, md.pass_mode, md.params, lm.svcs, TypeRef.prim(.U64), false)
                 } else {
@@ -209,7 +298,7 @@ pub fn gen_csharp(c: Contract) -> str {
     w.close("}")
     w.blank()
 
-    for lf in m.functions { emit_cs_fn(mut w, lf) }
+    for lf in m.functions { emit_cs_fn(mut w, m, lf) }
     w.close("}")
     w.blank()
 
@@ -308,7 +397,7 @@ pub fn gen_csharp(c: Contract) -> str {
     w.close("}")
     w.blank()
 
-    for lo in m.objects { emit_cs_object(mut w, m.mod_pascal, lo) }
+    for lo in m.objects { emit_cs_object(mut w, m, lo) }
 
     w.finish()
 }
@@ -486,6 +575,20 @@ priv fn emit_cs_service(mut w: CodeWriter, mod_pascal: str, pfx: str, ls: Lowere
     w.blank()
 }
 
+priv fn emit_cs_async_pinvoke(mut w: CodeWriter, sym: str, svcs: Vec<str>, include_handle: bool) {
+    let pfx_p = std.text.Builder.new()
+    if include_handle { pfx_p.push_str("ulong handle, ") }
+    for s in svcs { pfx_p.push_str("${s}VTable* vt_${to_snake(s)}, ") }
+    w.line("[LibraryImport(LibName)] internal static partial ulong ${sym}_start(${pfx_p.finish()}byte* inPtr, nuint inLen);")
+}
+
+priv fn emit_cs_stream_pinvoke(mut w: CodeWriter, sym: str, svcs: Vec<str>, include_handle: bool) {
+    let pfx_p = std.text.Builder.new()
+    if include_handle { pfx_p.push_str("ulong handle, ") }
+    for s in svcs { pfx_p.push_str("${s}VTable* vt_${to_snake(s)}, ") }
+    w.line("[LibraryImport(LibName)] internal static partial ulong ${sym}_subscribe(${pfx_p.finish()}byte* inPtr, nuint inLen, uint capacity);")
+}
+
 priv fn emit_cs_wire_pinvoke(mut w: CodeWriter, sym: str, svcs: Vec<str>, include_handle: bool) {
     let pfx_p = std.text.Builder.new()
     if include_handle { pfx_p.push_str("ulong handle, ") }
@@ -617,8 +720,117 @@ priv fn emit_cs_wire_body(mut w: CodeWriter, native_pfx: str, sym: str, params: 
     }
 }
 
-priv fn emit_cs_fn(mut w: CodeWriter, lf: LoweredFn) {
+priv fn emit_cs_async_start_helper(mut w: CodeWriter, native_pfx: str, sym: str, include_handle: bool) {
+    if include_handle {
+        w.line("private static unsafe ulong _Start_${sym}(ulong h, ReadOnlySpan<byte> input) => PlasmaTransport.StartAsync(input, (byte* ip, nuint il) => ${native_pfx}.${sym}_start(h, ip, il));")
+    } else {
+        w.line("private static unsafe ulong _Start_${sym}(ReadOnlySpan<byte> input) => PlasmaTransport.StartAsync(input, ${native_pfx}.${sym}_start);")
+    }
+}
+
+priv fn emit_cs_stream_sub_helper(mut w: CodeWriter, native_pfx: str, sym: str, include_handle: bool) {
+    if include_handle {
+        w.line("private static unsafe ulong _Sub_${sym}(ulong h, ReadOnlySpan<byte> input, uint capacity) => PlasmaTransport.SubscribeStream(input, capacity, (byte* ip, nuint il, uint cap) => ${native_pfx}.${sym}_subscribe(h, ip, il, cap));")
+    } else {
+        w.line("private static unsafe ulong _Sub_${sym}(ReadOnlySpan<byte> input, uint capacity) => PlasmaTransport.SubscribeStream(input, capacity, ${native_pfx}.${sym}_subscribe);")
+    }
+}
+
+priv fn emit_cs_async_body(mut w: CodeWriter, sym: str, params: Vec<ParamDef>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
+    w.line("ct.ThrowIfCancellationRequested();")
+    w.line("var w = new PlasmaWireWriter();")
+    for p in params { emit_cs_write(mut w, to_camel(p.name), p.ty, 0) }
+    if handle_expr.is_empty() {
+        w.line("ulong asyncHandle = _Start_${sym}(w.AsSpan());")
+    } else {
+        w.line("ulong asyncHandle = _Start_${sym}(${handle_expr}, w.AsSpan());")
+    }
+    let needs_bytes = !ctor_cls.is_empty() || ret.kind != .Unit || !error_type.is_empty()
+    if !needs_bytes {
+        w.line("_ = await PlasmaTransport.AwaitAsync(asyncHandle, ct).ConfigureAwait(false);")
+        return
+    }
+    w.line("var bytes = await PlasmaTransport.AwaitAsync(asyncHandle, ct).ConfigureAwait(false);")
+    if !ctor_cls.is_empty() {
+        w.open("static ${ctor_cls} Decode(byte[] data) {")
+        w.line("var r = new PlasmaWireReader(data);")
+        if !error_type.is_empty() { w.line("if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_${to_snake(error_type)}(ref r);") }
+        w.line("return new ${ctor_cls}(r.ReadU64());")
+        w.close("}")
+        w.line("return Decode(bytes);")
+    } else if ret.kind != .Unit {
+        w.open("static ${cs_type(ret)} Decode(byte[] data) {")
+        w.line("var r = new PlasmaWireReader(data);")
+        if !error_type.is_empty() { w.line("if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_${to_snake(error_type)}(ref r);") }
+        w.line("return ${cs_read_expr(ret)};")
+        w.close("}")
+        w.line("return Decode(bytes);")
+    } else {
+        w.open("static void Check(byte[] data) {")
+        w.line("var r = new PlasmaWireReader(data);")
+        w.line("if (r.ReadU8() != 0) throw PlasmaCodecs.Dec_${to_snake(error_type)}(ref r);")
+        w.close("}")
+        w.line("Check(bytes);")
+    }
+}
+
+priv fn emit_cs_sink_stream_body(mut w: CodeWriter, m: LoweredModule, native_pfx: str, sym: str, params: Vec<ParamDef>, handle_expr: str, item_ty: TypeRef) {
+    w.line("ct.ThrowIfCancellationRequested();")
+    w.line("var w = new PlasmaWireWriter();")
+    for p in params { emit_cs_write(mut w, to_camel(p.name), p.ty, 0) }
+    if handle_expr.is_empty() {
+        w.line("ulong sub = _Sub_${sym}(w.AsSpan(), capacity);")
+    } else {
+        w.line("ulong sub = _Sub_${sym}(${handle_expr}, w.AsSpan(), capacity);")
+    }
+    w.line("if (sub == 0) yield break;")
+    w.open("static ${cs_type(item_ty)} Decode(byte[] data) {")
+    w.line("var r = new PlasmaWireReader(data);")
+    w.line("return ${cs_read_expr(item_ty)};")
+    w.close("}")
+    w.open("try {")
+    w.line("using var reg = ct.Register(() => ${native_pfx}.${m.sym_stream_close}(sub));")
+    w.open("while (true) {")
+    w.line("ct.ThrowIfCancellationRequested();")
+    w.line("var frame = await Task.Run(() => PlasmaTransport.StreamNext(sub)).ConfigureAwait(false);")
+    w.open("if (frame is null) {")
+    w.line("ct.ThrowIfCancellationRequested();")
+    w.line("yield break;")
+    w.close("}")
+    w.line("yield return Decode(frame);")
+    w.close("}")
+    w.dedent()
+    w.open("} finally {")
+    w.line("${native_pfx}.${m.sym_stream_close}(sub);")
+    w.line("${native_pfx}.${m.sym_stream_free}(sub);")
+    w.close("}")
+}
+
+priv fn emit_cs_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let f = lf.def
+    if lf.is_async {
+        emit_cs_async_start_helper(mut w, "Native", f.c_symbol, false)
+        let base_ps = cs_param_sig_with_svcs(f.params, lf.svcs)
+        let sep = if base_ps.is_empty() { "" } else { ", " }
+        let ret_t = if lf.is_void { "Task" } else { "Task<${cs_type(f.ret)}>" }
+        w.line("public static async ${ret_t} ${to_pascal(f.name)}(${base_ps}${sep}CancellationToken ct = default)")
+        w.open("{")
+        emit_cs_async_body(mut w, f.c_symbol, f.params, "", f.error_type, f.ret, "")
+        w.close("}")
+        w.blank()
+        return
+    }
+    if lf.uses_stream_sink {
+        emit_cs_stream_sub_helper(mut w, "Native", f.c_symbol, false)
+        let base_ps = cs_param_sig_with_svcs(f.params, lf.svcs)
+        let sep = if base_ps.is_empty() { "" } else { ", " }
+        w.line("public static async IAsyncEnumerable<${cs_type(f.ret)}> ${to_pascal(f.name)}(${base_ps}${sep}uint capacity = 64u, [EnumeratorCancellation] CancellationToken ct = default)")
+        w.open("{")
+        emit_cs_sink_stream_body(mut w, m, "Native", f.c_symbol, f.params, "", f.ret)
+        w.close("}")
+        w.blank()
+        return
+    }
     w.line("public static unsafe ${cs_type(f.ret)} ${to_pascal(f.name)}(${cs_param_sig_with_svcs(f.params, lf.svcs)})")
     w.open("{")
     emit_cs_svc_open(mut w, lf.svcs)
@@ -632,7 +844,8 @@ priv fn emit_cs_fn(mut w: CodeWriter, lf: LoweredFn) {
     w.blank()
 }
 
-priv fn emit_cs_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
+priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
+    let mod_pascal = m.mod_pascal
     let native_pfx = "${mod_pascal}Plasma.Native"
     w.emit_template(CS_OBJECT_HEADER_TMPL, tmpl_vars([tmpl_kv("obj", lo.name), tmpl_kv("mod_pascal", mod_pascal), tmpl_kv("drop_sym", lo.drop_sym)]))
     w.blank()
@@ -642,7 +855,16 @@ priv fn emit_cs_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
         let ps = cs_param_sig_with_svcs(md.params, lm.svcs)
         if md.kind == .Constructor {
             let cname = if md.name == "new" { "Create" } else { to_pascal(md.name) }
-            w.line("public static ${lo.name} ${cname}(${ps})")
+            if lm.is_async {
+                emit_cs_async_start_helper(mut w, native_pfx, md.c_symbol, false)
+                let sep = if ps.is_empty() { "" } else { ", " }
+                w.line("public static async Task<${lo.name}> ${cname}(${ps}${sep}CancellationToken ct = default)")
+                w.open("{")
+                emit_cs_async_body(mut w, md.c_symbol, md.params, "", md.error_type, md.ret, lo.name)
+                w.close("}")
+                continue
+            }
+            w.line("public static unsafe ${lo.name} ${cname}(${ps})")
             w.open("{")
             emit_cs_svc_open(mut w, lm.svcs)
             if md.pass_mode != .Wire {
@@ -652,8 +874,27 @@ priv fn emit_cs_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
             }
             emit_cs_svc_close(mut w, lm.svcs)
             w.close("}")
+        } else if lm.is_async {
+            emit_cs_async_start_helper(mut w, native_pfx, md.c_symbol, true)
+            let sep = if ps.is_empty() { "" } else { ", " }
+            let ret_t = if lm.is_void { "Task" } else { "Task<${cs_type(md.ret)}>" }
+            w.line("public async ${ret_t} ${to_pascal(md.name)}(${ps}${sep}CancellationToken ct = default)")
+            w.open("{")
+            w.line("ulong h = RawHandle;")
+            w.line("if (h == 0) throw new ObjectDisposedException(nameof(${lo.name}));")
+            emit_cs_async_body(mut w, md.c_symbol, md.params, "h", md.error_type, md.ret, "")
+            w.close("}")
+        } else if lm.uses_stream_sink {
+            emit_cs_stream_sub_helper(mut w, native_pfx, md.c_symbol, true)
+            let sep = if ps.is_empty() { "" } else { ", " }
+            w.line("public async IAsyncEnumerable<${cs_type(md.ret)}> ${to_pascal(md.name)}(${ps}${sep}uint capacity = 64u, [EnumeratorCancellation] CancellationToken ct = default)")
+            w.open("{")
+            w.line("ulong h = RawHandle;")
+            w.line("if (h == 0) throw new ObjectDisposedException(nameof(${lo.name}));")
+            emit_cs_sink_stream_body(mut w, m, native_pfx, md.c_symbol, md.params, "h", md.ret)
+            w.close("}")
         } else {
-            w.line("public ${cs_type(md.ret)} ${to_pascal(md.name)}(${ps})")
+            w.line("public unsafe ${cs_type(md.ret)} ${to_pascal(md.name)}(${ps})")
             w.open("{")
             w.line("ulong h = RawHandle;")
             w.line("if (h == 0) throw new ObjectDisposedException(nameof(${lo.name}));")
@@ -665,6 +906,40 @@ priv fn emit_cs_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
             }
             emit_cs_svc_close(mut w, lm.svcs)
             w.close("}")
+            if md.kind == .Stream {
+                let sep = if ps.is_empty() { "" } else { ", " }
+                let call_args = std.text.Builder.new()
+                let ci: u64 = 0
+                for p in md.params { if ci > 0 { call_args.push_str(", ") }; call_args.push_str(to_camel(p.name)); ci += 1 }
+                for s in lm.svcs { if ci > 0 { call_args.push_str(", ") }; call_args.push_str(to_camel(s)); ci += 1 }
+                let ca = call_args.finish()
+                w.line("public async IAsyncEnumerable<${cs_type(md.ret)}> ${to_pascal(md.name)}Stream(${ps}${sep}[EnumeratorCancellation] CancellationToken ct = default)")
+                w.open("{")
+                w.line("ulong h = RawHandle;")
+                w.line("if (h == 0) throw new ObjectDisposedException(nameof(${lo.name}));")
+                w.line("long wh = (long)${native_pfx}.${lo.watch_sym}(h);")
+                w.line("if (wh == 0) yield break;")
+                w.line("void Unwatch() { long cur = Interlocked.Exchange(ref wh, 0); if (cur != 0) ${native_pfx}.${lo.unwatch_sym}(h, (ulong)cur); }")
+                w.open("try {")
+                w.line("using var reg = ct.Register(Unwatch);")
+                w.line("yield return ${to_pascal(md.name)}(${ca});")
+                w.open("while (true) {")
+                w.line("ct.ThrowIfCancellationRequested();")
+                w.line("ulong curWh = (ulong)Volatile.Read(ref wh);")
+                w.line("if (curWh == 0) { ct.ThrowIfCancellationRequested(); yield break; }")
+                w.line("ulong rev = await Task.Run(() => ${native_pfx}.${m.sym_watch_next}(curWh)).ConfigureAwait(false);")
+                w.open("if (rev == 0 || RawHandle == 0) {")
+                w.line("ct.ThrowIfCancellationRequested();")
+                w.line("yield break;")
+                w.close("}")
+                w.line("yield return ${to_pascal(md.name)}(${ca});")
+                w.close("}")
+                w.dedent()
+                w.open("} finally {")
+                w.line("Unwatch();")
+                w.close("}")
+                w.close("}")
+            }
         }
     }
     w.close("}")

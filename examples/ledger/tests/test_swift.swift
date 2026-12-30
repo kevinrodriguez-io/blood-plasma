@@ -109,27 +109,96 @@ struct SwiftLiveTest {
         precondition(ledger.balance() == 1300)
         sink.failNext = false
 
-        // 8. SwiftUI @Observable @MainActor LedgerStore (including audited deposit)
+        // 8. SwiftUI @Observable @MainActor LedgerStore + zero-polling push notifications
         if #available(macOS 14.0, *) {
-            await MainActor.run {
-                let store = LedgerStore(core: ledger)
-                precondition(store.state.balanceCents == 1300)
-                precondition(store.revision == 0)
-                let nextBal = try! store.deposit(amount: 700, memo: "bonus")
+            let store = await MainActor.run {
+                let s = LedgerStore(core: ledger)
+                precondition(s.state.balanceCents == 1300)
+                precondition(s.revision == 0)
+                let nextBal = try! s.deposit(amount: 700, memo: "bonus")
                 precondition(nextBal == 2000)
-                precondition(store.state.balanceCents == 2000)
-                precondition(store.state.lastMemo == "bonus")
-                precondition(store.revision == 1)
+                precondition(s.state.balanceCents == 2000)
+                precondition(s.state.lastMemo == "bonus")
+                precondition(s.revision == 1)
 
-                let audRes = try! store.depositAudited(amount: 250, memo: "sw-audit", auditSink: sink)
+                let audRes = try! s.depositAudited(amount: 250, memo: "sw-audit", auditSink: sink)
                 precondition(audRes == "sw:Alice:250|bal=2250")
-                precondition(store.state.balanceCents == 2250)
-                precondition(store.state.lastMemo == "sw-audit")
-                precondition(store.revision == 2)
+                precondition(s.state.balanceCents == 2250)
+                precondition(s.state.lastMemo == "sw-audit")
+                precondition(s.revision == 2)
+                return s
+            }
+
+            // Direct background mutation on `core` push-wakes `@MainActor` LedgerStore with 0% polling!
+            _ = try ledger.deposit(amount: 100, memo: "push-bg")
+            for _ in 0..<100 {
+                let bal = await MainActor.run { store.state.balanceCents }
+                if bal == 2350 { break }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            await MainActor.run {
+                precondition(store.state.balanceCents == 2350, "Expected push update on LedgerStore")
+                precondition(store.state.lastMemo == "push-bg")
+                store.stopObserving()
             }
         }
 
+        // 9. Zero-polling Swift async/await, typed async errors, and Task cancellation (10s -> < 2s)
+        let quote = try await fetchQuoteAsync(symbol: "BTC", delayMs: 5)
+        precondition(quote == "QUOTE:BTC@5ms")
+
+        var caughtAsyncInvalid = false
+        do {
+            _ = try await fetchQuoteAsync(symbol: "", delayMs: 0)
+        } catch let err as LedgerError where err == .invalidAmount {
+            caughtAsyncInvalid = true
+        }
+        precondition(caughtAsyncInvalid, "Expected LedgerError.invalidAmount from async fetch")
+
+        let cancelStart = ContinuousClock.now
+        let slowTask = Task { try await fetchQuoteAsync(symbol: "SLOW", delayMs: 10_000) }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        slowTask.cancel()
+        var caughtCancel = false
+        do {
+            _ = try await slowTask.value
+        } catch is CancellationError {
+            caughtCancel = true
+        }
+        precondition(caughtCancel, "Expected CancellationError when Swift Task is cancelled")
+        precondition(cancelStart.duration(to: .now) < .seconds(2), "Structured cancellation took too long")
+
+        // 10. Bounded push AsyncStream (capacity=2, count=5 -> real backpressure) + drop-while-in-flight
+        var ticks: [Candle] = []
+        for await c in streamTicks(symbol: "BTC", count: 5, intervalMs: 0, capacity: 2) {
+            ticks.append(c)
+        }
+        precondition(ticks.count == 5 && ticks[0].ts == 1 && ticks[4].ts == 5)
+
+        let dropStart = ContinuousClock.now
+        var seenLong = 0
+        for await c in streamTicks(symbol: "LONG", count: 1000, intervalMs: 50, capacity: 2) {
+            seenLong += 1
+            if c.ts >= 2 { break }
+        }
+        precondition(seenLong == 2)
+        precondition(dropStart.duration(to: .now) < .seconds(2), "Early stream break took too long")
+
+        // 11. Zero-polling push `eventsStream()` wakes immediately on mutation
+        let evTask = Task { () -> [Int64] in
+            var balances: [Int64] = []
+            for await snap in ledger.eventsStream() {
+                balances.append(snap.balanceCents)
+                if balances.count >= 2 { break }
+            }
+            return balances
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        _ = try ledger.deposit(amount: 50, memo: "stream-event")
+        let evBalances = await evTask.value
+        precondition(evBalances == [2350, 2400], "Unexpected eventsStream balances: \(evBalances)")
+
         ledger.close()
-        print("PASS: Swift 6 + SwiftUI @Observable live test (with bidirectional services, reverse spill & typed errors)!")
+        print("PASS: Swift 6 + SwiftUI @Observable live test (with services, async/cancel, push streams & @Observable push)!")
     }
 }

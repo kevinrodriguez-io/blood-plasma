@@ -44,6 +44,9 @@ JNIEXPORT jlong JNICALL Java_blood_pulse_PulseNative_abiHash(JNIEnv *env, jclass
 JNIEXPORT jint JNICALL Java_blood_pulse_PulseNative_wireVersion(JNIEnv *env, jclass cls) {
     (void)env; (void)cls; return (jint)pulse_wire_version();
 }
+JNIEXPORT jlong JNICALL Java_blood_pulse_PulseNative_watchNext(JNIEnv *env, jclass cls, jlong watchHandle) {
+    (void)env; (void)cls; return (jlong)pulse_watch_next((uint64_t)watchHandle);
+}
 
 JNIEXPORT jint JNICALL Java_blood_pulse_PulseNative_pulse_1priority_1score(JNIEnv *env, jclass cls, jint urgency, jint impact) {
     (void)env; (void)cls;
@@ -81,6 +84,12 @@ JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1format_1badge(J
 
 JNIEXPORT jint JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1drop(JNIEnv *env, jclass cls, jlong handle) {
     (void)env; (void)cls; return (jint)pulse_pulse_board_drop((uint64_t)handle);
+}
+JNIEXPORT jlong JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1watch(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls; return (jlong)pulse_pulse_board_watch((uint64_t)handle);
+}
+JNIEXPORT jint JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1unwatch(JNIEnv *env, jclass cls, jlong handle, jlong watchHandle) {
+    (void)env; (void)cls; return (jint)pulse_pulse_board_unwatch((uint64_t)handle, (uint64_t)watchHandle);
 }
 JNIEXPORT jbyteArray JNICALL Java_blood_pulse_PulseNative_pulse_1pulse_1board_1new(JNIEnv *env, jclass cls, jbyteArray input) {
     (void)cls;

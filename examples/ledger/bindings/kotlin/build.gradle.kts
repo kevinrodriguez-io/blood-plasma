@@ -5,3 +5,6 @@ plugins {
 group = "blood.ledger"
 version = "0.1.0"
 repositories { mavenCentral() }
+dependencies {
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
+}

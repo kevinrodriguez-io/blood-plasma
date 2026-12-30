@@ -177,6 +177,12 @@ pub struct FnDef {
     pub error_type: str = ""
     pub needs_services: Vec<str> = []
     pub is_async: bool = false
+    pub is_stream: bool = false
+    pub uses_stream_sink: bool = false
+    pub sink_param_pos: i64 = -1
+    pub sink_is_move: bool = false
+    pub needs_tasks: bool = false
+    pub fails_cancelled: bool = false
     pub pass_mode: PassMode = .Direct
     pub doc: str = ""
 }
@@ -191,6 +197,11 @@ pub struct MethodDef {
     pub error_type: str = ""
     pub needs_services: Vec<str> = []
     pub is_async: bool = false
+    pub uses_stream_sink: bool = false
+    pub sink_param_pos: i64 = -1
+    pub sink_is_move: bool = false
+    pub needs_tasks: bool = false
+    pub fails_cancelled: bool = false
     pub pass_mode: PassMode = .Direct
     pub doc: str = ""
 }
@@ -675,8 +686,8 @@ pub fn Contract.finalize(mut c: Contract) {
             let fn_sn = to_snake(c.functions[i].name)
             c.functions[i].c_symbol = "${prefix}_${fn_sn}"
         }
-        if !c.functions[i].needs_services.is_empty() {
-            // Standalone functions with foreign services always use Wire so callback failures & traps surface cleanly
+        if c.functions[i].is_async || c.functions[i].is_stream || !c.functions[i].needs_services.is_empty() {
+            // Async, stream, and foreign-service functions always use Wire for clean error/cancel/trap propagation
             c.functions[i].pass_mode = .Wire
         } else {
             c.functions[i].pass_mode = classify_sig(
@@ -694,7 +705,7 @@ pub fn Contract.finalize(mut c: Contract) {
                 let m_sn = to_snake(c.objects[i].methods[j].name)
                 c.objects[i].methods[j].c_symbol = "${prefix}_${obj_sn}_${m_sn}"
             }
-            if c.objects[i].methods[j].kind == .Stream {
+            if c.objects[i].methods[j].kind == .Stream || c.objects[i].methods[j].is_async {
                 c.objects[i].methods[j].pass_mode = .Wire
             } else if !c.objects[i].methods[j].needs_services.is_empty() {
                 // Constructors & methods with foreign services always use Wire so callback failures, traps & STATUS_REENTRANT surface cleanly
@@ -787,6 +798,10 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
         h.write_str(f.c_symbol)
         h.write_byte(pass_mode_code(f.pass_mode))
         h.write_byte(if f.is_async { 1 } else { 0 })
+        if f.is_stream {
+            h.write_str("STREAM")
+            h.write_byte(if f.uses_stream_sink { 1 } else { 0 })
+        }
         h.write_str(f.ret.signature_key())
         h.write_str(f.error_type)
         h.write_u64(f.needs_services.len())
@@ -807,6 +822,9 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
             h.write_byte(method_kind_code(m.kind))
             h.write_byte(pass_mode_code(m.pass_mode))
             h.write_byte(if m.is_async { 1 } else { 0 })
+            if m.uses_stream_sink {
+                h.write_str("SINK")
+            }
             h.write_str(m.ret.signature_key())
             h.write_str(m.error_type)
             h.write_u64(m.needs_services.len())
@@ -886,6 +904,7 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
                 found = true
                 if nf.ret != f.ret || nf.params != f.params || nf.error_type != f.error_type
                     || nf.pass_mode != f.pass_mode || nf.is_async != f.is_async
+                    || nf.is_stream != f.is_stream || nf.uses_stream_sink != f.uses_stream_sink
                     || nf.needs_services != f.needs_services
                 {
                     changes.push(AbiChange {
@@ -1011,6 +1030,17 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
         if no.observable != o.observable {
             changes.push(AbiChange { kind: .Breaking, symbol: o.name.clone(), detail: "object observable flag changed" })
         }
+        let old_has_watch = o.observable
+        for m in o.methods {
+            if m.kind == .Stream && !m.uses_stream_sink { old_has_watch = true }
+        }
+        let new_has_watch = no.observable
+        for nm in no.methods {
+            if nm.kind == .Stream && !nm.uses_stream_sink { new_has_watch = true }
+        }
+        if old_has_watch != new_has_watch {
+            changes.push(AbiChange { kind: .Breaking, symbol: o.name.clone(), detail: "object watchable box representation changed" })
+        }
         for m in o.methods {
             let found = false
             for nm in no.methods {
@@ -1018,7 +1048,8 @@ pub fn diff_contracts(old: Contract, new: Contract) -> Vec<AbiChange> {
                     found = true
                     if nm.kind != m.kind || nm.pass_mode != m.pass_mode || nm.params != m.params
                         || nm.ret != m.ret || nm.error_type != m.error_type
-                        || nm.is_async != m.is_async || nm.needs_services != m.needs_services
+                        || nm.is_async != m.is_async || nm.uses_stream_sink != m.uses_stream_sink
+                        || nm.needs_services != m.needs_services
                     {
                         changes.push(AbiChange { kind: .Breaking, symbol: m.c_symbol.clone(), detail: "method kind, signature, or pass mode changed" })
                     }

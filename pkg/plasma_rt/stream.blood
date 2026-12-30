@@ -1,0 +1,644 @@
+namespace plasma_rt
+
+// Zero-polling, zero-`std.Unsafe` push-driven bounded reactive streams (`StreamSink<T>`,
+// `StreamSubHandle`) and coalescing multi-subscriber `@Observable` push hub (`NotifyHub`,
+// `ObservableBox<T>`, `WatchHandle`).
+//
+// - Backpressure: bounded `std.sync.Channel<Vec<u8>>(capacity)` parks producers when full
+//   and wakes immediately when the foreign consumer pops an item via `stream_next` or cancels.
+// - Zero polling / 0% idle CPU: `stream_next` and `watch_next` share the atomic-RC channel,
+//   release the `std.hot` box immediately, and park natively on OS futex/ulock (`ch.recv()`).
+// - Concurrency & teardown: `stream_close` / `observable_unwatch` cancel `CancelSource` and
+//   close the channel concurrently without contention; `stream_free` joins the producer thread
+//   deterministically before releasing linear handles.
+
+/// Result of a non-blocking push to a bounded stream sink.
+@derive(Copy, Eq, Show)
+pub enum PushStatus {
+    Pushed
+    Full
+    Closed
+}
+
+/// Type-erased bounded stream sender (`std.Portable`, crosses `std.sys.Thread.spawn`).
+pub linear struct RawStreamSink {
+    priv sink: std.sync.Sink<Vec<u8>>
+    priv blocking_backpressure: bool
+}
+
+/// Typed push-driven stream sink passed into `@derive(plasma_rt.Stream)` Blood producers.
+///
+/// - `sink.send(item)`: wire-encodes `item`, applies bounded backpressure (parking without
+///   spinning when the ring buffer is full, waking immediately on drain or cancellation),
+///   and wakes any foreign consumer parked in `stream_next` immediately. Returns `false` if
+///   the consumer unsubscribed or cancelled.
+/// - `sink.try_send(item)`: non-blocking variant returning `.Pushed`, `.Full`, or `.Closed`.
+/// - `sink.close()`: explicitly closes the stream, waking the consumer with `STREAM_POLL_CLOSED`.
+pub linear struct StreamSink<T> {
+    priv raw: RawStreamSink
+}
+
+/// Pre-spawn owner half paired with a `RawStreamSink` and worker `CancelSource`.
+pub linear struct StreamSubOwner {
+    priv ch: std.sync.Shared<std.sync.Channel<Vec<u8>>>
+    priv cancel: std.tasks.CancelSource
+}
+
+/// Opaque linear subscription handle stored in `std.hot` for a live push stream.
+pub linear struct StreamSubHandle {
+    priv ch: std.sync.Shared<std.sync.Channel<Vec<u8>>>
+    priv cancel: std.tasks.CancelSource
+    priv thread: Option<std.sys.Thread<()>>
+}
+
+priv fn release_stream_ch(move ch: std.sync.Shared<std.sync.Channel<Vec<u8>>>) {
+    std.sync.Shared.release_with(move ch, { move c => std.sync.Channel.release(move c) })
+}
+
+/// Allocates a bounded push-stream channel and `CancelSource` pair.
+pub fn stream_channel_open(capacity: u32) -> (StreamSubOwner, RawStreamSink, std.tasks.CancelSource) {
+    let cap: u64 = if capacity == 0 { 64 } else { capacity.to_u64() }
+    let raw_ch = std.sync.Channel.new<Vec<u8>>(cap)
+    let sink = raw_ch.sink()
+    let ch = std.sync.Shared.new(move raw_ch)
+    let owner_cancel = std.tasks.CancelSource.new()
+    let worker_cancel = std.tasks.CancelSource.share(owner_cancel)
+
+    let owner = StreamSubOwner {
+        ch: move ch
+        cancel: move owner_cancel
+    }
+    let raw_sink = RawStreamSink {
+        sink: move sink
+        blocking_backpressure: true
+    }
+    (move owner, move raw_sink, move worker_cancel)
+}
+
+/// Converts a blocking `RawStreamSink` into non-blocking mode for single-threaded WASM32 / VM.
+pub fn RawStreamSink.into_nonblocking(move s: RawStreamSink) -> RawStreamSink {
+    let RawStreamSink { sink, blocking_backpressure: _ } = move s
+    RawStreamSink { sink: move sink, blocking_backpressure: false }
+}
+
+/// Registers a live stream subscription into a cross-thread `std.hot` handle.
+pub fn stream_register(
+    move owner: StreamSubOwner,
+    move thread: Option<std.sys.Thread<()>>,
+) -> u64 {
+    let StreamSubOwner { ch, cancel } = move owner
+    let sub = StreamSubHandle {
+        ch: move ch
+        cancel: move cancel
+        thread: move thread
+    }
+    match std.hot.try_box_new_shared<StreamSubHandle>(move sub) {
+        .Ok(id) => id
+        .Err(returned) => {
+            stream_sub_teardown(move returned)
+            0
+        }
+    }
+}
+
+/// Pushes a pre-encoded wire frame with bounded backpressure and immediate consumer wakeup.
+pub fn RawStreamSink.send_frame(s: RawStreamSink, move frame: Vec<u8>) -> bool {
+    if s.blocking_backpressure {
+        match s.sink.send(move frame) {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+    } else {
+        match s.sink.try_send(move frame) {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+    }
+}
+
+/// Non-blocking push returning `.Pushed`, `.Full` (backpressure), or `.Closed`.
+pub fn RawStreamSink.try_send_frame(s: RawStreamSink, move frame: Vec<u8>) -> PushStatus {
+    match s.sink.try_send(move frame) {
+        .Ok(()) => .Pushed
+        .Err(.Full { .. }) => .Full
+        .Err(.Closed { .. }) => .Closed
+    }
+}
+
+/// Closes the producer side of the stream, waking any consumer with `STREAM_POLL_CLOSED`.
+pub fn RawStreamSink.finish(move s: RawStreamSink) {
+    let RawStreamSink { sink, blocking_backpressure: _ } = move s
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
+pub fn StreamSink.from_raw<T: Data>(move raw: RawStreamSink) -> StreamSink<T> {
+    StreamSink<T> { raw: move raw }
+}
+
+/// Encodes `item` via `plasma_rt.Data.encode_wire` and sends with bounded backpressure.
+/// Returns `false` if the stream was closed or cancelled.
+pub fn StreamSink.send<T: Data>(s: StreamSink<T>, item: T) -> bool {
+    let w = WireWriter.new()
+    Data.encode_wire(item, mut w)
+    s.raw.send_frame(w.into_vec())
+}
+
+/// Non-blocking typed send returning `.Pushed`, `.Full`, or `.Closed`.
+pub fn StreamSink.try_send<T: Data>(s: StreamSink<T>, item: T) -> PushStatus {
+    let w = WireWriter.new()
+    Data.encode_wire(item, mut w)
+    s.raw.try_send_frame(w.into_vec())
+}
+
+pub fn StreamSink.close<T: Data>(move s: StreamSink<T>) {
+    let StreamSink { raw } = move s
+    RawStreamSink.finish(move raw)
+}
+
+priv fn stream_sub_teardown(move sub: StreamSubHandle) {
+    let StreamSubHandle { ch, cancel, thread } = move sub
+    std.tasks.CancelSource.cancel(cancel)
+    std.sync.Shared.with(ch, { c => std.sync.Channel.close(c) })
+    std.Option.map_or(move thread, (), { move t => std.sys.Thread.join(move t) })
+    release_stream_ch(move ch)
+    std.tasks.CancelSource.close(move cancel)
+}
+
+/// Zero-polling blocking pull: parks natively (0% idle CPU) until the Blood producer pushes
+/// the next wire-encoded item OR closes/cancels the stream.
+/// Safe to call concurrently with `stream_close(sub_handle)` from another thread!
+pub fn stream_next(
+    sub_handle: u64,
+    mut out_buf: [u8],
+    mut out_written: u64,
+    mut out_handle: u64,
+) -> u32 {
+    out_written = 0
+    out_handle = 0
+    if sub_handle == 0 { return STREAM_POLL_CLOSED }
+    let ch_opt = std.hot.try_with_box<StreamSubHandle, std.sync.Shared<std.sync.Channel<Vec<u8>>>>(
+        sub_handle,
+        { sub => std.sync.Shared.share(sub.ch) },
+    )
+    let .Some(ch_ref) = move ch_opt else { return STREAM_POLL_CLOSED }
+
+    let item_opt: Option<Vec<u8>> = std.sync.Shared.with(ch_ref, { c =>
+        try {
+            .Some(c.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None
+        }
+    })
+    release_stream_ch(move ch_ref)
+
+    let .Some(frame) = move item_opt else { return STREAM_POLL_CLOSED }
+    let fin = finish_out(move frame, mut out_buf, mut out_written, mut out_handle)
+    if fin == STATUS_OK { STREAM_POLL_ITEM } else { STREAM_POLL_ERROR }
+}
+
+/// Non-blocking drain of the next buffered frame (ideal for single-threaded WASM32).
+pub fn stream_try_next(
+    sub_handle: u64,
+    mut out_buf: [u8],
+    mut out_written: u64,
+    mut out_handle: u64,
+) -> u32 {
+    out_written = 0
+    out_handle = 0
+    if sub_handle == 0 { return STREAM_POLL_CLOSED }
+    let ch_opt = std.hot.try_with_box<StreamSubHandle, std.sync.Shared<std.sync.Channel<Vec<u8>>>>(
+        sub_handle,
+        { sub => std.sync.Shared.share(sub.ch) },
+    )
+    let .Some(ch_ref) = move ch_opt else { return STREAM_POLL_CLOSED }
+
+    let popped: (u32, Vec<u8>) = std.sync.Shared.with(ch_ref, { c =>
+        let r = c.try_recv()
+        if r is .Err(.Empty) { return (STREAM_POLL_EMPTY, []) }
+        if r is .Err(.Closed) { return (STREAM_POLL_CLOSED, []) }
+        (STREAM_POLL_ITEM, std.Result.unwrap_or(move r, []))
+    })
+    release_stream_ch(move ch_ref)
+
+    if popped.0 != STREAM_POLL_ITEM { return popped.0 }
+    let fin = finish_out(move popped.1, mut out_buf, mut out_written, mut out_handle)
+    if fin == STATUS_OK { STREAM_POLL_ITEM } else { STREAM_POLL_ERROR }
+}
+
+/// Non-blocking cancellation & close signal: immediately wakes both the Blood producer
+/// (even if blocked in `sink.send` or `std.tasks.sleep`) and any foreign consumer parked in
+/// `stream_next`. Safe to call concurrently from any thread!
+pub fn stream_close(sub_handle: u64) -> bool {
+    if sub_handle == 0 { return false }
+    std.hot.try_with_box<StreamSubHandle, bool>(sub_handle, { sub =>
+        std.tasks.CancelSource.cancel(sub.cancel)
+        std.sync.Shared.with(sub.ch, { c => std.sync.Channel.close(c) })
+        true
+    }) ?? false
+}
+
+/// Cancels, closes, joins the producer thread deterministically, and releases the subscription.
+pub fn stream_free(sub_handle: u64) -> bool {
+    if sub_handle == 0 { return false }
+    let .Some(sub) = std.hot.try_box_into_inner<StreamSubHandle>(sub_handle) else { return false }
+    stream_sub_teardown(move sub)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Coalescing zero-polling push hub for `@derive(plasma_rt.Observable)`
+// ---------------------------------------------------------------------------
+
+priv linear struct WatchEntry {
+    id: u64
+    sink: std.sync.Sink<u64>
+}
+
+priv linear struct NotifyHubState {
+    next_id: u64
+    revision: u64
+    entries: Vec<WatchEntry>
+    closed: bool
+}
+
+/// Thread-safe coalescing change-notification hub backing `@derive(plasma_rt.Observable)` objects.
+/// Zero `std.Unsafe`: every mutation increments the shared revision and pushes a wake token into
+/// each watcher's capacity-1 `std.sync.Channel<u64>`, waking SwiftUI / Jetpack Compose immediately
+/// with 0% idle CPU.
+pub linear struct NotifyHub {
+    priv inner: std.sync.Shared<std.sync.Mutex<NotifyHubState>>
+    priv latest_rev: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+/// Opaque linear watcher handle stored in `std.hot` for a subscribed UI / stream observer.
+pub linear struct WatchHandle {
+    priv id: u64
+    priv ch: std.sync.Shared<std.sync.Channel<u64>>
+    priv latest_rev: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+priv fn release_watch_ch(move ch: std.sync.Shared<std.sync.Channel<u64>>) {
+    std.sync.Shared.release_with(move ch, { move c => std.sync.Channel.release(move c) })
+}
+
+priv fn release_rev(move r: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex_with(move r, { move _ => () })
+}
+
+priv fn drop_watch_entries(move entries: Vec<WatchEntry>) {
+    for e in move entries {
+        let WatchEntry { id: _, sink } = move e
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+pub fn NotifyHub.new() -> NotifyHub {
+    NotifyHub {
+        inner: std.sync.Shared.new_mutex(NotifyHubState {
+            next_id: 1
+            revision: 0
+            entries: Vec.new_linear<WatchEntry>()
+            closed: false
+        })
+        latest_rev: std.sync.Shared.new_mutex(0u64)
+    }
+}
+
+/// Subscribes a new coalescing push watcher and returns its `WatchHandle` `u64` (or `0` if closed).
+pub fn NotifyHub.watch(h: NotifyHub) -> u64 {
+    let raw_ch = std.sync.Channel.new<u64>(1)
+    let sink = raw_ch.sink()
+    let ch = std.sync.Shared.new(move raw_ch)
+
+    let sub_id = std.sync.Shared.with_mutex(h.inner, { mut st =>
+        if st.closed {
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            return 0u64
+        }
+        let id = st.next_id
+        st.next_id += 1
+        st.entries.push_linear(WatchEntry { id, sink: move sink })
+        id
+    })
+    if sub_id == 0 {
+        release_watch_ch(move ch)
+        return 0
+    }
+    let rev_ref = std.sync.Shared.share(h.latest_rev)
+    let wh = WatchHandle { id: sub_id, ch: move ch, latest_rev: move rev_ref }
+    match std.hot.try_box_new_shared<WatchHandle>(move wh) {
+        .Ok(wh_id) => wh_id
+        .Err(returned) => {
+            let WatchHandle { id: rid, ch: c, latest_rev: r } = move returned
+            NotifyHub.remove_id(h, rid)
+            release_watch_ch(move c)
+            release_rev(move r)
+            0
+        }
+    }
+}
+
+/// Wakes every active watcher immediately with the incremented revision number.
+/// Coalesces bursts cleanly (capacity-1 channel never blocks the mutator) and prunes dead sinks.
+pub fn NotifyHub.notify_all(h: NotifyHub) {
+    std.sync.Shared.with_mutex(h.inner, { mut st =>
+        if st.closed { return }
+        st.revision += 1
+        let r = st.revision
+        std.sync.Shared.with_mutex(h.latest_rev, { mut cur =>
+            if r > cur { cur = r }
+        })
+        let old = std.mem.replace(mut st.entries, Vec.new_linear<WatchEntry>())
+        for e in move old {
+            let WatchEntry { id, sink } = move e
+            if sink.try_send(r) is .Err(.Closed { .. }) {
+                std.sync.Sink.close(sink)
+                std.sync.Sink.release(move sink)
+            } else {
+                st.entries.push_linear(WatchEntry { id, sink: move sink })
+            }
+        }
+    })
+}
+
+/// Removes a watcher by its internal `id` and closes its sink.
+pub fn NotifyHub.remove_id(h: NotifyHub, target_id: u64) {
+    if target_id == 0 { return }
+    std.sync.Shared.with_mutex(h.inner, { mut st =>
+        let old = std.mem.replace(mut st.entries, Vec.new_linear<WatchEntry>())
+        for e in move old {
+            let WatchEntry { id, sink } = move e
+            if id == target_id {
+                std.sync.Sink.close(sink)
+                std.sync.Sink.release(move sink)
+            } else {
+                st.entries.push_linear(WatchEntry { id, sink: move sink })
+            }
+        }
+    })
+}
+
+/// Closes the hub, closing every watcher's channel so blocked `watch_next` calls return `0`.
+pub fn NotifyHub.close(h: NotifyHub) {
+    std.sync.Shared.with_mutex(h.inner, { mut st =>
+        st.closed = true
+        let old = std.mem.replace(mut st.entries, Vec.new_linear<WatchEntry>())
+        drop_watch_entries(move old)
+    })
+}
+
+pub fn NotifyHub.release(move h: NotifyHub) {
+    let NotifyHub { inner, latest_rev } = move h
+    std.sync.Shared.release_mutex_with(move inner, { move st =>
+        let NotifyHubState { next_id: _, revision: _, entries, closed: _ } = move st
+        drop_watch_entries(move entries)
+    })
+    release_rev(move latest_rev)
+}
+
+/// Transparent wrapper boxed in `std.hot` for watchable `@derive(plasma_rt.Observable)` objects.
+pub linear struct ObservableBox<T> {
+    pub value: T
+    pub hub: NotifyHub
+}
+
+pub fn handle_new_observable<T: std.Storable + std.Portable>(move value: T) -> u64 {
+    let boxed = ObservableBox<T> {
+        value: move value
+        hub: NotifyHub.new()
+    }
+    match std.hot.try_box_new_shared<ObservableBox<T>>(move boxed) {
+        .Ok(h) => h
+        .Err(returned) => {
+            let ObservableBox { value: _, hub } = move returned
+            NotifyHub.release(move hub)
+            0
+        }
+    }
+}
+
+pub fn handle_drop_observable<T: std.Storable + std.Portable>(handle: u64) -> bool {
+    if handle == 0 { return false }
+    let .Some(boxed) = std.hot.try_box_into_inner<ObservableBox<T>>(handle) else { return false }
+    let ObservableBox { value: _, hub } = move boxed
+    NotifyHub.close(hub)
+    NotifyHub.release(move hub)
+    true
+}
+
+pub fn observable_notify<T: std.Storable + std.Portable>(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_with_box<ObservableBox<T>, ()>(handle, { b =>
+        NotifyHub.notify_all(b.hub)
+    })
+}
+
+pub fn observable_watch<T: std.Storable + std.Portable>(handle: u64) -> u64 {
+    if handle == 0 { return 0 }
+    std.hot.try_with_box<ObservableBox<T>, u64>(handle, { b =>
+        NotifyHub.watch(b.hub)
+    }) ?? 0
+}
+
+/// Parks without polling (0% idle CPU) until the watched object mutates (returning the latest
+/// coalesced `revision > 0`) or is closed / unwatched (returning `0`).
+pub fn watch_next(watch_handle: u64) -> u64 {
+    if watch_handle == 0 { return 0 }
+    let pair_opt = std.hot.try_with_box<WatchHandle, (std.sync.Shared<std.sync.Channel<u64>>, std.sync.Shared<std.sync.Mutex<u64>>)>(
+        watch_handle,
+        { wh => (std.sync.Shared.share(wh.ch), std.sync.Shared.share(wh.latest_rev)) },
+    )
+    let .Some(pair) = move pair_opt else { return 0 }
+    let (ch_ref, rev_ref) = move pair
+    let wake = std.sync.Shared.with(ch_ref, { c =>
+        c.recv() catch { std.sync.ChannelClosed { .. } => 0u64 }
+    })
+    let latest = if wake == 0 {
+        0u64
+    } else {
+        let cur = std.sync.Shared.with_mutex(rev_ref, { r => r })
+        if cur > wake { cur } else { wake }
+    }
+    release_watch_ch(move ch_ref)
+    release_rev(move rev_ref)
+    latest
+}
+
+/// Non-blocking poll for a coalesced change revision (`0` if none pending or closed).
+pub fn watch_try_next(watch_handle: u64) -> u64 {
+    if watch_handle == 0 { return 0 }
+    let pair_opt = std.hot.try_with_box<WatchHandle, (std.sync.Shared<std.sync.Channel<u64>>, std.sync.Shared<std.sync.Mutex<u64>>)>(
+        watch_handle,
+        { wh => (std.sync.Shared.share(wh.ch), std.sync.Shared.share(wh.latest_rev)) },
+    )
+    let .Some(pair) = move pair_opt else { return 0 }
+    let (ch_ref, rev_ref) = move pair
+    let wake = std.sync.Shared.with(ch_ref, { c =>
+        let r = c.try_recv()
+        if r is .Ok(v) { v } else { 0u64 }
+    })
+    let latest = if wake == 0 {
+        0u64
+    } else {
+        let cur = std.sync.Shared.with_mutex(rev_ref, { r => r })
+        if cur > wake { cur } else { wake }
+    }
+    release_watch_ch(move ch_ref)
+    release_rev(move rev_ref)
+    latest
+}
+
+/// Closes a watcher's channel (immediately waking any blocked `watch_next` with `0`),
+/// removes it from the object's hub (if the object is still live), and frees `watch_handle`.
+pub fn observable_unwatch<T: std.Storable + std.Portable>(obj_handle: u64, watch_handle: u64) -> bool {
+    if watch_handle == 0 { return false }
+    let .Some(wh) = std.hot.try_box_into_inner<WatchHandle>(watch_handle) else { return false }
+    let WatchHandle { id, ch, latest_rev } = move wh
+    std.sync.Shared.with(ch, { c => std.sync.Channel.close(c) })
+    if obj_handle != 0 {
+        let _ = std.hot.try_with_box<ObservableBox<T>, ()>(obj_handle, { b =>
+            NotifyHub.remove_id(b.hub, id)
+        })
+    }
+    release_watch_ch(move ch)
+    release_rev(move latest_rev)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Deferred-drop object box for objects exposing async or StreamSink methods.
+// Dropping the handle while a background worker holds a lease closes NotifyHub
+// immediately and marks `dropped = true` so the worker tears down `T` cleanly
+// on completion (zero permanent leak, zero `.Busy` drop failure).
+// ---------------------------------------------------------------------------
+
+priv struct SharedObjCellState<T> {
+    value: Option<T>
+    dropped: bool
+}
+
+/// Shared atomic-RC handle to an object cell that can outlive `std.hot` drop safely.
+pub linear struct SharedObjCell<T> {
+    priv inner: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>
+}
+
+/// Result of claiming an object out of a `SharedObjectBox<T>`.
+pub linear enum SharedObjTake<T> {
+    Invalid
+    Busy
+    Taken { cell: SharedObjCell<T>, value: T }
+}
+
+/// Box stored in `std.hot` for objects with async or `StreamSink<T>` methods.
+pub linear struct SharedObjectBox<T> {
+    priv cell: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>
+    pub hub: NotifyHub
+}
+
+priv fn release_shared_cell<T: std.Storable + std.Portable>(move cell: std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>) {
+    std.sync.Shared.release_mutex_with(move cell, { move _ => () })
+}
+
+pub fn handle_new_shared_obj<T: std.Storable + std.Portable>(move value: T) -> u64 {
+    let boxed = SharedObjectBox<T> {
+        cell: std.sync.Shared.new_mutex(SharedObjCellState<T> {
+            value: .Some(move value)
+            dropped: false
+        })
+        hub: NotifyHub.new()
+    }
+    match std.hot.try_box_new_shared<SharedObjectBox<T>>(move boxed) {
+        .Ok(h) => h
+        .Err(returned) => {
+            let SharedObjectBox { cell, hub } = move returned
+            release_shared_cell<T>(move cell)
+            NotifyHub.release(move hub)
+            0
+        }
+    }
+}
+
+pub fn handle_drop_shared_obj<T: std.Storable + std.Portable>(handle: u64) -> bool {
+    if handle == 0 { return false }
+    let .Some(boxed) = std.hot.try_box_into_inner<SharedObjectBox<T>>(handle) else { return false }
+    let SharedObjectBox { cell, hub } = move boxed
+    NotifyHub.close(hub)
+    NotifyHub.release(move hub)
+    std.sync.Shared.with_mutex(cell, { mut st =>
+        st.dropped = true
+        st.value = .None
+    })
+    release_shared_cell<T>(move cell)
+    true
+}
+
+pub fn shared_obj_take<T: std.Storable + std.Portable>(handle: u64) -> SharedObjTake<T> {
+    if handle == 0 { return .Invalid }
+    let cell_opt = std.hot.try_with_box<SharedObjectBox<T>, std.sync.Shared<std.sync.Mutex<SharedObjCellState<T>>>>(
+        handle,
+        { b => std.sync.Shared.share(b.cell) },
+    )
+    let .Some(cell) = move cell_opt else { return .Invalid }
+    let (dropped, taken) = std.sync.Shared.with_mutex(cell, { mut st =>
+        if st.dropped {
+            let empty: Option<T> = .None
+            (true, move empty)
+        } else {
+            (false, std.mem.replace(mut st.value, .None))
+        }
+    })
+    if dropped {
+        release_shared_cell<T>(move cell)
+        return .Invalid
+    }
+    match move taken {
+        .Some(v) => .Taken { cell: SharedObjCell<T> { inner: move cell }, value: move v }
+        .None => {
+            release_shared_cell<T>(move cell)
+            .Busy
+        }
+    }
+}
+
+pub fn shared_obj_put<T: std.Storable + std.Portable>(move cell: SharedObjCell<T>, move value: T) {
+    let SharedObjCell { inner } = move cell
+    let slot: Option<T> = .Some(move value)
+    std.sync.Shared.with_mutex(inner, { mut st =>
+        if !st.dropped {
+            st.value = std.mem.replace(mut slot, .None)
+        }
+    })
+    release_shared_cell<T>(move inner)
+}
+
+pub fn shared_obj_notify<T: std.Storable + std.Portable>(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_with_box<SharedObjectBox<T>, ()>(handle, { b =>
+        NotifyHub.notify_all(b.hub)
+    })
+}
+
+pub fn shared_obj_watch<T: std.Storable + std.Portable>(handle: u64) -> u64 {
+    if handle == 0 { return 0 }
+    std.hot.try_with_box<SharedObjectBox<T>, u64>(handle, { b =>
+        NotifyHub.watch(b.hub)
+    }) ?? 0
+}
+
+pub fn shared_obj_unwatch<T: std.Storable + std.Portable>(obj_handle: u64, watch_handle: u64) -> bool {
+    if watch_handle == 0 { return false }
+    let .Some(wh) = std.hot.try_box_into_inner<WatchHandle>(watch_handle) else { return false }
+    let WatchHandle { id, ch, latest_rev } = move wh
+    std.sync.Shared.with(ch, { c => std.sync.Channel.close(c) })
+    if obj_handle != 0 {
+        let _ = std.hot.try_with_box<SharedObjectBox<T>, ()>(obj_handle, { b =>
+            NotifyHub.remove_id(b.hub, id)
+        })
+    }
+    release_watch_ch(move ch)
+    release_rev(move latest_rev)
+    true
+}

@@ -7,10 +7,17 @@ from __future__ import annotations
 
 import ctypes
 import struct
+{{#if has_async}}
+import asyncio
+{{else}}
+{{#if has_streams}}
+import asyncio
+{{/if}}
+{{/if}}
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Protocol, Sequence
+from typing import Any, AsyncIterator, Protocol, Sequence
 
 PLASMA_ABI_HASH: int = 0x{{abi_hash_hex}}
 PLASMA_WIRE_VERSION: int = 1
@@ -73,6 +80,32 @@ class {{mod_pascal}}Library:
         self._lib.blood_last_trap_code.restype = ctypes.c_int32
         self._lib.blood_last_trap_msg.argtypes = []
         self._lib.blood_last_trap_msg.restype = ctypes.c_char_p
+{{#if has_async}}
+        self._lib.{{pfx}}_async_cancel.argtypes = [ctypes.c_uint64]
+        self._lib.{{pfx}}_async_cancel.restype = ctypes.c_uint32
+        self._lib.{{pfx}}_async_await.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+        self._lib.{{pfx}}_async_await.restype = ctypes.c_uint32
+        self._lib.{{pfx}}_async_poll.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+        self._lib.{{pfx}}_async_poll.restype = ctypes.c_uint32
+        self._lib.{{pfx}}_async_free.argtypes = [ctypes.c_uint64]
+        self._lib.{{pfx}}_async_free.restype = ctypes.c_uint32
+{{/if}}
+{{#if has_sink_streams}}
+        self._lib.{{pfx}}_stream_next.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+        self._lib.{{pfx}}_stream_next.restype = ctypes.c_uint32
+        self._lib.{{pfx}}_stream_try_next.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+        self._lib.{{pfx}}_stream_try_next.restype = ctypes.c_uint32
+        self._lib.{{pfx}}_stream_close.argtypes = [ctypes.c_uint64]
+        self._lib.{{pfx}}_stream_close.restype = ctypes.c_uint32
+        self._lib.{{pfx}}_stream_free.argtypes = [ctypes.c_uint64]
+        self._lib.{{pfx}}_stream_free.restype = ctypes.c_uint32
+{{/if}}
+{{#if has_watch_objects}}
+        self._lib.{{pfx}}_watch_next.argtypes = [ctypes.c_uint64]
+        self._lib.{{pfx}}_watch_next.restype = ctypes.c_uint64
+        self._lib.{{pfx}}_watch_try_next.argtypes = [ctypes.c_uint64]
+        self._lib.{{pfx}}_watch_try_next.restype = ctypes.c_uint64
+{{/if}}
         got = int(self._lib.{{pfx}}_abi_hash())
         if got != PLASMA_ABI_HASH:
             raise RuntimeError(f"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}")
@@ -106,6 +139,107 @@ def _call_wire(self, sym: str, payload: bytes, handle: int | None = None, vt_ptr
         raise
     self._lib.{{pfx}}_buf_drain(spill.value, out_arr, written.value)
     return bytes(out_arr)
+{{#if has_async}}
+
+def _start_async(self, sym: str, payload: bytes, handle: int | None = None, vt_ptrs: tuple[Any, ...] = ()) -> int:
+    fn = getattr(self._lib, sym)
+    in_buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload) if payload else None
+    if handle is None:
+        return int(fn(*vt_ptrs, in_buf, len(payload)))
+    return int(fn(handle, *vt_ptrs, in_buf, len(payload)))
+
+async def _await_async(self, async_handle: int) -> bytes:
+    if async_handle == 0:
+        raise RuntimeError("Plasma async start failed")
+    loop = asyncio.get_running_loop()
+    def _blocking_await() -> tuple[int, bytes]:
+        scratch = (ctypes.c_uint8 * 4096)()
+        written = ctypes.c_uint64(0)
+        spill = ctypes.c_uint64(0)
+        st = int(self._lib.{{pfx}}_async_await(async_handle, scratch, 4096, ctypes.byref(written), ctypes.byref(spill)))
+        if st != 0:
+            if spill.value != 0: self._lib.{{pfx}}_buf_free(spill.value)
+            return st, b""
+        if spill.value == 0:
+            return 0, bytes(scratch[:written.value])
+        try:
+            out_arr = (ctypes.c_uint8 * written.value)()
+        except BaseException:
+            self._lib.{{pfx}}_buf_free(spill.value)
+            raise
+        self._lib.{{pfx}}_buf_drain(spill.value, out_arr, written.value)
+        return 0, bytes(out_arr)
+    fut = loop.run_in_executor(None, _blocking_await)
+    try:
+        st, data = await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        self._lib.{{pfx}}_async_cancel(async_handle)
+        while not fut.done():
+            try:
+                await asyncio.shield(fut)
+            except asyncio.CancelledError:
+                pass
+        raise
+    if st == 6:
+        raise asyncio.CancelledError("Blood Plasma async operation cancelled")
+    if st != 0:
+        raise RuntimeError(f"Plasma async FFI failed with status {st}")
+    return data
+{{/if}}
+{{#if has_sink_streams}}
+
+def _subscribe_stream(self, sym: str, payload: bytes, capacity: int, handle: int | None = None, vt_ptrs: tuple[Any, ...] = ()) -> int:
+    fn = getattr(self._lib, sym)
+    in_buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload) if payload else None
+    if handle is None:
+        return int(fn(*vt_ptrs, in_buf, len(payload), int(capacity)))
+    return int(fn(handle, *vt_ptrs, in_buf, len(payload), int(capacity)))
+
+def _stream_next_blocking(self, sub_handle: int) -> bytes | None:
+    scratch = (ctypes.c_uint8 * 4096)()
+    written = ctypes.c_uint64(0)
+    spill = ctypes.c_uint64(0)
+    st = int(self._lib.{{pfx}}_stream_next(sub_handle, scratch, 4096, ctypes.byref(written), ctypes.byref(spill)))
+    if st == 3:
+        if spill.value != 0: self._lib.{{pfx}}_buf_free(spill.value)
+        raise RuntimeError("Plasma stream spill allocation failed")
+    if st != 1:
+        if spill.value != 0: self._lib.{{pfx}}_buf_free(spill.value)
+        return None
+    if spill.value == 0:
+        return bytes(scratch[:written.value])
+    try:
+        out_arr = (ctypes.c_uint8 * written.value)()
+    except BaseException:
+        self._lib.{{pfx}}_buf_free(spill.value)
+        raise
+    self._lib.{{pfx}}_buf_drain(spill.value, out_arr, written.value)
+    return bytes(out_arr)
+
+async def _iter_stream(self, sub_handle: int, decode_fn: Any) -> AsyncIterator[Any]:
+    if sub_handle == 0:
+        return
+    loop = asyncio.get_running_loop()
+    try:
+        while True:
+            fut = loop.run_in_executor(None, self._stream_next_blocking, sub_handle)
+            try:
+                frame = await asyncio.shield(fut)
+            except asyncio.CancelledError:
+                self._lib.{{pfx}}_stream_close(sub_handle)
+                while not fut.done():
+                    try:
+                        await asyncio.shield(fut)
+                    except asyncio.CancelledError:
+                        pass
+                raise
+            if frame is None:
+                break
+            yield decode_fn(PlasmaWireReader(frame))
+    finally:
+        self._lib.{{pfx}}_stream_close(sub_handle)
+        self._lib.{{pfx}}_stream_free(sub_handle)
+{{/if}}
 "#
 
 const PY_CB_FINISH_TMPL: str = r#"
@@ -248,14 +382,30 @@ pub fn gen_python(c: Contract) -> str {
     w.indent()
     w.indent()
     for lf in m.functions {
-        emit_py_ctypes_setup(mut w, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
+        if lf.is_async {
+            emit_py_ctypes_async_setup(mut w, lf.def.c_symbol, lf.svcs, false)
+        } else if lf.uses_stream_sink {
+            emit_py_ctypes_stream_setup(mut w, lf.def.c_symbol, lf.svcs, false)
+        } else {
+            emit_py_ctypes_setup(mut w, lf.def.c_symbol, lf.def.pass_mode, lf.def.params, lf.svcs, lf.def.ret, false)
+        }
     }
     for lo in m.objects {
         w.line("self._lib.${lo.drop_sym}.argtypes = [ctypes.c_uint64]")
         w.line("self._lib.${lo.drop_sym}.restype = ctypes.c_uint32")
+        if lo.has_watch {
+            w.line("self._lib.${lo.watch_sym}.argtypes = [ctypes.c_uint64]")
+            w.line("self._lib.${lo.watch_sym}.restype = ctypes.c_uint64")
+            w.line("self._lib.${lo.unwatch_sym}.argtypes = [ctypes.c_uint64, ctypes.c_uint64]")
+            w.line("self._lib.${lo.unwatch_sym}.restype = ctypes.c_uint32")
+        }
         for lm in lo.methods {
             let md = lm.def
-            if md.kind == .Constructor {
+            if lm.is_async {
+                emit_py_ctypes_async_setup(mut w, md.c_symbol, lm.svcs, md.kind != .Constructor)
+            } else if lm.uses_stream_sink {
+                emit_py_ctypes_stream_setup(mut w, md.c_symbol, lm.svcs, true)
+            } else if md.kind == .Constructor {
                 if md.pass_mode != .Wire {
                     emit_py_ctypes_setup(mut w, md.c_symbol, md.pass_mode, md.params, lm.svcs, TypeRef.prim(.U64), false)
                 } else {
@@ -277,6 +427,21 @@ pub fn gen_python(c: Contract) -> str {
             let md = lm.def
             if md.kind != .Constructor { continue }
             let ps = py_param_sig_with_svcs(md.params, lm.svcs)
+            if lm.is_async {
+                w.open("async def create_${lo.snake}(self${ps}) -> ${lo.name}:")
+                emit_py_svc_setup(mut w, "self._lib", lm.svcs)
+                w.line("w = PlasmaWireWriter()")
+                for p in md.params { emit_py_write(mut w, p.name, p.ty, 0) }
+                let vtp = py_vt_tuple_arg(lm.svcs)
+                w.line("h = self._start_async(\"${md.c_symbol}_start\", w.finish()${if vtp.is_empty() { "" } else { ", None, ${vtp}" }})")
+                w.line("out = await self._await_async(h)")
+                w.line("r = PlasmaWireReader(out)")
+                if lm.has_error { w.line("if r.read_u8() != 0: raise _dec_${to_snake(md.error_type)}(r)") }
+                w.line("return ${lo.name}(self, r.read_u64())")
+                w.dedent()
+                w.blank()
+                continue
+            }
             w.open("def create_${lo.snake}(self${ps}) -> ${lo.name}:")
             emit_py_svc_setup(mut w, "self._lib", lm.svcs)
             if md.pass_mode != .Wire {
@@ -302,10 +467,47 @@ pub fn gen_python(c: Contract) -> str {
         w.emit_template(PY_OBJECT_HEADER_TMPL, tmpl_vars([tmpl_kv("obj", lo.name), tmpl_kv("mod_pascal", m.mod_pascal), tmpl_kv("drop_sym", lo.drop_sym)]))
         w.blank()
         w.indent()
+        if lo.has_watch {
+            w.line("def watch(self) -> int: return int(self._lib._lib.${lo.watch_sym}(self._handle))")
+            w.line("def watch_next(self, watch_handle: int) -> int: return int(self._lib._lib.${m.sym_watch_next}(watch_handle))")
+            w.line("def unwatch(self, watch_handle: int) -> None: self._lib._lib.${lo.unwatch_sym}(self._handle, watch_handle)")
+            w.blank()
+        }
         for lm in lo.methods {
             let md = lm.def
             if md.kind == .Constructor { continue }
             let ps = py_param_sig_with_svcs(md.params, lm.svcs)
+            if lm.is_async {
+                w.open("async def ${md.name}(self${ps}) -> ${py_type(md.ret)}:")
+                emit_py_svc_setup(mut w, "self._lib._lib", lm.svcs)
+                w.line("w = PlasmaWireWriter()")
+                for p in md.params { emit_py_write(mut w, p.name, p.ty, 0) }
+                let vtp = py_vt_tuple_arg(lm.svcs)
+                w.line("h = self._lib._start_async(\"${md.c_symbol}_start\", w.finish(), self._handle${if vtp.is_empty() { "" } else { ", ${vtp}" }})")
+                w.line("out = await self._lib._await_async(h)")
+                if lm.has_error || !lm.is_void {
+                    w.line("r = PlasmaWireReader(out)")
+                    if lm.has_error { w.line("if r.read_u8() != 0: raise _dec_${to_snake(md.error_type)}(r)") }
+                    if !lm.is_void { w.line("return ${py_read_expr(md.ret)}") }
+                }
+                w.dedent()
+                w.blank()
+                continue
+            }
+            if lm.uses_stream_sink {
+                w.open("async def ${md.name}(self${ps}, capacity: int = 64) -> AsyncIterator[${py_type(md.ret)}]:")
+                emit_py_svc_setup(mut w, "self._lib._lib", lm.svcs)
+                w.line("w = PlasmaWireWriter()")
+                for p in md.params { emit_py_write(mut w, p.name, p.ty, 0) }
+                let vtp = py_vt_tuple_arg(lm.svcs)
+                w.line("sub = self._lib._subscribe_stream(\"${md.c_symbol}_subscribe\", w.finish(), capacity, self._handle${if vtp.is_empty() { "" } else { ", ${vtp}" }})")
+                w.open("async for _item in self._lib._iter_stream(sub, lambda r: ${py_read_expr(md.ret)}):")
+                w.line("yield _item")
+                w.dedent()
+                w.dedent()
+                w.blank()
+                continue
+            }
             w.open("def ${md.name}(self${ps}) -> ${py_type(md.ret)}:")
             emit_py_svc_setup(mut w, "self._lib._lib", lm.svcs)
             if md.pass_mode != .Wire {
@@ -323,6 +525,53 @@ pub fn gen_python(c: Contract) -> str {
             }
             w.dedent()
             w.blank()
+            if md.kind == .Stream {
+                w.open("async def ${md.name}_stream(self${ps}) -> AsyncIterator[${py_type(md.ret)}]:")
+                w.line("wh = self.watch()")
+                w.line("if wh == 0: return")
+                w.line("loop = asyncio.get_running_loop()")
+                w.line("unwatched = False")
+                w.open("def _unwatch_once() -> None:")
+                w.line("nonlocal unwatched")
+                w.open("if not unwatched:")
+                w.line("unwatched = True")
+                w.line("self.unwatch(wh)")
+                w.dedent()
+                w.dedent()
+                let call_args = std.text.Builder.new()
+                let ci: u64 = 0
+                for p in md.params { if ci > 0 { call_args.push_str(", ") }; call_args.push_str(p.name); ci += 1 }
+                for s in lm.svcs { if ci > 0 { call_args.push_str(", ") }; call_args.push_str(to_snake(s)); ci += 1 }
+                let ca = call_args.finish()
+                w.open("try:")
+                w.line("yield self.${md.name}(${ca})")
+                w.open("while True:")
+                w.line("fut = loop.run_in_executor(None, self.watch_next, wh)")
+                w.open("try:")
+                w.line("rev = await asyncio.shield(fut)")
+                w.dedent()
+                w.open("except asyncio.CancelledError:")
+                w.line("_unwatch_once()")
+                w.open("while not fut.done():")
+                w.open("try:")
+                w.line("await asyncio.shield(fut)")
+                w.dedent()
+                w.open("except asyncio.CancelledError:")
+                w.line("pass")
+                w.dedent()
+                w.dedent()
+                w.line("raise")
+                w.dedent()
+                w.line("if rev == 0 or self._handle == 0: break")
+                w.line("yield self.${md.name}(${ca})")
+                w.dedent()
+                w.dedent()
+                w.open("finally:")
+                w.line("_unwatch_once()")
+                w.dedent()
+                w.dedent()
+                w.blank()
+            }
         }
         w.dedent()
     }
@@ -491,6 +740,22 @@ priv fn emit_py_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
     w.blank()
 }
 
+priv fn emit_py_ctypes_async_setup(mut w: CodeWriter, sym: str, svcs: Vec<str>, include_handle: bool) {
+    let pfx = std.text.Builder.new()
+    if include_handle { pfx.push_str("ctypes.c_uint64, ") }
+    for s in svcs { pfx.push_str("ctypes.POINTER(_C_${s}_VTable), ") }
+    w.line("self._lib.${sym}_start.argtypes = [${pfx.finish()}ctypes.c_void_p, ctypes.c_size_t]")
+    w.line("self._lib.${sym}_start.restype = ctypes.c_uint64")
+}
+
+priv fn emit_py_ctypes_stream_setup(mut w: CodeWriter, sym: str, svcs: Vec<str>, include_handle: bool) {
+    let pfx = std.text.Builder.new()
+    if include_handle { pfx.push_str("ctypes.c_uint64, ") }
+    for s in svcs { pfx.push_str("ctypes.POINTER(_C_${s}_VTable), ") }
+    w.line("self._lib.${sym}_subscribe.argtypes = [${pfx.finish()}ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32]")
+    w.line("self._lib.${sym}_subscribe.restype = ctypes.c_uint64")
+}
+
 priv fn emit_py_ctypes_wire_setup(mut w: CodeWriter, sym: str, svcs: Vec<str>, include_handle: bool) {
     let pfx = std.text.Builder.new()
     if include_handle { pfx.push_str("ctypes.c_uint64, ") }
@@ -584,6 +849,37 @@ priv fn py_direct_args(params: Vec<ParamDef>) -> str {
 
 priv fn emit_py_fn(mut w: CodeWriter, lf: LoweredFn) {
     let f = lf.def
+    if lf.is_async {
+        w.open("async def ${f.name}(self${py_param_sig_with_svcs(f.params, lf.svcs)}) -> ${py_type(f.ret)}:")
+        emit_py_svc_setup(mut w, "self._lib", lf.svcs)
+        w.line("w = PlasmaWireWriter()")
+        for p in f.params { emit_py_write(mut w, p.name, p.ty, 0) }
+        let vtp = py_vt_tuple_arg(lf.svcs)
+        w.line("h = self._start_async(\"${f.c_symbol}_start\", w.finish()${if vtp.is_empty() { "" } else { ", None, ${vtp}" }})")
+        w.line("out = await self._await_async(h)")
+        if lf.has_error || !lf.is_void {
+            w.line("r = PlasmaWireReader(out)")
+            if lf.has_error { w.line("if r.read_u8() != 0: raise _dec_${to_snake(f.error_type)}(r)") }
+            if !lf.is_void { w.line("return ${py_read_expr(f.ret)}") }
+        }
+        w.dedent()
+        w.blank()
+        return
+    }
+    if lf.uses_stream_sink {
+        w.open("async def ${f.name}(self${py_param_sig_with_svcs(f.params, lf.svcs)}, capacity: int = 64) -> AsyncIterator[${py_type(f.ret)}]:")
+        emit_py_svc_setup(mut w, "self._lib", lf.svcs)
+        w.line("w = PlasmaWireWriter()")
+        for p in f.params { emit_py_write(mut w, p.name, p.ty, 0) }
+        let vtp = py_vt_tuple_arg(lf.svcs)
+        w.line("sub = self._subscribe_stream(\"${f.c_symbol}_subscribe\", w.finish(), capacity${if vtp.is_empty() { "" } else { ", None, ${vtp}" }})")
+        w.open("async for _item in self._iter_stream(sub, lambda r: ${py_read_expr(f.ret)}):")
+        w.line("yield _item")
+        w.dedent()
+        w.dedent()
+        w.blank()
+        return
+    }
     w.open("def ${f.name}(self${py_param_sig_with_svcs(f.params, lf.svcs)}) -> ${py_type(f.ret)}:")
     emit_py_svc_setup(mut w, "self._lib", lf.svcs)
     if f.pass_mode != .Wire {

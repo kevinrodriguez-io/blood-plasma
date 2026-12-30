@@ -1,10 +1,12 @@
+import asyncio
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "examples/ledger/bindings/python"))
 
-from ledger import Candle, LedgerError_InsufficientFunds, LedgerLibrary
+from ledger import Candle, LedgerError_InsufficientFunds, LedgerError_InvalidAmount, LedgerLibrary
 
 
 class TestAuditSink:
@@ -128,4 +130,54 @@ with lib.create_ledger("Dave", 1000) as acct:
     assert recovered == "py:Dave:100|bal=1800"
     assert acct.balance() == 1800
 
-print("PASS: Python 3 ctypes live test (with bidirectional services, reverse spill, errors & re-entrancy)!")
+    # Zero-polling asyncio async/await, structured Task cancellation, bounded push streams & watch
+    async def test_async_and_streams() -> None:
+        q = await lib.fetch_quote_async("BTC", 5)
+        assert q == "QUOTE:BTC@5ms"
+
+        try:
+            await lib.fetch_quote_async("", 0)
+            raise AssertionError("expected LedgerError_InvalidAmount")
+        except LedgerError_InvalidAmount:
+            pass
+
+        t0 = time.monotonic()
+        slow = asyncio.create_task(lib.fetch_quote_async("SLOW", 10_000))
+        await asyncio.sleep(0.025)
+        slow.cancel()
+        try:
+            await slow
+            raise AssertionError("expected CancelledError")
+        except asyncio.CancelledError:
+            pass
+        assert time.monotonic() - t0 < 2.0
+
+        ticks = [c async for c in lib.stream_ticks("BTC", 5, 0, capacity=2)]
+        assert len(ticks) == 5 and ticks[0].ts == 1 and ticks[4].ts == 5
+
+        # Un-iterated lazy stream generator must NOT start a Blood producer or leak handles
+        _unused_stream = lib.stream_ticks("UNUSED", 1000, 50, capacity=2)
+        del _unused_stream
+
+        t1 = time.monotonic()
+        agen = lib.stream_ticks("LONG", 1000, 50, capacity=2)
+        first = await anext(agen)
+        assert first.ts == 1
+        await agen.aclose()
+        assert time.monotonic() - t1 < 2.0
+
+        received: list[int] = []
+        async def reader() -> None:
+            async for ev in acct.events_stream():
+                received.append(ev.balance_cents)
+                if len(received) >= 2:
+                    break
+        rtask = asyncio.create_task(reader())
+        await asyncio.sleep(0.02)
+        acct.deposit(50, "py-watch")
+        await asyncio.wait_for(rtask, timeout=2.0)
+        assert received == [1800, 1850], f"unexpected watch balances: {received}"
+
+    asyncio.run(test_async_and_streams())
+
+print("PASS: Python 3 ctypes live test (with services, asyncio/cancel, push streams & watch)!")
