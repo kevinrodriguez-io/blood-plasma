@@ -36,6 +36,12 @@ export class PlasmaWireWriter {
   writeF64(v: number): void { this.ensure(8); this.view.setFloat64(this.pos, v, true); this.pos += 8; }
   writeStr(s: string): void { const b = textEncoder.encode(s); this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeBytes(b: Uint8Array): void { this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
+  writeUuid(s: string): void {
+    const hex = s.replace(/-/g, "");
+    if (hex.length !== 32) throw new Error(`Invalid UUID: ${s}`);
+    this.ensure(16);
+    for (let i = 0; i < 16; i++) this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
   finish(): Uint8Array { return this.buf.subarray(0, this.pos); }
 }
 
@@ -57,14 +63,21 @@ export class PlasmaWireReader {
   readF64(): number { const v = this.view.getFloat64(this.pos, true); this.pos += 8; return v; }
   readStr(): string { const n = this.readU32(); const s = textDecoder.decode(this.data.subarray(this.pos, this.pos + n)); this.pos += n; return s; }
   readBytes(): Uint8Array { const n = this.readU32(); const b = this.data.slice(this.pos, this.pos + n); this.pos += n; return b; }
+  readUuid(): string {
+    let h = "";
+    for (let i = 0; i < 16; i++) h += this.data[this.pos++].toString(16).padStart(2, "0");
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+  }
 }
 
+/** Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`). */
 export interface Candle {
   readonly ts: bigint;
   readonly open: number;
   readonly close: number;
 }
 
+/** Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2). */
 export interface AccountSnapshot {
   readonly owner: string;
   readonly balanceCents: bigint;
@@ -72,6 +85,10 @@ export interface AccountSnapshot {
   readonly lastMemo: string | null;
 }
 
+/**
+ * Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+ * Kotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc.
+ */
 export type LedgerErrorDetail = { readonly kind: "InsufficientFunds"; readonly available: bigint; readonly requested: bigint } | { readonly kind: "InvalidAmount" };
 export class LedgerError extends Error {
   readonly detail: LedgerErrorDetail;
@@ -82,8 +99,11 @@ export class LedgerError extends Error {
   }
 }
 
+/** Foreign host audit capability (`needs { AuditSink }`). */
 export interface AuditSink {
+  /** Tier 0 direct register callback into the foreign host. */
   feeOverride(amountCents: bigint): bigint;
+  /** Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`. */
   onTx(owner: string, deltaCents: bigint): string;
 }
 
@@ -423,14 +443,17 @@ export class LedgerModule {
     }
   }
 
+  /** Tier 0 direct register call: adds two cent amounts. */
   addCents(a: bigint, b: bigint): bigint {
     return (this.exports.ledger_add_cents as (...a: unknown[]) => bigint)(a, b);
   }
 
+  /** Tier 0 direct register call: computes basis-point fee. */
   feeBps(amountCents: bigint, bps: number): bigint {
     return (this.exports.ledger_fee_bps as (...a: unknown[]) => bigint)(amountCents, bps);
   }
 
+  /** Tier 1 blittable POD struct by value. */
   candleMid(c: Candle): number {
     const raw = new Uint8Array(24);
     const dv = new DataView(raw.buffer);
@@ -444,6 +467,7 @@ export class LedgerModule {
     } finally { if (ptr !== 0) this.exports.blood_free(ptr, raw.length); }
   }
 
+  /** Tier 1 zero-copy contiguous `[Candle]` slice summation. */
   sumCandles(candles: readonly Candle[]): number {
     const raw = new Uint8Array(candles.length * 24);
     const dv = new DataView(raw.buffer);
@@ -459,6 +483,7 @@ export class LedgerModule {
     } finally { if (ptr !== 0) this.exports.blood_free(ptr, raw.length); }
   }
 
+  /** Tier 2 string roundtrip. */
   greetOwner(name: string): string {
     const w = new PlasmaWireWriter();
     w.writeStr(name);
@@ -467,6 +492,10 @@ export class LedgerModule {
     return r.readStr();
   }
 
+  /**
+   * Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+   * and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
+   */
   auditedTransfer(owner: string, amount: bigint, auditSink?: AuditSink): string {
     return this._withSvc_audit_sink(auditSink, (vt_audit_sink) => {
       const w = new PlasmaWireWriter();
@@ -479,6 +508,10 @@ export class LedgerModule {
     });
   }
 
+  /**
+   * Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+   * Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+   */
   async fetchQuoteAsync(symbol: string, delayMs: bigint, options?: { signal?: AbortSignal }): Promise<string> {
     if (options?.signal?.aborted) throw plasmaAbortError();
     await Promise.resolve();
@@ -493,6 +526,7 @@ export class LedgerModule {
     return r.readStr();
   }
 
+  /** Push-driven bounded candle stream with backpressure and immediate foreign wakeups. */
   async *streamTicks(symbol: string, count: number, intervalMs: bigint, options?: { signal?: AbortSignal; capacity?: number }): AsyncGenerator<Candle, void, void> {
     if (options?.signal?.aborted) throw plasmaAbortError();
     const w = new PlasmaWireWriter();
@@ -520,6 +554,7 @@ export class LedgerModule {
     }
   }
 
+  /** Constructs a new `Ledger` handle (validates initial balance >= 0). */
   createLedger(owner: string, initialCents: bigint): Ledger {
     const w = new PlasmaWireWriter();
     w.writeStr(owner);
@@ -531,6 +566,10 @@ export class LedgerModule {
   }
 }
 
+/**
+ * Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+ * `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
+ */
 export class Ledger {
   private readonly mod: LedgerModule;
   handle: bigint;
@@ -542,9 +581,11 @@ export class Ledger {
   watch(): bigint { return BigInt.asUintN(64, (this.mod.exports.ledger_ledger_watch as (h: bigint) => bigint)(this.handle)); }
   watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod.exports.ledger_watch_try_next(watchHandle)); }
   unwatch(watchHandle: bigint): void { (this.mod.exports.ledger_ledger_unwatch as (h: bigint, wh: bigint) => number)(this.handle, watchHandle); }
+  /** Tier 0 direct handle read: returns current balance in cents. */
   balance(): bigint {
     return (this.mod.exports.ledger_ledger_balance as (...a: unknown[]) => bigint)(this.handle);
   }
+  /** Deposits positive cents and records a memo note. */
   deposit(amount: bigint, memo: string): bigint {
     const w = new PlasmaWireWriter();
     w.writeI64(amount);
@@ -554,6 +595,7 @@ export class Ledger {
     if (r.readU8() !== 0) throw dec_ledger_error(r);
     return r.readI64();
   }
+  /** Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`. */
   withdraw(amount: bigint, memo: string): bigint {
     const w = new PlasmaWireWriter();
     w.writeI64(amount);
@@ -563,12 +605,14 @@ export class Ledger {
     if (r.readU8() !== 0) throw dec_ledger_error(r);
     return r.readI64();
   }
+  /** Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding. */
   snapshot(): AccountSnapshot {
     const w = new PlasmaWireWriter();
     const out = this.mod.callWire("ledger_ledger_snapshot", w.finish(), this.handle);
     const r = new PlasmaWireReader(out);
     return dec_account_snapshot(r);
   }
+  /** Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB). */
   largeReport(repeats: number): string {
     const w = new PlasmaWireWriter();
     w.writeU32(repeats);
@@ -576,6 +620,10 @@ export class Ledger {
     const r = new PlasmaWireReader(out);
     return r.readStr();
   }
+  /**
+   * Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+   * re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
+   */
   depositAudited(amount: bigint, memo: string, auditSink?: AuditSink): string {
     return this.mod._withSvc_audit_sink(auditSink, (vt_audit_sink) => {
       const w = new PlasmaWireWriter();
@@ -587,6 +635,10 @@ export class Ledger {
       return r.readStr();
     });
   }
+  /**
+   * Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+   * immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
+   */
   events(): AccountSnapshot {
     const w = new PlasmaWireWriter();
     const out = this.mod.callWire("ledger_ledger_events", w.finish(), this.handle);

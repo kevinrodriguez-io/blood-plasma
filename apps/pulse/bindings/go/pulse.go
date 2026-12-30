@@ -80,6 +80,7 @@ func bytesPtr(b []byte) (*C.uint8_t, C.size_t) {
 	return (*C.uint8_t)(unsafe.Pointer(&b[0])), C.size_t(len(b))
 }
 
+// Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1).
 type MetricSample struct {
 	TsMs int64
 	LatencyUs float64
@@ -98,6 +99,7 @@ var (
 	_ [0]struct{} = [16 - unsafe.Offsetof(MetricSample{}.Load)]struct{}{}
 )
 
+// Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire).
 type TaskItem struct {
 	Id uint64
 	Title string
@@ -107,6 +109,7 @@ type TaskItem struct {
 	LatencyUs float64
 }
 
+// Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync.
 type BoardSnapshot struct {
 	BoardName string
 	Revision uint64
@@ -114,6 +117,7 @@ type BoardSnapshot struct {
 	AvgLatencyUs float64
 }
 
+// Lifecycle state of a Pulse task.
 type TaskStatus uint32
 const (
 	TaskStatusTodo TaskStatus = 0
@@ -121,6 +125,7 @@ const (
 	TaskStatusDone TaskStatus = 2
 )
 
+// Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc.
 type PulseError struct {
 	Tag uint32
 	Kind string
@@ -222,16 +227,19 @@ func enc_pulse_error(w *wireWriter, e *PulseError) {
 	}
 }
 
+// Tier 0 direct register call: computes weighted priority score (0..100).
 func PriorityScore(urgency uint32, impact uint32) uint32 {
 	return uint32(C.pulse_priority_score(C.uint32_t(urgency), C.uint32_t(impact)))
 }
 
+// Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds.
 func SummarizeSamples(samples []MetricSample) float64 {
 	var p_samples *C.pulse_MetricSample
 	if len(samples) > 0 { p_samples = (*C.pulse_MetricSample)(unsafe.Pointer(&samples[0])) }
 	return float64(C.pulse_summarize_samples(p_samples, C.size_t(len(samples))))
 }
 
+// Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust.
 func FormatBadge(title string, urgency uint32, impact uint32) (string, error) {
 	w := &wireWriter{}
 	w.writeStr(title)
@@ -250,6 +258,8 @@ func FormatBadge(title string, urgency uint32, impact uint32) (string, error) {
 	return res, nil
 }
 
+// Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+// SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
 type PulseBoard struct { handle atomic.Uint64 }
 func newPulseBoardHandle(h uint64) *PulseBoard { o := &PulseBoard{}; o.handle.Store(h); return o }
 func (o *PulseBoard) Close() error {
@@ -257,6 +267,7 @@ func (o *PulseBoard) Close() error {
 	return nil
 }
 
+// Creates a new `PulseBoard` handle.
 func NewPulseBoard(name string) (*PulseBoard, error) {
 	w := &wireWriter{}
 	w.writeStr(name)
@@ -269,14 +280,17 @@ func NewPulseBoard(name string) (*PulseBoard, error) {
 	return newPulseBoardHandle(r.readU64()), nil
 }
 
+// Tier 0 direct handle read: returns current board revision.
 func (o *PulseBoard) Revision() uint64 {
 	return uint64(C.pulse_pulse_board_revision(C.uint64_t(o.handle.Load())))
 }
 
+// Tier 0 direct handle read: returns total task count.
 func (o *PulseBoard) TaskCount() uint64 {
 	return uint64(C.pulse_pulse_board_task_count(C.uint64_t(o.handle.Load())))
 }
 
+// Adds a validated task to the board and returns the created `TaskItem`.
 func (o *PulseBoard) AddTask(title string, urgency uint32, impact uint32) (TaskItem, error) {
 	w := &wireWriter{}
 	w.writeStr(title)
@@ -295,6 +309,7 @@ func (o *PulseBoard) AddTask(title string, urgency uint32, impact uint32) (TaskI
 	return res, nil
 }
 
+// Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server).
 func (o *PulseBoard) ClaimNext(workerName string) (*TaskItem, error) {
 	w := &wireWriter{}
 	w.writeStr(workerName)
@@ -313,6 +328,7 @@ func (o *PulseBoard) ClaimNext(workerName string) (*TaskItem, error) {
 	return res, nil
 }
 
+// Marks a task `Done` with measured execution latency (in microseconds).
 func (o *PulseBoard) CompleteTask(id uint64, latencyUs float64) (TaskItem, error) {
 	w := &wireWriter{}
 	w.writeU64(id)
@@ -330,6 +346,7 @@ func (o *PulseBoard) CompleteTask(id uint64, latencyUs float64) (TaskItem, error
 	return res, nil
 }
 
+// Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`).
 func (o *PulseBoard) Snapshot() (BoardSnapshot, error) {
 	w := &wireWriter{}
 	inPtr, inLen := bytesPtr(w.buf)
@@ -344,6 +361,7 @@ func (o *PulseBoard) Snapshot() (BoardSnapshot, error) {
 	return res, nil
 }
 
+// Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport.
 func (o *PulseBoard) SnapshotJson() (string, error) {
 	w := &wireWriter{}
 	inPtr, inLen := bytesPtr(w.buf)

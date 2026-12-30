@@ -30,6 +30,12 @@ export class PlasmaWireWriter {
   writeF64(v: number): void { this.ensure(8); this.view.setFloat64(this.pos, v, true); this.pos += 8; }
   writeStr(s: string): void { const b = textEncoder.encode(s); this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
   writeBytes(b: Uint8Array): void { this.writeU32(b.length); this.ensure(b.length); this.buf.set(b, this.pos); this.pos += b.length; }
+  writeUuid(s: string): void {
+    const hex = s.replace(/-/g, "");
+    if (hex.length !== 32) throw new Error(`Invalid UUID: ${s}`);
+    this.ensure(16);
+    for (let i = 0; i < 16; i++) this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
   finish(): Uint8Array { return this.buf.subarray(0, this.pos); }
 }
 
@@ -51,14 +57,21 @@ export class PlasmaWireReader {
   readF64(): number { const v = this.view.getFloat64(this.pos, true); this.pos += 8; return v; }
   readStr(): string { const n = this.readU32(); const s = textDecoder.decode(this.data.subarray(this.pos, this.pos + n)); this.pos += n; return s; }
   readBytes(): Uint8Array { const n = this.readU32(); const b = this.data.slice(this.pos, this.pos + n); this.pos += n; return b; }
+  readUuid(): string {
+    let h = "";
+    for (let i = 0; i < 16; i++) h += this.data[this.pos++].toString(16).padStart(2, "0");
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+  }
 }
 
+/** Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1). */
 export interface MetricSample {
   readonly tsMs: bigint;
   readonly latencyUs: number;
   readonly load: number;
 }
 
+/** Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire). */
 export interface TaskItem {
   readonly id: bigint;
   readonly title: string;
@@ -68,6 +81,7 @@ export interface TaskItem {
   readonly latencyUs: number;
 }
 
+/** Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync. */
 export interface BoardSnapshot {
   readonly boardName: string;
   readonly revision: bigint;
@@ -75,6 +89,7 @@ export interface BoardSnapshot {
   readonly avgLatencyUs: number;
 }
 
+/** Lifecycle state of a Pulse task. */
 export const TaskStatus = {
   Todo: 0,
   Running: 1,
@@ -82,6 +97,7 @@ export const TaskStatus = {
 } as const;
 export type TaskStatus = (typeof TaskStatus)[keyof typeof TaskStatus];
 
+/** Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc. */
 export type PulseErrorDetail = { readonly kind: "EmptyTitle" } | { readonly kind: "TaskNotFound"; readonly id: bigint } | { readonly kind: "InvalidPriority"; readonly urgency: number; readonly impact: number };
 export class PulseError extends Error {
   readonly detail: PulseErrorDetail;
@@ -242,10 +258,12 @@ export class PulseModule {
     }
   }
 
+  /** Tier 0 direct register call: computes weighted priority score (0..100). */
   priorityScore(urgency: number, impact: number): number {
     return ((this.exports.pulse_priority_score as (...a: unknown[]) => number)(urgency, impact) >>> 0);
   }
 
+  /** Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds. */
   summarizeSamples(samples: readonly MetricSample[]): number {
     const raw = new Uint8Array(samples.length * 24);
     const dv = new DataView(raw.buffer);
@@ -261,6 +279,7 @@ export class PulseModule {
     } finally { if (ptr !== 0) this.exports.blood_free(ptr, raw.length); }
   }
 
+  /** Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust. */
   formatBadge(title: string, urgency: number, impact: number): string {
     const w = new PlasmaWireWriter();
     w.writeStr(title);
@@ -272,6 +291,7 @@ export class PulseModule {
     return r.readStr();
   }
 
+  /** Creates a new `PulseBoard` handle. */
   createPulseBoard(name: string): PulseBoard {
     const w = new PlasmaWireWriter();
     w.writeStr(name);
@@ -281,6 +301,10 @@ export class PulseModule {
   }
 }
 
+/**
+ * Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+ * SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
+ */
 export class PulseBoard {
   private readonly mod: PulseModule;
   handle: bigint;
@@ -292,12 +316,15 @@ export class PulseBoard {
   watch(): bigint { return BigInt.asUintN(64, (this.mod.exports.pulse_pulse_board_watch as (h: bigint) => bigint)(this.handle)); }
   watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod.exports.pulse_watch_try_next(watchHandle)); }
   unwatch(watchHandle: bigint): void { (this.mod.exports.pulse_pulse_board_unwatch as (h: bigint, wh: bigint) => number)(this.handle, watchHandle); }
+  /** Tier 0 direct handle read: returns current board revision. */
   revision(): bigint {
     return BigInt.asUintN(64, (this.mod.exports.pulse_pulse_board_revision as (...a: unknown[]) => bigint)(this.handle));
   }
+  /** Tier 0 direct handle read: returns total task count. */
   taskCount(): bigint {
     return BigInt.asUintN(64, (this.mod.exports.pulse_pulse_board_task_count as (...a: unknown[]) => bigint)(this.handle));
   }
+  /** Adds a validated task to the board and returns the created `TaskItem`. */
   addTask(title: string, urgency: number, impact: number): TaskItem {
     const w = new PlasmaWireWriter();
     w.writeStr(title);
@@ -308,6 +335,7 @@ export class PulseBoard {
     if (r.readU8() !== 0) throw dec_pulse_error(r);
     return dec_task_item(r);
   }
+  /** Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server). */
   claimNext(workerName: string): TaskItem | null {
     const w = new PlasmaWireWriter();
     w.writeStr(workerName);
@@ -315,6 +343,7 @@ export class PulseBoard {
     const r = new PlasmaWireReader(out);
     return (r.readU8() !== 0 ? dec_task_item(r) : null);
   }
+  /** Marks a task `Done` with measured execution latency (in microseconds). */
   completeTask(id: bigint, latencyUs: number): TaskItem {
     const w = new PlasmaWireWriter();
     w.writeU64(id);
@@ -324,12 +353,14 @@ export class PulseBoard {
     if (r.readU8() !== 0) throw dec_pulse_error(r);
     return dec_task_item(r);
   }
+  /** Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`). */
   snapshot(): BoardSnapshot {
     const w = new PlasmaWireWriter();
     const out = this.mod.callWire("pulse_pulse_board_snapshot", w.finish(), this.handle);
     const r = new PlasmaWireReader(out);
     return dec_board_snapshot(r);
   }
+  /** Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport. */
   snapshotJson(): string {
     const w = new PlasmaWireWriter();
     const out = this.mod.callWire("pulse_pulse_board_snapshot_json", w.finish(), this.handle);

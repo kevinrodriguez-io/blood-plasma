@@ -134,3 +134,50 @@ pub fn cb_status_take(handle: u64) -> u32 {
     if handle == 0 { return 0 }
     std.hot.try_box_into_inner<u32>(handle) ?? 0
 }
+
+/// Zero-copy owned contiguous buffer returned across FFI without double-copying.
+/// When returned from an `@derive(plasma_rt.Export)` function or method, Blood Plasma
+/// parks the underlying `Vec<T>` in `std.hot` and hands the foreign host a direct
+/// `PlasmaOwnedSlice { ptr, len, cap, handle }` view with a dedicated drop entrypoint.
+@derive(Eq, Show)
+pub struct OwnedSlice<T> {
+    pub data: Vec<T>
+}
+
+pub fn OwnedSlice.new<T>(move data: Vec<T>) -> OwnedSlice<T> {
+    OwnedSlice { data }
+}
+
+pub fn OwnedSlice.from_vec<T>(move data: Vec<T>) -> OwnedSlice<T> {
+    OwnedSlice { data }
+}
+
+pub fn OwnedSlice.into_vec<T>(move s: OwnedSlice<T>) -> Vec<T> {
+    s.data
+}
+
+pub fn OwnedSlice.len<T>(s: OwnedSlice<T>) -> u64 {
+    s.data.len()
+}
+
+pub fn OwnedSlice.cap<T>(s: OwnedSlice<T>) -> u64 {
+    s.data.cap()
+}
+
+pub fn OwnedSlice.is_empty<T>(s: OwnedSlice<T>) -> bool {
+    s.data.is_empty()
+}
+
+pub fn OwnedSlice.view_of<T>(s: OwnedSlice<T>) -> [T] {
+    s.data.view_of()
+}
+
+/// Flat C11 / WASM32 descriptor for a zero-copy owned slice parked in `std.hot`.
+/// Exact 32-byte `@repr(C)` layout (`align 8`) across 64-bit native hosts and `wasm32`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct PlasmaOwnedSlice {
+    pub ptr: u64
+    pub len: u64
+    pub cap: u64
+    pub handle: u64
+}

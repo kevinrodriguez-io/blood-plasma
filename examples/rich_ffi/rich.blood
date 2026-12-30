@@ -1,0 +1,200 @@
+namespace rich
+
+/// TCP/UDP network port in the valid range 1..=65535.
+pub type Port = u16 where self > 0 && self <= 65535
+
+/// Normalized floating-point ratio in [0.0, 1.0].
+pub type Ratio = f64 where self >= 0.0 && self <= 1.0
+
+/// Diagnostic log severity level.
+@repr(u32) @derive(Copy, Eq, Show, plasma_rt.Data)
+pub enum Severity {
+    /// Routine informational event.
+    Info
+    /// Recoverable warning event.
+    Warn
+    /// Unrecoverable fatal error.
+    Fatal
+}
+
+/// 2D physical particle stored in zero-copy Structure-of-Arrays column layout.
+@repr(C) @derive(Copy, Eq, Show, std.SoA, plasma_rt.Data)
+pub struct Particle {
+    /// X coordinate in meters.
+    pub x: f64
+    /// Y coordinate in meters.
+    pub y: f64
+    /// Particle mass in kilograms.
+    pub mass: f32
+}
+
+/// Telemetry record exercising every BoltFFI standard type and portable defaults.
+@derive(Eq, Show, plasma_rt.Data)
+pub struct EventRecord {
+    /// Unique RFC 4122 correlation UUID.
+    pub id: std.Uuid
+    /// Target service endpoint URL.
+    pub endpoint: std.url.Url
+    /// Measured operation duration.
+    pub latency: std.time.Duration
+    /// UTC wall-clock timestamp.
+    pub recorded_at: std.time.Timestamp
+    /// Monotonic clock reading in nanoseconds.
+    pub monotonic: std.time.Instant
+    /// Coordinate (id, label) tuple.
+    pub coord: (i64, str)
+    /// Nested generic container: map of keys to optional integer lists.
+    pub nested: Map<str, Vec<Option<i64>>>
+    /// Unique event tags.
+    pub tags: Set<str> = Set.new()
+    /// Network port number.
+    pub port: Port = 8080
+    /// Normalized confidence score.
+    pub ratio: Ratio = 0.5
+    /// Diagnostic severity level.
+    pub severity: Severity = .Info
+    /// Optional operator note.
+    pub note: Option<str> = .None
+    /// Whether telemetry emission is enabled.
+    pub enabled: bool = true
+}
+
+/// Recursive arithmetic expression tree using `Box<Expr>`.
+@derive(Eq, Show, plasma_rt.Data)
+pub enum Expr {
+    /// Signed 64-bit integer literal.
+    Lit(i64)
+    /// Arithmetic negation.
+    Neg { inner: Box<Expr> }
+    /// Binary addition of two sub-expressions.
+    Add { left: Box<Expr>, right: Box<Expr> }
+}
+
+/// Transport-layer I/O failure.
+@derive(Eq, Show, plasma_rt.Error)
+pub enum IoErr {
+    /// Malformed transport frame (intentionally collides with ParseErr.Invalid).
+    Invalid { detail: str }
+    /// Peer closed the connection.
+    Closed
+}
+
+/// Input parsing failure.
+@derive(Eq, Show, plasma_rt.Error)
+pub enum ParseErr {
+    /// Syntax error on a specific line (intentionally collides with IoErr.Invalid).
+    Invalid { line: u32 }
+    /// Empty input payload.
+    Empty
+}
+
+priv fn eval_expr_inner(e: Expr) -> i64 {
+    match e {
+        .Lit(v) => v
+        .Neg { inner } => -eval_expr_inner(inner.view_of()[0])
+        .Add { left, right } => eval_expr_inner(left.view_of()[0]) + eval_expr_inner(right.view_of()[0])
+    }
+}
+
+/// Round-trips an `EventRecord`, adding `delta_ms` milliseconds to its latency.
+@derive(plasma_rt.Export)
+pub fn roundtrip_event(ev: EventRecord, delta_ms: i64 = 50) -> EventRecord {
+    EventRecord {
+        id: ev.id
+        endpoint: ev.endpoint.clone()
+        latency: std.time.Duration { ns: ev.latency.ns + delta_ms * 1_000_000 }
+        recorded_at: ev.recorded_at
+        monotonic: std.time.Instant { ns: ev.monotonic.ns + 1 }
+        coord: ev.coord.clone()
+        nested: ev.nested.clone()
+        tags: ev.tags.clone()
+        port: ev.port
+        ratio: ev.ratio
+        severity: ev.severity
+        note: ev.note.clone()
+        enabled: ev.enabled
+    }
+}
+
+/// Evaluates a recursive `Expr` tree and multiplies the result by `scale`.
+@derive(plasma_rt.Export)
+pub fn eval_expr(expr: Expr, scale: i64 = 1) -> i64 {
+    eval_expr_inner(expr) * scale
+}
+
+/// Wraps a recursive `Expr` tree in `Expr.Neg` and returns it across FFI.
+@derive(plasma_rt.Export)
+pub fn negate_expr(expr: Expr) -> Expr {
+    Expr.Neg { inner: Box.new(expr.clone()) }
+}
+
+/// Demonstrates Blood multi-error rows (`fails { ParseErr, IoErr }`) and refinement defaults.
+@derive(plasma_rt.Export)
+pub fn parse_and_connect(input: str, port: Port = 443) -> str fails { ParseErr, IoErr } {
+    if input.is_empty() {
+        fail ParseErr.Empty
+    }
+    if input == "bad_syntax" {
+        fail ParseErr.Invalid { line: 7 }
+    }
+    if input == "closed" {
+        fail IoErr.Closed
+    }
+    if input == "bad_io" {
+        fail IoErr.Invalid { detail: "peer reset" }
+    }
+    let raw_port: u16 = port
+    "connected:${input}:${raw_port}"
+}
+
+/// Verifies a refined `Port` value at FFI entry and returns its raw `u16`.
+@derive(plasma_rt.Export)
+pub fn echo_port(port: Port) -> u16 {
+    let raw: u16 = port
+    raw
+}
+
+/// Returns a zero-copy Blood-owned `f64` ramp `[0.0, 1.5, 3.0, ...]`.
+@derive(plasma_rt.Export)
+pub fn make_f64_ramp(n: u32 = 4) -> plasma_rt.OwnedSlice<f64> {
+    let v: Vec<f64> = []
+    for i in 0..n.to_u64() {
+        v.push(i.to_f64() * 1.5)
+    }
+    plasma_rt.OwnedSlice.from_vec(move v)
+}
+
+/// Returns a zero-copy Blood-owned `u8` pattern `[0, 3, 6, ...]`.
+@derive(plasma_rt.Export)
+pub fn make_u8_pattern(n: u32 = 8) -> plasma_rt.OwnedSlice<u8> {
+    let v: Vec<u8> = []
+    for i in 0..n.to_u64() {
+        v.push(((i * 3) % 251).to_u8())
+    }
+    plasma_rt.OwnedSlice.from_vec(move v)
+}
+
+/// Builds a zero-copy `Particle.SoA` column batch on the Blood heap.
+@derive(plasma_rt.Export)
+pub fn make_particles(count: u32 = 4) -> Particle.SoA {
+    let s = Particle.SoA.new()
+    for i in 0..count.to_u64() {
+        let fi = i.to_f64()
+        s.push(Particle {
+            x: fi * 2.0 + 1.0
+            y: fi * -3.0 + 0.5
+            mass: (fi + 1.0).to_f32()
+        })
+    }
+    s
+}
+
+/// Computes weighted X sum `sum(x_i * mass_i)` directly from a zero-copy `Particle.SoA.View`.
+@derive(plasma_rt.Export)
+pub fn weighted_x_sum(particles: Particle.SoA.View) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..particles.x.len() {
+        acc += particles.x[i] * particles.mass[i].to_f64()
+    }
+    acc
+}

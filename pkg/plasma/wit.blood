@@ -13,10 +13,28 @@ pub fn emit_wit(c: Contract) -> str {
     w.blank()
     w.open("interface ${pkg} {")
 
+    for rf in m.c.refined_types {
+        emit_doc_slash3(mut w, append_doc_note(rf.doc, "Refined: where ${rf.predicate}"))
+        w.line("type ${to_kebab(rf.name)} = ${wit_type(rf.base)};")
+        w.blank()
+    }
+
     for lr in m.records {
+        emit_doc_slash3(mut w, lr.def.doc)
         w.open("record ${to_kebab(lr.def.name)} {")
         for f in lr.def.fields {
+            emit_doc_slash3(mut w, f.doc)
             w.line("${to_kebab(f.name)}: ${wit_type(f.ty)},")
+        }
+        w.close("}")
+        w.blank()
+    }
+
+    for lsoa in m.soa_records {
+        emit_doc_slash3(mut w, "Structure-of-Arrays zero-copy column view for `${lsoa.name}`.")
+        w.open("record ${to_kebab(lsoa.name)}-soa {")
+        for f in lsoa.def.fields {
+            w.line("${to_kebab(f.name)}: list<${wit_type(f.ty)}>,")
         }
         w.close("}")
         w.blank()
@@ -26,9 +44,11 @@ pub fn emit_wit(c: Contract) -> str {
     for e in m.c.errors { emit_wit_enum(mut w, e) }
 
     for lo in m.objects {
+        emit_doc_slash3(mut w, lo.def.doc)
         w.open("resource ${to_kebab(lo.name)} {")
         for lm in lo.methods {
             let md = lm.def
+            emit_doc_slash3(mut w, md.doc)
             let p_str = wit_params(md.params)
             if md.kind == .Constructor && lm.is_async {
                 w.line("${to_kebab(md.name)}: static async func(${p_str})${wit_return(TypeRef.named(.Object, lo.name), md.error_type)};")
@@ -48,6 +68,7 @@ pub fn emit_wit(c: Contract) -> str {
 
     for lf in m.functions {
         let f = lf.def
+        emit_doc_slash3(mut w, f.doc)
         if lf.is_stream {
             w.line("${to_kebab(f.name)}: func(${wit_params(f.params)}) -> ${wit_stream_ret(f.ret)};")
         } else if lf.is_async {
@@ -62,6 +83,7 @@ pub fn emit_wit(c: Contract) -> str {
     if m.has_services {
         w.blank()
         for ls in m.services {
+            emit_doc_slash3(mut w, ls.def.doc)
             w.open("interface ${to_kebab(ls.name)} {")
             let uses: Vec<str> = []
             for op in ls.def.ops {
@@ -75,6 +97,7 @@ pub fn emit_wit(c: Contract) -> str {
                 w.line("use ${pkg}.{${std.text.join(uses, ", ")}};")
             }
             for op in ls.def.ops {
+                emit_doc_slash3(mut w, op.doc)
                 w.line("${to_kebab(op.name)}: func(${wit_params(op.params)})${wit_return(op.ret, op.error_type)};")
             }
             w.close("}")
@@ -91,13 +114,18 @@ pub fn emit_wit(c: Contract) -> str {
 
 priv fn emit_wit_enum(mut w: CodeWriter, e: EnumDef) {
     let ename = to_kebab(e.name)
+    emit_doc_slash3(mut w, e.doc)
     if e.is_c_style {
         w.open("enum ${ename} {")
-        for v in e.variants { w.line("${to_kebab(v.name)},") }
+        for v in e.variants {
+            emit_doc_slash3(mut w, v.doc)
+            w.line("${to_kebab(v.name)},")
+        }
         w.close("}")
     } else {
         w.open("variant ${ename} {")
         for v in e.variants {
+            emit_doc_slash3(mut w, v.doc)
             let vname = to_kebab(v.name)
             if v.fields.is_empty() {
                 w.line("${vname},")
@@ -148,8 +176,17 @@ priv fn wit_ret_type(t: TypeRef) -> str {
 
 priv fn collect_wit_type_refs(t: TypeRef, mut names: Vec<str>) {
     match t.kind {
-        .Record | .Enum | .Error => {
+        .Record | .Enum | .Error | .Refined => {
             let kn = to_kebab(t.name)
+            let found = for existing in names {
+                if existing == kn { break true }
+            } else {
+                false
+            }
+            if !found { names.push(kn) }
+        }
+        .SoA | .SoAView => {
+            let kn = "${to_kebab(t.name)}-soa"
             let found = for existing in names {
                 if existing == kn { break true }
             } else {
@@ -176,12 +213,25 @@ priv fn wit_type(t: TypeRef) -> str {
         .U64 => "u64"
         .F32 => "f32"
         .F64 => "f64"
-        .Str => "string"
+        .Str | .Url => "string"
         .Bytes => "list<u8>"
-        .Slice | .VecOf => if t.args.len() > 0 { "list<${wit_type(t.args[0])}>" } else { "list<u8>" }
+        .Duration | .Timestamp => "s64"
+        .Instant => "u64"
+        .Uuid => "tuple<u64, u64>"
+        .Slice | .VecOf | .SetOf | .OwnedSlice => if t.args.len() > 0 { "list<${wit_type(t.args[0])}>" } else { "list<u8>" }
         .Opt => if t.args.len() > 0 { "option<${wit_type(t.args[0])}>" } else { "option<u8>" }
+        .BoxOf => if t.args.len() > 0 { wit_type(t.args[0]) } else { "u8" }
+        .Tuple => {
+            let b = std.text.Builder.new()
+            for i in 0..t.args.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_str(wit_type(t.args[i]))
+            }
+            "tuple<${b.finish()}>"
+        }
         .MapOf => if t.args.len() >= 2 { "list<tuple<${wit_type(t.args[0])}, ${wit_type(t.args[1])}>>" } else { "list<u8>" }
-        .Record | .Enum | .Error => to_kebab(t.name)
+        .Record | .Enum | .Error | .Refined => to_kebab(t.name)
+        .SoA | .SoAView => "${to_kebab(t.name)}-soa"
         .Object => "borrow<${to_kebab(t.name)}>"
     }
 }

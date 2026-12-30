@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol, Sequence
@@ -53,6 +53,12 @@ class PlasmaWireReader:
     def read_bytes(self) -> bytes:
         n = self.read_u32(); b = self.data[self.pos:self.pos + n]; self.pos += n; return b
 
+class TaskStatus(IntEnum):
+    """Lifecycle state of a Pulse task."""
+    TODO = 0
+    RUNNING = 1
+    DONE = 2
+
 class _C_MetricSample(ctypes.Structure):
     _fields_ = [
         ("ts_ms", ctypes.c_int64),
@@ -62,6 +68,7 @@ class _C_MetricSample(ctypes.Structure):
 
 @dataclass(frozen=True, slots=True)
 class MetricSample:
+    """Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1)."""
     ts_ms: int
     latency_us: float
     load: float
@@ -69,6 +76,7 @@ class MetricSample:
 
 @dataclass(frozen=True, slots=True)
 class TaskItem:
+    """Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire)."""
     id: int
     title: str
     status: TaskStatus
@@ -78,18 +86,14 @@ class TaskItem:
 
 @dataclass(frozen=True, slots=True)
 class BoardSnapshot:
+    """Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync."""
     board_name: str
     revision: int
     tasks: list[TaskItem]
     avg_latency_us: float
 
-class TaskStatus(IntEnum):
-    TODO = 0
-    RUNNING = 1
-    DONE = 2
-
 class PulseError(Exception):
-    pass
+    """Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc."""
 
 class PulseError_EmptyTitle(PulseError):
     def __init__(self) -> None: super().__init__("PulseError.EmptyTitle")
@@ -254,12 +258,15 @@ class PulseLibrary:
         return bytes(out_arr)
 
     def priority_score(self, urgency: int, impact: int) -> int:
+        """Tier 0 direct register call: computes weighted priority score (0..100)."""
         return self._lib.pulse_priority_score(urgency, impact)
 
     def summarize_samples(self, samples: Sequence[MetricSample]) -> float:
+        """Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds."""
         return self._lib.pulse_summarize_samples((_C_MetricSample * len(samples))(*[x._to_c() for x in samples]), len(samples))
 
     def format_badge(self, title: str, urgency: int, impact: int) -> str:
+        """Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust."""
         w = PlasmaWireWriter()
         w.write_str(title)
         w.write_u32(urgency)
@@ -270,6 +277,7 @@ class PulseLibrary:
         return r.read_str()
 
     def create_pulse_board(self, name: str) -> PulseBoard:
+        """Creates a new `PulseBoard` handle."""
         w = PlasmaWireWriter()
         w.write_str(name)
         out = self._call_wire("pulse_pulse_board_new", w.finish())
@@ -288,17 +296,22 @@ class PulseBoard:
     def __exit__(self, *_: object) -> None: self.close()
     def __del__(self) -> None: self.close()
 
+    # Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+    # SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
     def watch(self) -> int: return int(self._lib._lib.pulse_pulse_board_watch(self._handle))
     def watch_next(self, watch_handle: int) -> int: return int(self._lib._lib.pulse_watch_next(watch_handle))
     def unwatch(self, watch_handle: int) -> None: self._lib._lib.pulse_pulse_board_unwatch(self._handle, watch_handle)
 
     def revision(self) -> int:
+        """Tier 0 direct handle read: returns current board revision."""
         return self._lib._lib.pulse_pulse_board_revision(self._handle)
 
     def task_count(self) -> int:
+        """Tier 0 direct handle read: returns total task count."""
         return self._lib._lib.pulse_pulse_board_task_count(self._handle)
 
     def add_task(self, title: str, urgency: int, impact: int) -> TaskItem:
+        """Adds a validated task to the board and returns the created `TaskItem`."""
         w = PlasmaWireWriter()
         w.write_str(title)
         w.write_u32(urgency)
@@ -309,6 +322,7 @@ class PulseBoard:
         return _dec_task_item(r)
 
     def claim_next(self, worker_name: str) -> TaskItem | None:
+        """Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server)."""
         w = PlasmaWireWriter()
         w.write_str(worker_name)
         out = self._lib._call_wire("pulse_pulse_board_claim_next", w.finish(), self._handle)
@@ -316,6 +330,7 @@ class PulseBoard:
         return (_dec_task_item(r) if r.read_u8() != 0 else None)
 
     def complete_task(self, id: int, latency_us: float) -> TaskItem:
+        """Marks a task `Done` with measured execution latency (in microseconds)."""
         w = PlasmaWireWriter()
         w.write_u64(id)
         w.write_f64(latency_us)
@@ -325,12 +340,14 @@ class PulseBoard:
         return _dec_task_item(r)
 
     def snapshot(self) -> BoardSnapshot:
+        """Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`)."""
         w = PlasmaWireWriter()
         out = self._lib._call_wire("pulse_pulse_board_snapshot", w.finish(), self._handle)
         r = PlasmaWireReader(out)
         return _dec_board_snapshot(r)
 
     def snapshot_json(self) -> str:
+        """Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport."""
         w = PlasmaWireWriter()
         out = self._lib._call_wire("pulse_pulse_board_snapshot_json", w.finish(), self._handle)
         r = PlasmaWireReader(out)

@@ -107,6 +107,7 @@ internal class PlasmaWireWriter(initialCap: Int = 256) {
     fun writeF64(v: Double) = writeI64(java.lang.Double.doubleToRawLongBits(v))
     fun writeStr(s: String) { val b = s.toByteArray(StandardCharsets.UTF_8); writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
     fun writeBytes(b: ByteArray) { writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
+    fun writeI64BE(v: Long) { ensure(8); ByteBuffer.wrap(buf, pos, 8).order(ByteOrder.BIG_ENDIAN).putLong(v); pos += 8 }
     fun toByteArray(): ByteArray = buf.copyOf(pos)
 }
 
@@ -118,6 +119,7 @@ internal class PlasmaWireReader(data: ByteArray) {
     fun readI16(): Short = bb.short
     fun readI32(): Int = bb.int
     fun readI64(): Long = bb.long
+    fun readI64BE(): Long { val v = bb.order(ByteOrder.BIG_ENDIAN).long; bb.order(ByteOrder.LITTLE_ENDIAN); return v }
     fun readF32(): Float = java.lang.Float.intBitsToFloat(bb.int)
     fun readF64(): Double = java.lang.Double.longBitsToDouble(bb.long)
     fun readStr(): String { val n = bb.int; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
@@ -128,12 +130,14 @@ private val plasmaExecutor = Executors.newCachedThreadPool { r ->
     Thread(r, "plasma-ledger-worker").apply { isDaemon = true }
 }
 
+/** Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`). */
 data class Candle(
     val ts: Long,
     val open: Double,
     val close: Double
 )
 
+/** Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2). */
 data class AccountSnapshot(
     val owner: String,
     val balanceCents: Long,
@@ -141,6 +145,10 @@ data class AccountSnapshot(
     val lastMemo: String?
 )
 
+/**
+ * Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+ * Kotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc.
+ */
 sealed class LedgerError(message: String) : Exception(message) {
     data class InsufficientFunds(val available: Long, val requested: Long) : LedgerError("LedgerError.InsufficientFunds")
     data object InvalidAmount : LedgerError("LedgerError.InvalidAmount")
@@ -191,28 +199,38 @@ internal fun dec_ledger_error(r: PlasmaWireReader): LedgerError = when (val t = 
     else -> error("Invalid LedgerError tag: $t")
 }
 
-/** Foreign Blood service capability (`needs { AuditSink }`). */
+/**
+ * Foreign host audit capability (`needs { AuditSink }`).
+ * Foreign Blood service capability (`needs { AuditSink }`).
+ */
 interface AuditSink {
+    /** Tier 0 direct register callback into the foreign host. */
     fun feeOverride(amountCents: Long): Long
+    /** Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`. */
     fun onTx(owner: String, deltaCents: Long): String
 }
 
+/** Tier 0 direct register call: adds two cent amounts. */
 fun addCents(a: Long, b: Long): Long {
     return LedgerNative.ledger_add_cents(a, b)
 }
 
+/** Tier 0 direct register call: computes basis-point fee. */
 fun feeBps(amountCents: Long, bps: UInt): Long {
     return LedgerNative.ledger_fee_bps(amountCents, bps.toInt())
 }
 
+/** Tier 1 blittable POD struct by value. */
 fun candleMid(c: Candle): Double {
     return LedgerNative.ledger_candle_mid(PlasmaWireWriter().apply { enc_candle(this, c) }.toByteArray())
 }
 
+/** Tier 1 zero-copy contiguous `[Candle]` slice summation. */
 fun sumCandles(candles: List<Candle>): Double {
     return LedgerNative.ledger_sum_candles(PlasmaWireWriter().apply { for (it in candles) enc_candle(this, it) }.toByteArray())
 }
 
+/** Tier 2 string roundtrip. */
 fun greetOwner(name: String): String {
     val w = PlasmaWireWriter()
     w.writeStr(name)
@@ -221,6 +239,10 @@ fun greetOwner(name: String): String {
     return r.readStr()
 }
 
+/**
+ * Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+ * and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
+ */
 fun auditedTransfer(owner: String, amount: Long, auditSink: AuditSink): String {
     val w = PlasmaWireWriter()
     w.writeStr(owner)
@@ -231,6 +253,10 @@ fun auditedTransfer(owner: String, amount: Long, auditSink: AuditSink): String {
     return r.readStr()
 }
 
+/**
+ * Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+ * Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+ */
 suspend fun fetchQuoteAsync(symbol: String, delayMs: ULong): String {
     coroutineContext.ensureActive()
     val w = PlasmaWireWriter()
@@ -264,6 +290,7 @@ suspend fun fetchQuoteAsync(symbol: String, delayMs: ULong): String {
     return r.readStr()
 }
 
+/** Push-driven bounded candle stream with backpressure and immediate foreign wakeups. */
 fun streamTicks(symbol: String, count: UInt, intervalMs: ULong, capacity: UInt = 64u): Flow<Candle> = callbackFlow {
     val w = PlasmaWireWriter()
     w.writeStr(symbol)
@@ -307,6 +334,10 @@ fun streamTicks(symbol: String, count: UInt, intervalMs: ULong, capacity: UInt =
     }
 }
 
+/**
+ * Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+ * `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
+ */
 class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable {
     private val closed = AtomicBoolean(false)
     internal fun isClosed(): Boolean = closed.get()
@@ -317,6 +348,7 @@ class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable 
     }
 
     companion object {
+        /** Constructs a new `Ledger` handle (validates initial balance >= 0). */
         fun create(owner: String, initialCents: Long): Ledger {
             val w = PlasmaWireWriter()
             w.writeStr(owner)
@@ -328,11 +360,13 @@ class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable 
         }
     }
 
+    /** Tier 0 direct handle read: returns current balance in cents. */
     fun balance(): Long {
         check(!closed.get()) { "Ledger handle has been closed" }
         return LedgerNative.ledger_ledger_balance(rawHandle)
     }
 
+    /** Deposits positive cents and records a memo note. */
     fun deposit(amount: Long, memo: String): Long {
         check(!closed.get()) { "Ledger handle has been closed" }
         val w = PlasmaWireWriter()
@@ -344,6 +378,7 @@ class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable 
         return r.readI64()
     }
 
+    /** Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`. */
     fun withdraw(amount: Long, memo: String): Long {
         check(!closed.get()) { "Ledger handle has been closed" }
         val w = PlasmaWireWriter()
@@ -355,6 +390,7 @@ class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable 
         return r.readI64()
     }
 
+    /** Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding. */
     fun snapshot(): AccountSnapshot {
         check(!closed.get()) { "Ledger handle has been closed" }
         val w = PlasmaWireWriter()
@@ -363,6 +399,7 @@ class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable 
         return dec_account_snapshot(r)
     }
 
+    /** Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB). */
     fun largeReport(repeats: UInt): String {
         check(!closed.get()) { "Ledger handle has been closed" }
         val w = PlasmaWireWriter()
@@ -372,6 +409,10 @@ class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable 
         return r.readStr()
     }
 
+    /**
+     * Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+     * re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
+     */
     fun depositAudited(amount: Long, memo: String, auditSink: AuditSink): String {
         check(!closed.get()) { "Ledger handle has been closed" }
         val w = PlasmaWireWriter()
@@ -383,6 +424,10 @@ class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable 
         return r.readStr()
     }
 
+    /**
+     * Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+     * immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
+     */
     fun events(): AccountSnapshot {
         check(!closed.get()) { "Ledger handle has been closed" }
         val w = PlasmaWireWriter()
@@ -425,7 +470,11 @@ class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable 
 
 }
 
-/** First-class Jetpack Compose reactive state holder backed by Blood `Ledger`. */
+/**
+ * Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+ * `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
+ * First-class Jetpack Compose reactive state holder backed by Blood `Ledger`.
+ */
 class LedgerStore(val core: Ledger) : AutoCloseable {
     private val listeners = CopyOnWriteArrayList<(AccountSnapshot) -> Unit>()
     private val refreshLock = Any()

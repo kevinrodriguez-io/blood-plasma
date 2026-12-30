@@ -51,6 +51,9 @@ struct WireWriter {
         write_le<uint32_t>(static_cast<uint32_t>(b.size()));
         buf.insert(buf.end(), b.begin(), b.end());
     }
+    void write_uuid(const std::array<uint8_t, 16> &u) {
+        buf.insert(buf.end(), u.begin(), u.end());
+    }
 };
 struct WireReader {
     const uint8_t *data; size_t len; size_t pos = 0;
@@ -61,6 +64,7 @@ struct WireReader {
     template <typename T> T read_le() { need(sizeof(T)); T v{}; std::memcpy(&v, data + pos, sizeof(T)); pos += sizeof(T); return v; }
     std::string read_str() { uint32_t n = read_le<uint32_t>(); need(n); std::string s(reinterpret_cast<const char*>(data + pos), n); pos += n; return s; }
     std::vector<uint8_t> read_bytes() { uint32_t n = read_le<uint32_t>(); need(n); std::vector<uint8_t> v(data + pos, data + pos + n); pos += n; return v; }
+    std::array<uint8_t, 16> read_uuid() { need(16); std::array<uint8_t, 16> u{}; std::memcpy(u.data(), data + pos, 16); pos += 16; return u; }
 };
 template <typename Call>
 inline std::vector<uint8_t> call_wire(Call &&fn) {
@@ -91,14 +95,17 @@ inline std::vector<uint8_t> call_wire(Call &&fn) {
 }
 } // namespace detail
 
+/** Lifecycle state of a Pulse task. */
 enum class TaskStatus : uint32_t {
     Todo = 0u,
     Running = 1u,
     Done = 2u,
 };
 
+/** Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1). */
 using MetricSample = ::pulse_MetricSample;
 
+/** Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc. */
 struct PulseError : public std::runtime_error {
     enum class Tag : uint32_t {
         EmptyTitle = 0u,
@@ -113,6 +120,7 @@ struct PulseError : public std::runtime_error {
     explicit PulseError(Tag t, const std::string &msg) : std::runtime_error(msg), tag(t) {}
 };
 
+/** Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire). */
 struct TaskItem {
     uint64_t id;
     std::string title;
@@ -122,6 +130,7 @@ struct TaskItem {
     double latency_us;
 };
 
+/** Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync. */
 struct BoardSnapshot {
     std::string board_name;
     uint64_t revision;
@@ -245,14 +254,17 @@ inline void encode_pulse_error(WireWriter &w, const PulseError &err) {
 }
 } // namespace detail
 
+/** Tier 0 direct register call: computes weighted priority score (0..100). */
 inline uint32_t priority_score(uint32_t urgency, uint32_t impact) {
     return ::pulse_priority_score(urgency, impact);
 }
 
+/** Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds. */
 inline double summarize_samples(std::span<const MetricSample> samples) {
     return ::pulse_summarize_samples(samples.data(), samples.size());
 }
 
+/** Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust. */
 inline std::string format_badge(std::string_view title, uint32_t urgency, uint32_t impact) {
     detail::WireWriter w;
     w.write_str(title);
@@ -268,6 +280,10 @@ inline std::string format_badge(std::string_view title, uint32_t urgency, uint32
     return res;
 }
 
+/**
+ * Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+ * SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
+ */
 class PulseBoard {
     uint64_t handle_ = 0;
     explicit PulseBoard(uint64_t h) noexcept : handle_(h) {}
@@ -297,6 +313,7 @@ public:
         void close() noexcept { uint64_t wh = watch_handle_.exchange(0, std::memory_order_acq_rel); if (wh != 0) { ::pulse_pulse_board_unwatch(obj_handle_, wh); } }
     };
     Watcher watch() const noexcept { return Watcher(handle_, ::pulse_pulse_board_watch(handle_)); }
+    /** Creates a new `PulseBoard` handle. */
     static PulseBoard create(std::string_view name) {
         detail::WireWriter w;
         w.write_str(name);
@@ -306,12 +323,15 @@ public:
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         return PulseBoard(r.read_le<uint64_t>());
     }
+    /** Tier 0 direct handle read: returns current board revision. */
     uint64_t revision() const {
         return ::pulse_pulse_board_revision(handle_);
     }
+    /** Tier 0 direct handle read: returns total task count. */
     uint64_t task_count() const {
         return ::pulse_pulse_board_task_count(handle_);
     }
+    /** Adds a validated task to the board and returns the created `TaskItem`. */
     TaskItem add_task(std::string_view title, uint32_t urgency, uint32_t impact) {
         detail::WireWriter w;
         w.write_str(title);
@@ -326,6 +346,7 @@ public:
         res = detail::decode_task_item(r);
         return res;
     }
+    /** Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server). */
     std::optional<TaskItem> claim_next(std::string_view worker_name) {
         detail::WireWriter w;
         w.write_str(worker_name);
@@ -341,6 +362,7 @@ public:
         } else { res = std::nullopt; }
         return res;
     }
+    /** Marks a task `Done` with measured execution latency (in microseconds). */
     TaskItem complete_task(uint64_t id, double latency_us) {
         detail::WireWriter w;
         w.write_le<uint64_t>(id);
@@ -354,6 +376,7 @@ public:
         res = detail::decode_task_item(r);
         return res;
     }
+    /** Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`). */
     BoardSnapshot snapshot() const {
         detail::WireWriter w;
         auto bytes = detail::call_wire([&](uint8_t *o, size_t cap, uint64_t *wr, uint64_t *sp) {
@@ -364,6 +387,7 @@ public:
         res = detail::decode_board_snapshot(r);
         return res;
     }
+    /** Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport. */
     std::string snapshot_json() const {
         detail::WireWriter w;
         auto bytes = detail::call_wire([&](uint8_t *o, size_t cap, uint64_t *wr, uint64_t *sp) {

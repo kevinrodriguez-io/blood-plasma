@@ -51,6 +51,9 @@ struct WireWriter {
         write_le<uint32_t>(static_cast<uint32_t>(b.size()));
         buf.insert(buf.end(), b.begin(), b.end());
     }
+    void write_uuid(const std::array<uint8_t, 16> &u) {
+        buf.insert(buf.end(), u.begin(), u.end());
+    }
 };
 struct WireReader {
     const uint8_t *data; size_t len; size_t pos = 0;
@@ -61,6 +64,7 @@ struct WireReader {
     template <typename T> T read_le() { need(sizeof(T)); T v{}; std::memcpy(&v, data + pos, sizeof(T)); pos += sizeof(T); return v; }
     std::string read_str() { uint32_t n = read_le<uint32_t>(); need(n); std::string s(reinterpret_cast<const char*>(data + pos), n); pos += n; return s; }
     std::vector<uint8_t> read_bytes() { uint32_t n = read_le<uint32_t>(); need(n); std::vector<uint8_t> v(data + pos, data + pos + n); pos += n; return v; }
+    std::array<uint8_t, 16> read_uuid() { need(16); std::array<uint8_t, 16> u{}; std::memcpy(u.data(), data + pos, 16); pos += 16; return u; }
 };
 template <typename Call>
 inline std::vector<uint8_t> call_wire(Call &&fn) {
@@ -246,8 +250,13 @@ public:
     }
 };
 
+/** Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`). */
 using Candle = ::ledger_Candle;
 
+/**
+ * Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+ * Kotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc.
+ */
 struct LedgerError : public std::runtime_error {
     enum class Tag : uint32_t {
         InsufficientFunds = 0u,
@@ -260,6 +269,7 @@ struct LedgerError : public std::runtime_error {
     explicit LedgerError(Tag t, const std::string &msg) : std::runtime_error(msg), tag(t) {}
 };
 
+/** Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2). */
 struct AccountSnapshot {
     std::string owner;
     int64_t balance_cents;
@@ -269,10 +279,13 @@ struct AccountSnapshot {
 
 class Ledger;
 
+/** Foreign host audit capability (`needs { AuditSink }`). */
 class AuditSink {
 public:
     virtual ~AuditSink() = default;
+    /** Tier 0 direct register callback into the foreign host. */
     virtual int64_t fee_override(int64_t amount_cents) = 0;
+    /** Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`. */
     virtual std::string on_tx(std::string_view owner, int64_t delta_cents) = 0;
 };
 
@@ -411,22 +424,27 @@ inline ::ledger_AuditSink_vtable make_vt_audit_sink(AuditSink &svc) noexcept {
 }
 } // namespace detail
 
+/** Tier 0 direct register call: adds two cent amounts. */
 inline int64_t add_cents(int64_t a, int64_t b) {
     return ::ledger_add_cents(a, b);
 }
 
+/** Tier 0 direct register call: computes basis-point fee. */
 inline int64_t fee_bps(int64_t amount_cents, uint32_t bps) {
     return ::ledger_fee_bps(amount_cents, bps);
 }
 
+/** Tier 1 blittable POD struct by value. */
 inline double candle_mid(Candle c) {
     return ::ledger_candle_mid(c);
 }
 
+/** Tier 1 zero-copy contiguous `[Candle]` slice summation. */
 inline double sum_candles(std::span<const Candle> candles) {
     return ::ledger_sum_candles(candles.data(), candles.size());
 }
 
+/** Tier 2 string roundtrip. */
 inline std::string greet_owner(std::string_view name) {
     detail::WireWriter w;
     w.write_str(name);
@@ -439,6 +457,10 @@ inline std::string greet_owner(std::string_view name) {
     return res;
 }
 
+/**
+ * Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+ * and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
+ */
 inline std::string audited_transfer(std::string_view owner, int64_t amount, AuditSink &audit_sink) {
     auto vt_audit_sink = detail::make_vt_audit_sink(audit_sink);
     detail::WireWriter w;
@@ -454,6 +476,10 @@ inline std::string audited_transfer(std::string_view owner, int64_t amount, Audi
     return res;
 }
 
+/**
+ * Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+ * Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+ */
 inline AsyncTask<std::string> fetch_quote_async(std::string_view symbol, uint64_t delay_ms) {
     detail::WireWriter w;
     w.write_str(symbol);
@@ -468,6 +494,7 @@ inline AsyncTask<std::string> fetch_quote_async(std::string_view symbol, uint64_
     });
 }
 
+/** Push-driven bounded candle stream with backpressure and immediate foreign wakeups. */
 inline PushStream<Candle> stream_ticks(std::string_view symbol, uint32_t count, uint64_t interval_ms, uint32_t capacity = 64u) {
     detail::WireWriter w;
     w.write_str(symbol);
@@ -482,6 +509,10 @@ inline PushStream<Candle> stream_ticks(std::string_view symbol, uint32_t count, 
     });
 }
 
+/**
+ * Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+ * `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
+ */
 class Ledger {
     uint64_t handle_ = 0;
     explicit Ledger(uint64_t h) noexcept : handle_(h) {}
@@ -511,6 +542,7 @@ public:
         void close() noexcept { uint64_t wh = watch_handle_.exchange(0, std::memory_order_acq_rel); if (wh != 0) { ::ledger_ledger_unwatch(obj_handle_, wh); } }
     };
     Watcher watch() const noexcept { return Watcher(handle_, ::ledger_ledger_watch(handle_)); }
+    /** Constructs a new `Ledger` handle (validates initial balance >= 0). */
     static Ledger create(std::string_view owner, int64_t initial_cents) {
         detail::WireWriter w;
         w.write_str(owner);
@@ -522,9 +554,11 @@ public:
         if (r.read_u8() != 0) throw detail::decode_ledger_error(r);
         return Ledger(r.read_le<uint64_t>());
     }
+    /** Tier 0 direct handle read: returns current balance in cents. */
     int64_t balance() const {
         return ::ledger_ledger_balance(handle_);
     }
+    /** Deposits positive cents and records a memo note. */
     int64_t deposit(int64_t amount, std::string_view memo) {
         detail::WireWriter w;
         w.write_le<int64_t>(amount);
@@ -538,6 +572,7 @@ public:
         res = r.read_le<int64_t>();
         return res;
     }
+    /** Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`. */
     int64_t withdraw(int64_t amount, std::string_view memo) {
         detail::WireWriter w;
         w.write_le<int64_t>(amount);
@@ -551,6 +586,7 @@ public:
         res = r.read_le<int64_t>();
         return res;
     }
+    /** Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding. */
     AccountSnapshot snapshot() const {
         detail::WireWriter w;
         auto bytes = detail::call_wire([&](uint8_t *o, size_t cap, uint64_t *wr, uint64_t *sp) {
@@ -561,6 +597,7 @@ public:
         res = detail::decode_account_snapshot(r);
         return res;
     }
+    /** Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB). */
     std::string large_report(uint32_t repeats) const {
         detail::WireWriter w;
         w.write_le<uint32_t>(repeats);
@@ -572,6 +609,10 @@ public:
         res = r.read_str();
         return res;
     }
+    /**
+     * Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+     * re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
+     */
     std::string deposit_audited(int64_t amount, std::string_view memo, AuditSink &audit_sink) {
         auto vt_audit_sink = detail::make_vt_audit_sink(audit_sink);
         detail::WireWriter w;
@@ -586,6 +627,10 @@ public:
         res = r.read_str();
         return res;
     }
+    /**
+     * Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+     * immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
+     */
     AccountSnapshot events() const {
         detail::WireWriter w;
         auto bytes = detail::call_wire([&](uint8_t *o, size_t cap, uint64_t *wr, uint64_t *sp) {

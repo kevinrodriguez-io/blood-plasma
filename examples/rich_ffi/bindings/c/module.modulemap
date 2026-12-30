@@ -1,0 +1,4 @@
+module CRichPlasma {
+    header "rich.h"
+    export *
+}

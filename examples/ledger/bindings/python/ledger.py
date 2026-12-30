@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import struct
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol, Sequence
@@ -63,6 +63,7 @@ class _C_Candle(ctypes.Structure):
 
 @dataclass(frozen=True, slots=True)
 class Candle:
+    """Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`)."""
     ts: int
     open: float
     close: float
@@ -70,13 +71,16 @@ class Candle:
 
 @dataclass(frozen=True, slots=True)
 class AccountSnapshot:
+    """Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2)."""
     owner: str
     balance_cents: int
     notes: list[str]
     last_memo: str | None
 
 class LedgerError(Exception):
-    pass
+    """Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+    Kotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc.
+    """
 
 class LedgerError_InsufficientFunds(LedgerError):
     def __init__(self, available: int, requested: int) -> None:
@@ -133,7 +137,10 @@ def _enc_ledger_error(w: PlasmaWireWriter, err: LedgerError) -> None:
     raise ValueError(f"unknown LedgerError subclass: {err!r}")
 
 class AuditSink(Protocol):
+    """Foreign host audit capability (`needs { AuditSink }`)."""
+    # Tier 0 direct register callback into the foreign host.
     def fee_override(self, amount_cents: int) -> int: ...
+    # Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`.
     def on_tx(self, owner: str, delta_cents: int) -> str: ...
 
 _CB_AuditSink_fee_override = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_uint64, ctypes.c_int64)
@@ -429,18 +436,23 @@ class LedgerLibrary:
                 self._lib.ledger_stream_free(sub_handle)
 
     def add_cents(self, a: int, b: int) -> int:
+        """Tier 0 direct register call: adds two cent amounts."""
         return self._lib.ledger_add_cents(a, b)
 
     def fee_bps(self, amount_cents: int, bps: int) -> int:
+        """Tier 0 direct register call: computes basis-point fee."""
         return self._lib.ledger_fee_bps(amount_cents, bps)
 
     def candle_mid(self, c: Candle) -> float:
+        """Tier 1 blittable POD struct by value."""
         return self._lib.ledger_candle_mid(c._to_c())
 
     def sum_candles(self, candles: Sequence[Candle]) -> float:
+        """Tier 1 zero-copy contiguous `[Candle]` slice summation."""
         return self._lib.ledger_sum_candles((_C_Candle * len(candles))(*[x._to_c() for x in candles]), len(candles))
 
     def greet_owner(self, name: str) -> str:
+        """Tier 2 string roundtrip."""
         w = PlasmaWireWriter()
         w.write_str(name)
         out = self._call_wire("ledger_greet_owner", w.finish())
@@ -448,6 +460,9 @@ class LedgerLibrary:
         return r.read_str()
 
     def audited_transfer(self, owner: str, amount: int, audit_sink: AuditSink) -> str:
+        """Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+        and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
+        """
         _vt_audit_sink, _refs_audit_sink = _make_vt_audit_sink(self._lib, audit_sink)
         w = PlasmaWireWriter()
         w.write_str(owner)
@@ -458,6 +473,9 @@ class LedgerLibrary:
         return r.read_str()
 
     async def fetch_quote_async(self, symbol: str, delay_ms: int) -> str:
+        """Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+        Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+        """
         w = PlasmaWireWriter()
         w.write_str(symbol)
         w.write_u64(delay_ms)
@@ -468,6 +486,7 @@ class LedgerLibrary:
         return r.read_str()
 
     async def stream_ticks(self, symbol: str, count: int, interval_ms: int, capacity: int = 64) -> AsyncIterator[Candle]:
+        """Push-driven bounded candle stream with backpressure and immediate foreign wakeups."""
         w = PlasmaWireWriter()
         w.write_str(symbol)
         w.write_u32(count)
@@ -481,6 +500,7 @@ class LedgerLibrary:
             await _it.aclose()
 
     def create_ledger(self, owner: str, initial_cents: int) -> Ledger:
+        """Constructs a new `Ledger` handle (validates initial balance >= 0)."""
         w = PlasmaWireWriter()
         w.write_str(owner)
         w.write_i64(initial_cents)
@@ -501,14 +521,18 @@ class Ledger:
     def __exit__(self, *_: object) -> None: self.close()
     def __del__(self) -> None: self.close()
 
+    # Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+    # `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
     def watch(self) -> int: return int(self._lib._lib.ledger_ledger_watch(self._handle))
     def watch_next(self, watch_handle: int) -> int: return int(self._lib._lib.ledger_watch_next(watch_handle))
     def unwatch(self, watch_handle: int) -> None: self._lib._lib.ledger_ledger_unwatch(self._handle, watch_handle)
 
     def balance(self) -> int:
+        """Tier 0 direct handle read: returns current balance in cents."""
         return self._lib._lib.ledger_ledger_balance(self._handle)
 
     def deposit(self, amount: int, memo: str) -> int:
+        """Deposits positive cents and records a memo note."""
         w = PlasmaWireWriter()
         w.write_i64(amount)
         w.write_str(memo)
@@ -518,6 +542,7 @@ class Ledger:
         return r.read_i64()
 
     def withdraw(self, amount: int, memo: str) -> int:
+        """Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`."""
         w = PlasmaWireWriter()
         w.write_i64(amount)
         w.write_str(memo)
@@ -527,12 +552,14 @@ class Ledger:
         return r.read_i64()
 
     def snapshot(self) -> AccountSnapshot:
+        """Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding."""
         w = PlasmaWireWriter()
         out = self._lib._call_wire("ledger_ledger_snapshot", w.finish(), self._handle)
         r = PlasmaWireReader(out)
         return _dec_account_snapshot(r)
 
     def large_report(self, repeats: int) -> str:
+        """Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB)."""
         w = PlasmaWireWriter()
         w.write_u32(repeats)
         out = self._lib._call_wire("ledger_ledger_large_report", w.finish(), self._handle)
@@ -540,6 +567,9 @@ class Ledger:
         return r.read_str()
 
     def deposit_audited(self, amount: int, memo: str, audit_sink: AuditSink) -> str:
+        """Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+        re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
+        """
         _vt_audit_sink, _refs_audit_sink = _make_vt_audit_sink(self._lib._lib, audit_sink)
         w = PlasmaWireWriter()
         w.write_i64(amount)
@@ -550,6 +580,9 @@ class Ledger:
         return r.read_str()
 
     def events(self) -> AccountSnapshot:
+        """Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+        immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
+        """
         w = PlasmaWireWriter()
         out = self._lib._call_wire("ledger_ledger_events", w.finish(), self._handle)
         r = PlasmaWireReader(out)

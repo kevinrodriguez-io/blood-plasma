@@ -149,6 +149,7 @@ private func plasmaTryCallWire(_ invoke: (UnsafeMutablePointer<UInt8>, Int, Unsa
     }
 }
 
+/// Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1).
 public struct MetricSample: Sendable, Equatable, Hashable, Codable {
     public var tsMs: Int64
     public var latencyUs: Double
@@ -162,6 +163,7 @@ public struct MetricSample: Sendable, Equatable, Hashable, Codable {
     internal init(fromC raw: pulse_MetricSample) { self.init(tsMs: raw.ts_ms, latencyUs: raw.latency_us, load: raw.load) }
 }
 
+/// Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire).
 public struct TaskItem: Sendable, Equatable, Hashable, Codable, Identifiable {
     public var id: UInt64
     public var title: String
@@ -179,6 +181,7 @@ public struct TaskItem: Sendable, Equatable, Hashable, Codable, Identifiable {
     }
 }
 
+/// Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync.
 public struct BoardSnapshot: Sendable, Equatable, Hashable, Codable {
     public var boardName: String
     public var revision: UInt64
@@ -192,12 +195,14 @@ public struct BoardSnapshot: Sendable, Equatable, Hashable, Codable {
     }
 }
 
+/// Lifecycle state of a Pulse task.
 public enum TaskStatus: UInt32, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case todo = 0
     case running = 1
     case done = 2
 }
 
+/// Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc.
 public enum PulseError: Error, Sendable, Equatable, Hashable, Codable, LocalizedError {
     case emptyTitle
     case taskNotFound(id: UInt64)
@@ -296,10 +301,12 @@ private func dec_pulse_error(_ r: inout PlasmaWireReader) throws -> PulseError {
     }
 }
 
+/// Tier 0 direct register call: computes weighted priority score (0..100).
 public func priorityScore(urgency: UInt32, impact: UInt32) -> UInt32 {
     return pulse_priority_score(urgency, impact)
 }
 
+/// Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds.
 public func summarizeSamples(samples: [MetricSample]) -> Double {
     let cItems = samples.map { $0.toC() }
     return cItems.withUnsafeBufferPointer { buf in
@@ -307,6 +314,7 @@ public func summarizeSamples(samples: [MetricSample]) -> Double {
     }
 }
 
+/// Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust.
 public func formatBadge(title: String, urgency: UInt32, impact: UInt32) throws(PulseError) -> String {
     var w = PlasmaWireWriter()
     w.writeStr(title)
@@ -358,6 +366,8 @@ private final class PlasmaWatchToken_PulseBoard: @unchecked Sendable {
     deinit { stop() }
 }
 
+/// Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+/// SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
 public final class PulseBoard: @unchecked Sendable {
     internal var rawHandle: UInt64
     private let lock = NSLock()
@@ -371,6 +381,7 @@ public final class PulseBoard: @unchecked Sendable {
     }
     deinit { close() }
 
+    /// Creates a new `PulseBoard` handle.
     public convenience init(name: String) {
         var w = PlasmaWireWriter()
         w.writeStr(name)
@@ -381,14 +392,17 @@ public final class PulseBoard: @unchecked Sendable {
         self.init(rawHandle: try! r.readU64())
     }
 
+    /// Tier 0 direct handle read: returns current board revision.
     public func revision() -> UInt64 {
         return pulse_pulse_board_revision(snapshotRawHandle())
     }
 
+    /// Tier 0 direct handle read: returns total task count.
     public func taskCount() -> UInt64 {
         return pulse_pulse_board_task_count(snapshotRawHandle())
     }
 
+    /// Adds a validated task to the board and returns the created `TaskItem`.
     public func addTask(title: String, urgency: UInt32, impact: UInt32) throws(PulseError) -> TaskItem {
         var w = PlasmaWireWriter()
         w.writeStr(title)
@@ -402,6 +416,7 @@ public final class PulseBoard: @unchecked Sendable {
         return try! { (r: inout PlasmaWireReader) throws -> TaskItem in try dec_task_item(&r) }(&r)
     }
 
+    /// Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server).
     public func claimNext(workerName: String) -> TaskItem? {
         var w = PlasmaWireWriter()
         w.writeStr(workerName)
@@ -412,6 +427,7 @@ public final class PulseBoard: @unchecked Sendable {
         return try! { (r: inout PlasmaWireReader) throws -> TaskItem? in (try r.readU8() != 0 ? try dec_task_item(&r) : nil) }(&r)
     }
 
+    /// Marks a task `Done` with measured execution latency (in microseconds).
     public func completeTask(id: UInt64, latencyUs: Double) throws(PulseError) -> TaskItem {
         var w = PlasmaWireWriter()
         w.writeU64(id)
@@ -424,6 +440,7 @@ public final class PulseBoard: @unchecked Sendable {
         return try! { (r: inout PlasmaWireReader) throws -> TaskItem in try dec_task_item(&r) }(&r)
     }
 
+    /// Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`).
     public func snapshot() -> BoardSnapshot {
         let w = PlasmaWireWriter()
         let outBytes = w.bytes.withUnsafeBufferPointer { inBuf in
@@ -433,6 +450,7 @@ public final class PulseBoard: @unchecked Sendable {
         return try! { (r: inout PlasmaWireReader) throws -> BoardSnapshot in try dec_board_snapshot(&r) }(&r)
     }
 
+    /// Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport.
     public func snapshotJson() -> String {
         let w = PlasmaWireWriter()
         let outBytes = w.bytes.withUnsafeBufferPointer { inBuf in
@@ -455,6 +473,8 @@ public final class PulseBoard: @unchecked Sendable {
 }
 
 #if canImport(Observation)
+/// Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+/// SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
 /// First-class SwiftUI `@Observable` state store backed by Blood `PulseBoard`.
 @available(macOS 14.0, iOS 17.0, visionOS 1.0, *)
 @Observable

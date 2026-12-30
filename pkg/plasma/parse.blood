@@ -27,6 +27,7 @@ priv struct PendingAttrs {
     is_async: bool
     is_stream: bool
     is_service: bool
+    has_soa: bool
     repr_c: bool
     repr_packed: bool
     repr_u32: bool
@@ -45,6 +46,7 @@ priv fn empty_attrs() -> PendingAttrs {
         is_async: false
         is_stream: false
         is_service: false
+        has_soa: false
         repr_c: false
         repr_packed: false
         repr_u32: false
@@ -310,26 +312,151 @@ priv fn Parser.skip_default_expr(mut p: Parser, in_params: bool) {
     }
 }
 
+/// Parses a portable default value expression (`= expr`) inside a struct field or parameter list,
+/// capturing literal/empty/variant defaults into `DefaultVal` and cleanly skipping complex expressions.
+priv fn Parser.parse_default_val(mut p: Parser, in_params: bool) -> DefaultVal {
+    let start_pos = p.pos
+    let end_pos = start_pos
+    p.skip_default_expr(in_params)
+    end_pos = p.pos
+    let count = end_pos - start_pos
+    if count == 0 { return DefaultVal {} }
+
+    let t0 = p.tokens[start_pos]
+    // Single-token defaults: bool, int, str
+    if count == 1 {
+        if t0.kind == .Ident && (t0.text == "true" || t0.text == "false") {
+            return DefaultVal { kind: .Bool, raw: t0.text.clone() }
+        }
+        if t0.kind == .IntLit {
+            return DefaultVal { kind: .Int, raw: t0.text.replace("_", "") }
+        }
+        if t0.kind == .StrLit {
+            return DefaultVal { kind: .Str, raw: t0.text.clone() }
+        }
+        return DefaultVal {}
+    }
+
+    // Two tokens: `-123`, `[]`, `.None`, `.Variant`
+    if count == 2 {
+        let t1 = p.tokens[start_pos + 1]
+        if t0.kind == .Other && t0.text == "-" && t1.kind == .IntLit {
+            return DefaultVal { kind: .Int, raw: "-${t1.text.replace("_", "")}" }
+        }
+        if t0.kind == .LBracket && t1.kind == .RBracket {
+            return DefaultVal { kind: .EmptyList, raw: "" }
+        }
+        if t0.kind == .Dot && t1.kind == .Ident {
+            if t1.text == "None" {
+                return DefaultVal { kind: .OptNone, raw: "" }
+            }
+            return DefaultVal { kind: .EnumVariant, raw: t1.text.clone() }
+        }
+        return DefaultVal {}
+    }
+
+    // Three tokens: `1.5`, `Option.None`, `Enum.Variant`
+    if count == 3 {
+        let t1 = p.tokens[start_pos + 1]
+        let t2 = p.tokens[start_pos + 2]
+        if t0.kind == .IntLit && t1.kind == .Dot && t2.kind == .IntLit {
+            return DefaultVal { kind: .Float, raw: "${t0.text.replace("_", "")}.${t2.text.replace("_", "")}" }
+        }
+        if t0.kind == .Ident && t1.kind == .Dot && t2.kind == .Ident {
+            if t0.text == "Option" && t2.text == "None" {
+                return DefaultVal { kind: .OptNone, raw: "" }
+            }
+            return DefaultVal { kind: .EnumVariant, raw: t2.text.clone() }
+        }
+        return DefaultVal {}
+    }
+
+    // Four tokens: `-1.5`
+    if count == 4 {
+        let t1 = p.tokens[start_pos + 1]
+        let t2 = p.tokens[start_pos + 2]
+        let t3 = p.tokens[start_pos + 3]
+        if t0.kind == .Other && t0.text == "-" && t1.kind == .IntLit && t2.kind == .Dot && t3.kind == .IntLit {
+            return DefaultVal { kind: .Float, raw: "-${t1.text.replace("_", "")}.${t3.text.replace("_", "")}" }
+        }
+        return DefaultVal {}
+    }
+
+    // Five tokens: `Map.new()` / `Set.new()` / `Vec.new()`
+    if count == 5 {
+        let t1 = p.tokens[start_pos + 1]
+        let t2 = p.tokens[start_pos + 2]
+        let t3 = p.tokens[start_pos + 3]
+        let t4 = p.tokens[start_pos + 4]
+        if t0.kind == .Ident && t1.kind == .Dot && t2.kind == .Ident && t2.text == "new" && t3.kind == .LParen && t4.kind == .RParen {
+            if t0.text == "Map" { return DefaultVal { kind: .EmptyMap, raw: "" } }
+            if t0.text == "Set" { return DefaultVal { kind: .EmptySet, raw: "" } }
+            if t0.text == "Vec" { return DefaultVal { kind: .EmptyList, raw: "" } }
+        }
+    }
+
+    DefaultVal {}
+}
+
+/// Captures a Blood refinement predicate (`where <expr>`) into normalized source text.
+priv fn Parser.parse_where_predicate(mut p: Parser) -> str {
+    let b = std.text.Builder.new()
+    let depth: u64 = 0
+    let count: u64 = 0
+    while !p.at_eof() {
+        let cur = p.peek()
+        if depth == 0 {
+            if cur.kind == .Semi {
+                let _ = p.advance()
+                break
+            }
+            if count > 0 && p.pos > 0 && cur.line > p.tokens[p.pos - 1].line && is_top_level_start(cur) {
+                break
+            }
+        }
+        if cur.kind == .LParen || cur.kind == .LBrace || cur.kind == .LBracket {
+            depth += 1
+        } else if (cur.kind == .RParen || cur.kind == .RBrace || cur.kind == .RBracket) && depth > 0 {
+            depth -= 1
+        }
+        let tok = p.advance()
+        if count > 0 {
+            // Merge adjacent two-char operator tokens (`&&`, `||`, `<=`, `>=`, `==`, `!=`) without spaces
+            let prev_t = p.tokens[p.pos - 2]
+            let same_line_adj = prev_t.line == tok.line && prev_t.col + prev_t.text.len() == tok.col
+            if !same_line_adj {
+                b.push_str(" ")
+            }
+        }
+        b.push_str(tok.text)
+        count += 1
+    }
+    b.finish().trim().clone()
+}
+
 /// Parses a Blood type expression recursively from the token stream.
-/// Supports primitives, `()`, `[T]`, `Vec<T>`, `Option<T>`, `Map<K, V>`, named types,
-/// and gracefully recognizes Blood non-FFI types (tuples `(A, B)`, fixed arrays `[T; N]`,
-/// and function types `fn(...) -> ...`) so internal aliases do not crash parsing.
+/// Supports primitives, `()`, tuples `(A, B, ...)`, `[T]`, `Vec<T>`, `Set<T>`, `Option<T>`,
+/// `Map<K, V>`, `Box<T>`, `plasma_rt.OwnedSlice<T>`, `T.SoA`, `T.SoA.View`, `std.time.Duration`,
+/// `std.time.Timestamp`, `std.time.Instant`, `std.Uuid`, `std.url.Url`, and named types.
 priv fn Parser.parse_type(mut p: Parser, allow_non_ffi: bool) -> TypeRef fails { ParseError } {
     // Optional `view` qualifier
     let _ = p.eat_kw("view")
 
     // Unit `()` or tuple `(A, B, ...)`
     if p.eat(.LParen) {
-        let start_line = p.peek().line
         if p.eat(.RParen) {
             return TypeRef.prim(.Unit)
         }
-        if !allow_non_ffi {
-            fail p.err(start_line, "tuple types are not yet supported in Plasma FFI signatures (use a @derive(plasma_rt.Data) struct)")
+        let elems: Vec<TypeRef> = []
+        while !p.at_eof() && !p.check(.RParen) {
+            elems.push(p.parse_type(allow_non_ffi)?)
+            if !p.eat(.Comma) { break }
         }
-        p.pos -= 1
-        p.skip_balanced(.LParen, .RParen)
-        return TypeRef.named(.Record, "__non_ffi_tuple__")
+        let _ = p.expect(.RParen, "expected ')' closing tuple type")?
+        if elems.len() == 1 {
+            return elems[0].clone()
+        }
+        return TypeRef.tuple(move elems)
     }
 
     // Slice `[T]` (with `[u8]` normalized to `Bytes`) or fixed array `[T; N]`
@@ -379,6 +506,23 @@ priv fn Parser.parse_type(mut p: Parser, allow_non_ffi: bool) -> TypeRef fails {
     }
 
     if type_args.is_empty() {
+        if full_name == "std.time.Duration" { return TypeRef.prim(.Duration) }
+        if full_name == "std.time.Timestamp" { return TypeRef.prim(.Timestamp) }
+        if full_name == "std.time.Instant" { return TypeRef.prim(.Instant) }
+        if full_name == "std.Uuid" || full_name == "std.uuid.Uuid" { return TypeRef.prim(.Uuid) }
+        if full_name == "std.url.Url" { return TypeRef.prim(.Url) }
+        if full_name.ends_with(".SoA.View") {
+            let parts = full_name.split(".")
+            if parts.len() >= 3 {
+                return TypeRef.named(.SoAView, parts[parts.len() - 3])
+            }
+        }
+        if full_name.ends_with(".SoA") {
+            let parts = full_name.split(".")
+            if parts.len() >= 2 {
+                return TypeRef.named(.SoA, parts[parts.len() - 2])
+            }
+        }
         if leaf == "bool" { return TypeRef.prim(.Bool) }
         if leaf == "i8" { return TypeRef.prim(.I8) }
         if leaf == "i16" { return TypeRef.prim(.I16) }
@@ -397,6 +541,15 @@ priv fn Parser.parse_type(mut p: Parser, allow_non_ffi: bool) -> TypeRef fails {
     if leaf == "Vec" && type_args.len() >= 1 {
         if type_args[0].kind == .U8 { return TypeRef.prim(.Bytes) }
         return TypeRef.unary(.VecOf, type_args[0].clone())
+    }
+    if leaf == "Set" && type_args.len() >= 1 {
+        return TypeRef.unary(.SetOf, type_args[0].clone())
+    }
+    if leaf == "Box" && type_args.len() >= 1 {
+        return TypeRef.unary(.BoxOf, type_args[0].clone())
+    }
+    if leaf == "OwnedSlice" && type_args.len() >= 1 {
+        return TypeRef.unary(.OwnedSlice, type_args[0].clone())
     }
     if leaf == "Option" && type_args.len() >= 1 {
         return TypeRef.unary(.Opt, type_args[0].clone())
@@ -445,6 +598,8 @@ priv fn apply_derive_path(mut attrs: PendingAttrs, path: str) {
     } else if path == "plasma_rt.Stream" || path == "plasma.Stream" {
         attrs.is_export = true
         attrs.is_stream = true
+    } else if path == "std.SoA" || path == "SoA" {
+        attrs.has_soa = true
     }
 }
 
@@ -585,20 +740,23 @@ priv fn Parser.parse_param_list(mut p: Parser) -> Vec<ParsedParam> fails { Parse
     while !p.at_eof() && !p.check(.RParen) {
         let is_mut = false
         let is_move = false
-        if p.eat_kw("mut") {
+        if p.check_kw("mut") && p.peek_at(1).kind == .Ident {
+            let _ = p.advance()
             is_mut = true
-        } else if p.eat_kw("move") {
+        } else if p.check_kw("move") && p.peek_at(1).kind == .Ident {
+            let _ = p.advance()
             is_move = true
-        } else if p.eat_kw("view") {
-            let _ = false
+        } else if p.check_kw("view") && p.peek_at(1).kind == .Ident {
+            let _ = p.advance()
         }
         let pname = p.expect_ident("expected parameter name")?
         let _ = p.expect(.Colon, "expected ':' after parameter '${pname}'")?
         let pty = p.parse_type(false)?
+        let default_val = DefaultVal {}
         if p.eat(.Eq) {
-            p.skip_default_expr(true)
+            default_val = p.parse_default_val(true)
         }
-        params.push(ParsedParam { def: ParamDef { name: pname, ty: pty, is_mut }, is_move })
+        params.push(ParsedParam { def: ParamDef { name: pname, ty: pty, is_mut, default_val }, is_move })
         if !p.eat(.Comma) { break }
     }
     let _ = p.expect(.RParen, "expected ')' closing parameter list")?
@@ -611,6 +769,7 @@ priv struct ParsedSig {
     params: Vec<ParsedParam>
     ret: TypeRef
     error_type: str
+    error_types: Vec<str>
     needs_services: Vec<str>
     needs_tasks: bool
     fails_cancelled: bool
@@ -643,6 +802,7 @@ priv fn Parser.parse_fn_sig(mut p: Parser) -> ParsedSig fails { ParseError } {
     let needs_services: Vec<str> = []
     let needs_tasks = false
     let error_type = ""
+    let error_types: Vec<str> = []
     let fails_cancelled = false
     let bare_cancelled_fail = false
     while !p.at_eof() {
@@ -664,8 +824,11 @@ priv fn Parser.parse_fn_sig(mut p: Parser) -> ParsedSig fails { ParseError } {
                     fails_cancelled = true
                 } else if e == "Cancelled" {
                     bare_cancelled_fail = true
-                } else if error_type.is_empty() {
-                    error_type = leaf
+                } else {
+                    if error_type.is_empty() {
+                        error_type = leaf.clone()
+                    }
+                    error_types.push(leaf)
                 }
             }
         } else {
@@ -679,6 +842,7 @@ priv fn Parser.parse_fn_sig(mut p: Parser) -> ParsedSig fails { ParseError } {
         params
         ret
         error_type
+        error_types
         needs_services
         needs_tasks
         fails_cancelled
@@ -724,13 +888,14 @@ priv fn Parser.parse_braced_fields(mut p: Parser, owner_name: str, reject_priv: 
         }
         let _ = p.expect(.Colon, "expected ':' after field '${fname}'")?
         let fty = p.parse_type(false)?
+        let default_val = DefaultVal {}
         if p.eat(.Eq) {
-            p.skip_default_expr(false)
+            default_val = p.parse_default_val(false)
         }
         let _ = p.eat(.Comma)
         let _ = p.eat(.Semi)
         if !is_priv {
-            fields.push(FieldDef { name: fname, ty: fty, doc: join_docs(fdocs) })
+            fields.push(FieldDef { name: fname, ty: fty, default_val, doc: join_docs(fdocs) })
         }
         fdocs = []
     }
@@ -798,7 +963,7 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
         let _ = p.eat_kw("shareable")
         let _ = p.eat_kw("linear")
 
-        // Type alias: `pub type Cents = i64`
+        // Type alias (`pub type Cents = i64`) or Refinement type (`pub type Port = u16 where self > 0`)
         if p.eat_kw("type") {
             if is_priv {
                 p.skip_top_level_stmt()
@@ -814,13 +979,28 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
             }
             if p.eat(.Eq) {
                 let target = p.parse_type(true)?
-                let _ = p.eat(.Semi)
-                // Only register FFI-compatible aliases (skip non-FFI tuple/array/fn aliases)
-                if !target.name.starts_with("__non_ffi_") {
-                    if c.find_alias(aname).is_some() {
-                        fail p.err(item_line, "duplicate type alias '${aname}' in package")
+                if p.eat_kw("where") {
+                    let pred = p.parse_where_predicate()
+                    if !target.name.starts_with("__non_ffi_") {
+                        if c.find_refined(aname).is_some() || c.find_alias(aname).is_some() {
+                            fail p.err(item_line, "duplicate type '${aname}' in package")
+                        }
+                        c.refined_types.push(RefinedDef {
+                            name: aname
+                            base: target
+                            predicate: pred
+                            doc: join_docs(attrs.doc_lines)
+                        })
                     }
-                    c.aliases.push(AliasDef { name: aname, target, doc: join_docs(attrs.doc_lines) })
+                } else {
+                    let _ = p.eat(.Semi)
+                    // Only register FFI-compatible aliases (skip non-FFI array/fn aliases)
+                    if !target.name.starts_with("__non_ffi_") {
+                        if c.find_alias(aname).is_some() || c.find_refined(aname).is_some() {
+                            fail p.err(item_line, "duplicate type alias '${aname}' in package")
+                        }
+                        c.aliases.push(AliasDef { name: aname, target, doc: join_docs(attrs.doc_lines) })
+                    }
                 }
             } else {
                 p.skip_top_level_stmt()
@@ -868,6 +1048,7 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                     repr_c: attrs.repr_c
                     repr_packed: attrs.repr_packed
                     repr_align: attrs.repr_align
+                    has_soa: attrs.has_soa
                     doc
                 })
             }
@@ -1005,6 +1186,7 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                             params: op_params
                             ret: sig.ret
                             error_type: sig.error_type
+                            error_types: sig.error_types
                             bare_cancelled_fail: sig.bare_cancelled_fail
                             doc: join_docs(op_docs)
                         })
@@ -1094,6 +1276,7 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                     params: method_params
                     ret: method_ret
                     error_type: sig.error_type
+                    error_types: sig.error_types
                     needs_services: sig.needs_services
                     is_async: attrs.is_async
                     uses_stream_sink
@@ -1139,6 +1322,7 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                     params: fn_params
                     ret: fn_ret
                     error_type: sig.error_type
+                    error_types: sig.error_types
                     needs_services: sig.needs_services
                     is_async: attrs.is_async
                     is_stream: attrs.is_stream

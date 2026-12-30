@@ -10,15 +10,27 @@ const CPP_PREAMBLE_AND_RUNTIME: str = r#"
 #include "{{pfx}}.h"
 #include <array>
 #include <atomic>
+{{#if has_time}}
+#include <chrono>
+{{/if}}
 #include <cstdint>
 #include <cstring>
 #include <map>
+{{#if has_box}}
+#include <memory>
+{{/if}}
 #include <mutex>
 #include <optional>
+{{#if has_sets}}
+#include <set>
+{{/if}}
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+{{#if has_tuples}}
+#include <tuple>
+{{/if}}
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -54,6 +66,9 @@ struct WireWriter {
         write_le<uint32_t>(static_cast<uint32_t>(b.size()));
         buf.insert(buf.end(), b.begin(), b.end());
     }
+    void write_uuid(const std::array<uint8_t, 16> &u) {
+        buf.insert(buf.end(), u.begin(), u.end());
+    }
 };
 struct WireReader {
     const uint8_t *data; size_t len; size_t pos = 0;
@@ -64,6 +79,7 @@ struct WireReader {
     template <typename T> T read_le() { need(sizeof(T)); T v{}; std::memcpy(&v, data + pos, sizeof(T)); pos += sizeof(T); return v; }
     std::string read_str() { uint32_t n = read_le<uint32_t>(); need(n); std::string s(reinterpret_cast<const char*>(data + pos), n); pos += n; return s; }
     std::vector<uint8_t> read_bytes() { uint32_t n = read_le<uint32_t>(); need(n); std::vector<uint8_t> v(data + pos, data + pos + n); pos += n; return v; }
+    std::array<uint8_t, 16> read_uuid() { need(16); std::array<uint8_t, 16> u{}; std::memcpy(u.data(), data + pos, 16); pos += 16; return u; }
 };
 template <typename Call>
 inline std::vector<uint8_t> call_wire(Call &&fn) {
@@ -252,6 +268,51 @@ public:
     }
 };
 {{/if}}
+{{#if has_owned_slices}}
+
+/** Zero-copy RAII view over a Blood-allocated slice (`plasma_rt.OwnedSlice<T>`). */
+template <typename T>
+class OwnedSlice {
+    uint64_t ptr_ = 0;
+    uint64_t len_ = 0;
+    uint64_t cap_ = 0;
+    uint64_t handle_ = 0;
+    uint32_t (*drop_fn_)(uint64_t) = nullptr;
+public:
+    OwnedSlice() noexcept = default;
+    OwnedSlice(uint64_t ptr, uint64_t len, uint64_t cap, uint64_t handle, uint32_t (*drop_fn)(uint64_t)) noexcept
+        : ptr_(ptr), len_(len), cap_(cap), handle_(handle), drop_fn_(drop_fn) {}
+    OwnedSlice(const OwnedSlice&) = delete;
+    OwnedSlice& operator=(const OwnedSlice&) = delete;
+    OwnedSlice(OwnedSlice&& other) noexcept
+        : ptr_(std::exchange(other.ptr_, 0)), len_(std::exchange(other.len_, 0)),
+          cap_(std::exchange(other.cap_, 0)), handle_(std::exchange(other.handle_, 0)),
+          drop_fn_(std::exchange(other.drop_fn_, nullptr)) {}
+    OwnedSlice& operator=(OwnedSlice&& other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, 0); len_ = std::exchange(other.len_, 0);
+            cap_ = std::exchange(other.cap_, 0); handle_ = std::exchange(other.handle_, 0);
+            drop_fn_ = std::exchange(other.drop_fn_, nullptr);
+        }
+        return *this;
+    }
+    ~OwnedSlice() noexcept { reset(); }
+    void reset() noexcept {
+        if (handle_ != 0 && drop_fn_ != nullptr) { drop_fn_(handle_); }
+        ptr_ = 0; len_ = 0; cap_ = 0; handle_ = 0;
+    }
+    std::span<const T> span() const noexcept {
+        return (len_ > 0 && ptr_ != 0)
+            ? std::span<const T>(reinterpret_cast<const T*>(static_cast<uintptr_t>(ptr_)), static_cast<size_t>(len_))
+            : std::span<const T>{};
+    }
+    const T* data() const noexcept { return span().data(); }
+    size_t size() const noexcept { return static_cast<size_t>(len_); }
+    bool empty() const noexcept { return len_ == 0; }
+    uint64_t capacity() const noexcept { return cap_; }
+};
+{{/if}}
 "#
 
 const CPP_OBJECT_HEADER_TMPL: str = r#"
@@ -286,12 +347,21 @@ pub fn gen_cpp(c: Contract) -> str {
     for e in m.c.enums {
         if e.is_c_style { emit_cpp_enum(mut w, e) }
     }
+    for rf in m.c.refined_types {
+        emit_cpp_refined_type(mut w, rf)
+    }
     for lr in m.records {
         let r = lr.def
         if r.blittable {
+            emit_doc_block(mut w, r.doc)
             w.line("using ${r.name} = ::${lr.c_name};")
             w.blank()
         }
+    }
+
+    // Zero-copy `@derive(std.SoA)` column-view types
+    for lsoa in m.soa_records {
+        emit_cpp_soa_types(mut w, lsoa)
     }
 
     // Error enums before Wire records so records can embed Option<Error>/Vec<Error>
@@ -301,8 +371,16 @@ pub fn gen_cpp(c: Contract) -> str {
     for lr in m.records {
         let r = lr.def
         if !r.blittable {
+            emit_doc_block(mut w, r.doc)
             w.open("struct ${r.name} {")
-            for f in r.fields { w.line("${cpp_type(f.ty)} ${f.name};") }
+            for f in r.fields {
+                emit_doc_block(mut w, f.doc)
+                let def_s = match format_cpp_default(m.c, f.default_val, f.ty) {
+                    .Some(dv) => " = ${dv}"
+                    .None => ""
+                }
+                w.line("${cpp_type(f.ty)} ${f.name}${def_s};")
+            }
             w.close("};")
             w.blank()
         }
@@ -317,19 +395,26 @@ pub fn gen_cpp(c: Contract) -> str {
 
     // Foreign Service pure-virtual interfaces
     for ls in m.services {
+        emit_doc_block(mut w, ls.def.doc)
         w.line("class ${ls.name} {")
         w.line("public:")
         w.indent()
         w.line("virtual ~${ls.name}() = default;")
         for op in ls.def.ops {
+            emit_doc_block(mut w, op.doc)
             w.line("virtual ${cpp_type(op.ret)} ${op.name}(${cpp_param_sig(op.params)}) = 0;")
         }
         w.close("};")
         w.blank()
     }
 
-    // Record & Enum wire codecs + Service C-ABI vtable trampolines
+    // Record, Refined, & Enum wire codecs + Service C-ABI vtable trampolines
     w.line("namespace detail {")
+    for rf in m.c.refined_types {
+        let sn = to_snake(rf.name)
+        w.line("inline void encode_${sn}(WireWriter &w, const ${rf.name} &v);")
+        w.line("inline ${rf.name} decode_${sn}(WireReader &r);")
+    }
     for lr in m.records {
         let sn = to_snake(lr.def.name)
         w.line("inline void encode_${sn}(WireWriter &w, const ${lr.def.name} &v);")
@@ -349,15 +434,16 @@ pub fn gen_cpp(c: Contract) -> str {
         w.line("inline void encode_${sn}(WireWriter &w, const ${e.name} &err);")
         w.line("inline ${e.name} decode_${sn}(WireReader &r);")
     }
-    for lr in m.records { emit_cpp_record_codec(mut w, lr.def) }
-    for e in m.c.enums { emit_cpp_enum_codec(mut w, e) }
-    for e in m.c.errors { emit_cpp_error_codec(mut w, e) }
-    for ls in m.services { emit_cpp_service_trampolines(mut w, m.pfx, ls) }
+    for rf in m.c.refined_types { emit_cpp_refined_codec(mut w, m, rf) }
+    for lr in m.records { emit_cpp_record_codec(mut w, m, lr.def) }
+    for e in m.c.enums { emit_cpp_enum_codec(mut w, m, e) }
+    for e in m.c.errors { emit_cpp_error_codec(mut w, m, e) }
+    for ls in m.services { emit_cpp_service_trampolines(mut w, m, ls) }
     w.line("} // namespace detail")
     w.blank()
 
     // Standalone functions & RAII Move-only Object handles
-    for lf in m.functions { emit_cpp_function(mut w, lf) }
+    for lf in m.functions { emit_cpp_function(mut w, m, lf) }
     for lo in m.objects { emit_cpp_object(mut w, m, lo) }
 
     w.line("} // namespace ${m.pfx}")
@@ -376,37 +462,193 @@ priv fn cpp_type(t: TypeRef) -> str {
         .U8 => "uint8_t"
         .U16 => "uint16_t"
         .U32 => "uint32_t"
-        .U64 => "uint64_t"
+        .U64 | .Instant => "uint64_t"
         .F32 => "float"
         .F64 => "double"
-        .Str => "std::string"
+        .Str | .Url => "std::string"
         .Bytes => "std::vector<uint8_t>"
+        .Duration => "std::chrono::nanoseconds"
+        .Timestamp => "std::chrono::system_clock::time_point"
+        .Uuid => "std::array<uint8_t, 16>"
         .Slice => if t.args.len() > 0 { "std::span<const ${cpp_type(t.args[0])}>" } else { "std::span<const uint8_t>" }
         .VecOf => if t.args.len() > 0 { "std::vector<${cpp_type(t.args[0])}>" } else { "std::vector<uint8_t>" }
+        .SetOf => if t.args.len() > 0 { "std::set<${cpp_type(t.args[0])}>" } else { "std::set<std::string>" }
+        .BoxOf => if t.args.len() > 0 { "std::shared_ptr<${cpp_type(t.args[0])}>" } else { "std::shared_ptr<uint8_t>" }
+        .OwnedSlice => if t.args.len() > 0 { "OwnedSlice<${cpp_type(t.args[0])}>" } else { "OwnedSlice<uint8_t>" }
+        .SoA => "${t.name}SoA"
+        .SoAView => "${t.name}SoAView"
         .Opt => if t.args.len() > 0 { "std::optional<${cpp_type(t.args[0])}>" } else { "std::optional<uint8_t>" }
         .MapOf => if t.args.len() >= 2 { "std::map<${cpp_type(t.args[0])}, ${cpp_type(t.args[1])}>" } else { "std::map<std::string, std::string>" }
-        .Record | .Enum | .Object | .Error => t.name.clone()
+        .Tuple => {
+            let b = std.text.Builder.new()
+            b.push_str("std::tuple<")
+            for i in 0..t.args.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_str(cpp_type(t.args[i]))
+            }
+            b.push_str(">")
+            b.finish()
+        }
+        .Record | .Enum | .Object | .Error | .Refined => t.name.clone()
     }
 }
 
 priv fn cpp_param_type(t: TypeRef) -> str {
     match t.kind {
-        .Str => "std::string_view"
+        .Str | .Url => "std::string_view"
         .Bytes => "std::span<const uint8_t>"
         .VecOf => if t.args.len() > 0 { "const std::vector<${cpp_type(t.args[0])}>&" } else { "const std::vector<uint8_t>&" }
+        .SetOf => if t.args.len() > 0 { "const std::set<${cpp_type(t.args[0])}>&" } else { "const std::set<std::string>&" }
+        .MapOf => "const ${cpp_type(t)}&"
+        .Tuple => "const ${cpp_type(t)}&"
+        .Uuid => "const std::array<uint8_t, 16>&"
+        .SoAView => "const ${t.name}SoAView&"
         _ => cpp_type(t)
     }
 }
 
+priv fn emit_cpp_refined_type(mut w: CodeWriter, rf: RefinedDef) {
+    let bt = cpp_type(rf.base)
+    let pred = translate_refinement_pred(rf.predicate, "v", rf.base, .CLike)
+    emit_doc_block(mut w, append_doc_note(rf.doc, "Refinement invariant: ${rf.predicate}"))
+    w.open("class ${rf.name} {")
+    w.line("${bt} value_{};")
+    w.dedent()
+    w.line("public:")
+    w.indent()
+    w.line("using value_type = ${bt};")
+    w.line("constexpr ${rf.name}() noexcept = default;")
+    w.open("explicit ${rf.name}(${bt} v) : value_(v) {")
+    w.line("if (!check(v)) throw std::invalid_argument(\"${rf.name} refinement failed: ${escape_string_lit(rf.predicate)}\");")
+    w.close("}")
+    w.line("static constexpr bool check(${bt} v) noexcept { return ${pred}; }")
+    w.line("static constexpr ${rf.name} from_unchecked(${bt} v) noexcept { ${rf.name} out; out.value_ = v; return out; }")
+    w.line("constexpr ${bt} value() const noexcept { return value_; }")
+    w.line("bool operator==(const ${rf.name}&) const = default;")
+    w.close("};")
+    w.blank()
+}
+
+priv fn emit_cpp_refined_codec(mut w: CodeWriter, m: LoweredModule, rf: RefinedDef) {
+    let sn = to_snake(rf.name)
+    let bt = cpp_type(rf.base)
+    w.open("inline void encode_${sn}(WireWriter &w, const ${rf.name} &v) {")
+    emit_cpp_write(mut w, m, "v.value()", rf.base, 0)
+    w.close("}")
+    w.open("inline ${rf.name} decode_${sn}(WireReader &r) {")
+    w.line("${bt} raw{};")
+    emit_cpp_read_assign(mut w, m, "raw", rf.base, 0)
+    w.line("return ${rf.name}(raw);")
+    w.close("}")
+}
+
+priv fn emit_cpp_soa_types(mut w: CodeWriter, lsoa: LoweredSoA) {
+    let r = lsoa.def
+    emit_doc_block(mut w, append_doc_note(r.doc, "Zero-copy borrowed column view for `${r.name}.SoA.View`."))
+    w.open("struct ${lsoa.name}SoAView {")
+    for f in r.fields {
+        emit_doc_block(mut w, f.doc)
+        w.line("std::span<const ${cpp_type(f.ty)}> ${f.name};")
+    }
+    w.close("};")
+    w.blank()
+
+    emit_doc_block(mut w, append_doc_note(r.doc, "Zero-copy RAII column-view owner for `${r.name}.SoA`."))
+    w.open("class ${lsoa.name}SoA {")
+    w.line("uint64_t len_ = 0;")
+    w.line("uint64_t handle_ = 0;")
+    for f in r.fields { w.line("uint64_t col_${f.name}_ = 0;") }
+    w.dedent()
+    w.line("public:")
+    w.indent()
+    w.line("${lsoa.name}SoA() noexcept = default;")
+    let ctor_ps = std.text.Builder.new()
+    let ctor_init = std.text.Builder.new()
+    ctor_ps.push_str("uint64_t len, uint64_t handle")
+    ctor_init.push_str("len_(len), handle_(handle)")
+    for f in r.fields {
+        ctor_ps.push_str(", uint64_t col_${f.name}")
+        ctor_init.push_str(", col_${f.name}_(col_${f.name})")
+    }
+    w.line("${lsoa.name}SoA(${ctor_ps.finish()}) noexcept : ${ctor_init.finish()} {}")
+    w.line("${lsoa.name}SoA(const ${lsoa.name}SoA&) = delete;")
+    w.line("${lsoa.name}SoA& operator=(const ${lsoa.name}SoA&) = delete;")
+    let mv_init = std.text.Builder.new()
+    mv_init.push_str("len_(std::exchange(other.len_, 0)), handle_(std::exchange(other.handle_, 0))")
+    for f in r.fields { mv_init.push_str(", col_${f.name}_(std::exchange(other.col_${f.name}_, 0))") }
+    w.line("${lsoa.name}SoA(${lsoa.name}SoA&& other) noexcept : ${mv_init.finish()} {}")
+    w.open("${lsoa.name}SoA& operator=(${lsoa.name}SoA&& other) noexcept {")
+    w.open("if (this != &other) {")
+    w.line("reset();")
+    w.line("len_ = std::exchange(other.len_, 0); handle_ = std::exchange(other.handle_, 0);")
+    for f in r.fields { w.line("col_${f.name}_ = std::exchange(other.col_${f.name}_, 0);") }
+    w.close("}")
+    w.line("return *this;")
+    w.close("}")
+    w.line("~${lsoa.name}SoA() noexcept { reset(); }")
+    w.open("void reset() noexcept {")
+    w.line("if (handle_ != 0) { ::${lsoa.drop_sym}(handle_); }")
+    w.line("len_ = 0; handle_ = 0;")
+    for f in r.fields { w.line("col_${f.name}_ = 0;") }
+    w.close("}")
+    w.line("size_t size() const noexcept { return static_cast<size_t>(len_); }")
+    w.line("bool empty() const noexcept { return len_ == 0; }")
+    for f in r.fields {
+        let ct = cpp_type(f.ty)
+        emit_doc_block(mut w, f.doc)
+        w.line("std::span<const ${ct}> ${f.name}() const noexcept { return (len_ > 0 && col_${f.name}_ != 0) ? std::span<const ${ct}>(reinterpret_cast<const ${ct}*>(static_cast<uintptr_t>(col_${f.name}_)), static_cast<size_t>(len_)) : std::span<const ${ct}>{}; }")
+    }
+    let vw_args = std.text.Builder.new()
+    for i in 0..r.fields.len() {
+        if i > 0 { vw_args.push_str(", ") }
+        vw_args.push_str("${r.fields[i].name}()")
+    }
+    w.line("${lsoa.name}SoAView view() const noexcept { return ${lsoa.name}SoAView{${vw_args.finish()}}; }")
+    w.close("};")
+    w.blank()
+}
+
 priv fn emit_cpp_enum(mut w: CodeWriter, e: EnumDef) {
+    emit_doc_block(mut w, e.doc)
     if e.is_c_style {
         w.open("enum class ${e.name} : uint32_t {")
-        for v in e.variants { w.line("${v.name} = ${v.tag}u,") }
+        for v in e.variants {
+            emit_doc_block(mut w, v.doc)
+            w.line("${v.name} = ${v.tag}u,")
+        }
+        w.close("};")
+    } else if e.is_recursive {
+        w.line("struct ${e.name};")
+        for v in e.variants {
+            emit_doc_block(mut w, v.doc)
+            w.open("struct ${e.name}_${v.name} {")
+            for f in v.fields {
+                emit_doc_block(mut w, f.doc)
+                w.line("${cpp_type(f.ty)} ${f.name};")
+            }
+            w.close("};")
+        }
+        let alts = std.text.Builder.new()
+        for i in 0..e.variants.len() {
+            if i > 0 { alts.push_str(", ") }
+            alts.push_str("${e.name}_${e.variants[i].name}")
+        }
+        w.open("struct ${e.name} {")
+        w.line("using Variant = std::variant<${alts.finish()}>;")
+        w.line("Variant value;")
+        w.line("${e.name}() = default;")
+        w.line("template <typename U, typename = std::enable_if_t<!std::is_same_v<std::decay_t<U>, ${e.name}>>>")
+        w.line("${e.name}(U &&u) : value(std::forward<U>(u)) {}")
+        w.line("size_t index() const noexcept { return value.index(); }")
         w.close("};")
     } else {
         for v in e.variants {
+            emit_doc_block(mut w, v.doc)
             w.open("struct ${e.name}_${v.name} {")
-            for f in v.fields { w.line("${cpp_type(f.ty)} ${f.name};") }
+            for f in v.fields {
+                emit_doc_block(mut w, f.doc)
+                w.line("${cpp_type(f.ty)} ${f.name};")
+            }
             w.close("};")
         }
         let alts = std.text.Builder.new()
@@ -420,9 +662,13 @@ priv fn emit_cpp_enum(mut w: CodeWriter, e: EnumDef) {
 }
 
 priv fn emit_cpp_error_type(mut w: CodeWriter, e: EnumDef) {
+    emit_doc_block(mut w, e.doc)
     w.open("struct ${e.name} : public std::runtime_error {")
     w.open("enum class Tag : uint32_t {")
-    for v in e.variants { w.line("${v.name} = ${v.tag}u,") }
+    for v in e.variants {
+        emit_doc_block(mut w, v.doc)
+        w.line("${v.name} = ${v.tag}u,")
+    }
     w.close("};")
     w.line("Tag tag;")
     for v in e.variants {
@@ -436,14 +682,14 @@ priv fn emit_cpp_error_type(mut w: CodeWriter, e: EnumDef) {
     w.blank()
 }
 
-priv fn emit_cpp_record_codec(mut w: CodeWriter, r: RecordDef) {
+priv fn emit_cpp_record_codec(mut w: CodeWriter, m: LoweredModule, r: RecordDef) {
     let sn = to_snake(r.name)
     w.open("inline void encode_${sn}(WireWriter &w, const ${r.name} &v) {")
     for f in r.fields {
         if r.blittable && f.ty.kind == .Enum {
             w.line("w.write_le<uint32_t>(v.${f.name});")
         } else {
-            emit_cpp_write(mut w, "v.${f.name}", f.ty, 0)
+            emit_cpp_write(mut w, m, "v.${f.name}", f.ty, 0)
         }
     }
     w.close("}")
@@ -453,25 +699,26 @@ priv fn emit_cpp_record_codec(mut w: CodeWriter, r: RecordDef) {
         if r.blittable && f.ty.kind == .Enum {
             w.line("out.${f.name} = r.read_le<uint32_t>();")
         } else {
-            emit_cpp_read_assign(mut w, "out.${f.name}", f.ty, 0)
+            emit_cpp_read_assign(mut w, m, "out.${f.name}", f.ty, 0)
         }
     }
     w.line("return out;")
     w.close("}")
 }
 
-priv fn emit_cpp_enum_codec(mut w: CodeWriter, e: EnumDef) {
+priv fn emit_cpp_enum_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef) {
     let sn = to_snake(e.name)
     if e.is_c_style {
         w.line("inline void encode_${sn}(WireWriter &w, ${e.name} v) { w.write_le<uint32_t>(static_cast<uint32_t>(v)); }")
         w.line("inline ${e.name} decode_${sn}(WireReader &r) { return static_cast<${e.name}>(r.read_le<uint32_t>()); }")
         return
     }
+    let var_expr = if e.is_recursive { "&v.value" } else { "&v" }
     w.open("inline void encode_${sn}(WireWriter &w, const ${e.name} &v) {")
     w.line("w.write_le<uint32_t>(static_cast<uint32_t>(v.index()));")
     for v in e.variants {
-        w.open("if (const auto *p = std::get_if<${e.name}_${v.name}>(&v)) {")
-        for f in v.fields { emit_cpp_write(mut w, "p->${f.name}", f.ty, 0) }
+        w.open("if (const auto *p = std::get_if<${e.name}_${v.name}>(${var_expr})) {")
+        for f in v.fields { emit_cpp_write(mut w, m, "p->${f.name}", f.ty, 0) }
         w.line("return;")
         w.close("}")
     }
@@ -482,8 +729,8 @@ priv fn emit_cpp_enum_codec(mut w: CodeWriter, e: EnumDef) {
     for v in e.variants {
         w.open("case ${v.tag}u: {")
         w.line("${e.name}_${v.name} out{};")
-        for f in v.fields { emit_cpp_read_assign(mut w, "out.${f.name}", f.ty, 0) }
-        w.line("return out;")
+        for f in v.fields { emit_cpp_read_assign(mut w, m, "out.${f.name}", f.ty, 0) }
+        w.line("return ${e.name}(std::move(out));")
         w.close("}")
     }
     w.line("default: throw std::runtime_error(\"invalid enum tag\");")
@@ -491,7 +738,7 @@ priv fn emit_cpp_enum_codec(mut w: CodeWriter, e: EnumDef) {
     w.close("}")
 }
 
-priv fn emit_cpp_error_codec(mut w: CodeWriter, e: EnumDef) {
+priv fn emit_cpp_error_codec(mut w: CodeWriter, m: LoweredModule, e: EnumDef) {
     let sn = to_snake(e.name)
     w.open("inline ${e.name} decode_${sn}(WireReader &r) {")
     w.line("uint32_t tag = r.read_le<uint32_t>();")
@@ -499,7 +746,7 @@ priv fn emit_cpp_error_codec(mut w: CodeWriter, e: EnumDef) {
     for v in e.variants {
         w.open("case ${v.tag}u: {")
         w.line("${e.name} err(${e.name}::Tag::${v.name}, \"${e.name}::${v.name}\");")
-        for f in v.fields { emit_cpp_read_assign(mut w, "err.${to_snake(v.name)}_${f.name}", f.ty, 0) }
+        for f in v.fields { emit_cpp_read_assign(mut w, m, "err.${to_snake(v.name)}_${f.name}", f.ty, 0) }
         w.line("return err;")
         w.close("}")
     }
@@ -511,7 +758,7 @@ priv fn emit_cpp_error_codec(mut w: CodeWriter, e: EnumDef) {
     w.open("switch (err.tag) {")
     for v in e.variants {
         w.open("case ${e.name}::Tag::${v.name}: {")
-        for f in v.fields { emit_cpp_write(mut w, "err.${to_snake(v.name)}_${f.name}", f.ty, 0) }
+        for f in v.fields { emit_cpp_write(mut w, m, "err.${to_snake(v.name)}_${f.name}", f.ty, 0) }
         w.line("break;")
         w.close("}")
     }
@@ -537,7 +784,8 @@ if (w.buf.size() <= out_cap) {
 return PLASMA_STATUS_OK;
 "#
 
-priv fn emit_cpp_service_trampolines(mut w: CodeWriter, pfx: str, ls: LoweredService) {
+priv fn emit_cpp_service_trampolines(mut w: CodeWriter, m: LoweredModule, ls: LoweredService) {
+    let pfx = m.pfx
     let s = ls.def
     let sn = ls.snake
     for op in s.ops {
@@ -580,7 +828,7 @@ priv fn emit_cpp_service_trampolines(mut w: CodeWriter, pfx: str, ls: LoweredSer
                         cpp_type(p.ty)
                     }
                     w.line("${local_ty} p_${p.name}{};")
-                    emit_cpp_read_assign(mut w, "p_${p.name}", p.ty, 0)
+                    emit_cpp_read_assign(mut w, m, "p_${p.name}", p.ty, 0)
                 }
             }
             let args = std.text.Builder.new()
@@ -597,7 +845,7 @@ priv fn emit_cpp_service_trampolines(mut w: CodeWriter, pfx: str, ls: LoweredSer
                 } else {
                     w.line("auto val = svc->${op.name}(${args.finish()});")
                     w.line("w.write_u8(0);")
-                    emit_cpp_write(mut w, "val", op.ret, 0)
+                    emit_cpp_write(mut w, m, "val", op.ret, 0)
                 }
                 w.dedent()
                 w.open("} catch (const ${op.error_type} &err) {")
@@ -608,7 +856,7 @@ priv fn emit_cpp_service_trampolines(mut w: CodeWriter, pfx: str, ls: LoweredSer
                 w.line("svc->${op.name}(${args.finish()});")
             } else {
                 w.line("auto val = svc->${op.name}(${args.finish()});")
-                emit_cpp_write(mut w, "val", op.ret, 0)
+                emit_cpp_write(mut w, m, "val", op.ret, 0)
             }
             w.emit_template(CPP_CB_FINISH_TMPL, tmpl_vars([tmpl_kv("pfx", pfx)]))
             w.dedent()
@@ -629,7 +877,7 @@ priv fn emit_cpp_service_trampolines(mut w: CodeWriter, pfx: str, ls: LoweredSer
     w.close("}")
 }
 
-priv fn emit_cpp_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
+priv fn emit_cpp_write(mut w: CodeWriter, m: LoweredModule, expr: str, t: TypeRef, d: u64) {
     match t.kind {
         .Unit => {}
         .Bool => w.line("w.write_bool(${expr});")
@@ -640,24 +888,38 @@ priv fn emit_cpp_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
         .I32 => w.line("w.write_le<int32_t>(${expr});")
         .U32 => w.line("w.write_le<uint32_t>(${expr});")
         .I64 => w.line("w.write_le<int64_t>(${expr});")
-        .U64 => w.line("w.write_le<uint64_t>(${expr});")
+        .U64 | .Instant => w.line("w.write_le<uint64_t>(${expr});")
         .F32 => w.line("w.write_le<float>(${expr});")
         .F64 => w.line("w.write_le<double>(${expr});")
-        .Str => w.line("w.write_str(${expr});")
+        .Str | .Url => w.line("w.write_str(${expr});")
         .Bytes => w.line("w.write_bytes(${expr});")
-        .Record | .Enum | .Error => w.line("detail::encode_${to_snake(t.name)}(w, ${expr});")
-        .VecOf | .Slice => {
+        .Duration => w.line("w.write_le<int64_t>(${expr}.count());")
+        .Timestamp => w.line("w.write_le<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(${expr}.time_since_epoch()).count());")
+        .Uuid => w.line("w.write_uuid(${expr});")
+        .Record | .Enum | .Error | .Refined => w.line("detail::encode_${to_snake(t.name)}(w, ${expr});")
+        .VecOf | .Slice | .SetOf => {
             if t.args.len() > 0 {
                 w.line("w.write_le<uint32_t>(static_cast<uint32_t>(${expr}.size()));")
                 w.open("for (const auto &it_${d} : ${expr}) {")
-                emit_cpp_write(mut w, "it_${d}", t.args[0], d + 1)
+                emit_cpp_write(mut w, m, "it_${d}", t.args[0], d + 1)
                 w.close("}")
+            }
+        }
+        .BoxOf => {
+            if t.args.len() > 0 {
+                w.line("if (!${expr}) throw std::invalid_argument(\"null Box<T> pointer\");")
+                emit_cpp_write(mut w, m, "*${expr}", t.args[0], d + 1)
+            }
+        }
+        .Tuple => {
+            for ti in 0..t.args.len() {
+                emit_cpp_write(mut w, m, "std::get<${ti}>(${expr})", t.args[ti], d + 1)
             }
         }
         .Opt => {
             if t.args.len() > 0 {
                 w.open("if (${expr}.has_value()) { w.write_u8(1);")
-                emit_cpp_write(mut w, "*${expr}", t.args[0], d + 1)
+                emit_cpp_write(mut w, m, "*${expr}", t.args[0], d + 1)
                 w.close("} else { w.write_u8(0); }")
             }
         }
@@ -665,16 +927,27 @@ priv fn emit_cpp_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
             if t.args.len() >= 2 {
                 w.line("w.write_le<uint32_t>(static_cast<uint32_t>(${expr}.size()));")
                 w.open("for (const auto &[k_${d}, v_${d}] : ${expr}) {")
-                emit_cpp_write(mut w, "k_${d}", t.args[0], d + 1)
-                emit_cpp_write(mut w, "v_${d}", t.args[1], d + 1)
+                emit_cpp_write(mut w, m, "k_${d}", t.args[0], d + 1)
+                emit_cpp_write(mut w, m, "v_${d}", t.args[1], d + 1)
                 w.close("}")
             }
         }
-        _ => w.line("w.write_le<uint64_t>(${expr}.raw_handle());")
+        .SoAView => {
+            if m.c.find_record(t.name) is .Some(r) {
+                for f in r.fields {
+                    w.line("w.write_le<uint32_t>(static_cast<uint32_t>(${expr}.${f.name}.size()));")
+                    w.open("for (const auto &it_${d}_${f.name} : ${expr}.${f.name}) {")
+                    emit_cpp_write(mut w, m, "it_${d}_${f.name}", f.ty, d + 1)
+                    w.close("}")
+                }
+            }
+        }
+        .Object => w.line("w.write_le<uint64_t>(${expr}.raw_handle());")
+        .OwnedSlice | .SoA => {}
     }
 }
 
-priv fn emit_cpp_read_assign(mut w: CodeWriter, target: str, t: TypeRef, d: u64) {
+priv fn emit_cpp_read_assign(mut w: CodeWriter, m: LoweredModule, target: str, t: TypeRef, d: u64) {
     match t.kind {
         .Unit => {}
         .Bool => w.line("${target} = r.read_bool();")
@@ -685,21 +958,76 @@ priv fn emit_cpp_read_assign(mut w: CodeWriter, target: str, t: TypeRef, d: u64)
         .I32 => w.line("${target} = r.read_le<int32_t>();")
         .U32 => w.line("${target} = r.read_le<uint32_t>();")
         .I64 => w.line("${target} = r.read_le<int64_t>();")
-        .U64 => w.line("${target} = r.read_le<uint64_t>();")
+        .U64 | .Instant => w.line("${target} = r.read_le<uint64_t>();")
         .F32 => w.line("${target} = r.read_le<float>();")
         .F64 => w.line("${target} = r.read_le<double>();")
-        .Str => w.line("${target} = r.read_str();")
+        .Str | .Url => w.line("${target} = r.read_str();")
         .Bytes => w.line("${target} = r.read_bytes();")
-        .Record | .Enum | .Error => w.line("${target} = detail::decode_${to_snake(t.name)}(r);")
+        .Duration => w.line("${target} = std::chrono::nanoseconds(r.read_le<int64_t>());")
+        .Timestamp => w.line("${target} = std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::nanoseconds(r.read_le<int64_t>())));")
+        .Uuid => w.line("${target} = r.read_uuid();")
+        .Record | .Enum | .Error | .Refined => w.line("${target} = detail::decode_${to_snake(t.name)}(r);")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
                 w.open("{")
                 w.line("uint32_t n_${d} = r.read_le<uint32_t>(); ${target}.reserve(n_${d});")
                 w.open("for (uint32_t i_${d} = 0; i_${d} < n_${d}; ++i_${d}) {")
                 w.line("${cpp_type(t.args[0])} el_${d}{};")
-                emit_cpp_read_assign(mut w, "el_${d}", t.args[0], d + 1)
+                emit_cpp_read_assign(mut w, m, "el_${d}", t.args[0], d + 1)
                 w.line("${target}.push_back(std::move(el_${d}));")
                 w.close("}")
+                w.close("}")
+            }
+        }
+        .SetOf => {
+            if t.args.len() > 0 {
+                w.open("{")
+                w.line("uint32_t n_${d} = r.read_le<uint32_t>();")
+                w.open("for (uint32_t i_${d} = 0; i_${d} < n_${d}; ++i_${d}) {")
+                w.line("${cpp_type(t.args[0])} el_${d}{};")
+                emit_cpp_read_assign(mut w, m, "el_${d}", t.args[0], d + 1)
+                w.line("${target}.insert(std::move(el_${d}));")
+                w.close("}")
+                w.close("}")
+            }
+        }
+        .BoxOf => {
+            if t.args.len() > 0 {
+                w.open("{")
+                w.line("auto bx_${d} = std::make_shared<${cpp_type(t.args[0])}>();")
+                emit_cpp_read_assign(mut w, m, "*bx_${d}", t.args[0], d + 1)
+                w.line("${target} = std::move(bx_${d});")
+                w.close("}")
+            }
+        }
+        .Tuple => {
+            for ti in 0..t.args.len() {
+                emit_cpp_read_assign(mut w, m, "std::get<${ti}>(${target})", t.args[ti], d + 1)
+            }
+        }
+        .OwnedSlice => {
+            if t.args.len() > 0 {
+                let drop_sym = match m.find_slice_elem(t.args[0]) {
+                    .Some(oe) => oe.drop_sym
+                    .None => "${m.pfx}_slice_drop_${elem_type_key(t.args[0])}"
+                }
+                w.open("{")
+                w.line("uint64_t os_ptr_${d} = r.read_le<uint64_t>(); uint64_t os_len_${d} = r.read_le<uint64_t>(); uint64_t os_cap_${d} = r.read_le<uint64_t>(); uint64_t os_h_${d} = r.read_le<uint64_t>();")
+                w.line("${target} = OwnedSlice<${cpp_type(t.args[0])}>(os_ptr_${d}, os_len_${d}, os_cap_${d}, os_h_${d}, &::${drop_sym});")
+                w.close("}")
+            }
+        }
+        .SoA => {
+            if m.find_soa(t.name) is .Some(lsoa) {
+                w.open("{")
+                w.line("uint64_t soa_len_${d} = r.read_le<uint64_t>(); uint64_t soa_h_${d} = r.read_le<uint64_t>();")
+                let cargs = std.text.Builder.new()
+                cargs.push_str("soa_len_${d}, soa_h_${d}")
+                for f in lsoa.def.fields {
+                    w.line("uint64_t soa_${f.name}_${d} = r.read_le<uint64_t>();")
+                    cargs.push_str(", soa_${f.name}_${d}")
+                }
+                w.line("${target} = ${lsoa.name}SoA(${cargs.finish()});")
                 w.close("}")
             }
         }
@@ -707,7 +1035,7 @@ priv fn emit_cpp_read_assign(mut w: CodeWriter, target: str, t: TypeRef, d: u64)
             if t.args.len() > 0 {
                 w.open("if (r.read_u8() != 0) {")
                 w.line("${cpp_type(t.args[0])} ov_${d}{};")
-                emit_cpp_read_assign(mut w, "ov_${d}", t.args[0], d + 1)
+                emit_cpp_read_assign(mut w, m, "ov_${d}", t.args[0], d + 1)
                 w.line("${target} = std::move(ov_${d});")
                 w.close("} else { ${target} = std::nullopt; }")
             }
@@ -718,15 +1046,28 @@ priv fn emit_cpp_read_assign(mut w: CodeWriter, target: str, t: TypeRef, d: u64)
                 w.line("uint32_t n_${d} = r.read_le<uint32_t>();")
                 w.open("for (uint32_t i_${d} = 0; i_${d} < n_${d}; ++i_${d}) {")
                 w.line("${cpp_type(t.args[0])} k_${d}{}; ${cpp_type(t.args[1])} v_${d}{};")
-                emit_cpp_read_assign(mut w, "k_${d}", t.args[0], d + 1)
-                emit_cpp_read_assign(mut w, "v_${d}", t.args[1], d + 1)
+                emit_cpp_read_assign(mut w, m, "k_${d}", t.args[0], d + 1)
+                emit_cpp_read_assign(mut w, m, "v_${d}", t.args[1], d + 1)
                 w.line("${target}.emplace(std::move(k_${d}), std::move(v_${d}));")
                 w.close("}")
                 w.close("}")
             }
         }
-        _ => {}
+        .Object | .SoAView => {}
     }
+}
+
+priv fn cpp_first_default_idx(c: Contract, params: Vec<ParamDef>, allow_defaults: bool) -> u64 {
+    if !allow_defaults { return params.len() }
+    let idx = params.len()
+    while idx > 0 {
+        if format_cpp_default(c, params[idx - 1].default_val, params[idx - 1].ty).is_some() {
+            idx -= 1
+        } else {
+            break
+        }
+    }
+    idx
 }
 
 priv fn cpp_param_sig(params: Vec<ParamDef>) -> str {
@@ -738,12 +1079,20 @@ priv fn cpp_param_sig(params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
-priv fn cpp_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+priv fn cpp_param_sig_with_svcs(c: Contract, params: Vec<ParamDef>, svcs: Vec<str>, allow_defaults: bool = true) -> str {
+    let def_start = cpp_first_default_idx(c, params, allow_defaults && svcs.is_empty())
     let b = std.text.Builder.new()
     let cnt: u64 = 0
-    for p in params {
+    for i in 0..params.len() {
+        let p = params[i]
         if cnt > 0 { b.push_str(", ") }
-        b.push_str("${cpp_param_type(p.ty)} ${p.name}")
+        let ds = if i >= def_start {
+            match format_cpp_default(c, p.default_val, p.ty) {
+                .Some(dv) => " = ${dv}"
+                .None => ""
+            }
+        } else { "" }
+        b.push_str("${cpp_param_type(p.ty)} ${p.name}${ds}")
         cnt += 1
     }
     for s in svcs {
@@ -754,7 +1103,7 @@ priv fn cpp_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
     b.finish()
 }
 
-priv fn cpp_direct_call_args(params: Vec<ParamDef>, svcs: Vec<str>, prefix_handle: str) -> str {
+priv fn cpp_direct_call_args(c: Contract, params: Vec<ParamDef>, svcs: Vec<str>, prefix_handle: str) -> str {
     let b = std.text.Builder.new()
     let count: u64 = 0
     if !prefix_handle.is_empty() { b.push_str(prefix_handle); count += 1 }
@@ -764,19 +1113,35 @@ priv fn cpp_direct_call_args(params: Vec<ParamDef>, svcs: Vec<str>, prefix_handl
         count += 1
     }
     for p in params {
-        if count > 0 { b.push_str(", ") }
-        if p.ty.kind == .Slice {
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) {
+                for f in r.fields {
+                    if count > 0 { b.push_str(", ") }
+                    if f.ty.kind == .Enum {
+                        b.push_str("reinterpret_cast<const uint32_t*>(${p.name}.${f.name}.data()), ${p.name}.${f.name}.size()")
+                    } else {
+                        b.push_str("${p.name}.${f.name}.data(), ${p.name}.${f.name}.size()")
+                    }
+                    count += 1
+                }
+            }
+        } else if p.ty.kind == .Slice {
+            if count > 0 { b.push_str(", ") }
             if p.ty.args.len() > 0 && p.ty.args[0].kind == .Enum {
                 b.push_str("reinterpret_cast<const uint32_t*>(${p.name}.data()), ${p.name}.size()")
             } else {
                 b.push_str("${p.name}.data(), ${p.name}.size()")
             }
+            count += 1
         } else if p.ty.kind == .Enum {
+            if count > 0 { b.push_str(", ") }
             b.push_str("static_cast<uint32_t>(${p.name})")
+            count += 1
         } else {
+            if count > 0 { b.push_str(", ") }
             b.push_str(p.name)
+            count += 1
         }
-        count += 1
     }
     b.finish()
 }
@@ -788,9 +1153,9 @@ priv fn cpp_wire_vt_prefix(svcs: Vec<str>, handle_expr: str) -> str {
     b.finish()
 }
 
-priv fn emit_cpp_wire_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
+priv fn emit_cpp_wire_body(mut w: CodeWriter, m: LoweredModule, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
     w.line("detail::WireWriter w;")
-    for p in params { emit_cpp_write(mut w, p.name, p.ty, 0) }
+    for p in params { emit_cpp_write(mut w, m, p.name, p.ty, 0) }
     w.open("auto bytes = detail::call_wire([&](uint8_t *o, size_t cap, uint64_t *wr, uint64_t *sp) {")
     w.line("return ::${c_sym}(${cpp_wire_vt_prefix(svcs, handle_expr)}w.buf.data(), w.buf.size(), o, cap, wr, sp);")
     w.close("});")
@@ -802,15 +1167,15 @@ priv fn emit_cpp_wire_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>,
         w.line("return ${ctor_cls}(r.read_le<uint64_t>());")
     } else if ret.kind != .Unit {
         w.line("${cpp_type(ret)} res{};")
-        emit_cpp_read_assign(mut w, "res", ret, 0)
+        emit_cpp_read_assign(mut w, m, "res", ret, 0)
         w.line("return res;")
     }
 }
 
-priv fn emit_cpp_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
+priv fn emit_cpp_async_body(mut w: CodeWriter, m: LoweredModule, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
     let ok_ty = if !ctor_cls.is_empty() { ctor_cls.clone() } else { cpp_type(ret) }
     w.line("detail::WireWriter w;")
-    for p in params { emit_cpp_write(mut w, p.name, p.ty, 0) }
+    for p in params { emit_cpp_write(mut w, m, p.name, p.ty, 0) }
     w.line("uint64_t h = ::${c_sym}_start(${cpp_wire_vt_prefix(svcs, handle_expr)}w.buf.data(), w.buf.size());")
     w.open("return AsyncTask<${ok_ty}>(h, +[](std::span<const uint8_t> bytes) -> ${ok_ty} {")
     w.line("detail::WireReader r{bytes.data(), bytes.size(), 0};")
@@ -821,7 +1186,7 @@ priv fn emit_cpp_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>
         w.line("return ${ctor_cls}(r.read_le<uint64_t>());")
     } else if ret.kind != .Unit {
         w.line("${ok_ty} res{};")
-        emit_cpp_read_assign(mut w, "res", ret, 0)
+        emit_cpp_read_assign(mut w, m, "res", ret, 0)
         w.line("return res;")
     } else {
         w.line("(void)r;")
@@ -834,10 +1199,10 @@ priv fn cpp_stream_elem_type(t: TypeRef) -> str {
     cpp_type(t)
 }
 
-priv fn emit_cpp_sink_stream_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef, cap_param: str) {
+priv fn emit_cpp_sink_stream_body(mut w: CodeWriter, m: LoweredModule, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef, cap_param: str) {
     let it = cpp_stream_elem_type(item_ty)
     w.line("detail::WireWriter w;")
-    for p in params { emit_cpp_write(mut w, p.name, p.ty, 0) }
+    for p in params { emit_cpp_write(mut w, m, p.name, p.ty, 0) }
     w.line("uint64_t sub = ::${c_sym}_subscribe(${cpp_wire_vt_prefix(svcs, handle_expr)}w.buf.data(), w.buf.size(), ${cap_param});")
     w.open("return PushStream<${it}>(sub, +[](std::span<const uint8_t> bytes) -> ${it} {")
     if item_ty.kind == .Unit {
@@ -846,20 +1211,21 @@ priv fn emit_cpp_sink_stream_body(mut w: CodeWriter, c_sym: str, params: Vec<Par
     } else {
         w.line("detail::WireReader r{bytes.data(), bytes.size(), 0};")
         w.line("${it} item{};")
-        emit_cpp_read_assign(mut w, "item", item_ty, 0)
+        emit_cpp_read_assign(mut w, m, "item", item_ty, 0)
         w.line("return item;")
     }
     w.close("});")
 }
 
-priv fn emit_cpp_function(mut w: CodeWriter, lf: LoweredFn) {
+priv fn emit_cpp_function(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let f = lf.def
-    let ps = cpp_param_sig_with_svcs(f.params, lf.svcs)
+    emit_doc_block(mut w, f.doc)
+    let ps = cpp_param_sig_with_svcs(m.c, f.params, lf.svcs, !lf.uses_stream_sink)
     let rt = cpp_type(f.ret)
     if lf.is_async {
         w.open("inline AsyncTask<${rt}> ${f.name}(${ps}) {")
         for s in lf.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
-        emit_cpp_async_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
+        emit_cpp_async_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
         w.close("}")
         w.blank()
         return
@@ -870,7 +1236,7 @@ priv fn emit_cpp_function(mut w: CodeWriter, lf: LoweredFn) {
         let elem_t = cpp_stream_elem_type(f.ret)
         w.open("inline PushStream<${elem_t}> ${f.name}(${ps}${sep}uint32_t ${cap_p} = 64u) {")
         for s in lf.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
-        emit_cpp_sink_stream_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.ret, cap_p)
+        emit_cpp_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret, cap_p)
         w.close("}")
         w.blank()
         return
@@ -878,18 +1244,19 @@ priv fn emit_cpp_function(mut w: CodeWriter, lf: LoweredFn) {
     w.open("inline ${rt} ${f.name}(${ps}) {")
     for s in lf.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
     if f.pass_mode != .Wire {
-        let args = cpp_direct_call_args(f.params, lf.svcs, "")
+        let args = cpp_direct_call_args(m.c, f.params, lf.svcs, "")
         let raw_call = "::${f.c_symbol}(${args})"
         let call_expr = if f.ret.kind == .Enum { "static_cast<${rt}>(${raw_call})" } else { raw_call }
         w.line("${if lf.is_void { "" } else { "return " }}${call_expr};")
     } else {
-        emit_cpp_wire_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
+        emit_cpp_wire_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
     }
     w.close("}")
     w.blank()
 }
 
 priv fn emit_cpp_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
+    emit_doc_block(mut w, lo.def.doc)
     w.emit_template(CPP_OBJECT_HEADER_TMPL, tmpl_vars([tmpl_kv("obj", lo.name), tmpl_kv("drop_sym", lo.drop_sym)]))
     w.blank()
     w.indent()
@@ -913,22 +1280,23 @@ priv fn emit_cpp_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) 
     }
     for lm in lo.methods {
         let md = lm.def
-        let ps = cpp_param_sig_with_svcs(md.params, lm.svcs)
+        emit_doc_block(mut w, md.doc)
+        let ps = cpp_param_sig_with_svcs(m.c, md.params, lm.svcs, !lm.uses_stream_sink)
         if md.kind == .Constructor {
             let ctor_name = if md.name == "new" { "create" } else { md.name.clone() }
             if lm.is_async {
                 w.open("static AsyncTask<${lo.name}> ${ctor_name}(${ps}) {")
                 for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
-                emit_cpp_async_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
+                emit_cpp_async_body(mut w, m, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
                 w.close("}")
                 continue
             }
             w.open("static ${lo.name} ${ctor_name}(${ps}) {")
             for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
             if md.pass_mode != .Wire {
-                w.line("return ${lo.name}(::${md.c_symbol}(${cpp_direct_call_args(md.params, lm.svcs, "")}));")
+                w.line("return ${lo.name}(::${md.c_symbol}(${cpp_direct_call_args(m.c, md.params, lm.svcs, "")}));")
             } else {
-                emit_cpp_wire_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
+                emit_cpp_wire_body(mut w, m, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
             }
             w.close("}")
         } else if lm.is_async {
@@ -936,7 +1304,7 @@ priv fn emit_cpp_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) 
             let cq = if md.kind == .MutMethod { "" } else { " const" }
             w.open("AsyncTask<${rt}> ${md.name}(${ps})${cq} {")
             for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
-            emit_cpp_async_body(mut w, md.c_symbol, md.params, lm.svcs, "handle_", md.error_type, md.ret, "")
+            emit_cpp_async_body(mut w, m, md.c_symbol, md.params, lm.svcs, "handle_", md.error_type, md.ret, "")
             w.close("}")
         } else if lm.uses_stream_sink {
             let elem_t = cpp_stream_elem_type(md.ret)
@@ -944,7 +1312,7 @@ priv fn emit_cpp_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) 
             let cap_p = safe_injected_param(md.params, "capacity", "stream_capacity")
             w.open("PushStream<${elem_t}> ${md.name}(${ps}${sep}uint32_t ${cap_p} = 64u) const {")
             for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
-            emit_cpp_sink_stream_body(mut w, md.c_symbol, md.params, lm.svcs, "handle_", md.ret, cap_p)
+            emit_cpp_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "handle_", md.ret, cap_p)
             w.close("}")
         } else {
             let rt = cpp_type(md.ret)
@@ -952,12 +1320,12 @@ priv fn emit_cpp_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) 
             w.open("${rt} ${md.name}(${ps})${cq} {")
             for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
             if md.pass_mode != .Wire {
-                let args = cpp_direct_call_args(md.params, lm.svcs, "handle_")
+                let args = cpp_direct_call_args(m.c, md.params, lm.svcs, "handle_")
                 let raw_call = "::${md.c_symbol}(${args})"
                 let call_expr = if md.ret.kind == .Enum { "static_cast<${rt}>(${raw_call})" } else { raw_call }
                 w.line("${if lm.is_void { "" } else { "return " }}${call_expr};")
             } else {
-                emit_cpp_wire_body(mut w, md.c_symbol, md.params, lm.svcs, "handle_", md.error_type, md.ret, "")
+                emit_cpp_wire_body(mut w, m, md.c_symbol, md.params, lm.svcs, "handle_", md.error_type, md.ret, "")
             }
             w.close("}")
         }

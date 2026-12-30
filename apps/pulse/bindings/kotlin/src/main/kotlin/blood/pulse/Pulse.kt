@@ -67,6 +67,7 @@ internal class PlasmaWireWriter(initialCap: Int = 256) {
     fun writeF64(v: Double) = writeI64(java.lang.Double.doubleToRawLongBits(v))
     fun writeStr(s: String) { val b = s.toByteArray(StandardCharsets.UTF_8); writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
     fun writeBytes(b: ByteArray) { writeI32(b.size); ensure(b.size); b.copyInto(buf, pos); pos += b.size }
+    fun writeI64BE(v: Long) { ensure(8); ByteBuffer.wrap(buf, pos, 8).order(ByteOrder.BIG_ENDIAN).putLong(v); pos += 8 }
     fun toByteArray(): ByteArray = buf.copyOf(pos)
 }
 
@@ -78,6 +79,7 @@ internal class PlasmaWireReader(data: ByteArray) {
     fun readI16(): Short = bb.short
     fun readI32(): Int = bb.int
     fun readI64(): Long = bb.long
+    fun readI64BE(): Long { val v = bb.order(ByteOrder.BIG_ENDIAN).long; bb.order(ByteOrder.LITTLE_ENDIAN); return v }
     fun readF32(): Float = java.lang.Float.intBitsToFloat(bb.int)
     fun readF64(): Double = java.lang.Double.longBitsToDouble(bb.long)
     fun readStr(): String { val n = bb.int; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
@@ -88,12 +90,14 @@ private val plasmaExecutor = Executors.newCachedThreadPool { r ->
     Thread(r, "plasma-pulse-worker").apply { isDaemon = true }
 }
 
+/** Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1). */
 data class MetricSample(
     val tsMs: Long,
     val latencyUs: Double,
     val load: Double
 )
 
+/** Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire). */
 data class TaskItem(
     val id: ULong,
     val title: String,
@@ -103,6 +107,7 @@ data class TaskItem(
     val latencyUs: Double
 )
 
+/** Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync. */
 data class BoardSnapshot(
     val boardName: String,
     val revision: ULong,
@@ -110,6 +115,7 @@ data class BoardSnapshot(
     val avgLatencyUs: Double
 )
 
+/** Lifecycle state of a Pulse task. */
 enum class TaskStatus(val tag: Int) {
     TODO(0),
     RUNNING(1),
@@ -117,6 +123,7 @@ enum class TaskStatus(val tag: Int) {
     companion object { fun fromTag(t: Int): TaskStatus = entries.first { it.tag == t } }
 }
 
+/** Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc. */
 sealed class PulseError(message: String) : Exception(message) {
     data object EmptyTitle : PulseError("PulseError.EmptyTitle")
     data class TaskNotFound(val id: ULong) : PulseError("PulseError.TaskNotFound")
@@ -200,14 +207,17 @@ internal fun dec_pulse_error(r: PlasmaWireReader): PulseError = when (val t = r.
     else -> error("Invalid PulseError tag: $t")
 }
 
+/** Tier 0 direct register call: computes weighted priority score (0..100). */
 fun priorityScore(urgency: UInt, impact: UInt): UInt {
     return (PulseNative.pulse_priority_score(urgency.toInt(), impact.toInt())).toUInt()
 }
 
+/** Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds. */
 fun summarizeSamples(samples: List<MetricSample>): Double {
     return PulseNative.pulse_summarize_samples(PlasmaWireWriter().apply { for (it in samples) enc_metric_sample(this, it) }.toByteArray())
 }
 
+/** Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust. */
 fun formatBadge(title: String, urgency: UInt, impact: UInt): String {
     val w = PlasmaWireWriter()
     w.writeStr(title)
@@ -219,6 +229,10 @@ fun formatBadge(title: String, urgency: UInt, impact: UInt): String {
     return r.readStr()
 }
 
+/**
+ * Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+ * SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
+ */
 class PulseBoard internal constructor(internal val rawHandle: Long) : AutoCloseable {
     private val closed = AtomicBoolean(false)
     internal fun isClosed(): Boolean = closed.get()
@@ -229,6 +243,7 @@ class PulseBoard internal constructor(internal val rawHandle: Long) : AutoClosea
     }
 
     companion object {
+        /** Creates a new `PulseBoard` handle. */
         fun create(name: String): PulseBoard {
             val w = PlasmaWireWriter()
             w.writeStr(name)
@@ -238,16 +253,19 @@ class PulseBoard internal constructor(internal val rawHandle: Long) : AutoClosea
         }
     }
 
+    /** Tier 0 direct handle read: returns current board revision. */
     fun revision(): ULong {
         check(!closed.get()) { "PulseBoard handle has been closed" }
         return (PulseNative.pulse_pulse_board_revision(rawHandle)).toULong()
     }
 
+    /** Tier 0 direct handle read: returns total task count. */
     fun taskCount(): ULong {
         check(!closed.get()) { "PulseBoard handle has been closed" }
         return (PulseNative.pulse_pulse_board_task_count(rawHandle)).toULong()
     }
 
+    /** Adds a validated task to the board and returns the created `TaskItem`. */
     fun addTask(title: String, urgency: UInt, impact: UInt): TaskItem {
         check(!closed.get()) { "PulseBoard handle has been closed" }
         val w = PlasmaWireWriter()
@@ -260,6 +278,7 @@ class PulseBoard internal constructor(internal val rawHandle: Long) : AutoClosea
         return dec_task_item(r)
     }
 
+    /** Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server). */
     fun claimNext(workerName: String): TaskItem? {
         check(!closed.get()) { "PulseBoard handle has been closed" }
         val w = PlasmaWireWriter()
@@ -269,6 +288,7 @@ class PulseBoard internal constructor(internal val rawHandle: Long) : AutoClosea
         return if (r.readU8() != 0) dec_task_item(r) else null
     }
 
+    /** Marks a task `Done` with measured execution latency (in microseconds). */
     fun completeTask(id: ULong, latencyUs: Double): TaskItem {
         check(!closed.get()) { "PulseBoard handle has been closed" }
         val w = PlasmaWireWriter()
@@ -280,6 +300,7 @@ class PulseBoard internal constructor(internal val rawHandle: Long) : AutoClosea
         return dec_task_item(r)
     }
 
+    /** Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`). */
     fun snapshot(): BoardSnapshot {
         check(!closed.get()) { "PulseBoard handle has been closed" }
         val w = PlasmaWireWriter()
@@ -288,6 +309,7 @@ class PulseBoard internal constructor(internal val rawHandle: Long) : AutoClosea
         return dec_board_snapshot(r)
     }
 
+    /** Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport. */
     fun snapshotJson(): String {
         check(!closed.get()) { "PulseBoard handle has been closed" }
         val w = PlasmaWireWriter()
@@ -298,7 +320,11 @@ class PulseBoard internal constructor(internal val rawHandle: Long) : AutoClosea
 
 }
 
-/** First-class Jetpack Compose reactive state holder backed by Blood `PulseBoard`. */
+/**
+ * Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+ * SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
+ * First-class Jetpack Compose reactive state holder backed by Blood `PulseBoard`.
+ */
 class PulseBoardStore(val core: PulseBoard) : AutoCloseable {
     private val listeners = CopyOnWriteArrayList<(BoardSnapshot) -> Unit>()
     private val refreshLock = Any()

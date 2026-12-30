@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const PLASMA_ABI_HASH: u64 = 0xee946bd187c30abb_u64;
 pub const PLASMA_WIRE_VERSION: u32 = 1;
 
+/// Blittable telemetry sample passed zero-copy across native FFI and WASM linear memory (Tier 1).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MetricSample {
@@ -24,6 +25,7 @@ const _: () = {
     assert!(std::mem::offset_of!(MetricSample, load) == 16);
 };
 
+/// Rich task item exchanged across Swift, Kotlin, Web, Node, and Rust (Tier 2 Wire).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskItem {
     pub id: u64,
@@ -34,6 +36,7 @@ pub struct TaskItem {
     pub latency_us: f64,
 }
 
+/// Full board snapshot for SwiftUI `@Observable`, Jetpack Compose `Store`, and Web state sync.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoardSnapshot {
     pub board_name: String,
@@ -42,6 +45,7 @@ pub struct BoardSnapshot {
     pub avg_latency_us: f64,
 }
 
+/// Lifecycle state of a Pulse task.
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -50,6 +54,7 @@ pub enum TaskStatus {
     Done = 2,
 }
 
+/// Typed Blood failures mapped to Swift 6 `throws(PulseError)`, Kotlin `sealed class`, Rust `Result`, etc.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PulseError {
     EmptyTitle,
@@ -194,7 +199,7 @@ fn enc_board_snapshot(w: &mut WireWriter, v: &BoardSnapshot) {
     w.write_u64(v.revision);
     w.write_u32(v.tasks.len() as u32);
     for it_0 in v.tasks.iter() {
-        enc_task_item(w, &it_0);
+        enc_task_item(w, it_0);
     }
     w.write_f64(v.avg_latency_us);
 }
@@ -251,18 +256,21 @@ fn dec_pulse_error(r: &mut WireReader<'_>) -> PulseError {
     }
 }
 
+/// Tier 0 direct register call: computes weighted priority score (0..100).
 pub fn priority_score(urgency: u32, impact: u32) -> u32 {
     unsafe { ffi::pulse_priority_score(urgency, impact) }
 }
 
+/// Tier 1 zero-copy `[MetricSample]` slice reducer: computes load-weighted average latency in microseconds.
 pub fn summarize_samples(samples: &[MetricSample]) -> f64 {
     unsafe { ffi::pulse_summarize_samples(samples.as_ptr(), samples.len()) }
 }
 
+/// Tier 2 validation & formatting shared identically by Web, Swift, Kotlin, Node, and Rust.
 pub fn format_badge(title: &str, urgency: u32, impact: u32) -> Result<String, PulseError> {
     let mut w_buf = WireWriter::new();
     let w = &mut w_buf;
-    w.write_str(&title);
+    w.write_str(title);
     w.write_u32(urgency);
     w.write_u32(impact);
     let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_format_badge(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
@@ -295,6 +303,8 @@ impl Drop for PulseBoardWatcher {
     fn drop(&mut self) { self.close(); }
 }
 
+/// Shared stateful Pulse engine — runs identically inside Node WASM, Browser WASM,
+/// SwiftUI macOS/iOS, Kotlin/Android JVM, and Rust native worker.
 pub struct PulseBoard { handle: u64 }
 unsafe impl Send for PulseBoard {}
 unsafe impl Sync for PulseBoard {}
@@ -307,24 +317,28 @@ impl PulseBoard {
     pub fn watch(&self) -> PulseBoardWatcher {
         PulseBoardWatcher { obj_handle: self.handle, watch_handle: AtomicU64::new(unsafe { ffi::pulse_pulse_board_watch(self.handle) }) }
     }
+    /// Creates a new `PulseBoard` handle.
     pub fn new(name: &str) -> Self {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
-        w.write_str(&name);
+        w.write_str(name);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_new(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
         Self { handle: r.read_u64() }
     }
+    /// Tier 0 direct handle read: returns current board revision.
     pub fn revision(&self) -> u64 {
         unsafe { ffi::pulse_pulse_board_revision(self.handle) }
     }
+    /// Tier 0 direct handle read: returns total task count.
     pub fn task_count(&self) -> u64 {
         unsafe { ffi::pulse_pulse_board_task_count(self.handle) }
     }
+    /// Adds a validated task to the board and returns the created `TaskItem`.
     pub fn add_task(&mut self, title: &str, urgency: u32, impact: u32) -> Result<TaskItem, PulseError> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
-        w.write_str(&title);
+        w.write_str(title);
         w.write_u32(urgency);
         w.write_u32(impact);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_add_task(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
@@ -333,15 +347,17 @@ impl PulseBoard {
         let r = &mut r;
         Ok(dec_task_item(r))
     }
+    /// Claims the highest-priority `Todo` task for a worker (used by the Rust worker via Node server).
     pub fn claim_next(&mut self, worker_name: &str) -> Option<TaskItem> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
-        w.write_str(&worker_name);
+        w.write_str(worker_name);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_claim_next(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
         let r = &mut r;
         if r.read_u8() != 0 { Some(dec_task_item(r)) } else { None }
     }
+    /// Marks a task `Done` with measured execution latency (in microseconds).
     pub fn complete_task(&mut self, id: u64, latency_us: f64) -> Result<TaskItem, PulseError> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
@@ -353,6 +369,7 @@ impl PulseBoard {
         let r = &mut r;
         Ok(dec_task_item(r))
     }
+    /// Returns a typed `BoardSnapshot` (used by SwiftUI `@Observable` and Kotlin Compose `Store`).
     pub fn snapshot(&self) -> BoardSnapshot {
         let w = WireWriter::new();
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_snapshot(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
@@ -360,6 +377,7 @@ impl PulseBoard {
         let r = &mut r;
         dec_board_snapshot(r)
     }
+    /// Returns a canonical JSON string serialized by Blood's `@derive(std.Json)` for HTTP/SSE transport.
     pub fn snapshot_json(&self) -> String {
         let w = WireWriter::new();
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::pulse_pulse_board_snapshot_json(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });

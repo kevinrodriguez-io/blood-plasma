@@ -150,6 +150,7 @@ func streamNextFrame(sub C.uint64_t) ([]byte, uint32) {
 	return out, uint32(st)
 }
 
+// Blittable OHLC candle passed zero-copy across FFI (Tier 1 `@repr(C)`).
 type Candle struct {
 	Ts int64
 	Open float64
@@ -168,6 +169,7 @@ var (
 	_ [0]struct{} = [16 - unsafe.Offsetof(Candle{}.Close)]struct{}{}
 )
 
+// Rich account snapshot serialized via compact `PWF v1` wire format (Tier 2).
 type AccountSnapshot struct {
 	Owner string
 	BalanceCents int64
@@ -175,6 +177,8 @@ type AccountSnapshot struct {
 	LastMemo *string
 }
 
+// Typed Blood failure row mapped to Swift 6 `throws(LedgerError)`,
+// Kotlin `sealed class LedgerError`, Rust `Result<T, LedgerError>`, etc.
 type LedgerError struct {
 	Tag uint32
 	Kind string
@@ -249,8 +253,11 @@ func enc_ledger_error(w *wireWriter, e *LedgerError) {
 	}
 }
 
+// Foreign host audit capability (`needs { AuditSink }`).
 type AuditSink interface {
+	// Tier 0 direct register callback into the foreign host.
 	FeeOverride(amountCents int64) int64
+	// Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`.
 	OnTx(owner string, deltaCents int64) (string, error)
 }
 
@@ -315,25 +322,30 @@ func plasma_go_cb_ledger_audit_sink_on_tx(ctx C.uint64_t, inPtr *C.uint8_t, inLe
 	return C.PLASMA_STATUS_OK
 }
 
+// Tier 0 direct register call: adds two cent amounts.
 func AddCents(a int64, b int64) int64 {
 	return int64(C.ledger_add_cents(C.int64_t(a), C.int64_t(b)))
 }
 
+// Tier 0 direct register call: computes basis-point fee.
 func FeeBps(amountCents int64, bps uint32) int64 {
 	return int64(C.ledger_fee_bps(C.int64_t(amountCents), C.uint32_t(bps)))
 }
 
+// Tier 1 blittable POD struct by value.
 func CandleMid(c Candle) float64 {
 	c_c := *(*C.ledger_Candle)(unsafe.Pointer(&c))
 	return float64(C.ledger_candle_mid(c_c))
 }
 
+// Tier 1 zero-copy contiguous `[Candle]` slice summation.
 func SumCandles(candles []Candle) float64 {
 	var p_candles *C.ledger_Candle
 	if len(candles) > 0 { p_candles = (*C.ledger_Candle)(unsafe.Pointer(&candles[0])) }
 	return float64(C.ledger_sum_candles(p_candles, C.size_t(len(candles))))
 }
 
+// Tier 2 string roundtrip.
 func GreetOwner(name string) (string, error) {
 	w := &wireWriter{}
 	w.writeStr(name)
@@ -349,6 +361,8 @@ func GreetOwner(name string) (string, error) {
 	return res, nil
 }
 
+// Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)
+// and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
 func AuditedTransfer(owner string, amount int64, auditSink AuditSink) (string, error) {
 	h_auditSink := cgo.NewHandle(auditSink)
 	defer h_auditSink.Delete()
@@ -369,6 +383,8 @@ func AuditedTransfer(owner string, amount int64, auditSink AuditSink) (string, e
 	return res, nil
 }
 
+// Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
+// Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
 func FetchQuoteAsync(ctx context.Context, symbol string, delayMs uint64) (string, error) {
 	var zero string
 	if err := ctx.Err(); err != nil { return zero, err }
@@ -386,6 +402,7 @@ func FetchQuoteAsync(ctx context.Context, symbol string, delayMs uint64) (string
 	return res, nil
 }
 
+// Push-driven bounded candle stream with backpressure and immediate foreign wakeups.
 func StreamTicks(ctx context.Context, symbol string, count uint32, intervalMs uint64, capacity uint32) (<-chan Candle, error) {
 	if err := ctx.Err(); err != nil { return nil, err }
 	if capacity == 0 { capacity = 64 }
@@ -428,6 +445,8 @@ func StreamTicks(ctx context.Context, symbol string, count uint32, intervalMs ui
 	return out, nil
 }
 
+// Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`
+// `LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc.
 type Ledger struct { handle atomic.Uint64 }
 func newLedgerHandle(h uint64) *Ledger { o := &Ledger{}; o.handle.Store(h); return o }
 func (o *Ledger) Close() error {
@@ -435,6 +454,7 @@ func (o *Ledger) Close() error {
 	return nil
 }
 
+// Constructs a new `Ledger` handle (validates initial balance >= 0).
 func NewLedger(owner string, initialCents int64) (*Ledger, error) {
 	w := &wireWriter{}
 	w.writeStr(owner)
@@ -449,10 +469,12 @@ func NewLedger(owner string, initialCents int64) (*Ledger, error) {
 	return newLedgerHandle(r.readU64()), nil
 }
 
+// Tier 0 direct handle read: returns current balance in cents.
 func (o *Ledger) Balance() int64 {
 	return int64(C.ledger_ledger_balance(C.uint64_t(o.handle.Load())))
 }
 
+// Deposits positive cents and records a memo note.
 func (o *Ledger) Deposit(amount int64, memo string) (int64, error) {
 	w := &wireWriter{}
 	w.writeI64(amount)
@@ -470,6 +492,7 @@ func (o *Ledger) Deposit(amount int64, memo string) (int64, error) {
 	return res, nil
 }
 
+// Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`.
 func (o *Ledger) Withdraw(amount int64, memo string) (int64, error) {
 	w := &wireWriter{}
 	w.writeI64(amount)
@@ -487,6 +510,7 @@ func (o *Ledger) Withdraw(amount int64, memo string) (int64, error) {
 	return res, nil
 }
 
+// Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding.
 func (o *Ledger) Snapshot() (AccountSnapshot, error) {
 	w := &wireWriter{}
 	inPtr, inLen := bytesPtr(w.buf)
@@ -501,6 +525,7 @@ func (o *Ledger) Snapshot() (AccountSnapshot, error) {
 	return res, nil
 }
 
+// Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB).
 func (o *Ledger) LargeReport(repeats uint32) (string, error) {
 	w := &wireWriter{}
 	w.writeU32(repeats)
@@ -516,6 +541,8 @@ func (o *Ledger) LargeReport(repeats uint32) (string, error) {
 	return res, nil
 }
 
+// Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`
+// re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
 func (o *Ledger) DepositAudited(amount int64, memo string, auditSink AuditSink) (string, error) {
 	h_auditSink := cgo.NewHandle(auditSink)
 	defer h_auditSink.Delete()
@@ -536,6 +563,8 @@ func (o *Ledger) DepositAudited(amount int64, memo string, auditSink AuditSink) 
 	return res, nil
 }
 
+// Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`
+// immediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers).
 func (o *Ledger) Events() (AccountSnapshot, error) {
 	w := &wireWriter{}
 	inPtr, inLen := bytesPtr(w.buf)

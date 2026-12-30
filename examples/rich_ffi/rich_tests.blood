@@ -1,0 +1,29 @@
+namespace rich
+
+test "Issue #6 rich_ffi core logic, std.SoA, OwnedSlice, multi-fails, refinements, and ABI hash" {
+    // Generated FFI layout proofs & ABI hash verification
+    assert rich_abi_hash() != 0
+    assert rich_wire_version() == 1
+
+    // Recursive Box<Expr>
+    let tree = Expr.Add {
+        left: Box.new(.Lit(10))
+        right: Box.new(.Neg { inner: Box.new(.Lit(3)) })
+    }
+    assert eval_expr(tree, 1) == 7
+    assert eval_expr(tree, 4) == 28
+    let neg = negate_expr(tree)
+    assert eval_expr(neg, 1) == -7
+
+    // Multi-error row `fails { ParseErr, IoErr }` + refinement type `Port`
+    assert parse_and_connect("blood", 443)? == "connected:blood:443"
+    assert echo_port(8443) == 8443
+
+    // Zero-copy OwnedSlice & Particle.SoA
+    let ramp = make_f64_ramp(4)
+    assert ramp.len() == 4 && ramp.view_of()[3] == 4.5
+    let pat = make_u8_pattern(6)
+    assert pat.len() == 6 && pat.view_of()[5] == 15u8
+    let batch = make_particles(4)
+    assert weighted_x_sum(batch.view_of()) == 50.0
+}
