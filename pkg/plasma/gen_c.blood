@@ -1,7 +1,8 @@
 namespace plasma
 
 /// Generates a zero-dependency C11/C23 ABI header (`<module>.h`) matching Blood's
-/// exact `@export` + `abi.C` lowering. Used directly by C, C++, Swift, Go (cgo), and JNI.
+/// exact `@export` + `@repr(C)` lowering, including bidirectional service vtables.
+/// Used directly by C, C++, Swift, Go (cgo), and JNI.
 pub fn gen_c_header(c: Contract) -> str {
     let out = std.text.Builder.new()
     let pfx = to_snake(c.module_name)
@@ -48,6 +49,8 @@ pub fn gen_c_header(c: Contract) -> str {
     out.push_line("#define PLASMA_STATUS_BAD_INPUT 1u")
     out.push_line("#define PLASMA_STATUS_BAD_HANDLE 2u")
     out.push_line("#define PLASMA_STATUS_ALLOC_FAILED 3u")
+    out.push_line("#define PLASMA_STATUS_REENTRANT 4u")
+    out.push_line("#define PLASMA_STATUS_CALLBACK_FAILED 5u")
     out.push_line("")
 
     // Tier 1 Blittable POD structs + compile-time C11/C++11 layout proofs
@@ -92,22 +95,53 @@ pub fn gen_c_header(c: Contract) -> str {
         out.push_line("")
     }
 
+    // Bidirectional Foreign Service VTables (`@derive(plasma_rt.Service)`)
+    for s in c.services {
+        out.push_line("#if UINTPTR_MAX != UINT64_MAX")
+        out.push_line("#error \"Blood Plasma native service vtables require a 64-bit host (UINTPTR_MAX == UINT64_MAX)\"")
+        out.push_line("#endif")
+        out.push_line("typedef struct ${pfx}_${s.name}_vtable {")
+        out.push_line("    uint64_t ctx;")
+        out.push_line("    void (*drop_fn)(uint64_t ctx);")
+        for op in s.ops {
+            if op.pass_mode == .Direct {
+                let ps = std.text.Builder.new()
+                ps.push_str("uint64_t ctx")
+                for p in op.params {
+                    ps.push_str(", ${c_scalar_type(pfx, p.ty)} p_${p.name}")
+                }
+                out.push_line("    ${c_scalar_type(pfx, op.ret)} (*fn_${op.name})(${ps.finish()});")
+            } else {
+                out.push_line("    uint32_t (*fn_${op.name})(uint64_t ctx, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);")
+            }
+        }
+        out.push_line("} ${pfx}_${s.name}_vtable;")
+        let expected_vt_sz = (2 + s.ops.len()) * 8
+        out.push_line("PLASMA_STATIC_ASSERT(sizeof(${pfx}_${s.name}_vtable) == ${expected_vt_sz}u, \"Blood Plasma vtable size mismatch for ${pfx}_${s.name}_vtable\");")
+        out.push_line("PLASMA_STATIC_ASSERT(PLASMA_ALIGNOF(${pfx}_${s.name}_vtable) == 8u, \"Blood Plasma vtable align mismatch for ${pfx}_${s.name}_vtable\");")
+        out.push_line("")
+    }
+
     // Opaque handles
     for o in c.objects {
         out.push_line("typedef uint64_t ${pfx}_${o.name}_handle;")
     }
     if !c.objects.is_empty() { out.push_line("") }
 
-    // Standard Plasma ABI exports
+    // Standard Plasma ABI exports & Blood native trap barrier diagnostics
+    out.push_line("int32_t blood_last_trap_code(void);")
+    out.push_line("const char *blood_last_trap_msg(void);")
     out.push_line("uint64_t ${pfx}_abi_hash(void);")
     out.push_line("uint32_t ${pfx}_wire_version(void);")
     out.push_line("uint64_t ${pfx}_buf_drain(uint64_t handle, uint8_t *dst_ptr, size_t dst_len);")
     out.push_line("uint32_t ${pfx}_buf_free(uint64_t handle);")
+    out.push_line("uint64_t ${pfx}_buf_create(const uint8_t *ptr, size_t len);")
     out.push_line("")
 
     // Standalone exported functions
     for f in c.functions {
-        emit_c_fn_decl(mut out, pfx, f.c_symbol, f.pass_mode, f.params, f.ret, false)
+        let svcs = c_resolve_services(c, f.needs_services)
+        emit_c_fn_decl(mut out, pfx, f.c_symbol, f.pass_mode, f.params, svcs, f.ret, false)
     }
 
     // Object lifecycle & methods
@@ -115,15 +149,16 @@ pub fn gen_c_header(c: Contract) -> str {
         let obj_sn = to_snake(o.name)
         out.push_line("uint32_t ${pfx}_${obj_sn}_drop(uint64_t handle);")
         for m in o.methods {
+            let svcs = c_resolve_services(c, m.needs_services)
             if m.kind == .Constructor {
                 if m.pass_mode != .Wire {
-                    let params = c_direct_params(pfx, m.params, false)
+                    let params = c_direct_params(pfx, m.params, svcs, false)
                     out.push_line("uint64_t ${m.c_symbol}(${params});")
                 } else {
-                    emit_c_wire_decl(mut out, m.c_symbol, false)
+                    emit_c_wire_decl(mut out, pfx, m.c_symbol, svcs, false)
                 }
             } else {
-                emit_c_fn_decl(mut out, pfx, m.c_symbol, m.pass_mode, m.params, m.ret, true)
+                emit_c_fn_decl(mut out, pfx, m.c_symbol, m.pass_mode, m.params, svcs, m.ret, true)
             }
         }
         out.push_line("")
@@ -148,6 +183,15 @@ pub fn gen_c_modulemap(c: Contract) -> str {
     out.finish()
 }
 
+priv fn c_resolve_services(c: Contract, needs_list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in needs_list {
+        let leaf = leaf_name(s)
+        if c.find_service(leaf).is_some() { out.push(leaf) }
+    }
+    out
+}
+
 priv fn c_scalar_type(pfx: str, t: TypeRef) -> str {
     match t.kind {
         .Unit => "void"
@@ -169,11 +213,16 @@ priv fn c_scalar_type(pfx: str, t: TypeRef) -> str {
     }
 }
 
-priv fn c_direct_params(pfx: str, params: Vec<ParamDef>, include_handle: bool) -> str {
+priv fn c_direct_params(pfx: str, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool) -> str {
     let b = std.text.Builder.new()
     let count: u64 = 0
     if include_handle {
         b.push_str("uint64_t handle")
+        count += 1
+    }
+    for s in svcs {
+        if count > 0 { b.push_str(", ") }
+        b.push_str("const ${pfx}_${s}_vtable *vt_${to_snake(s)}")
         count += 1
     }
     for p in params {
@@ -190,12 +239,14 @@ priv fn c_direct_params(pfx: str, params: Vec<ParamDef>, include_handle: bool) -
     b.finish()
 }
 
-priv fn emit_c_wire_decl(mut out: std.text.Builder, sym: str, include_handle: bool) {
-    if include_handle {
-        out.push_line("uint32_t ${sym}(uint64_t handle, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);")
-    } else {
-        out.push_line("uint32_t ${sym}(const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);")
+priv fn emit_c_wire_decl(mut out: std.text.Builder, pfx: str, sym: str, svcs: Vec<str>, include_handle: bool) {
+    let b = std.text.Builder.new()
+    if include_handle { b.push_str("uint64_t handle, ") }
+    for s in svcs {
+        b.push_str("const ${pfx}_${s}_vtable *vt_${to_snake(s)}, ")
     }
+    b.push_str("const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle")
+    out.push_line("uint32_t ${sym}(${b.finish()});")
 }
 
 priv fn emit_c_fn_decl(
@@ -204,14 +255,15 @@ priv fn emit_c_fn_decl(
     sym: str,
     mode: PassMode,
     params: Vec<ParamDef>,
+    svcs: Vec<str>,
     ret: TypeRef,
     include_handle: bool,
 ) {
     if mode != .Wire {
-        let p = c_direct_params(pfx, params, include_handle)
+        let p = c_direct_params(pfx, params, svcs, include_handle)
         let r = c_scalar_type(pfx, ret)
         out.push_line("${r} ${sym}(${p});")
     } else {
-        emit_c_wire_decl(mut out, sym, include_handle)
+        emit_c_wire_decl(mut out, pfx, sym, svcs, include_handle)
     }
 }

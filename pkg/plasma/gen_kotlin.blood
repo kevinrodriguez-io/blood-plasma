@@ -49,20 +49,88 @@ pub fn gen_kotlin(c: Contract) -> str {
     out.push_line("    @JvmStatic external fun abiHash(): Long")
     out.push_line("    @JvmStatic external fun wireVersion(): Int")
     for f in c.functions {
-        emit_kt_native_decl(mut out, f.c_symbol, f.pass_mode, f.params, f.ret, false)
+        let svcs = kt_resolve_services(c, f.needs_services)
+        emit_kt_native_decl(mut out, f.c_symbol, f.pass_mode, f.params, svcs, f.ret, false)
     }
     for o in c.objects {
         let obj_sn = to_snake(o.name)
         out.push_line("    @JvmStatic external fun ${pfx}_${obj_sn}_drop(handle: Long): Int")
         for m in o.methods {
+            let svcs = kt_resolve_services(c, m.needs_services)
             if m.kind == .Constructor {
                 if m.pass_mode != .Wire {
-                    out.push_line("    @JvmStatic external fun ${m.c_symbol}(${kt_jni_params(m.params, false)}): Long")
+                    out.push_line("    @JvmStatic external fun ${m.c_symbol}(${kt_jni_params(m.params, svcs, false)}): Long")
                 } else {
-                    out.push_line("    @JvmStatic external fun ${m.c_symbol}(input: ByteArray): ByteArray")
+                    let sp = kt_jni_svc_params(svcs, false)
+                    let sep = if sp.is_empty() { "" } else { ", " }
+                    out.push_line("    @JvmStatic external fun ${m.c_symbol}(${sp}${sep}input: ByteArray): ByteArray")
                 }
             } else {
-                emit_kt_native_decl(mut out, m.c_symbol, m.pass_mode, m.params, m.ret, true)
+                emit_kt_native_decl(mut out, m.c_symbol, m.pass_mode, m.params, svcs, m.ret, true)
+            }
+        }
+    }
+    // Static callback dispatchers invoked by `<pfx>_jni.c` from Blood `needs { Service }`
+    for s in c.services {
+        for op in s.ops {
+            if op.pass_mode == .Direct {
+                let ps = std.text.Builder.new()
+                ps.push_str("target: Any")
+                let args = std.text.Builder.new()
+                for i in 0..op.params.len() {
+                    let p = op.params[i]
+                    let pn = to_camel(p.name)
+                    ps.push_str(", ${pn}: ${kt_jni_type(p.ty)}")
+                    if i > 0 { args.push_str(", ") }
+                    args.push_str(kt_wrap_direct_ret(pn, p.ty))
+                }
+                let rt = if op.ret.kind == .Unit { "" } else { ": ${kt_jni_type(op.ret)}" }
+                out.push_line("    @JvmStatic fun dispatch_${s.name}_${op.name}(${ps.finish()})${rt} {")
+                out.push_line("        val impl = target as ${s.name}")
+                let call = "impl.${to_camel(op.name)}(${args.finish()})"
+                if op.ret.kind == .Unit {
+                    out.push_line("        ${call}")
+                } else {
+                    out.push_line("        return ${kt_to_jni_ret(call, op.ret)}")
+                }
+                out.push_line("    }")
+            } else {
+                out.push_line("    @JvmStatic fun dispatch_${s.name}_${op.name}(target: Any, inBytes: ByteArray): ByteArray {")
+                out.push_line("        val impl = target as ${s.name}")
+                if !op.params.is_empty() {
+                    out.push_line("        val r = PlasmaWireReader(inBytes)")
+                    for p in op.params {
+                        out.push_line("        val p_${to_camel(p.name)} = ${kt_read_expr(p.ty)}")
+                    }
+                }
+                let args = std.text.Builder.new()
+                for i in 0..op.params.len() {
+                    if i > 0 { args.push_str(", ") }
+                    args.push_str("p_${to_camel(op.params[i].name)}")
+                }
+                out.push_line("        val w = PlasmaWireWriter()")
+                if !op.error_type.is_empty() {
+                    out.push_line("        try {")
+                    if op.ret.kind == .Unit {
+                        out.push_line("            impl.${to_camel(op.name)}(${args.finish()})")
+                        out.push_line("            w.writeU8(0)")
+                    } else {
+                        out.push_line("            val res = impl.${to_camel(op.name)}(${args.finish()})")
+                        out.push_line("            w.writeU8(0)")
+                        emit_kt_write(mut out, "            ", "res", op.ret, 0)
+                    }
+                    out.push_line("        } catch (err: ${op.error_type}) {")
+                    out.push_line("            w.writeU8(1)")
+                    out.push_line("            enc_${to_snake(op.error_type)}(w, err)")
+                    out.push_line("        }")
+                } else if op.ret.kind == .Unit {
+                    out.push_line("        impl.${to_camel(op.name)}(${args.finish()})")
+                } else {
+                    out.push_line("        val res = impl.${to_camel(op.name)}(${args.finish()})")
+                    emit_kt_write(mut out, "        ", "res", op.ret, 0)
+                }
+                out.push_line("        return w.toByteArray()")
+                out.push_line("    }")
             }
         }
     }
@@ -105,8 +173,8 @@ pub fn gen_kotlin(c: Contract) -> str {
         out.push_line("")
     }
 
-    for f in c.functions { emit_kt_fn(mut out, mod_pascal, f) }
-    for o in c.objects { emit_kt_object(mut out, pfx, mod_pascal, o) }
+    for f in c.functions { emit_kt_fn(mut out, c, mod_pascal, f) }
+    for o in c.objects { emit_kt_object(mut out, c, pfx, mod_pascal, o) }
 
     out.finish()
 }
@@ -123,6 +191,7 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
     out.push_line("/* Zero-JNA Native JNI Bridge (Android + JVM) | ABI Hash: 0x${c.abi_hash_hex} */")
     out.push_line("#include <jni.h>")
     out.push_line("#include <stdint.h>")
+    out.push_line("#include <stdio.h>")
     out.push_line("#include <stdlib.h>")
     out.push_line("#include \"${pfx}.h\"")
     out.push_line("")
@@ -130,7 +199,18 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
     out.push_line("    if (status != PLASMA_STATUS_OK) {")
     out.push_line("        if (spill != 0) ${pfx}_buf_free(spill);")
     out.push_line("        jclass ex = (*env)->FindClass(env, \"java/lang/IllegalStateException\");")
-    out.push_line("        (*env)->ThrowNew(env, ex, \"Blood Plasma FFI call failed\");")
+    out.push_line("        char msg[64];")
+    out.push_line("        snprintf(msg, sizeof(msg), \"Blood Plasma FFI call failed (status %u)\", status);")
+    out.push_line("        (*env)->ThrowNew(env, ex, msg);")
+    out.push_line("        return NULL;")
+    out.push_line("    }")
+    out.push_line("    if (blood_last_trap_code() != 0) {")
+    out.push_line("        if (spill != 0) ${pfx}_buf_free(spill);")
+    out.push_line("        jclass ex = (*env)->FindClass(env, \"java/lang/IllegalStateException\");")
+    out.push_line("        const char *tmsg = blood_last_trap_msg();")
+    out.push_line("        char msg[160];")
+    out.push_line("        snprintf(msg, sizeof(msg), \"Blood Plasma trap: %s\", tmsg ? tmsg : \"unknown\");")
+    out.push_line("        (*env)->ThrowNew(env, ex, msg);")
     out.push_line("        return NULL;")
     out.push_line("    }")
     out.push_line("    jbyteArray arr = (*env)->NewByteArray(env, (jsize)written);")
@@ -148,6 +228,32 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
     out.push_line("}")
     out.push_line("")
 
+    // Thread-safe JNI AttachCurrentThread/DetachCurrentThread callback helpers for `needs { Service }`
+    if !c.services.is_empty() {
+        out.push_line("static JNIEnv *plasma_jni_attach(JavaVM *vm, int *did_attach) {")
+        out.push_line("    JNIEnv *env = NULL;")
+        out.push_line("    *did_attach = 0;")
+        out.push_line("    jint r = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);")
+        out.push_line("    if (r == JNI_OK) return env;")
+        out.push_line("    if (r == JNI_EDETACHED) {")
+        out.push_line("#ifdef __ANDROID__")
+        out.push_line("        if ((*vm)->AttachCurrentThread(vm, &env, NULL) == JNI_OK) { *did_attach = 1; return env; }")
+        out.push_line("#else")
+        out.push_line("        if ((*vm)->AttachCurrentThread(vm, (void **)&env, NULL) == JNI_OK) { *did_attach = 1; return env; }")
+        out.push_line("#endif")
+        out.push_line("    }")
+        out.push_line("    return NULL;")
+        out.push_line("}")
+        out.push_line("")
+        out.push_line("static void plasma_jni_detach(JavaVM *vm, int did_attach) {")
+        out.push_line("    if (did_attach) (*vm)->DetachCurrentThread(vm);")
+        out.push_line("}")
+        out.push_line("")
+        for s in c.services {
+            emit_jni_service_trampolines(mut out, pfx, s)
+        }
+    }
+
     out.push_line("JNIEXPORT jlong JNICALL ${jni_cls}_abiHash(JNIEnv *env, jclass cls) {")
     out.push_line("    (void)env; (void)cls; return (jlong)${pfx}_abi_hash();")
     out.push_line("}")
@@ -157,7 +263,8 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
     out.push_line("")
 
     for f in c.functions {
-        emit_jni_fn_impl(mut out, jni_cls, pfx, f.c_symbol, f.pass_mode, f.params, f.ret, false)
+        let svcs = kt_resolve_services(c, f.needs_services)
+        emit_jni_fn_impl(mut out, jni_cls, pfx, f.c_symbol, f.pass_mode, f.params, svcs, f.ret, false)
     }
 
     for o in c.objects {
@@ -167,14 +274,15 @@ pub fn gen_kotlin_jni_c(c: Contract) -> str {
         out.push_line("    (void)env; (void)cls; return (jint)${drop_sym}((uint64_t)handle);")
         out.push_line("}")
         for m in o.methods {
+            let svcs = kt_resolve_services(c, m.needs_services)
             if m.kind == .Constructor {
                 if m.pass_mode != .Wire {
-                    emit_jni_fn_impl(mut out, jni_cls, pfx, m.c_symbol, m.pass_mode, m.params, TypeRef.prim(.U64), false)
+                    emit_jni_fn_impl(mut out, jni_cls, pfx, m.c_symbol, m.pass_mode, m.params, svcs, TypeRef.prim(.U64), false)
                 } else {
-                    emit_jni_wire_impl(mut out, jni_cls, m.c_symbol, false)
+                    emit_jni_wire_impl(mut out, jni_cls, pfx, m.c_symbol, svcs, false)
                 }
             } else {
-                emit_jni_fn_impl(mut out, jni_cls, pfx, m.c_symbol, m.pass_mode, m.params, m.ret, true)
+                emit_jni_fn_impl(mut out, jni_cls, pfx, m.c_symbol, m.pass_mode, m.params, svcs, m.ret, true)
             }
         }
     }
@@ -234,25 +342,234 @@ priv fn jni_c_type(t: TypeRef) -> str {
     }
 }
 
-priv fn emit_jni_wire_impl(mut out: std.text.Builder, jni_cls: str, sym: str, include_handle: bool) {
-    let hparam = if include_handle { "jlong handle, " } else { "" }
-    let harg = if include_handle { "(uint64_t)handle, " } else { "" }
-    out.push_line("JNIEXPORT jbyteArray JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls, ${hparam}jbyteArray input) {")
-    out.push_line("    (void)cls;")
+priv fn kt_resolve_services(c: Contract, needs_list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in needs_list {
+        let leaf = leaf_name(s)
+        if c.find_service(leaf).is_some() { out.push(leaf) }
+    }
+    out
+}
+
+priv fn jni_sig_char(t: TypeRef) -> str {
+    match t.kind {
+        .Unit => "V"
+        .Bool => "Z"
+        .I8 | .U8 => "B"
+        .I16 | .U16 => "S"
+        .I32 | .U32 | .Enum => "I"
+        .I64 | .U64 | .Object => "J"
+        .F32 => "F"
+        .F64 => "D"
+        _ => "[B"
+    }
+}
+
+priv fn jni_call_static_fn(t: TypeRef) -> str {
+    match t.kind {
+        .Unit => "CallStaticVoidMethod"
+        .Bool => "CallStaticBooleanMethod"
+        .I8 | .U8 => "CallStaticByteMethod"
+        .I16 | .U16 => "CallStaticShortMethod"
+        .I32 | .U32 | .Enum => "CallStaticIntMethod"
+        .I64 | .U64 | .Object => "CallStaticLongMethod"
+        .F32 => "CallStaticFloatMethod"
+        .F64 => "CallStaticDoubleMethod"
+        _ => "CallStaticObjectMethod"
+    }
+}
+
+priv fn emit_jni_service_trampolines(mut out: std.text.Builder, pfx: str, s: ServiceDef) {
+    out.push_line("typedef struct { JavaVM *vm; jclass cls; jobject obj; } plasma_jni_ctx_${s.name};")
+    for op in s.ops {
+        if op.pass_mode == .Direct {
+            let ps = std.text.Builder.new()
+            let sig = std.text.Builder.new()
+            let jargs = std.text.Builder.new()
+            ps.push_str("uint64_t _p_ctx_raw")
+            sig.push_str("(Ljava/lang/Object;")
+            for p in op.params {
+                ps.push_str(", ${c_scalar_type(pfx, p.ty)} p_${p.name}")
+                sig.push_str(jni_sig_char(p.ty))
+                jargs.push_str(", (${jni_c_type(p.ty)})p_${p.name}")
+            }
+            sig.push_str(")${jni_sig_char(op.ret)}")
+            let crt = c_scalar_type(pfx, op.ret)
+            let zero_ret = if op.ret.kind == .Unit { "" } else { " (${crt})0" }
+            out.push_line("static ${crt} plasma_jni_cb_${s.name}_${op.name}(${ps.finish()}) {")
+            out.push_line("    if (_p_ctx_raw == 0) return${zero_ret};")
+            out.push_line("    plasma_jni_ctx_${s.name} *_p_ctx = (plasma_jni_ctx_${s.name} *)(uintptr_t)_p_ctx_raw;")
+            out.push_line("    if (!_p_ctx->vm || !_p_ctx->cls || !_p_ctx->obj) return${zero_ret};")
+            out.push_line("    int _p_did_attach = 0;")
+            out.push_line("    JNIEnv *_p_env = plasma_jni_attach(_p_ctx->vm, &_p_did_attach);")
+            out.push_line("    if (!_p_env) return${zero_ret};")
+            out.push_line("    jmethodID _p_mid = (*_p_env)->GetStaticMethodID(_p_env, _p_ctx->cls, \"dispatch_${s.name}_${op.name}\", \"${sig.finish()}\");")
+            out.push_line("    if (!_p_mid || (*_p_env)->ExceptionCheck(_p_env)) {")
+            out.push_line("        if ((*_p_env)->ExceptionCheck(_p_env)) (*_p_env)->ExceptionClear(_p_env);")
+            out.push_line("        plasma_jni_detach(_p_ctx->vm, _p_did_attach);")
+            out.push_line("        return${zero_ret};")
+            out.push_line("    }")
+            if op.ret.kind == .Unit {
+                out.push_line("    (*_p_env)->CallStaticVoidMethod(_p_env, _p_ctx->cls, _p_mid, _p_ctx->obj${jargs.finish()});")
+                out.push_line("    if ((*_p_env)->ExceptionCheck(_p_env)) (*_p_env)->ExceptionClear(_p_env);")
+                out.push_line("    plasma_jni_detach(_p_ctx->vm, _p_did_attach);")
+            } else {
+                out.push_line("    ${crt} _p_res = (${crt})(*_p_env)->${jni_call_static_fn(op.ret)}(_p_env, _p_ctx->cls, _p_mid, _p_ctx->obj${jargs.finish()});")
+                out.push_line("    if ((*_p_env)->ExceptionCheck(_p_env)) { (*_p_env)->ExceptionClear(_p_env); _p_res = (${crt})0; }")
+                out.push_line("    plasma_jni_detach(_p_ctx->vm, _p_did_attach);")
+                out.push_line("    return _p_res;")
+            }
+            out.push_line("}")
+        } else {
+            out.push_line("static uint32_t plasma_jni_cb_${s.name}_${op.name}(uint64_t ctx_raw, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle) {")
+            out.push_line("    if (out_written) *out_written = 0;")
+            out.push_line("    if (out_handle) *out_handle = 0;")
+            out.push_line("    if (ctx_raw == 0 || !out_written || !out_handle) return PLASMA_STATUS_CALLBACK_FAILED;")
+            out.push_line("    plasma_jni_ctx_${s.name} *c = (plasma_jni_ctx_${s.name} *)(uintptr_t)ctx_raw;")
+            out.push_line("    if (!c->vm || !c->cls || !c->obj) return PLASMA_STATUS_CALLBACK_FAILED;")
+            out.push_line("    int did_attach = 0;")
+            out.push_line("    JNIEnv *env = plasma_jni_attach(c->vm, &did_attach);")
+            out.push_line("    if (!env) return PLASMA_STATUS_CALLBACK_FAILED;")
+            out.push_line("    jmethodID mid = (*env)->GetStaticMethodID(env, c->cls, \"dispatch_${s.name}_${op.name}\", \"(Ljava/lang/Object;[B)[B\");")
+            out.push_line("    if (!mid || (*env)->ExceptionCheck(env)) {")
+            out.push_line("        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);")
+            out.push_line("        plasma_jni_detach(c->vm, did_attach);")
+            out.push_line("        return PLASMA_STATUS_CALLBACK_FAILED;")
+            out.push_line("    }")
+            out.push_line("    jbyteArray j_in = (*env)->NewByteArray(env, (jsize)in_len);")
+            out.push_line("    if (!j_in || (*env)->ExceptionCheck(env)) {")
+            out.push_line("        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);")
+            out.push_line("        plasma_jni_detach(c->vm, did_attach);")
+            out.push_line("        return PLASMA_STATUS_ALLOC_FAILED;")
+            out.push_line("    }")
+            out.push_line("    if (in_ptr && in_len > 0) (*env)->SetByteArrayRegion(env, j_in, 0, (jsize)in_len, (const jbyte *)in_ptr);")
+            out.push_line("    jbyteArray j_out = (jbyteArray)(*env)->CallStaticObjectMethod(env, c->cls, mid, c->obj, j_in);")
+            out.push_line("    (*env)->DeleteLocalRef(env, j_in);")
+            out.push_line("    if ((*env)->ExceptionCheck(env) || !j_out) {")
+            out.push_line("        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);")
+            out.push_line("        if (j_out) (*env)->DeleteLocalRef(env, j_out);")
+            out.push_line("        plasma_jni_detach(c->vm, did_attach);")
+            out.push_line("        return PLASMA_STATUS_CALLBACK_FAILED;")
+            out.push_line("    }")
+            out.push_line("    jsize n = (*env)->GetArrayLength(env, j_out);")
+            out.push_line("    uint32_t ret_st = PLASMA_STATUS_OK;")
+            out.push_line("    if ((size_t)n <= out_cap) {")
+            out.push_line("        if (n > 0) {")
+            out.push_line("            if (!out_ptr) { ret_st = PLASMA_STATUS_CALLBACK_FAILED; }")
+            out.push_line("            else { (*env)->GetByteArrayRegion(env, j_out, 0, n, (jbyte *)out_ptr); *out_written = (uint64_t)n; }")
+            out.push_line("        }")
+            out.push_line("        *out_handle = 0;")
+            out.push_line("    } else {")
+            out.push_line("        jbyte *buf = (*env)->GetByteArrayElements(env, j_out, NULL);")
+            out.push_line("        if (!buf) {")
+            out.push_line("            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);")
+            out.push_line("            ret_st = PLASMA_STATUS_ALLOC_FAILED;")
+            out.push_line("        } else {")
+            out.push_line("            uint64_t h = ${pfx}_buf_create((const uint8_t *)buf, (size_t)n);")
+            out.push_line("            (*env)->ReleaseByteArrayElements(env, j_out, buf, JNI_ABORT);")
+            out.push_line("            if (h == 0) { ret_st = PLASMA_STATUS_ALLOC_FAILED; }")
+            out.push_line("            else { *out_written = (uint64_t)n; *out_handle = h; }")
+            out.push_line("        }")
+            out.push_line("    }")
+            out.push_line("    (*env)->DeleteLocalRef(env, j_out);")
+            out.push_line("    plasma_jni_detach(c->vm, did_attach);")
+            out.push_line("    return ret_st;")
+            out.push_line("}")
+        }
+    }
+    out.push_line("static ${pfx}_${s.name}_vtable plasma_jni_make_vt_${s.name}(plasma_jni_ctx_${s.name} *ctx) {")
+    out.push_line("    ${pfx}_${s.name}_vtable vt;")
+    out.push_line("    vt.ctx = (uint64_t)(uintptr_t)ctx;")
+    out.push_line("    vt.drop_fn = NULL;")
+    for op in s.ops {
+        out.push_line("    vt.fn_${op.name} = plasma_jni_cb_${s.name}_${op.name};")
+    }
+    out.push_line("    return vt;")
+    out.push_line("}")
+    out.push_line("")
+}
+
+priv fn emit_jni_svc_setup(mut out: std.text.Builder, pfx: str, svcs: Vec<str>, err_ret: str) {
+    if svcs.is_empty() { return }
+    out.push_line("    JavaVM *vm = NULL;")
+    out.push_line("    jclass g_cls = NULL;")
+    for s in svcs {
+        let sn = to_snake(s)
+        out.push_line("    jobject g_${sn} = NULL;")
+    }
+    out.push_line("    if ((*env)->GetJavaVM(env, &vm) != JNI_OK || !vm) {")
+    out.push_line("        return${err_ret};")
+    out.push_line("    }")
+    out.push_line("    g_cls = (jclass)(*env)->NewGlobalRef(env, cls);")
+    out.push_line("    if (!g_cls || (*env)->ExceptionCheck(env)) {")
+    out.push_line("        if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);")
+    out.push_line("        return${err_ret};")
+    out.push_line("    }")
+    for s in svcs {
+        let sn = to_snake(s)
+        out.push_line("    if (!j_svc_${sn}) {")
+        out.push_line("        jclass npe = (*env)->FindClass(env, \"java/lang/NullPointerException\");")
+        out.push_line("        if (npe) (*env)->ThrowNew(env, npe, \"Null Blood service capability: ${s}\");")
+        emit_jni_svc_teardown_ind(mut out, "        ", svcs)
+        out.push_line("        return${err_ret};")
+        out.push_line("    }")
+        out.push_line("    g_${sn} = (*env)->NewGlobalRef(env, j_svc_${sn});")
+        out.push_line("    if (!g_${sn} || (*env)->ExceptionCheck(env)) {")
+        emit_jni_svc_teardown_ind(mut out, "        ", svcs)
+        out.push_line("        return${err_ret};")
+        out.push_line("    }")
+        out.push_line("    plasma_jni_ctx_${s} ctx_${sn} = { vm, g_cls, g_${sn} };")
+        out.push_line("    ${pfx}_${s}_vtable vt_${sn} = plasma_jni_make_vt_${s}(&ctx_${sn});")
+    }
+}
+
+priv fn emit_jni_svc_teardown_ind(mut out: std.text.Builder, ind: str, svcs: Vec<str>) {
+    if svcs.is_empty() { return }
+    for s in svcs {
+        let sn = to_snake(s)
+        out.push_line("${ind}if (g_${sn}) (*env)->DeleteGlobalRef(env, g_${sn});")
+    }
+    out.push_line("${ind}if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);")
+}
+
+priv fn emit_jni_svc_teardown(mut out: std.text.Builder, svcs: Vec<str>) {
+    emit_jni_svc_teardown_ind(mut out, "    ", svcs)
+}
+
+priv fn emit_jni_wire_impl(mut out: std.text.Builder, jni_cls: str, pfx: str, sym: str, svcs: Vec<str>, include_handle: bool) {
+    let params = std.text.Builder.new()
+    let args = std.text.Builder.new()
+    if include_handle {
+        params.push_str("jlong handle, ")
+        args.push_str("(uint64_t)handle, ")
+    }
+    for s in svcs {
+        let sn = to_snake(s)
+        params.push_str("jobject j_svc_${sn}, ")
+        args.push_str("&vt_${sn}, ")
+    }
+    out.push_line("JNIEXPORT jbyteArray JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls, ${params.finish()}jbyteArray input) {")
+    if svcs.is_empty() { out.push_line("    (void)cls;") }
+    emit_jni_svc_setup(mut out, pfx, svcs, " NULL")
     out.push_line("    jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;")
     out.push_line("    jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;")
+    out.push_line("    if (in_len > 0 && !in_ptr) {")
+    emit_jni_svc_teardown(mut out, svcs)
+    out.push_line("        return NULL;")
+    out.push_line("    }")
     out.push_line("    uint8_t scratch[4096];")
     out.push_line("    uint64_t written = 0, spill = 0;")
-    out.push_line("    uint32_t st = ${sym}(${harg}(const uint8_t *)in_ptr, (size_t)in_len, scratch, sizeof(scratch), &written, &spill);")
+    out.push_line("    uint32_t st = ${sym}(${args.finish()}(const uint8_t *)in_ptr, (size_t)in_len, scratch, sizeof(scratch), &written, &spill);")
     out.push_line("    if (in_ptr) (*env)->ReleaseByteArrayElements(env, input, in_ptr, JNI_ABORT);")
+    emit_jni_svc_teardown(mut out, svcs)
     out.push_line("    return plasma_jni_finish(env, st, scratch, written, spill);")
     out.push_line("}")
     out.push_line("")
 }
 
-priv fn emit_jni_fn_impl(mut out: std.text.Builder, jni_cls: str, pfx: str, sym: str, mode: PassMode, params: Vec<ParamDef>, ret: TypeRef, include_handle: bool) {
+priv fn emit_jni_fn_impl(mut out: std.text.Builder, jni_cls: str, pfx: str, sym: str, mode: PassMode, params: Vec<ParamDef>, svcs: Vec<str>, ret: TypeRef, include_handle: bool) {
     if mode == .Wire {
-        emit_jni_wire_impl(mut out, jni_cls, sym, include_handle)
+        emit_jni_wire_impl(mut out, jni_cls, pfx, sym, svcs, include_handle)
         return
     }
     let has_blittable = false
@@ -261,32 +578,69 @@ priv fn emit_jni_fn_impl(mut out: std.text.Builder, jni_cls: str, pfx: str, sym:
     }
     if has_blittable {
         let rt = jni_c_type(ret)
-        let hparam = if include_handle { "jlong handle, " } else { "" }
         let ps = std.text.Builder.new()
+        let pcnt: u64 = 0
+        if include_handle { ps.push_str("jlong handle"); pcnt += 1 }
+        for s in svcs {
+            if pcnt > 0 { ps.push_str(", ") }
+            ps.push_str("jobject j_svc_${to_snake(s)}")
+            pcnt += 1
+        }
         for i in 0..params.len() {
-            if i > 0 { ps.push_str(", ") }
+            if pcnt > 0 { ps.push_str(", ") }
             if params[i].ty.kind == .Slice || params[i].ty.kind == .Record {
                 ps.push_str("jbyteArray ${params[i].name}")
             } else {
                 ps.push_str("${jni_c_type(params[i].ty)} ${params[i].name}")
             }
+            pcnt += 1
         }
-        out.push_line("JNIEXPORT ${rt} JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls, ${hparam}${ps.finish()}) {")
-        out.push_line("    (void)cls;")
+        let err_ret = if ret.kind == .Unit { "" } else { " (${rt})0" }
+        out.push_line("JNIEXPORT ${rt} JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls, ${ps.finish()}) {")
+        if svcs.is_empty() { out.push_line("    (void)cls;") }
+        emit_jni_svc_setup(mut out, pfx, svcs, err_ret)
+        for p in params {
+            if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+                out.push_line("    jbyte *${p.name}_raw = NULL;")
+            }
+        }
         let args = std.text.Builder.new()
         let cnt: u64 = 0
         if include_handle { args.push_str("(uint64_t)handle"); cnt += 1 }
+        for s in svcs {
+            if cnt > 0 { args.push_str(", ") }
+            args.push_str("&vt_${to_snake(s)}")
+            cnt += 1
+        }
         for p in params {
             if cnt > 0 { args.push_str(", ") }
             if p.ty.kind == .Slice && p.ty.args.len() > 0 {
                 let elem_c = c_scalar_type(pfx, p.ty.args[0])
                 out.push_line("    jsize ${p.name}_blen = ${p.name} ? (*env)->GetArrayLength(env, ${p.name}) : 0;")
-                out.push_line("    jbyte *${p.name}_raw = (${p.name} && ${p.name}_blen > 0) ? (*env)->GetByteArrayElements(env, ${p.name}, NULL) : NULL;")
+                out.push_line("    ${p.name}_raw = (${p.name} && ${p.name}_blen > 0) ? (*env)->GetByteArrayElements(env, ${p.name}, NULL) : NULL;")
+                out.push_line("    if (${p.name}_blen > 0 && !${p.name}_raw) {")
+                for p2 in params {
+                    if p2.ty.kind == .Slice && p2.ty.args.len() > 0 {
+                        out.push_line("        if (${p2.name}_raw) (*env)->ReleaseByteArrayElements(env, ${p2.name}, ${p2.name}_raw, JNI_ABORT);")
+                    }
+                }
+                emit_jni_svc_teardown_ind(mut out, "        ", svcs)
+                out.push_line("        return${err_ret};")
+                out.push_line("    }")
                 args.push_str("(const ${elem_c} *)${p.name}_raw, (size_t)${p.name}_blen / sizeof(${elem_c})")
             } else if p.ty.kind == .Record {
                 let rec_c = "${pfx}_${p.ty.name}"
                 out.push_line("    ${rec_c} ${p.name}_val;")
                 out.push_line("    (*env)->GetByteArrayRegion(env, ${p.name}, 0, (jsize)sizeof(${rec_c}), (jbyte *)&${p.name}_val);")
+                out.push_line("    if ((*env)->ExceptionCheck(env)) {")
+                for p2 in params {
+                    if p2.ty.kind == .Slice && p2.ty.args.len() > 0 {
+                        out.push_line("        if (${p2.name}_raw) (*env)->ReleaseByteArrayElements(env, ${p2.name}, ${p2.name}_raw, JNI_ABORT);")
+                    }
+                }
+                emit_jni_svc_teardown_ind(mut out, "        ", svcs)
+                out.push_line("        return${err_ret};")
+                out.push_line("    }")
                 args.push_str("${p.name}_val")
             } else {
                 args.push_str("(${c_scalar_type(pfx, p.ty)})${p.name}")
@@ -303,6 +657,7 @@ priv fn emit_jni_fn_impl(mut out: std.text.Builder, jni_cls: str, pfx: str, sym:
                 out.push_line("    if (${p.name}_raw) (*env)->ReleaseByteArrayElements(env, ${p.name}, ${p.name}_raw, JNI_ABORT);")
             }
         }
+        emit_jni_svc_teardown(mut out, svcs)
         if ret.kind != .Unit { out.push_line("    return res;") }
         out.push_line("}")
         out.push_line("")
@@ -312,23 +667,34 @@ priv fn emit_jni_fn_impl(mut out: std.text.Builder, jni_cls: str, pfx: str, sym:
     let rt = jni_c_type(ret)
     let ps = std.text.Builder.new()
     if include_handle { ps.push_str(", jlong handle") }
+    for s in svcs { ps.push_str(", jobject j_svc_${to_snake(s)}") }
     for p in params {
         ps.push_str(", ${jni_c_type(p.ty)} ${p.name}")
     }
     let args = std.text.Builder.new()
     let cnt: u64 = 0
     if include_handle { args.push_str("(uint64_t)handle"); cnt += 1 }
+    for s in svcs {
+        if cnt > 0 { args.push_str(", ") }
+        args.push_str("&vt_${to_snake(s)}")
+        cnt += 1
+    }
     for p in params {
         if cnt > 0 { args.push_str(", ") }
         args.push_str("(${c_scalar_type(pfx, p.ty)})${p.name}")
         cnt += 1
     }
+    let err_ret = if ret.kind == .Unit { "" } else { " (${rt})0" }
     out.push_line("JNIEXPORT ${rt} JNICALL ${jni_cls}_${jni_mangle(sym)}(JNIEnv *env, jclass cls${ps.finish()}) {")
-    out.push_line("    (void)env; (void)cls;")
+    if svcs.is_empty() { out.push_line("    (void)env; (void)cls;") }
+    emit_jni_svc_setup(mut out, pfx, svcs, err_ret)
     if ret.kind == .Unit {
         out.push_line("    ${sym}(${args.finish()});")
+        emit_jni_svc_teardown(mut out, svcs)
     } else {
-        out.push_line("    return (${rt})${sym}(${args.finish()});")
+        out.push_line("    ${rt} res = (${rt})${sym}(${args.finish()});")
+        emit_jni_svc_teardown(mut out, svcs)
+        out.push_line("    return res;")
     }
     out.push_line("}")
     out.push_line("")
@@ -381,10 +747,27 @@ priv fn kt_jni_type(t: TypeRef) -> str {
     }
 }
 
-priv fn kt_jni_params(params: Vec<ParamDef>, include_handle: bool) -> str {
+priv fn kt_jni_svc_params(svcs: Vec<str>, include_handle: bool) -> str {
     let b = std.text.Builder.new()
     let cnt: u64 = 0
     if include_handle { b.push_str("handle: Long"); cnt += 1 }
+    for s in svcs {
+        if cnt > 0 { b.push_str(", ") }
+        b.push_str("${to_camel(s)}: Any")
+        cnt += 1
+    }
+    b.finish()
+}
+
+priv fn kt_jni_params(params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool) -> str {
+    let b = std.text.Builder.new()
+    let cnt: u64 = 0
+    if include_handle { b.push_str("handle: Long"); cnt += 1 }
+    for s in svcs {
+        if cnt > 0 { b.push_str(", ") }
+        b.push_str("${to_camel(s)}: Any")
+        cnt += 1
+    }
     for p in params {
         if cnt > 0 { b.push_str(", ") }
         b.push_str("${to_camel(p.name)}: ${kt_jni_type(p.ty)}")
@@ -393,14 +776,25 @@ priv fn kt_jni_params(params: Vec<ParamDef>, include_handle: bool) -> str {
     b.finish()
 }
 
-priv fn emit_kt_native_decl(mut out: std.text.Builder, sym: str, mode: PassMode, params: Vec<ParamDef>, ret: TypeRef, include_handle: bool) {
+priv fn emit_kt_native_decl(mut out: std.text.Builder, sym: str, mode: PassMode, params: Vec<ParamDef>, svcs: Vec<str>, ret: TypeRef, include_handle: bool) {
     if mode != .Wire {
         let rt = if ret.kind == .Unit { "" } else { ": ${kt_jni_type(ret)}" }
-        out.push_line("    @JvmStatic external fun ${sym}(${kt_jni_params(params, include_handle)})${rt}")
-    } else if include_handle {
-        out.push_line("    @JvmStatic external fun ${sym}(handle: Long, input: ByteArray): ByteArray")
+        out.push_line("    @JvmStatic external fun ${sym}(${kt_jni_params(params, svcs, include_handle)})${rt}")
     } else {
-        out.push_line("    @JvmStatic external fun ${sym}(input: ByteArray): ByteArray")
+        let pfx_s = kt_jni_svc_params(svcs, include_handle)
+        let sep = if pfx_s.is_empty() { "" } else { ", " }
+        out.push_line("    @JvmStatic external fun ${sym}(${pfx_s}${sep}input: ByteArray): ByteArray")
+    }
+}
+
+priv fn kt_to_jni_ret(expr: str, t: TypeRef) -> str {
+    match t.kind {
+        .U8 => "(${expr}).toByte()"
+        .U16 => "(${expr}).toShort()"
+        .U32 => "(${expr}).toInt()"
+        .U64 => "(${expr}).toLong()"
+        .Enum => "(${expr}).tag"
+        _ => expr.clone()
     }
 }
 
@@ -612,9 +1006,10 @@ priv fn kt_read_expr(t: TypeRef) -> str {
         .Enum => "dec_${to_snake(t.name)}(r)"
         .Error => "dec_${to_snake(t.name)}(r)"
         .VecOf => if t.args.len() > 0 { "List(r.readI32()) { ${kt_read_expr(t.args[0])} }" } else { "emptyList()" }
+        .Slice => if t.args.len() > 0 { "List(r.readI32()) { ${kt_read_expr(t.args[0])} }" } else { "emptyList()" }
+        .Object => "${t.name}(r.readI64())"
         .Opt => if t.args.len() > 0 { "if (r.readU8() != 0) ${kt_read_expr(t.args[0])} else null" } else { "null" }
         .MapOf => if t.args.len() >= 2 { "buildMap { repeat(r.readI32()) { put(${kt_read_expr(t.args[0])}, ${kt_read_expr(t.args[1])}) } }" } else { "emptyMap()" }
-        _ => "Unit"
     }
 }
 
@@ -658,16 +1053,52 @@ priv fn kt_wrap_direct_ret(expr: str, t: TypeRef) -> str {
     }
 }
 
-priv fn emit_kt_fn(mut out: std.text.Builder, mod_pascal: str, f: FnDef) {
+priv fn kt_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    let cnt: u64 = 0
+    for p in params {
+        if cnt > 0 { b.push_str(", ") }
+        b.push_str("${to_camel(p.name)}: ${kt_type(p.ty)}")
+        cnt += 1
+    }
+    for s in svcs {
+        if cnt > 0 { b.push_str(", ") }
+        b.push_str("${to_camel(s)}: ${s}")
+        cnt += 1
+    }
+    b.finish()
+}
+
+priv fn kt_svc_arg_prefix(svcs: Vec<str>, include_handle: bool) -> str {
+    let b = std.text.Builder.new()
+    let cnt: u64 = 0
+    if include_handle { b.push_str("rawHandle"); cnt += 1 }
+    for s in svcs {
+        if cnt > 0 { b.push_str(", ") }
+        b.push_str(to_camel(s))
+        cnt += 1
+    }
+    b.finish()
+}
+
+priv fn emit_kt_fn(mut out: std.text.Builder, c: Contract, mod_pascal: str, f: FnDef) {
+    let svcs = kt_resolve_services(c, f.needs_services)
     let fname = to_camel(f.name)
-    let ps = kt_param_sig(f.params)
+    let ps = kt_param_sig_with_svcs(f.params, svcs)
     let rt = if f.ret.kind == .Unit { "" } else { ": ${kt_type(f.ret)}" }
     out.push_line("fun ${fname}(${ps})${rt} {")
     if f.pass_mode != .Wire {
         let args = std.text.Builder.new()
+        let cnt: u64 = 0
+        for s in svcs {
+            if cnt > 0 { args.push_str(", ") }
+            args.push_str(to_camel(s))
+            cnt += 1
+        }
         for i in 0..f.params.len() {
-            if i > 0 { args.push_str(", ") }
+            if cnt > 0 { args.push_str(", ") }
             args.push_str(kt_direct_arg_expr(f.params[i]))
+            cnt += 1
         }
         let call = "${mod_pascal}Native.${f.c_symbol}(${args.finish()})"
         if f.ret.kind == .Unit {
@@ -679,9 +1110,11 @@ priv fn emit_kt_fn(mut out: std.text.Builder, mod_pascal: str, f: FnDef) {
         out.push_line("")
         return
     }
+    let sp = kt_svc_arg_prefix(svcs, false)
+    let sep = if sp.is_empty() { "" } else { ", " }
     out.push_line("    val w = PlasmaWireWriter()")
     for p in f.params { emit_kt_write(mut out, "    ", to_camel(p.name), p.ty, 0) }
-    out.push_line("    val outBytes = ${mod_pascal}Native.${f.c_symbol}(w.toByteArray())")
+    out.push_line("    val outBytes = ${mod_pascal}Native.${f.c_symbol}(${sp}${sep}w.toByteArray())")
     out.push_line("    val r = PlasmaWireReader(outBytes)")
     if !f.error_type.is_empty() {
         out.push_line("    if (r.readU8() != 0) throw dec_${to_snake(f.error_type)}(r)")
@@ -693,7 +1126,7 @@ priv fn emit_kt_fn(mut out: std.text.Builder, mod_pascal: str, f: FnDef) {
     out.push_line("")
 }
 
-priv fn emit_kt_object(mut out: std.text.Builder, pfx: str, mod_pascal: str, o: ObjectDef) {
+priv fn emit_kt_object(mut out: std.text.Builder, c: Contract, pfx: str, mod_pascal: str, o: ObjectDef) {
     let obj_sn = to_snake(o.name)
     out.push_line("class ${o.name} internal constructor(internal val rawHandle: Long) : AutoCloseable {")
     out.push_line("    private val closed = AtomicBoolean(false)")
@@ -706,20 +1139,30 @@ priv fn emit_kt_object(mut out: std.text.Builder, pfx: str, mod_pascal: str, o: 
     out.push_line("    companion object {")
     for m in o.methods {
         if m.kind == .Constructor {
-            let ps = kt_param_sig(m.params)
+            let svcs = kt_resolve_services(c, m.needs_services)
+            let ps = kt_param_sig_with_svcs(m.params, svcs)
             let cname = if m.name == "new" { "create" } else { to_camel(m.name) }
             out.push_line("        fun ${cname}(${ps}): ${o.name} {")
             if m.pass_mode != .Wire {
                 let args = std.text.Builder.new()
+                let cnt: u64 = 0
+                for s in svcs {
+                    if cnt > 0 { args.push_str(", ") }
+                    args.push_str(to_camel(s))
+                    cnt += 1
+                }
                 for i in 0..m.params.len() {
-                    if i > 0 { args.push_str(", ") }
+                    if cnt > 0 { args.push_str(", ") }
                     args.push_str(kt_direct_arg_expr(m.params[i]))
+                    cnt += 1
                 }
                 out.push_line("            return ${o.name}(${mod_pascal}Native.${m.c_symbol}(${args.finish()}))")
             } else {
+                let sp = kt_svc_arg_prefix(svcs, false)
+                let sep = if sp.is_empty() { "" } else { ", " }
                 out.push_line("            val w = PlasmaWireWriter()")
                 for p in m.params { emit_kt_write(mut out, "            ", to_camel(p.name), p.ty, 0) }
-                out.push_line("            val outBytes = ${mod_pascal}Native.${m.c_symbol}(w.toByteArray())")
+                out.push_line("            val outBytes = ${mod_pascal}Native.${m.c_symbol}(${sp}${sep}w.toByteArray())")
                 out.push_line("            val r = PlasmaWireReader(outBytes)")
                 if !m.error_type.is_empty() {
                     out.push_line("            if (r.readU8() != 0) throw dec_${to_snake(m.error_type)}(r)")
@@ -733,14 +1176,15 @@ priv fn emit_kt_object(mut out: std.text.Builder, pfx: str, mod_pascal: str, o: 
     out.push_line("")
     for m in o.methods {
         if m.kind == .Constructor { continue }
+        let svcs = kt_resolve_services(c, m.needs_services)
         let mname = to_camel(m.name)
-        let ps = kt_param_sig(m.params)
+        let ps = kt_param_sig_with_svcs(m.params, svcs)
         let rt = if m.ret.kind == .Unit { "" } else { ": ${kt_type(m.ret)}" }
         out.push_line("    fun ${mname}(${ps})${rt} {")
         out.push_line("        check(!closed.get()) { \"${o.name} handle has been closed\" }")
         if m.pass_mode != .Wire {
             let args = std.text.Builder.new()
-            args.push_str("rawHandle")
+            args.push_str(kt_svc_arg_prefix(svcs, true))
             for p in m.params { args.push_str(", ${kt_direct_arg_expr(p)}") }
             let call = "${mod_pascal}Native.${m.c_symbol}(${args.finish()})"
             if m.ret.kind == .Unit {
@@ -749,9 +1193,10 @@ priv fn emit_kt_object(mut out: std.text.Builder, pfx: str, mod_pascal: str, o: 
                 out.push_line("        return ${kt_wrap_direct_ret(call, m.ret)}")
             }
         } else {
+            let sp = kt_svc_arg_prefix(svcs, true)
             out.push_line("        val w = PlasmaWireWriter()")
             for p in m.params { emit_kt_write(mut out, "        ", to_camel(p.name), p.ty, 0) }
-            out.push_line("        val outBytes = ${mod_pascal}Native.${m.c_symbol}(rawHandle, w.toByteArray())")
+            out.push_line("        val outBytes = ${mod_pascal}Native.${m.c_symbol}(${sp}, w.toByteArray())")
             out.push_line("        val r = PlasmaWireReader(outBytes)")
             if !m.error_type.is_empty() {
                 out.push_line("        if (r.readU8() != 0) throw dec_${to_snake(m.error_type)}(r)")
@@ -771,7 +1216,7 @@ priv fn emit_kt_object(mut out: std.text.Builder, pfx: str, mod_pascal: str, o: 
         let snap_name = ""
         let snap_ty = ""
         for m in o.methods {
-            if m.name == "snapshot" && m.params.is_empty() && m.error_type.is_empty() {
+            if m.name == "snapshot" && m.params.is_empty() && m.error_type.is_empty() && kt_resolve_services(c, m.needs_services).is_empty() {
                 snap_name = to_camel(m.name)
                 snap_ty = kt_type(m.ret)
             }
@@ -809,13 +1254,21 @@ priv fn emit_kt_object(mut out: std.text.Builder, pfx: str, mod_pascal: str, o: 
         out.push_line("    }")
         for m in o.methods {
             if m.kind == .MutMethod {
+                let svcs = kt_resolve_services(c, m.needs_services)
                 let mname = to_camel(m.name)
-                let ps = kt_param_sig(m.params)
+                let ps = kt_param_sig_with_svcs(m.params, svcs)
                 let rt = if m.ret.kind == .Unit { "" } else { ": ${kt_type(m.ret)}" }
                 let args = std.text.Builder.new()
+                let cnt: u64 = 0
                 for i in 0..m.params.len() {
-                    if i > 0 { args.push_str(", ") }
+                    if cnt > 0 { args.push_str(", ") }
                     args.push_str(to_camel(m.params[i].name))
+                    cnt += 1
+                }
+                for s in svcs {
+                    if cnt > 0 { args.push_str(", ") }
+                    args.push_str(to_camel(s))
+                    cnt += 1
                 }
                 out.push_line("    fun ${mname}(${ps})${rt} {")
                 if m.ret.kind == .Unit {

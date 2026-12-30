@@ -1,12 +1,14 @@
 namespace plasma
 
 /// Generates zero-Unsafe Blood FFI scaffolding (`<module>_plasma_ffi.blood`)
-/// implementing Tier 0 (Direct), Tier 1 (Blittable `@repr(C)` / `[T]`), and
-/// Tier 2 (`PWF v1` wire + dual-path scratch/spill buffer) exports.
+/// implementing Tier 0 (Direct), Tier 1 (Blittable `@repr(C)` / `[T]`),
+/// Tier 2 (`PWF v1` wire + dual-path scratch/spill buffer) exports, AND
+/// bidirectional foreign service bridges (`@repr(C)` vtables + `@indirect` native
+/// dispatch + `@target(os = "wasm")` WASM host imports + `layer S.Foreign`).
 ///
 /// Wire serialization delegates directly to the compiler-derived `plasma_rt.Data`
 /// and `plasma_rt.Error` trait implementations, and `<pfx>_abi_hash` verifies
-/// every blittable `@repr(C)` struct's LLVM `(size, align, repr_c)` at runtime.
+/// every blittable `@repr(C)` struct and `@repr(u32)` enum layout at runtime.
 pub fn gen_blood_scaffolding(c: Contract) -> str {
     let out = std.text.Builder.new()
     let pfx = to_snake(c.module_name)
@@ -33,6 +35,12 @@ pub fn gen_blood_scaffolding(c: Contract) -> str {
             out.push_line("    if sz_${esn} != 4 || al_${esn} != 4 || !${e.name}.plasma_is_repr_c() { return 0 }")
         }
     }
+    for s in c.services {
+        let ssn = to_snake(s.name)
+        let vt_sz = (2 + s.ops.len()) * 8
+        out.push_line("    let (sz_vt_${ssn}, al_vt_${ssn}) = ${s.name}_VTable.plasma_layout_info()")
+        out.push_line("    if sz_vt_${ssn} != ${vt_sz} || al_vt_${ssn} != 8 || !${s.name}_VTable.plasma_is_repr_c() { return 0 }")
+    }
     out.push_line("    ${c.abi_hash}")
     out.push_line("}")
     out.push_line("")
@@ -51,12 +59,22 @@ pub fn gen_blood_scaffolding(c: Contract) -> str {
     out.push_line("    if plasma_rt.free_spill(handle) { 1 } else { 0 }")
     out.push_line("}")
     out.push_line("")
+    out.push_line("@export(\"${pfx}_buf_create\")")
+    out.push_line("pub fn ${pfx}_buf_create(data: [u8]) -> u64 {")
+    out.push_line("    plasma_rt.create_spill(data)")
+    out.push_line("}")
+    out.push_line("")
 
     // Direct-mode u32 conversion helpers for C-style enums (only when referenced in Direct signatures)
     for e in c.enums {
         if e.is_c_style && enum_used_in_direct(c, e.name) {
             emit_blood_c_enum_helpers(mut out, e)
         }
+    }
+
+    // Bidirectional foreign capability bridges (`@derive(plasma_rt.Service)`)
+    for s in c.services {
+        emit_blood_service_bridge(mut out, c, s)
     }
 
     // Exported standalone functions
@@ -78,6 +96,345 @@ pub fn gen_blood_scaffolding(c: Contract) -> str {
     }
 
     out.finish()
+}
+
+/// Filters `needs_services` down to services declared as `@derive(plasma_rt.Service)` in `c`.
+priv fn resolve_contract_services(c: Contract, needs_list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in needs_list {
+        let leaf = leaf_name(s)
+        if c.find_service(leaf).is_some() {
+            out.push(leaf)
+        }
+    }
+    out
+}
+
+/// Emits `@repr(C) <S>_VTable`, `@indirect` native `extern service`,
+/// `@target(os = "wasm")` WASM import `extern service`, wire decode helpers, and `pub layer <S>.Foreign`.
+priv fn emit_blood_service_bridge(mut out: std.text.Builder, c: Contract, s: ServiceDef) {
+    let sn = to_snake(s.name)
+    // 1. `@repr(C)` vtable struct matching C11 `<pfx>_<S>_vtable` (with layout proof via `plasma_rt.Data`)
+    out.push_line("@repr(C) @derive(Copy, plasma_rt.Data)")
+    out.push_line("pub struct ${s.name}_VTable {")
+    out.push_line("    pub ctx: u64")
+    out.push_line("    pub drop_fn: u64")
+    for op in s.ops {
+        out.push_line("    pub fn_${op.name}: u64")
+    }
+    out.push_line("}")
+    out.push_line("")
+
+    // 2. Native `@indirect` extern service
+    out.push_line("extern service _PlasmaRaw_${s.name} {")
+    out.push_line("    @indirect fn drop_ctx(fp: u64, ctx: u64)")
+    for op in s.ops {
+        if op.pass_mode == .Direct {
+            let ps = std.text.Builder.new()
+            ps.push_str("fp: u64, ctx: u64")
+            for p in op.params {
+                ps.push_str(", p_${p.name}: ${blood_type_str(p.ty)}")
+            }
+            let rt = if op.ret.kind == .Unit { "" } else { " -> ${blood_type_str(op.ret)}" }
+            out.push_line("    @indirect fn ${op.name}(${ps.finish()})${rt}")
+        } else {
+            out.push_line("    @indirect fn ${op.name}(fp: u64, ctx: u64, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32")
+        }
+    }
+    out.push_line("}")
+    out.push_line("")
+
+    // 3. WASM32 `@target(os = "wasm")` host import extern service (pruned on native targets!)
+    out.push_line("@target(os = \"wasm\")")
+    out.push_line("extern service _PlasmaWasm_${s.name} {")
+    for op in s.ops {
+        if op.pass_mode == .Direct {
+            let ps = std.text.Builder.new()
+            ps.push_str("ctx: u64")
+            for p in op.params {
+                ps.push_str(", p_${p.name}: ${blood_type_str(p.ty)}")
+            }
+            let rt = if op.ret.kind == .Unit { "" } else { " -> ${blood_type_str(op.ret)}" }
+            out.push_line("    fn ${op.name}(${ps.finish()})${rt} = \"${op.wasm_import}\"")
+        } else {
+            out.push_line("    fn ${op.name}(ctx: u64, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 = \"${op.wasm_import}\"")
+        }
+    }
+    out.push_line("}")
+    out.push_line("")
+
+    // 3b. Wire response decoders for Wire ops (validates Ok/Err tags 0/1, strict EOF, and all return types)
+    for op in s.ops {
+        if op.pass_mode != .Wire { continue }
+        if op.error_type.is_empty() && op.ret.kind == .Unit { continue }
+        let rty = blood_owned_type_str(op.ret)
+        if !op.error_type.is_empty() {
+            out.push_line("priv fn _cb_dec_${sn}_${op.name}(data: [u8]) -> Result<${rty}, ${op.error_type}> fails { plasma_rt.WireError } {")
+            out.push_line("    let cur = plasma_rt.WireCursor.new()")
+            out.push_line("    let tag = cur.read_u8(data)?")
+            out.push_line("    if tag == 1 {")
+            out.push_line("        let err: ${op.error_type} = plasma_rt.Error.decode_error_wire(mut cur, data)?")
+            out.push_line("        cur.expect_eof(data)?")
+            out.push_line("        return .Err(move err)")
+            out.push_line("    }")
+            out.push_line("    if tag != 0 { fail .InvalidTag }")
+            if op.ret.kind == .Unit {
+                out.push_line("    cur.expect_eof(data)?")
+                out.push_line("    .Ok(())")
+            } else {
+                emit_blood_read_binding(mut out, c, "    ", "val", op.ret, 0)
+                out.push_line("    cur.expect_eof(data)?")
+                out.push_line("    .Ok(move val)")
+            }
+            out.push_line("}")
+            out.push_line("")
+        } else {
+            out.push_line("priv fn _cb_dec_${sn}_${op.name}(data: [u8]) -> ${rty} fails { plasma_rt.WireError } {")
+            out.push_line("    let cur = plasma_rt.WireCursor.new()")
+            emit_blood_read_binding(mut out, c, "    ", "val", op.ret, 0)
+            out.push_line("    cur.expect_eof(data)?")
+            out.push_line("    val")
+            out.push_line("}")
+            out.push_line("")
+        }
+    }
+
+    // 4. Native Blood `layer <S>.Foreign(_plasma_vt: <S>_VTable, _plasma_cb_st: u64): <S>`
+    out.push_line("pub layer ${s.name}.Foreign(_plasma_vt: ${s.name}_VTable, _plasma_cb_st: u64): ${s.name} needs { _PlasmaRaw_${s.name}, _PlasmaWasm_${s.name} } {")
+    for op in s.ops {
+        let ps = std.text.Builder.new()
+        for i in 0..op.params.len() {
+            if i > 0 { ps.push_str(", ") }
+            let p = op.params[i]
+            let pty = if p.is_byte_slice { "[u8]" } else { blood_type_str(p.ty) }
+            ps.push_str("_p_${p.name}: ${pty}")
+        }
+        let rt = if op.ret.kind == .Unit { "" } else { " -> ${blood_type_str(op.ret)}" }
+        let fl = if op.error_type.is_empty() { "" } else { " fails { ${op.error_type} }" }
+        out.push_line("    fn ${op.name}(${ps.finish()})${rt}${fl} {")
+        if op.pass_mode == .Direct {
+            let args = std.text.Builder.new()
+            for p in op.params { args.push_str(", _p_${p.name}") }
+            let arg_s = args.finish()
+            out.push_line("        if std.os.target() is .Wasm {")
+            out.push_line("            _PlasmaWasm_${s.name}.${op.name}(_plasma_vt.ctx${arg_s})")
+            out.push_line("        } else {")
+            out.push_line("            _PlasmaRaw_${s.name}.${op.name}(_plasma_vt.fn_${op.name}, _plasma_vt.ctx${arg_s})")
+            out.push_line("        }")
+        } else {
+            let abort_stmt = if !op.error_type.is_empty() {
+                match blood_error_sentinel(c, op.error_type) {
+                    .Some(sent) => "fail ${sent}"
+                    .None => ""
+                }
+            } else if op.ret.kind == .Unit {
+                "return"
+            } else {
+                match blood_default_value(c, op.ret, 0) {
+                    .Some(dv) => "return ${dv}"
+                    .None => ""
+                }
+            }
+            out.push_line("        let w = plasma_rt.WireWriter.new()")
+            for p in op.params {
+                emit_blood_write_expr(mut out, c, "        ", "_p_${p.name}", p.ty, 0)
+            }
+            out.push_line("        let _plasma_in = w.into_vec()")
+            out.push_line("        let _plasma_scratch: [u8; 4096] = [0u8; 4096]")
+            out.push_line("        let _plasma_written: u64 = 0")
+            out.push_line("        let _plasma_handle: u64 = 0")
+            out.push_line("        let _plasma_st = if std.os.target() is .Wasm {")
+            out.push_line("            _PlasmaWasm_${s.name}.${op.name}(_plasma_vt.ctx, _plasma_in, mut _plasma_scratch, mut _plasma_written, mut _plasma_handle)")
+            out.push_line("        } else {")
+            out.push_line("            _PlasmaRaw_${s.name}.${op.name}(_plasma_vt.fn_${op.name}, _plasma_vt.ctx, _plasma_in, mut _plasma_scratch, mut _plasma_written, mut _plasma_handle)")
+            out.push_line("        }")
+            out.push_line("        if _plasma_st != plasma_rt.STATUS_OK {")
+            out.push_line("            if _plasma_handle != 0 { let _ = plasma_rt.free_spill(_plasma_handle) }")
+            out.push_line("            plasma_rt.cb_status_set(_plasma_cb_st, _plasma_st)")
+            if !abort_stmt.is_empty() {
+                out.push_line("            ${abort_stmt}")
+            } else {
+                out.push_line("            assert false")
+            }
+            out.push_line("        }")
+            if op.error_type.is_empty() && op.ret.kind == .Unit {
+                out.push_line("        if _plasma_handle != 0 { let _ = plasma_rt.free_spill(_plasma_handle) }")
+            } else if !abort_stmt.is_empty() {
+                out.push_line("        let _plasma_resp = match plasma_rt.finish_cb_in(_plasma_scratch, _plasma_written, _plasma_handle) {")
+                out.push_line("            .Ok(_plasma_v) => _plasma_v")
+                out.push_line("            .Err(_) => {")
+                out.push_line("                plasma_rt.cb_status_set(_plasma_cb_st, plasma_rt.STATUS_BAD_INPUT)")
+                out.push_line("                ${abort_stmt}")
+                out.push_line("            }")
+                out.push_line("        }")
+                if !op.error_type.is_empty() {
+                    out.push_line("        match try _cb_dec_${sn}_${op.name}(_plasma_resp) {")
+                    out.push_line("            .Ok(.Ok(_plasma_val)) => _plasma_val")
+                    out.push_line("            .Ok(.Err(_plasma_err)) => fail _plasma_err")
+                    out.push_line("            .Err(_) => {")
+                    out.push_line("                plasma_rt.cb_status_set(_plasma_cb_st, plasma_rt.STATUS_BAD_INPUT)")
+                    out.push_line("                ${abort_stmt}")
+                    out.push_line("            }")
+                    out.push_line("        }")
+                } else {
+                    out.push_line("        match try _cb_dec_${sn}_${op.name}(_plasma_resp) {")
+                    out.push_line("            .Ok(_plasma_val) => _plasma_val")
+                    out.push_line("            .Err(_) => {")
+                    out.push_line("                plasma_rt.cb_status_set(_plasma_cb_st, plasma_rt.STATUS_BAD_INPUT)")
+                    out.push_line("                ${abort_stmt}")
+                    out.push_line("            }")
+                    out.push_line("        }")
+                }
+            } else {
+                let rty = blood_owned_type_str(op.ret)
+                out.push_line("        let _plasma_resp = plasma_rt.expect_cb_ok<Vec<u8>>(plasma_rt.finish_cb_in(_plasma_scratch, _plasma_written, _plasma_handle))")
+                if !op.error_type.is_empty() {
+                    out.push_line("        match plasma_rt.expect_cb_ok<Result<${rty}, ${op.error_type}>>(try _cb_dec_${sn}_${op.name}(_plasma_resp)) {")
+                    out.push_line("            .Ok(_plasma_val) => _plasma_val")
+                    out.push_line("            .Err(_plasma_err) => fail _plasma_err")
+                    out.push_line("        }")
+                } else {
+                    out.push_line("        plasma_rt.expect_cb_ok<${rty}>(try _cb_dec_${sn}_${op.name}(_plasma_resp))")
+                }
+            }
+        }
+        out.push_line("    }")
+    }
+    out.push_line("}")
+    out.push_line("")
+}
+
+priv fn blood_default_value(c: Contract, t: TypeRef, depth: u64) -> Option<str> {
+    if depth > 8 { return .None }
+    match t.kind {
+        .Unit => .Some("()")
+        .Bool => .Some("false")
+        .I8 => .Some("0i8")
+        .I16 => .Some("0i16")
+        .I32 => .Some("0i32")
+        .I64 => .Some("0i64")
+        .U8 => .Some("0u8")
+        .U16 => .Some("0u16")
+        .U32 => .Some("0u32")
+        .U64 => .Some("0u64")
+        .F32 => .Some("0.0f32")
+        .F64 => .Some("0.0f64")
+        .Str => .Some("\"\"")
+        .Bytes | .VecOf | .Slice => .Some("[]")
+        .Opt => .Some(".None")
+        .MapOf => .Some("Map.new()")
+        .Object => .Some("0u64")
+        .Record => {
+            let .Some(r) = c.find_record(t.name) else { return .None }
+            let b = std.text.Builder.new()
+            b.push_str("${r.name} { ")
+            for i in 0..r.fields.len() {
+                if i > 0 { b.push_str(", ") }
+                let .Some(fv) = blood_default_value(c, r.fields[i].ty, depth + 1) else { return .None }
+                b.push_str("${r.fields[i].name}: ${fv}")
+            }
+            b.push_str(" }")
+            .Some(b.finish())
+        }
+        .Enum => {
+            let .Some(e) = c.find_enum(t.name) else { return .None }
+            blood_enum_sentinel(c, e, depth)
+        }
+        .Error => {
+            let .Some(e) = c.find_error(t.name) else { return .None }
+            blood_enum_sentinel(c, e, depth)
+        }
+    }
+}
+
+priv fn blood_enum_sentinel(c: Contract, e: EnumDef, depth: u64) -> Option<str> {
+    for v in e.variants {
+        if v.fields.is_empty() {
+            return .Some("${e.name}.${v.name}")
+        }
+    }
+    for v in e.variants {
+        let b = std.text.Builder.new()
+        let ok = true
+        if v.is_tuple {
+            b.push_str("${e.name}.${v.name}(")
+            for i in 0..v.fields.len() {
+                if i > 0 { b.push_str(", ") }
+                match blood_default_value(c, v.fields[i].ty, depth + 1) {
+                    .Some(fv) => b.push_str(fv)
+                    .None => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            b.push_str(")")
+        } else {
+            b.push_str("${e.name}.${v.name} { ")
+            for i in 0..v.fields.len() {
+                if i > 0 { b.push_str(", ") }
+                match blood_default_value(c, v.fields[i].ty, depth + 1) {
+                    .Some(fv) => b.push_str("${v.fields[i].name}: ${fv}")
+                    .None => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            b.push_str(" }")
+        }
+        if ok { return .Some(b.finish()) }
+    }
+    .None
+}
+
+priv fn blood_error_sentinel(c: Contract, err_name: str) -> Option<str> {
+    let .Some(e) = c.find_error(err_name) else { return .None }
+    blood_enum_sentinel(c, e, 0)
+}
+
+priv fn emit_vtable_params(svcs: Vec<str>, has_leading: bool) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..svcs.len() {
+        if has_leading || i > 0 { b.push_str(", ") }
+        let sn = to_snake(svcs[i])
+        b.push_str("vt_${sn}: ${svcs[i]}_VTable")
+    }
+    b.finish()
+}
+
+priv fn emit_needs_clause(svcs: Vec<str>) -> str {
+    if svcs.is_empty() { return "" }
+    let b = std.text.Builder.new()
+    b.push_str(" needs { ")
+    for i in 0..svcs.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(svcs[i])
+    }
+    b.push_str(" }")
+    b.finish()
+}
+
+priv fn emit_provide_open(mut out: std.text.Builder, ind: str, svcs: Vec<str>) {
+    let raws = std.text.Builder.new()
+    let layers = std.text.Builder.new()
+    for i in 0..svcs.len() {
+        if i > 0 {
+            raws.push_str(", ")
+            layers.push_str(", ")
+        }
+        raws.push_str("_PlasmaRaw_${svcs[i]}, _PlasmaWasm_${svcs[i]}")
+        layers.push_str("${svcs[i]}.Foreign(vt_${to_snake(svcs[i])}, _plasma_cb_st)")
+    }
+    out.push_line("${ind}provide { std.Unsafe } {")
+    out.push_line("${ind}    provide { ${raws.finish()} } {")
+    out.push_line("${ind}        provide { ${layers.finish()} } {")
+}
+
+priv fn emit_provide_close(mut out: std.text.Builder, ind: str) {
+    out.push_line("${ind}        }")
+    out.push_line("${ind}    }")
+    out.push_line("${ind}}")
 }
 
 priv fn enum_used_in_direct(c: Contract, enum_name: str) -> bool {
@@ -293,12 +650,17 @@ priv fn emit_blood_read_binding(mut out: std.text.Builder, c: Contract, ind: str
     }
 }
 
-priv fn emit_blood_direct_params(c: Contract, params: Vec<ParamDef>, include_handle: bool) -> str {
+priv fn emit_blood_direct_params(c: Contract, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool) -> str {
     let b = std.text.Builder.new()
     let first = true
     if include_handle {
         b.push_str("handle: u64")
         first = false
+    }
+    for s in svcs {
+        if !first { b.push_str(", ") }
+        first = false
+        b.push_str("vt_${to_snake(s)}: ${s}_VTable")
     }
     for p in params {
         if !first { b.push_str(", ") }
@@ -336,20 +698,39 @@ priv fn wrap_direct_ret(c: Contract, ret: TypeRef, call_expr: str) -> str {
 }
 
 priv fn emit_blood_fn_export(mut out: std.text.Builder, c: Contract, f: FnDef) {
+    let svcs = resolve_contract_services(c, f.needs_services)
     if f.pass_mode != .Wire {
-        let p_str = emit_blood_direct_params(c, f.params, false)
+        let p_str = emit_blood_direct_params(c, f.params, svcs, false)
         let r_str = if f.ret.kind == .Unit { "" } else { " -> ${blood_direct_type(c, f.ret)}" }
         let call = "${f.name}(${emit_blood_direct_args(c, f.params)})"
         out.push_line("@export(\"${f.c_symbol}\")")
         out.push_line("pub fn ${f.c_symbol}(${p_str})${r_str} {")
-        out.push_line("    ${wrap_direct_ret(c, f.ret, call)}")
+        if svcs.is_empty() {
+            out.push_line("    ${wrap_direct_ret(c, f.ret, call)}")
+        } else {
+            out.push_line("    let _plasma_cb_st = plasma_rt.cb_status_new()")
+            if f.ret.kind == .Unit {
+                emit_provide_open(mut out, "    ", svcs)
+                out.push_line("                ${call}")
+                emit_provide_close(mut out, "    ")
+                out.push_line("    let _ = plasma_rt.cb_status_take(_plasma_cb_st)")
+            } else {
+                out.push_line("    let _plasma_res =")
+                emit_provide_open(mut out, "        ", svcs)
+                out.push_line("                    ${wrap_direct_ret(c, f.ret, call)}")
+                emit_provide_close(mut out, "        ")
+                out.push_line("    let _ = plasma_rt.cb_status_take(_plasma_cb_st)")
+                out.push_line("    _plasma_res")
+            }
+        }
         out.push_line("}")
         out.push_line("")
         return
     }
 
+    let body_needs = emit_needs_clause(svcs)
     let body_fails = if f.params.is_empty() { "" } else { " fails { plasma_rt.WireError }" }
-    out.push_line("priv fn _body_${f.c_symbol}(data: [u8]) -> Vec<u8>${body_fails} {")
+    out.push_line("priv fn _body_${f.c_symbol}(data: [u8]) -> Vec<u8>${body_needs}${body_fails} {")
     if !f.params.is_empty() {
         out.push_line("    let cur = plasma_rt.WireCursor.new()")
         for p in f.params {
@@ -384,18 +765,65 @@ priv fn emit_blood_fn_export(mut out: std.text.Builder, c: Contract, f: FnDef) {
     out.push_line("}")
     out.push_line("")
 
+    let vt_pfx = emit_vtable_params(svcs, false)
+    let vt_sep = if vt_pfx.is_empty() { "" } else { ", " }
     out.push_line("@export(\"${f.c_symbol}\")")
-    out.push_line("pub fn ${f.c_symbol}(in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {")
+    out.push_line("pub fn ${f.c_symbol}(${vt_pfx}${vt_sep}in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {")
     if f.params.is_empty() {
         out.push_line("    if !in_buf.is_empty() {")
         out.push_line("        out_written = 0")
         out.push_line("        out_handle = 0")
         out.push_line("        return plasma_rt.STATUS_BAD_INPUT")
         out.push_line("    }")
-        out.push_line("    let bytes = _body_${f.c_symbol}(in_buf)")
-        out.push_line("    plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)")
-    } else {
+        if svcs.is_empty() {
+            out.push_line("    let bytes = _body_${f.c_symbol}(in_buf)")
+            out.push_line("    plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)")
+        } else {
+            out.push_line("    let _plasma_cb_st = plasma_rt.cb_status_new()")
+            out.push_line("    if _plasma_cb_st == 0 {")
+            out.push_line("        out_written = 0")
+            out.push_line("        out_handle = 0")
+            out.push_line("        return plasma_rt.STATUS_ALLOC_FAILED")
+            out.push_line("    }")
+            out.push_line("    let bytes =")
+            emit_provide_open(mut out, "        ", svcs)
+            out.push_line("                    _body_${f.c_symbol}(in_buf)")
+            emit_provide_close(mut out, "        ")
+            out.push_line("    let _cb_err = plasma_rt.cb_status_take(_plasma_cb_st)")
+            out.push_line("    if _cb_err != 0 {")
+            out.push_line("        out_written = 0")
+            out.push_line("        out_handle = 0")
+            out.push_line("        return _cb_err")
+            out.push_line("    }")
+            out.push_line("    plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)")
+        }
+    } else if svcs.is_empty() {
         out.push_line("    match try _body_${f.c_symbol}(in_buf) {")
+        out.push_line("        .Ok(bytes) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)")
+        out.push_line("        .Err(_) => {")
+        out.push_line("            out_written = 0")
+        out.push_line("            out_handle = 0")
+        out.push_line("            plasma_rt.STATUS_BAD_INPUT")
+        out.push_line("        }")
+        out.push_line("    }")
+    } else {
+        out.push_line("    let _plasma_cb_st = plasma_rt.cb_status_new()")
+        out.push_line("    if _plasma_cb_st == 0 {")
+        out.push_line("        out_written = 0")
+        out.push_line("        out_handle = 0")
+        out.push_line("        return plasma_rt.STATUS_ALLOC_FAILED")
+        out.push_line("    }")
+        out.push_line("    let res =")
+        emit_provide_open(mut out, "        ", svcs)
+        out.push_line("                    try _body_${f.c_symbol}(in_buf)")
+        emit_provide_close(mut out, "        ")
+        out.push_line("    let _cb_err = plasma_rt.cb_status_take(_plasma_cb_st)")
+        out.push_line("    if _cb_err != 0 {")
+        out.push_line("        out_written = 0")
+        out.push_line("        out_handle = 0")
+        out.push_line("        return _cb_err")
+        out.push_line("    }")
+        out.push_line("    match res {")
         out.push_line("        .Ok(bytes) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)")
         out.push_line("        .Err(_) => {")
         out.push_line("            out_written = 0")
@@ -409,19 +837,138 @@ priv fn emit_blood_fn_export(mut out: std.text.Builder, c: Contract, f: FnDef) {
 }
 
 priv fn emit_blood_method_export(mut out: std.text.Builder, c: Contract, o: ObjectDef, m: MethodDef) {
+    let svcs = resolve_contract_services(c, m.needs_services)
+    let vt_pfx = emit_vtable_params(svcs, false)
+    let vt_sep = if vt_pfx.is_empty() { "" } else { ", " }
+
     if m.kind == .Constructor {
         if m.pass_mode != .Wire {
-            let p_str = emit_blood_direct_params(c, m.params, false)
+            let p_str = emit_blood_direct_params(c, m.params, svcs, false)
             out.push_line("@export(\"${m.c_symbol}\")")
             out.push_line("pub fn ${m.c_symbol}(${p_str}) -> u64 {")
-            out.push_line("    let obj = ${o.name}.${m.name}(${emit_blood_direct_args(c, m.params)})")
+            if svcs.is_empty() {
+                out.push_line("    let obj = ${o.name}.${m.name}(${emit_blood_direct_args(c, m.params)})")
+            } else {
+                out.push_line("    let _plasma_cb_st = plasma_rt.cb_status_new()")
+                out.push_line("    let obj =")
+                emit_provide_open(mut out, "        ", svcs)
+                out.push_line("                    ${o.name}.${m.name}(${emit_blood_direct_args(c, m.params)})")
+                emit_provide_close(mut out, "        ")
+                out.push_line("    let _ = plasma_rt.cb_status_take(_plasma_cb_st)")
+            }
             out.push_line("    plasma_rt.handle_new(move obj)")
             out.push_line("}")
             out.push_line("")
             return
         }
+        let ctor_needs = emit_needs_clause(svcs)
         let ctor_fails = if m.params.is_empty() { "" } else { " fails { plasma_rt.WireError }" }
-        out.push_line("priv fn _body_${m.c_symbol}(data: [u8]) -> Vec<u8>${ctor_fails} {")
+        if !svcs.is_empty() {
+            let ctor_ret = if !m.error_type.is_empty() { "Result<${o.name}, ${m.error_type}>" } else { o.name.clone() }
+            out.push_line("priv fn _body_${m.c_symbol}(data: [u8]) -> ${ctor_ret}${ctor_needs}${ctor_fails} {")
+            if !m.params.is_empty() {
+                out.push_line("    let cur = plasma_rt.WireCursor.new()")
+                for p in m.params {
+                    emit_blood_read_binding(mut out, c, "    ", "p_${p.name}", p.ty, 0)
+                }
+                out.push_line("    cur.expect_eof(data)?")
+            }
+            let call_args = std.text.Builder.new()
+            for i in 0..m.params.len() {
+                if i > 0 { call_args.push_str(", ") }
+                call_args.push_str("p_${m.params[i].name}")
+            }
+            if !m.error_type.is_empty() {
+                out.push_line("    try ${o.name}.${m.name}(${call_args.finish()})")
+            } else {
+                out.push_line("    ${o.name}.${m.name}(${call_args.finish()})")
+            }
+            out.push_line("}")
+            out.push_line("")
+            out.push_line("@export(\"${m.c_symbol}\")")
+            out.push_line("pub fn ${m.c_symbol}(${vt_pfx}${vt_sep}in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {")
+            if m.params.is_empty() {
+                out.push_line("    if !in_buf.is_empty() {")
+                out.push_line("        out_written = 0")
+                out.push_line("        out_handle = 0")
+                out.push_line("        return plasma_rt.STATUS_BAD_INPUT")
+                out.push_line("    }")
+            }
+            out.push_line("    let _plasma_cb_st = plasma_rt.cb_status_new()")
+            out.push_line("    if _plasma_cb_st == 0 {")
+            out.push_line("        out_written = 0")
+            out.push_line("        out_handle = 0")
+            out.push_line("        return plasma_rt.STATUS_ALLOC_FAILED")
+            out.push_line("    }")
+            if m.params.is_empty() {
+                out.push_line("    let ctor_res =")
+                emit_provide_open(mut out, "        ", svcs)
+                out.push_line("                    _body_${m.c_symbol}(in_buf)")
+                emit_provide_close(mut out, "        ")
+                out.push_line("    let _cb_err = plasma_rt.cb_status_take(_plasma_cb_st)")
+                out.push_line("    if _cb_err != 0 {")
+                out.push_line("        out_written = 0")
+                out.push_line("        out_handle = 0")
+                out.push_line("        return _cb_err")
+                out.push_line("    }")
+                out.push_line("    let w = plasma_rt.WireWriter.new()")
+                if !m.error_type.is_empty() {
+                    out.push_line("    match ctor_res {")
+                    out.push_line("        .Ok(obj) => {")
+                    out.push_line("            w.write_ok()")
+                    out.push_line("            w.write_u64(plasma_rt.handle_new(move obj))")
+                    out.push_line("        }")
+                    out.push_line("        .Err(err) => {")
+                    out.push_line("            w.write_err()")
+                    out.push_line("            plasma_rt.Error.encode_error_wire(err, mut w)")
+                    out.push_line("        }")
+                    out.push_line("    }")
+                } else {
+                    out.push_line("    w.write_u64(plasma_rt.handle_new(move ctor_res))")
+                }
+                out.push_line("    plasma_rt.finish_out(w.into_vec(), mut out_buf, mut out_written, mut out_handle)")
+            } else {
+                out.push_line("    let res =")
+                emit_provide_open(mut out, "        ", svcs)
+                out.push_line("                    try _body_${m.c_symbol}(in_buf)")
+                emit_provide_close(mut out, "        ")
+                out.push_line("    let _cb_err = plasma_rt.cb_status_take(_plasma_cb_st)")
+                out.push_line("    if _cb_err != 0 {")
+                out.push_line("        out_written = 0")
+                out.push_line("        out_handle = 0")
+                out.push_line("        return _cb_err")
+                out.push_line("    }")
+                out.push_line("    match res {")
+                out.push_line("        .Ok(ctor_res) => {")
+                out.push_line("            let w = plasma_rt.WireWriter.new()")
+                if !m.error_type.is_empty() {
+                    out.push_line("            match ctor_res {")
+                    out.push_line("                .Ok(obj) => {")
+                    out.push_line("                    w.write_ok()")
+                    out.push_line("                    w.write_u64(plasma_rt.handle_new(move obj))")
+                    out.push_line("                }")
+                    out.push_line("                .Err(err) => {")
+                    out.push_line("                    w.write_err()")
+                    out.push_line("                    plasma_rt.Error.encode_error_wire(err, mut w)")
+                    out.push_line("                }")
+                    out.push_line("            }")
+                } else {
+                    out.push_line("            w.write_u64(plasma_rt.handle_new(move ctor_res))")
+                }
+                out.push_line("            plasma_rt.finish_out(w.into_vec(), mut out_buf, mut out_written, mut out_handle)")
+                out.push_line("        }")
+                out.push_line("        .Err(_) => {")
+                out.push_line("            out_written = 0")
+                out.push_line("            out_handle = 0")
+                out.push_line("            plasma_rt.STATUS_BAD_INPUT")
+                out.push_line("        }")
+                out.push_line("    }")
+            }
+            out.push_line("}")
+            out.push_line("")
+            return
+        }
+        out.push_line("priv fn _body_${m.c_symbol}(data: [u8]) -> Vec<u8>${ctor_needs}${ctor_fails} {")
         if !m.params.is_empty() {
             out.push_line("    let cur = plasma_rt.WireCursor.new()")
             for p in m.params {
@@ -478,12 +1025,20 @@ priv fn emit_blood_method_export(mut out: std.text.Builder, c: Contract, o: Obje
         return
     }
 
-    let box_fn = if m.kind == .MutMethod { "std.hot.try_with_box_mut" } else { "std.hot.try_with_box" }
+    // Instance method (`Method`, `MutMethod`, or `Stream`)
     let obj_param = if m.kind == .MutMethod { "mut obj: ${o.name}" } else { "obj: ${o.name}" }
     let recv_arg = if m.kind == .MutMethod { "mut obj" } else { "obj" }
 
+    // Methods with `needs { S }` use `try_box_claim` + `try_box_put` (re-entrancy safe + capability-capable!)
+    if !svcs.is_empty() {
+        emit_blood_service_method_export(mut out, c, o, m, svcs, obj_param, recv_arg)
+        return
+    }
+
+    let box_fn = if m.kind == .MutMethod { "std.hot.try_with_box_mut" } else { "std.hot.try_with_box" }
+
     if m.pass_mode != .Wire {
-        let p_str = emit_blood_direct_params(c, m.params, true)
+        let p_str = emit_blood_direct_params(c, m.params, svcs, true)
         let r_str = if m.ret.kind == .Unit { "" } else { " -> ${blood_direct_type(c, m.ret)}" }
         let dargs = emit_blood_direct_args(c, m.params)
         let sep = if dargs.is_empty() { "" } else { ", " }
@@ -578,6 +1133,166 @@ priv fn emit_blood_method_export(mut out: std.text.Builder, c: Contract, o: Obje
         out.push_line("        }")
         out.push_line("    }")
     }
+    out.push_line("}")
+    out.push_line("")
+}
+
+/// Emits a capability-enabled object method using linear `std.hot.try_box_lease` + `box_restore`
+/// so Blood methods can invoke foreign `needs { Service }` callbacks with re-entrancy detection
+/// (`STATUS_REENTRANT`) and guaranteed object restoration even when a foreign callback fails.
+priv fn emit_blood_service_method_export(
+    mut out: std.text.Builder,
+    c: Contract,
+    o: ObjectDef,
+    m: MethodDef,
+    svcs: Vec<str>,
+    obj_param: str,
+    recv_arg: str,
+) {
+    if m.pass_mode != .Wire {
+        let p_str = emit_blood_direct_params(c, m.params, svcs, true)
+        let r_str = if m.ret.kind == .Unit { "" } else { " -> ${blood_direct_type(c, m.ret)}" }
+        let dargs = emit_blood_direct_args(c, m.params)
+        let sep = if dargs.is_empty() { "" } else { ", " }
+        let call = "${o.name}.${m.name}(${recv_arg}${sep}${dargs})"
+        out.push_line("@export(\"${m.c_symbol}\")")
+        out.push_line("pub fn ${m.c_symbol}(${p_str})${r_str} {")
+        out.push_line("    match std.hot.try_box_lease<${o.name}>(handle, std.hot.box_key<${o.name}>()) {")
+        out.push_line("        .Claimed { value: _plasma_pair } => {")
+        out.push_line("            let (_plasma_lease, obj) = move _plasma_pair")
+        out.push_line("            let _plasma_cb_st = plasma_rt.cb_status_new()")
+        if m.ret.kind == .Unit {
+            emit_provide_open(mut out, "            ", svcs)
+            out.push_line("                        ${call}")
+            emit_provide_close(mut out, "            ")
+            out.push_line("            std.hot.box_restore(move _plasma_lease, move obj)")
+            out.push_line("            let _ = plasma_rt.cb_status_take(_plasma_cb_st)")
+        } else {
+            out.push_line("            let res =")
+            emit_provide_open(mut out, "                ", svcs)
+            out.push_line("                            ${wrap_direct_ret(c, m.ret, call)}")
+            emit_provide_close(mut out, "                ")
+            out.push_line("            std.hot.box_restore(move _plasma_lease, move obj)")
+            out.push_line("            let _ = plasma_rt.cb_status_take(_plasma_cb_st)")
+            out.push_line("            res")
+        }
+        out.push_line("        }")
+        if m.ret.kind == .Unit {
+            out.push_line("        _ => ()")
+        } else {
+            out.push_line("        _ => ${blood_zero_literal(m.ret)}")
+        }
+        out.push_line("    }")
+        out.push_line("}")
+        out.push_line("")
+        return
+    }
+
+    let body_needs = emit_needs_clause(svcs)
+    let body_fails = if m.params.is_empty() { "" } else { " fails { plasma_rt.WireError }" }
+    out.push_line("priv fn _body_${m.c_symbol}(${obj_param}, data: [u8]) -> Vec<u8>${body_needs}${body_fails} {")
+    if !m.params.is_empty() {
+        out.push_line("    let cur = plasma_rt.WireCursor.new()")
+        for p in m.params {
+            emit_blood_read_binding(mut out, c, "    ", "p_${p.name}", p.ty, 0)
+        }
+        out.push_line("    cur.expect_eof(data)?")
+    }
+    let call_args = std.text.Builder.new()
+    for i in 0..m.params.len() {
+        if i > 0 { call_args.push_str(", ") }
+        call_args.push_str("p_${m.params[i].name}")
+    }
+    let args_str = call_args.finish()
+    let sep = if args_str.is_empty() { "" } else { ", " }
+    out.push_line("    let w = plasma_rt.WireWriter.new()")
+    if !m.error_type.is_empty() {
+        out.push_line("    match try ${o.name}.${m.name}(${recv_arg}${sep}${args_str}) {")
+        out.push_line("        .Ok(val) => {")
+        out.push_line("            w.write_ok()")
+        emit_blood_write_expr(mut out, c, "            ", "val", m.ret, 0)
+        out.push_line("        }")
+        out.push_line("        .Err(err) => {")
+        out.push_line("            w.write_err()")
+        out.push_line("            plasma_rt.Error.encode_error_wire(err, mut w)")
+        out.push_line("        }")
+        out.push_line("    }")
+    } else if m.ret.kind == .Unit {
+        out.push_line("    ${o.name}.${m.name}(${recv_arg}${sep}${args_str})")
+    } else {
+        out.push_line("    let val = ${o.name}.${m.name}(${recv_arg}${sep}${args_str})")
+        emit_blood_write_expr(mut out, c, "    ", "val", m.ret, 0)
+    }
+    out.push_line("    w.into_vec()")
+    out.push_line("}")
+    out.push_line("")
+
+    let vt_params = emit_vtable_params(svcs, true)
+    out.push_line("@export(\"${m.c_symbol}\")")
+    out.push_line("pub fn ${m.c_symbol}(handle: u64${vt_params}, in_buf: [u8], mut out_buf: [u8], mut out_written: u64, mut out_handle: u64) -> u32 {")
+    if m.params.is_empty() {
+        out.push_line("    if !in_buf.is_empty() {")
+        out.push_line("        out_written = 0")
+        out.push_line("        out_handle = 0")
+        out.push_line("        return plasma_rt.STATUS_BAD_INPUT")
+        out.push_line("    }")
+    }
+    out.push_line("    match std.hot.try_box_lease<${o.name}>(handle, std.hot.box_key<${o.name}>()) {")
+    out.push_line("        .Invalid => {")
+    out.push_line("            out_written = 0")
+    out.push_line("            out_handle = 0")
+    out.push_line("            plasma_rt.STATUS_BAD_HANDLE")
+    out.push_line("        }")
+    out.push_line("        .Busy => {")
+    out.push_line("            out_written = 0")
+    out.push_line("            out_handle = 0")
+    out.push_line("            plasma_rt.STATUS_REENTRANT")
+    out.push_line("        }")
+    out.push_line("        .Claimed { value: _plasma_pair } => {")
+    out.push_line("            let (_plasma_lease, obj) = move _plasma_pair")
+    out.push_line("            let _plasma_cb_st = plasma_rt.cb_status_new()")
+    out.push_line("            if _plasma_cb_st == 0 {")
+    out.push_line("                std.hot.box_restore(move _plasma_lease, move obj)")
+    out.push_line("                out_written = 0")
+    out.push_line("                out_handle = 0")
+    out.push_line("                return plasma_rt.STATUS_ALLOC_FAILED")
+    out.push_line("            }")
+    if m.params.is_empty() {
+        out.push_line("            let bytes =")
+        emit_provide_open(mut out, "                ", svcs)
+        out.push_line("                            _body_${m.c_symbol}(${recv_arg}, in_buf)")
+        emit_provide_close(mut out, "                ")
+        out.push_line("            std.hot.box_restore(move _plasma_lease, move obj)")
+        out.push_line("            let _cb_err = plasma_rt.cb_status_take(_plasma_cb_st)")
+        out.push_line("            if _cb_err != 0 {")
+        out.push_line("                out_written = 0")
+        out.push_line("                out_handle = 0")
+        out.push_line("                return _cb_err")
+        out.push_line("            }")
+        out.push_line("            plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)")
+    } else {
+        out.push_line("            let res =")
+        emit_provide_open(mut out, "                ", svcs)
+        out.push_line("                            try _body_${m.c_symbol}(${recv_arg}, in_buf)")
+        emit_provide_close(mut out, "                ")
+        out.push_line("            std.hot.box_restore(move _plasma_lease, move obj)")
+        out.push_line("            let _cb_err = plasma_rt.cb_status_take(_plasma_cb_st)")
+        out.push_line("            if _cb_err != 0 {")
+        out.push_line("                out_written = 0")
+        out.push_line("                out_handle = 0")
+        out.push_line("                return _cb_err")
+        out.push_line("            }")
+        out.push_line("            match res {")
+        out.push_line("                .Ok(bytes) => plasma_rt.finish_out(move bytes, mut out_buf, mut out_written, mut out_handle)")
+        out.push_line("                .Err(_) => {")
+        out.push_line("                    out_written = 0")
+        out.push_line("                    out_handle = 0")
+        out.push_line("                    plasma_rt.STATUS_BAD_INPUT")
+        out.push_line("                }")
+        out.push_line("            }")
+    }
+    out.push_line("        }")
+    out.push_line("    }")
     out.push_line("}")
     out.push_line("")
 }

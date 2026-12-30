@@ -56,6 +56,24 @@ pub fn emit_wit(c: Contract) -> str {
         out.push_line("")
         for s in c.services {
             out.push_line("interface ${to_kebab(s.name)} {")
+            let uses: Vec<str> = []
+            for op in s.ops {
+                for p in op.params {
+                    collect_wit_type_refs(p.ty, mut uses)
+                }
+                collect_wit_type_refs(op.ret, mut uses)
+                if !op.error_type.is_empty() {
+                    collect_wit_type_refs(TypeRef.named(.Error, op.error_type), mut uses)
+                }
+            }
+            if !uses.is_empty() {
+                let ub = std.text.Builder.new()
+                for i in 0..uses.len() {
+                    if i > 0 { ub.push_str(", ") }
+                    ub.push_str(uses[i])
+                }
+                out.push_line("  use ${pkg}.{${ub.finish()}};")
+            }
             for op in s.ops {
                 let p_str = wit_params(op.params)
                 let r_str = wit_return(op.ret, op.error_type)
@@ -126,6 +144,24 @@ priv fn wit_return(ret: TypeRef, err: str) -> str {
     }
     if ret.kind == .Unit { return "" }
     " -> ${wit_type(ret)}"
+}
+
+priv fn collect_wit_type_refs(t: TypeRef, mut names: Vec<str>) {
+    match t.kind {
+        .Record | .Enum | .Error => {
+            let kn = to_kebab(t.name)
+            let found = for existing in names {
+                if existing == kn { break true }
+            } else {
+                false
+            }
+            if !found { names.push(kn) }
+        }
+        _ => {}
+    }
+    for a in t.args {
+        collect_wit_type_refs(a, mut names)
+    }
 }
 
 priv fn wit_type(t: TypeRef) -> str {

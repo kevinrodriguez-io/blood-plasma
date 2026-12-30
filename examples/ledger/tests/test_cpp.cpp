@@ -1,8 +1,51 @@
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <string>
 #include <vector>
 #include "ledger.hpp"
+
+struct TestAuditSink : public ledger::AuditSink {
+    int fee_calls = 0;
+    int tx_calls = 0;
+    bool fail_next = false;
+    bool panic_next = false;
+    bool big_reply = false;
+    ledger::Ledger *reentrant_target = nullptr;
+    bool saw_reentrant_error = false;
+
+    int64_t fee_override(int64_t amount_cents) override {
+        fee_calls++;
+        return amount_cents / 10; // 10%
+    }
+
+    std::string on_tx(std::string_view owner, int64_t delta_cents) override {
+        tx_calls++;
+        if (reentrant_target != nullptr) {
+            auto *t = reentrant_target;
+            reentrant_target = nullptr;
+            try {
+                t->deposit_audited(1, "nested", *this);
+            } catch (const std::runtime_error &e) {
+                std::string msg = e.what();
+                if (msg.find("4") != std::string::npos) saw_reentrant_error = true;
+            }
+        }
+        if (panic_next) {
+            throw std::logic_error("unexpected host failure");
+        }
+        if (fail_next) {
+            ledger::LedgerError err(ledger::LedgerError::Tag::InsufficientFunds, "Audit rejected");
+            err.insufficient_funds_available = 50;
+            err.insufficient_funds_requested = delta_cents;
+            throw err;
+        }
+        if (big_reply) {
+            return std::string(5200, 'C');
+        }
+        return "cpp:" + std::string(owner) + ":" + std::to_string(delta_cents);
+    }
+};
 
 int main() {
     ledger::verify_abi();
@@ -43,6 +86,78 @@ int main() {
     assert(big.size() > 6000);
     assert(big.find("[299] owner=Bob balance=1300") != std::string::npos);
 
-    std::cout << "PASS: C++23 live test against Blood arm64 dylib!\n";
+    // Bidirectional foreign service tests
+    TestAuditSink sink;
+    auto xfer = ledger::audited_transfer("Bob", 1000, sink);
+    assert(xfer == "cpp:Bob:900|net=900|fee=100");
+    assert(sink.fee_calls == 1 && sink.tx_calls == 1);
+
+    // Typed error propagation from C++ service -> Blood -> C++
+    sink.fail_next = true;
+    bool caught_cb_err = false;
+    try {
+        ledger::audited_transfer("Bob", 1000, sink);
+    } catch (const ledger::LedgerError &e) {
+        assert(e.tag == ledger::LedgerError::Tag::InsufficientFunds);
+        assert(e.insufficient_funds_available == 50);
+        assert(e.insufficient_funds_requested == 900);
+        caught_cb_err = true;
+    }
+    assert(caught_cb_err);
+    sink.fail_next = false;
+
+    // Reverse spill > 4 KiB
+    sink.big_reply = true;
+    auto big_xfer = ledger::audited_transfer("Bob", 1000, sink);
+    assert(big_xfer.size() > 5200 && big_xfer.ends_with("|net=900|fee=100"));
+    sink.big_reply = false;
+
+    // Audited object method + transactional rollback + re-entrancy protection
+    sink.fail_next = true;
+    bool caught_dep_err = false;
+    try {
+        acct.deposit_audited(700, "rejected", sink);
+    } catch (const ledger::LedgerError &e) {
+        assert(e.tag == ledger::LedgerError::Tag::InsufficientFunds);
+        caught_dep_err = true;
+    }
+    assert(caught_dep_err);
+    assert(acct.balance() == 1300); // unchanged!
+    sink.fail_next = false;
+
+    sink.reentrant_target = &acct;
+    auto dep_res = acct.deposit_audited(200, "verified", sink);
+    assert(sink.saw_reentrant_error);
+    assert(dep_res == "cpp:Bob:200|bal=1500");
+    assert(acct.balance() == 1500);
+
+    // Unexpected non-contract host exception -> clean STATUS_CALLBACK_FAILED (5) with handle restoration!
+    sink.panic_next = true;
+    bool caught_cb_fail = false;
+    try {
+        ledger::audited_transfer("Bob", 1000, sink);
+    } catch (const std::runtime_error &e) {
+        std::string msg = e.what();
+        if (msg.find("status 5") != std::string::npos) caught_cb_fail = true;
+    }
+    assert(caught_cb_fail);
+
+    // Trigger host exception inside stateful Ledger.deposit_audited and verify NO handle leak / .Busy poisoning!
+    bool caught_method_fail = false;
+    try {
+        acct.deposit_audited(999, "crash", sink);
+    } catch (const std::runtime_error &e) {
+        std::string msg = e.what();
+        if (msg.find("status 5") != std::string::npos) caught_method_fail = true;
+    }
+    assert(caught_method_fail);
+    assert(acct.balance() == 1500); // unmutated & NOT stuck .Busy!
+    sink.panic_next = false;
+
+    auto recovered = acct.deposit_audited(100, "after-crash", sink);
+    assert(recovered == "cpp:Bob:100|bal=1600");
+    assert(acct.balance() == 1600);
+
+    std::cout << "PASS: C++23 live test (with bidirectional services, reverse spill, errors & re-entrancy)!\n";
     return 0;
 }

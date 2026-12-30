@@ -55,3 +55,82 @@ pub fn free_spill(handle: u64) -> bool {
     if handle == 0 { return false }
     std.hot.try_box_drop<Vec<u8>>(handle)
 }
+
+/// Parks foreign-supplied bytes into a Blood spill handle for reverse (Foreign -> Blood)
+/// service callback responses larger than the 4 KiB stack scratch buffer.
+pub fn create_spill(data: [u8]) -> u64 {
+    let n = data.len()
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        v.push(data[i])
+    }
+    match std.hot.try_box_new_shared(move v) {
+        .Ok(h) => h
+        .Err(_) => 0
+    }
+}
+
+/// Takes ownership of a spilled payload from a foreign callback response handle.
+pub fn take_spill(handle: u64) -> Option<Vec<u8>> {
+    if handle == 0 { return .None }
+    std.hot.try_box_into_inner<Vec<u8>>(handle)
+}
+
+/// Materializes response bytes from a reverse (Foreign -> Blood) Wire callback invocation,
+/// consuming either the 4 KiB stack scratch slice (`handle == 0`) or a spilled buffer (`handle != 0`).
+/// Rejects truncated scratch overflows (`handle == 0 && written > scratch.len()`) and missing handles.
+pub fn finish_cb_in(scratch: [u8], written: u64, handle: u64) -> Result<Vec<u8>, WireError> {
+    if handle != 0 {
+        return match take_spill(handle) {
+            .Some(v) => .Ok(move v)
+            .None => .Err(.InvalidTag)
+        }
+    }
+    if written > scratch.len() {
+        return .Err(.Truncated)
+    }
+    let out: Vec<u8> = Vec.with_capacity(written)
+    for i in 0..written {
+        out.push(scratch[i])
+    }
+    .Ok(move out)
+}
+
+/// Unwraps a decoded callback payload, trapping cleanly via `assert false` if a foreign
+/// service returned malformed PWF v1 bytes (caught by Blood's `@export` trap barrier,
+/// where native hosts detect the trap via `blood_last_trap_code()`).
+pub fn expect_cb_ok<T>(move res: Result<T, WireError>) -> T {
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            expect_cb_ok<T>(.Err(.InvalidTag))
+        }
+    }
+}
+
+/// Allocates a thread-local per-call status cell (`0` = ok) used by generated
+/// `layer <S>.Foreign` bridges to propagate `STATUS_CALLBACK_FAILED` / `STATUS_ALLOC_FAILED`
+/// / `STATUS_BAD_INPUT` cleanly back to the `@export` boundary without trapping across
+/// a claimed `std.hot.BoxLease<T>`.
+pub fn cb_status_new() -> u64 {
+    match std.hot.try_box_new<u32>(0u32) {
+        .Ok(h) => h
+        .Err(_) => 0
+    }
+}
+
+/// Records the first non-zero foreign callback error status into a per-call status cell.
+pub fn cb_status_set(handle: u64, code: u32) {
+    if handle == 0 || code == 0 { return }
+    let _ = std.hot.try_with_box_mut<u32, ()>(handle, { mut cur: u32 =>
+        if cur == 0 { cur = code }
+    })
+}
+
+/// Consumes and frees a per-call callback status cell, returning `0` if all callbacks succeeded
+/// or the first non-zero `STATUS_*` failure code recorded during the call.
+pub fn cb_status_take(handle: u64) -> u32 {
+    if handle == 0 { return 0 }
+    std.hot.try_box_into_inner<u32>(handle) ?? 0
+}

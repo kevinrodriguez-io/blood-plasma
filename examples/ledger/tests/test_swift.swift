@@ -1,5 +1,28 @@
 import Foundation
 
+final class SwiftAuditSink: AuditSink, @unchecked Sendable {
+    var feeCalls: Int = 0
+    var txCalls: Int = 0
+    var failNext: Bool = false
+    var bigReply: Bool = false
+
+    func feeOverride(amountCents: Int64) -> Int64 {
+        feeCalls += 1
+        return amountCents / 50 // 2%
+    }
+
+    func onTx(owner: String, deltaCents: Int64) throws(LedgerError) -> String {
+        txCalls += 1
+        if failNext {
+            throw .insufficientFunds(available: 42, requested: deltaCents)
+        }
+        if bigReply {
+            return String(repeating: "S", count: 5200)
+        }
+        return "sw:\(owner):\(deltaCents)"
+    }
+}
+
 @main
 struct SwiftLiveTest {
     static func main() async throws {
@@ -50,7 +73,43 @@ struct SwiftLiveTest {
         precondition(big.utf8.count > 6000)
         precondition(big.contains("[299] owner=Alice balance=1300"))
 
-        // 7. SwiftUI @Observable @MainActor LedgerStore
+        // 7. Bidirectional foreign service (`needs { AuditSink }`) + Swift 6 typed throws
+        let sink = SwiftAuditSink()
+        let xfer = try auditedTransfer(owner: "Alice", amount: 1000, auditSink: sink)
+        precondition(xfer == "sw:Alice:980|net=980|fee=20")
+        precondition(sink.feeCalls == 1 && sink.txCalls == 1)
+
+        sink.failNext = true
+        var caughtCbErr = false
+        do {
+            _ = try auditedTransfer(owner: "Alice", amount: 1000, auditSink: sink)
+        } catch let err {
+            if err == .insufficientFunds(available: 42, requested: 980) {
+                caughtCbErr = true
+            }
+        }
+        precondition(caughtCbErr, "Expected Swift service typed LedgerError roundtrip")
+        sink.failNext = false
+
+        // Reverse spill (> 4 KiB) from Swift callback into Blood
+        sink.bigReply = true
+        let bigXfer = try auditedTransfer(owner: "Alice", amount: 1000, auditSink: sink)
+        precondition(bigXfer.utf8.count > 5200 && bigXfer.hasSuffix("|net=980|fee=20"))
+        sink.bigReply = false
+
+        // Rollback when audited deposit fails inside Swift callback
+        sink.failNext = true
+        var caughtDepErr = false
+        do {
+            _ = try ledger.depositAudited(amount: 600, memo: "blocked", auditSink: sink)
+        } catch {
+            caughtDepErr = true
+        }
+        precondition(caughtDepErr)
+        precondition(ledger.balance() == 1300)
+        sink.failNext = false
+
+        // 8. SwiftUI @Observable @MainActor LedgerStore (including audited deposit)
         if #available(macOS 14.0, *) {
             await MainActor.run {
                 let store = LedgerStore(core: ledger)
@@ -61,10 +120,16 @@ struct SwiftLiveTest {
                 precondition(store.state.balanceCents == 2000)
                 precondition(store.state.lastMemo == "bonus")
                 precondition(store.revision == 1)
+
+                let audRes = try! store.depositAudited(amount: 250, memo: "sw-audit", auditSink: sink)
+                precondition(audRes == "sw:Alice:250|bal=2250")
+                precondition(store.state.balanceCents == 2250)
+                precondition(store.state.lastMemo == "sw-audit")
+                precondition(store.revision == 2)
             }
         }
 
         ledger.close()
-        print("PASS: Swift 6 + SwiftUI @Observable live test against Blood arm64 dylib!")
+        print("PASS: Swift 6 + SwiftUI @Observable live test (with bidirectional services, reverse spill & typed errors)!")
     }
 }

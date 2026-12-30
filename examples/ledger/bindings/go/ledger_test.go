@@ -2,9 +2,52 @@ package ledger
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
+
+type testAuditSink struct {
+	feeCalls     int
+	txCalls      int
+	failNext     bool
+	panicNext    bool
+	bigReply     bool
+	reentrant    *Ledger
+	sawReentrant bool
+}
+
+func (s *testAuditSink) FeeOverride(amountCents int64) int64 {
+	s.feeCalls++
+	return amountCents / 20
+}
+
+func (s *testAuditSink) OnTx(owner string, deltaCents int64) (string, error) {
+	s.txCalls++
+	if s.reentrant != nil {
+		target := s.reentrant
+		s.reentrant = nil
+		_, err := target.DepositAudited(1, "nested", s)
+		if err != nil && strings.Contains(err.Error(), "status 4") {
+			s.sawReentrant = true
+		}
+	}
+	if s.panicNext {
+		panic("unexpected go callback panic")
+	}
+	if s.failNext {
+		return "", &LedgerError{
+			Tag:                        0,
+			Kind:                       "InsufficientFunds",
+			InsufficientFundsAvailable: 99,
+			InsufficientFundsRequested: deltaCents,
+		}
+	}
+	if s.bigReply {
+		return strings.Repeat("G", 5200), nil
+	}
+	return fmt.Sprintf("go:%s:%d", owner, deltaCents), nil
+}
 
 func TestLedgerLive(t *testing.T) {
 	if err := VerifyABI(); err != nil {
@@ -62,5 +105,66 @@ func TestLedgerLive(t *testing.T) {
 	big, err := acct.LargeReport(300)
 	if err != nil || len(big) <= 6000 || !strings.Contains(big, "[299] owner=Eve balance=1300") {
 		t.Fatalf("unexpected large report len=%d err=%v", len(big), err)
+	}
+
+	// Bidirectional foreign service tests
+	sink := &testAuditSink{}
+	xfer, err := AuditedTransfer("Eve", 1000, sink)
+	if err != nil || xfer != "go:Eve:950|net=950|fee=50" || sink.feeCalls != 1 || sink.txCalls != 1 {
+		t.Fatalf("AuditedTransfer = %q err=%v calls=(%d,%d)", xfer, err, sink.feeCalls, sink.txCalls)
+	}
+
+	// Typed error propagation Go -> Blood -> Go
+	sink.failNext = true
+	_, err = AuditedTransfer("Eve", 1000, sink)
+	var cbErr *LedgerError
+	if !errors.As(err, &cbErr) || cbErr.Kind != "InsufficientFunds" || cbErr.InsufficientFundsAvailable != 99 || cbErr.InsufficientFundsRequested != 950 {
+		t.Fatalf("unexpected callback error: %v", err)
+	}
+	sink.failNext = false
+
+	// Reverse spill (> 4 KiB)
+	sink.bigReply = true
+	bigX, err := AuditedTransfer("Eve", 1000, sink)
+	if err != nil || len(bigX) <= 5200 || !strings.HasSuffix(bigX, "|net=950|fee=50") {
+		t.Fatalf("reverse spill failed: len=%d err=%v", len(bigX), err)
+	}
+	sink.bigReply = false
+
+	// Audited object deposit rollback + re-entrancy protection
+	sink.failNext = true
+	if _, err := acct.DepositAudited(500, "blocked", sink); err == nil {
+		t.Fatalf("expected error from DepositAudited")
+	}
+	if acct.Balance() != 1300 {
+		t.Fatalf("balance mutated on failed audited deposit: %d", acct.Balance())
+	}
+	sink.failNext = false
+
+	sink.reentrant = acct
+	dep, err := acct.DepositAudited(350, "go-audit", sink)
+	if err != nil || !sink.sawReentrant || dep != "go:Eve:350|bal=1650" || acct.Balance() != 1650 {
+		t.Fatalf("DepositAudited = %q err=%v reentrant=%v bal=%d", dep, err, sink.sawReentrant, acct.Balance())
+	}
+
+	// Unexpected Go panic inside callback -> clean STATUS_CALLBACK_FAILED (5) with handle restoration!
+	sink.panicNext = true
+	_, err = AuditedTransfer("Eve", 1000, sink)
+	if err == nil || !strings.Contains(err.Error(), "status 5") {
+		t.Fatalf("expected status 5 error on callback panic, got: %v", err)
+	}
+
+	_, err = acct.DepositAudited(999, "crash", sink)
+	if err == nil || !strings.Contains(err.Error(), "status 5") {
+		t.Fatalf("expected status 5 error on DepositAudited panic, got: %v", err)
+	}
+	if acct.Balance() != 1650 {
+		t.Fatalf("balance corrupted or poisoned after callback panic: %d", acct.Balance())
+	}
+	sink.panicNext = false
+
+	recovered, err := acct.DepositAudited(100, "after-crash", sink)
+	if err != nil || recovered != "go:Eve:100|bal=1750" || acct.Balance() != 1750 {
+		t.Fatalf("post-crash DepositAudited failed: %q err=%v bal=%d", recovered, err, acct.Balance())
 	}
 }

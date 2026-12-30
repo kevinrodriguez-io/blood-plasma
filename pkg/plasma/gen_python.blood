@@ -19,7 +19,7 @@ pub fn gen_python(c: Contract) -> str {
     out.push_line("from dataclasses import dataclass")
     out.push_line("from enum import IntEnum")
     out.push_line("from pathlib import Path")
-    out.push_line("from typing import Any, Sequence")
+    out.push_line("from typing import Any, Protocol, Sequence")
     out.push_line("")
     out.push_line("PLASMA_ABI_HASH: int = 0x${c.abi_hash_hex}")
     out.push_line("PLASMA_WIRE_VERSION: int = 1")
@@ -149,6 +149,9 @@ pub fn gen_python(c: Contract) -> str {
     for e in c.enums { emit_py_enum_codec(mut out, e) }
     for e in c.errors { emit_py_error_codec(mut out, e) }
 
+    // Foreign Services (PEP-544 Protocols + ctypes.CFUNCTYPE VTables)
+    for s in c.services { emit_py_service(mut out, pfx, s) }
+
     // Library loader class
     out.push_line("class ${mod_pascal}Library:")
     out.push_line("    def __init__(self, lib_path: str | Path) -> None:")
@@ -159,67 +162,87 @@ pub fn gen_python(c: Contract) -> str {
     out.push_line("        self._lib.${pfx}_buf_drain.restype = ctypes.c_uint64")
     out.push_line("        self._lib.${pfx}_buf_free.argtypes = [ctypes.c_uint64]")
     out.push_line("        self._lib.${pfx}_buf_free.restype = ctypes.c_uint32")
+    out.push_line("        self._lib.${pfx}_buf_create.argtypes = [ctypes.c_void_p, ctypes.c_size_t]")
+    out.push_line("        self._lib.${pfx}_buf_create.restype = ctypes.c_uint64")
+    out.push_line("        self._lib.blood_last_trap_code.argtypes = []")
+    out.push_line("        self._lib.blood_last_trap_code.restype = ctypes.c_int32")
+    out.push_line("        self._lib.blood_last_trap_msg.argtypes = []")
+    out.push_line("        self._lib.blood_last_trap_msg.restype = ctypes.c_char_p")
     out.push_line("        got = int(self._lib.${pfx}_abi_hash())")
     out.push_line("        if got != PLASMA_ABI_HASH:")
     out.push_line("            raise RuntimeError(f\"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}\")")
 
     // Configure ctypes argtypes/restype for every symbol
     for f in c.functions {
-        emit_py_ctypes_setup(mut out, f.c_symbol, f.pass_mode, f.params, f.ret, false)
+        let svcs = py_resolve_services(c, f.needs_services)
+        emit_py_ctypes_setup(mut out, f.c_symbol, f.pass_mode, f.params, svcs, f.ret, false)
     }
     for o in c.objects {
         let obj_sn = to_snake(o.name)
         out.push_line("        self._lib.${pfx}_${obj_sn}_drop.argtypes = [ctypes.c_uint64]")
         out.push_line("        self._lib.${pfx}_${obj_sn}_drop.restype = ctypes.c_uint32")
         for m in o.methods {
+            let svcs = py_resolve_services(c, m.needs_services)
             if m.kind == .Constructor {
                 if m.pass_mode != .Wire {
-                    emit_py_ctypes_setup(mut out, m.c_symbol, m.pass_mode, m.params, TypeRef.prim(.U64), false)
+                    emit_py_ctypes_setup(mut out, m.c_symbol, m.pass_mode, m.params, svcs, TypeRef.prim(.U64), false)
                 } else {
-                    emit_py_ctypes_wire_setup(mut out, m.c_symbol, false)
+                    emit_py_ctypes_wire_setup(mut out, m.c_symbol, svcs, false)
                 }
             } else {
-                emit_py_ctypes_setup(mut out, m.c_symbol, m.pass_mode, m.params, m.ret, true)
+                emit_py_ctypes_setup(mut out, m.c_symbol, m.pass_mode, m.params, svcs, m.ret, true)
             }
         }
     }
     out.push_line("")
 
-    out.push_line("    def _call_wire(self, sym: str, payload: bytes, handle: int | None = None) -> bytes:")
+    out.push_line("    def _call_wire(self, sym: str, payload: bytes, handle: int | None = None, vt_ptrs: tuple[Any, ...] = ()) -> bytes:")
     out.push_line("        fn = getattr(self._lib, sym)")
     out.push_line("        in_buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload) if payload else None")
     out.push_line("        scratch = (ctypes.c_uint8 * 4096)()")
     out.push_line("        written = ctypes.c_uint64(0)")
     out.push_line("        spill = ctypes.c_uint64(0)")
     out.push_line("        if handle is None:")
-    out.push_line("            st = fn(in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))")
+    out.push_line("            st = fn(*vt_ptrs, in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))")
     out.push_line("        else:")
-    out.push_line("            st = fn(handle, in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))")
+    out.push_line("            st = fn(handle, *vt_ptrs, in_buf, len(payload), scratch, 4096, ctypes.byref(written), ctypes.byref(spill))")
     out.push_line("        if st != 0:")
     out.push_line("            if spill.value != 0: self._lib.${pfx}_buf_free(spill.value)")
     out.push_line("            raise RuntimeError(f\"Plasma FFI call {sym} failed with status {st}\")")
+    out.push_line("        if int(self._lib.blood_last_trap_code()) != 0:")
+    out.push_line("            if spill.value != 0: self._lib.${pfx}_buf_free(spill.value)")
+    out.push_line("            raw_msg = self._lib.blood_last_trap_msg()")
+    out.push_line("            msg = raw_msg.decode(\"utf-8\", errors=\"replace\") if raw_msg else \"unknown\"")
+    out.push_line("            raise RuntimeError(f\"Plasma Blood trap in {sym}: {msg}\")")
     out.push_line("        if spill.value == 0:")
     out.push_line("            return bytes(scratch[:written.value])")
-    out.push_line("        out_arr = (ctypes.c_uint8 * written.value)()")
+    out.push_line("        try:")
+    out.push_line("            out_arr = (ctypes.c_uint8 * written.value)()")
+    out.push_line("        except BaseException:")
+    out.push_line("            self._lib.${pfx}_buf_free(spill.value)")
+    out.push_line("            raise")
     out.push_line("        self._lib.${pfx}_buf_drain(spill.value, out_arr, written.value)")
     out.push_line("        return bytes(out_arr)")
     out.push_line("")
 
-    for f in c.functions { emit_py_fn(mut out, f) }
+    for f in c.functions { emit_py_fn(mut out, c, f) }
     for o in c.objects {
         for m in o.methods {
             if m.kind == .Constructor {
-                let ps = py_param_sig(m.params)
+                let svcs = py_resolve_services(c, m.needs_services)
+                let ps = py_param_sig_with_svcs(m.params, svcs)
                 let cname = "create_${to_snake(o.name)}"
                 out.push_line("    def ${cname}(self${ps}) -> ${o.name}:")
+                emit_py_svc_setup(mut out, "        ", "self._lib", svcs)
                 if m.pass_mode != .Wire {
-                    let args = py_direct_args(m.params)
+                    let args = py_direct_args_with_svcs(m.params, svcs)
                     out.push_line("        h = int(self._lib.${m.c_symbol}(${args}))")
                     out.push_line("        return ${o.name}(self, h)")
                 } else {
                     out.push_line("        w = PlasmaWireWriter()")
                     for p in m.params { emit_py_write(mut out, "        ", p.name, p.ty, 0) }
-                    out.push_line("        out = self._call_wire(\"${m.c_symbol}\", w.finish())")
+                    let vtp = py_vt_tuple_arg(svcs)
+                    out.push_line("        out = self._call_wire(\"${m.c_symbol}\", w.finish()${if vtp.is_empty() { "" } else { ", None, ${vtp}" }})")
                     out.push_line("        r = PlasmaWireReader(out)")
                     if !m.error_type.is_empty() {
                         out.push_line("        if r.read_u8() != 0: raise _dec_${to_snake(m.error_type)}(r)")
@@ -248,10 +271,12 @@ pub fn gen_python(c: Contract) -> str {
         out.push_line("")
         for m in o.methods {
             if m.kind == .Constructor { continue }
-            let ps = py_param_sig(m.params)
+            let svcs = py_resolve_services(c, m.needs_services)
+            let ps = py_param_sig_with_svcs(m.params, svcs)
             out.push_line("    def ${m.name}(self${ps}) -> ${py_type(m.ret)}:")
+            emit_py_svc_setup(mut out, "        ", "self._lib._lib", svcs)
             if m.pass_mode != .Wire {
-                let args = py_direct_args(m.params)
+                let args = py_direct_args_with_svcs(m.params, svcs)
                 let sep = if args.is_empty() { "" } else { ", " }
                 if m.ret.kind == .Unit {
                     out.push_line("        self._lib._lib.${m.c_symbol}(self._handle${sep}${args})")
@@ -261,7 +286,8 @@ pub fn gen_python(c: Contract) -> str {
             } else {
                 out.push_line("        w = PlasmaWireWriter()")
                 for p in m.params { emit_py_write(mut out, "        ", p.name, p.ty, 0) }
-                out.push_line("        out = self._lib._call_wire(\"${m.c_symbol}\", w.finish(), self._handle)")
+                let vtp = py_vt_tuple_arg(svcs)
+                out.push_line("        out = self._lib._call_wire(\"${m.c_symbol}\", w.finish(), self._handle${if vtp.is_empty() { "" } else { ", ${vtp}" }})")
                 out.push_line("        r = PlasmaWireReader(out)")
                 if !m.error_type.is_empty() {
                     out.push_line("        if r.read_u8() != 0: raise _dec_${to_snake(m.error_type)}(r)")
@@ -325,20 +351,170 @@ priv fn py_ctype(t: TypeRef) -> str {
     }
 }
 
-priv fn emit_py_ctypes_wire_setup(mut out: std.text.Builder, sym: str, include_handle: bool) {
-    let h = if include_handle { "ctypes.c_uint64, " } else { "" }
-    out.push_line("        self._lib.${sym}.argtypes = [${h}ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]")
+priv fn py_resolve_services(c: Contract, needs_list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in needs_list {
+        let leaf = leaf_name(s)
+        if c.find_service(leaf).is_some() { out.push(leaf) }
+    }
+    out
+}
+
+priv fn emit_py_service(mut out: std.text.Builder, pfx: str, s: ServiceDef) {
+    let sn = to_snake(s.name)
+    out.push_line("class ${s.name}(Protocol):")
+    if s.ops.is_empty() {
+        out.push_line("    pass")
+    } else {
+        for op in s.ops {
+            out.push_line("    def ${op.name}(self${py_param_sig(op.params)}) -> ${py_type(op.ret)}: ...")
+        }
+    }
+    out.push_line("")
+    for op in s.ops {
+        if op.pass_mode == .Direct {
+            let ct = std.text.Builder.new()
+            ct.push_str("${py_ctype(op.ret)}, ctypes.c_uint64")
+            for p in op.params { ct.push_str(", ${py_ctype(p.ty)}") }
+            out.push_line("_CB_${s.name}_${op.name} = ctypes.CFUNCTYPE(${ct.finish()})")
+        } else {
+            out.push_line("_CB_${s.name}_${op.name} = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64))")
+        }
+    }
+    out.push_line("class _C_${s.name}_VTable(ctypes.Structure):")
+    out.push_line("    _fields_ = [")
+    out.push_line("        (\"ctx\", ctypes.c_uint64),")
+    out.push_line("        (\"drop_fn\", ctypes.c_void_p),")
+    for op in s.ops {
+        out.push_line("        (\"fn_${op.name}\", _CB_${s.name}_${op.name}),")
+    }
+    out.push_line("    ]")
+    out.push_line("")
+    out.push_line("def _make_vt_${sn}(lib: Any, impl: ${s.name}) -> tuple[_C_${s.name}_VTable, list[Any]]:")
+    out.push_line("    refs: list[Any] = []")
+    for op in s.ops {
+        if op.pass_mode == .Direct {
+            let ps = std.text.Builder.new()
+            let args = std.text.Builder.new()
+            ps.push_str("_ctx: int")
+            for i in 0..op.params.len() {
+                ps.push_str(", p_${op.params[i].name}: Any")
+                if i > 0 { args.push_str(", ") }
+                args.push_str("p_${op.params[i].name}")
+            }
+            out.push_line("    def _cb_${op.name}(${ps.finish()}) -> Any:")
+            out.push_line("        try:")
+            if op.ret.kind == .Unit {
+                out.push_line("            impl.${op.name}(${args.finish()})")
+                out.push_line("            return None")
+            } else {
+                out.push_line("            return impl.${op.name}(${args.finish()})")
+            }
+            out.push_line("        except BaseException:")
+            out.push_line("            return ${py_zero_literal(op.ret)}")
+            out.push_line("    fn_${op.name} = _CB_${s.name}_${op.name}(_cb_${op.name})")
+            out.push_line("    refs.append(fn_${op.name})")
+        } else {
+            out.push_line("    def _cb_${op.name}(_ctx: int, in_ptr: int, in_len: int, out_ptr: int, out_cap: int, out_written: Any, out_handle: Any) -> int:")
+            out.push_line("        if out_written: out_written[0] = 0")
+            out.push_line("        if out_handle: out_handle[0] = 0")
+            out.push_line("        if not out_written or not out_handle:")
+            out.push_line("            return 5")
+            out.push_line("        try:")
+            if !op.params.is_empty() {
+                out.push_line("            if in_len > 0 and not in_ptr:")
+                out.push_line("                return 1")
+                out.push_line("            in_bytes = ctypes.string_at(in_ptr, in_len) if (in_ptr and in_len > 0) else b\"\"")
+                out.push_line("            r = PlasmaWireReader(in_bytes)")
+                for p in op.params {
+                    out.push_line("            p_${p.name} = ${py_read_expr(p.ty)}")
+                }
+            } else {
+                out.push_line("            if in_len != 0:")
+                out.push_line("                return 1")
+            }
+            let args = std.text.Builder.new()
+            for i in 0..op.params.len() {
+                if i > 0 { args.push_str(", ") }
+                args.push_str("p_${op.params[i].name}")
+            }
+            out.push_line("            w = PlasmaWireWriter()")
+            if !op.error_type.is_empty() {
+                out.push_line("            try:")
+                if op.ret.kind == .Unit {
+                    out.push_line("                impl.${op.name}(${args.finish()})")
+                    out.push_line("                w.write_u8(0)")
+                } else {
+                    out.push_line("                val = impl.${op.name}(${args.finish()})")
+                    out.push_line("                w.write_u8(0)")
+                    emit_py_write(mut out, "                ", "val", op.ret, 0)
+                }
+                out.push_line("            except ${op.error_type} as err:")
+                out.push_line("                w.write_u8(1)")
+                out.push_line("                _enc_${to_snake(op.error_type)}(w, err)")
+            } else if op.ret.kind == .Unit {
+                out.push_line("            impl.${op.name}(${args.finish()})")
+            } else {
+                out.push_line("            val = impl.${op.name}(${args.finish()})")
+                emit_py_write(mut out, "            ", "val", op.ret, 0)
+            }
+            out.push_line("            resp = w.finish()")
+            out.push_line("            if len(resp) <= out_cap:")
+            out.push_line("                if resp:")
+            out.push_line("                    if not out_ptr:")
+            out.push_line("                        if out_written: out_written[0] = 0")
+            out.push_line("                        if out_handle: out_handle[0] = 0")
+            out.push_line("                        return 5")
+            out.push_line("                    ctypes.memmove(out_ptr, resp, len(resp))")
+            out.push_line("                if out_written: out_written[0] = len(resp)")
+            out.push_line("                if out_handle: out_handle[0] = 0")
+            out.push_line("            else:")
+            out.push_line("                buf = (ctypes.c_uint8 * len(resp)).from_buffer_copy(resp)")
+            out.push_line("                h = int(lib.${pfx}_buf_create(buf, len(resp)))")
+            out.push_line("                if h == 0:")
+            out.push_line("                    if out_written: out_written[0] = 0")
+            out.push_line("                    if out_handle: out_handle[0] = 0")
+            out.push_line("                    return 3")
+            out.push_line("                if out_written: out_written[0] = len(resp)")
+            out.push_line("                if out_handle: out_handle[0] = h")
+            out.push_line("            return 0")
+            out.push_line("        except BaseException:")
+            out.push_line("            if out_written: out_written[0] = 0")
+            out.push_line("            if out_handle: out_handle[0] = 0")
+            out.push_line("            return 5")
+            out.push_line("    fn_${op.name} = _CB_${s.name}_${op.name}(_cb_${op.name})")
+            out.push_line("    refs.append(fn_${op.name})")
+        }
+    }
+    let init_args = std.text.Builder.new()
+    init_args.push_str("0, None")
+    for op in s.ops { init_args.push_str(", fn_${op.name}") }
+    out.push_line("    vt = _C_${s.name}_VTable(${init_args.finish()})")
+    out.push_line("    return vt, refs")
+    out.push_line("")
+}
+
+priv fn emit_py_ctypes_wire_setup(mut out: std.text.Builder, sym: str, svcs: Vec<str>, include_handle: bool) {
+    let pfx = std.text.Builder.new()
+    if include_handle { pfx.push_str("ctypes.c_uint64, ") }
+    for s in svcs { pfx.push_str("ctypes.POINTER(_C_${s}_VTable), ") }
+    out.push_line("        self._lib.${sym}.argtypes = [${pfx.finish()}ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]")
     out.push_line("        self._lib.${sym}.restype = ctypes.c_uint32")
 }
 
-priv fn emit_py_ctypes_setup(mut out: std.text.Builder, sym: str, mode: PassMode, params: Vec<ParamDef>, ret: TypeRef, include_handle: bool) {
+priv fn emit_py_ctypes_setup(mut out: std.text.Builder, sym: str, mode: PassMode, params: Vec<ParamDef>, svcs: Vec<str>, ret: TypeRef, include_handle: bool) {
     if mode == .Wire {
-        emit_py_ctypes_wire_setup(mut out, sym, include_handle)
+        emit_py_ctypes_wire_setup(mut out, sym, svcs, include_handle)
         return
     }
     let at = std.text.Builder.new()
     let cnt: u64 = 0
     if include_handle { at.push_str("ctypes.c_uint64"); cnt += 1 }
+    for s in svcs {
+        if cnt > 0 { at.push_str(", ") }
+        at.push_str("ctypes.POINTER(_C_${s}_VTable)")
+        cnt += 1
+    }
     for p in params {
         if cnt > 0 { at.push_str(", ") }
         if p.ty.kind == .Slice {
@@ -350,6 +526,49 @@ priv fn emit_py_ctypes_setup(mut out: std.text.Builder, sym: str, mode: PassMode
     }
     out.push_line("        self._lib.${sym}.argtypes = [${at.finish()}]")
     out.push_line("        self._lib.${sym}.restype = ${py_ctype(ret)}")
+}
+
+priv fn py_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    for p in params {
+        b.push_str(", ${p.name}: ${py_type(p.ty)}")
+    }
+    for s in svcs {
+        b.push_str(", ${to_snake(s)}: ${s}")
+    }
+    b.finish()
+}
+
+priv fn emit_py_svc_setup(mut out: std.text.Builder, ind: str, lib_expr: str, svcs: Vec<str>) {
+    for s in svcs {
+        let sn = to_snake(s)
+        out.push_line("${ind}_vt_${sn}, _refs_${sn} = _make_vt_${sn}(${lib_expr}, ${sn})")
+    }
+}
+
+priv fn py_vt_tuple_arg(svcs: Vec<str>) -> str {
+    if svcs.is_empty() { return "" }
+    let b = std.text.Builder.new()
+    b.push_str("(")
+    for s in svcs { b.push_str("ctypes.byref(_vt_${to_snake(s)}), ") }
+    b.push_str(")")
+    b.finish()
+}
+
+priv fn py_direct_args_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    let cnt: u64 = 0
+    for s in svcs {
+        if cnt > 0 { b.push_str(", ") }
+        b.push_str("ctypes.byref(_vt_${to_snake(s)})")
+        cnt += 1
+    }
+    let rest = py_direct_args(params)
+    if !rest.is_empty() {
+        if cnt > 0 { b.push_str(", ") }
+        b.push_str(rest)
+    }
+    b.finish()
 }
 
 priv fn py_param_sig(params: Vec<ParamDef>) -> str {
@@ -380,10 +599,12 @@ priv fn py_direct_args(params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
-priv fn emit_py_fn(mut out: std.text.Builder, f: FnDef) {
-    out.push_line("    def ${f.name}(self${py_param_sig(f.params)}) -> ${py_type(f.ret)}:")
+priv fn emit_py_fn(mut out: std.text.Builder, c: Contract, f: FnDef) {
+    let svcs = py_resolve_services(c, f.needs_services)
+    out.push_line("    def ${f.name}(self${py_param_sig_with_svcs(f.params, svcs)}) -> ${py_type(f.ret)}:")
+    emit_py_svc_setup(mut out, "        ", "self._lib", svcs)
     if f.pass_mode != .Wire {
-        let args = py_direct_args(f.params)
+        let args = py_direct_args_with_svcs(f.params, svcs)
         if f.ret.kind == .Unit {
             out.push_line("        self._lib.${f.c_symbol}(${args})")
         } else {
@@ -394,7 +615,8 @@ priv fn emit_py_fn(mut out: std.text.Builder, f: FnDef) {
     }
     out.push_line("        w = PlasmaWireWriter()")
     for p in f.params { emit_py_write(mut out, "        ", p.name, p.ty, 0) }
-    out.push_line("        out = self._call_wire(\"${f.c_symbol}\", w.finish())")
+    let vtp = py_vt_tuple_arg(svcs)
+    out.push_line("        out = self._call_wire(\"${f.c_symbol}\", w.finish()${if vtp.is_empty() { "" } else { ", None, ${vtp}" }})")
     out.push_line("        r = PlasmaWireReader(out)")
     if !f.error_type.is_empty() {
         out.push_line("        if r.read_u8() != 0: raise _dec_${to_snake(f.error_type)}(r)")
@@ -459,6 +681,14 @@ priv fn emit_py_error_codec(mut out: std.text.Builder, e: EnumDef) {
         out.push_line("    if tag == ${v.tag}: return ${e.name}_${v.name}(${args.finish()})")
     }
     out.push_line("    return ${e.name}(f\"unknown error tag {tag}\")")
+    out.push_line("def _enc_${sn}(w: PlasmaWireWriter, err: ${e.name}) -> None:")
+    for v in e.variants {
+        out.push_line("    if isinstance(err, ${e.name}_${v.name}):")
+        out.push_line("        w.write_u32(${v.tag})")
+        for f in v.fields { emit_py_write(mut out, "        ", "err.${f.name}", f.ty, 0) }
+        out.push_line("        return")
+    }
+    out.push_line("    raise ValueError(f\"unknown ${e.name} subclass: {err!r}\")")
     out.push_line("")
 }
 
@@ -515,6 +745,15 @@ priv fn emit_py_write(mut out: std.text.Builder, ind: str, expr: str, t: TypeRef
     }
 }
 
+priv fn py_zero_literal(t: TypeRef) -> str {
+    match t.kind {
+        .Unit => "None"
+        .Bool => "False"
+        .F32 | .F64 => "0.0"
+        _ => "0"
+    }
+}
+
 priv fn py_read_expr(t: TypeRef) -> str {
     match t.kind {
         .Unit => "None"
@@ -534,7 +773,7 @@ priv fn py_read_expr(t: TypeRef) -> str {
         .Record => "_dec_${to_snake(t.name)}(r)"
         .Enum => "_dec_${to_snake(t.name)}(r)"
         .Error => "_dec_${to_snake(t.name)}(r)"
-        .VecOf => if t.args.len() > 0 { "[${py_read_expr(t.args[0])} for _ in range(r.read_u32())]" } else { "[]" }
+        .VecOf | .Slice => if t.args.len() > 0 { "[${py_read_expr(t.args[0])} for _ in range(r.read_u32())]" } else { "[]" }
         .Opt => if t.args.len() > 0 { "(${py_read_expr(t.args[0])} if r.read_u8() != 0 else None)" } else { "None" }
         .MapOf => if t.args.len() >= 2 { "{${py_read_expr(t.args[0])}: ${py_read_expr(t.args[1])} for _ in range(r.read_u32())}" } else { "{}" }
         _ => "None"

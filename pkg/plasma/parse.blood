@@ -347,7 +347,6 @@ priv fn Parser.parse_type(mut p: Parser, allow_non_ffi: bool) -> TypeRef fails {
             return TypeRef.named(.Record, "__non_ffi_array__")
         }
         let _ = p.expect(.RBracket, "expected ']' closing slice type")?
-        if inner.kind == .U8 { return TypeRef.prim(.Bytes) }
         return TypeRef.unary(.Slice, move inner)
     }
 
@@ -866,9 +865,11 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                     }
                     let vname = p.advance().text
                     let vfields: Vec<FieldDef> = []
+                    let v_is_tuple = false
                     if p.check(.LBrace) {
                         vfields = p.parse_braced_fields(vname, true)?
                     } else if p.eat(.LParen) {
+                        v_is_tuple = true
                         let idx: u64 = 0
                         while !p.at_eof() && !p.check(.RParen) {
                             let fty = p.parse_type(false)?
@@ -883,6 +884,7 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                         name: vname
                         tag
                         fields: vfields
+                        is_tuple: v_is_tuple
                         doc: join_docs(vdocs)
                     })
                     tag += 1
@@ -1076,7 +1078,39 @@ pub fn parse_blood_files(files: Vec<SourceFile>, fallback_module: str) -> Contra
         fail ParseError { file: "", line: 0, message: "cyclic type alias '${cyc}'" }
     }
     c.finalize()
+    validate_service_ops(c)?
     c
+}
+
+priv fn type_contains_object(t: TypeRef) -> bool {
+    if t.kind == .Object { return true }
+    for a in t.args {
+        if type_contains_object(a) { return true }
+    }
+    false
+}
+
+priv fn validate_service_ops(c: Contract) fails { ParseError } {
+    for s in c.services {
+        for op in s.ops {
+            for prm in op.params {
+                if type_contains_object(prm.ty) {
+                    fail ParseError {
+                        file: ""
+                        line: 0
+                        message: "service op '${s.name}.${op.name}' parameter '${prm.name}' cannot pass @derive(plasma_rt.Object) handle across foreign callbacks yet"
+                    }
+                }
+            }
+            if type_contains_object(op.ret) {
+                fail ParseError {
+                    file: ""
+                    line: 0
+                    message: "service op '${s.name}.${op.name}' cannot return @derive(plasma_rt.Object) handle from foreign callbacks yet"
+                }
+            }
+        }
+    }
 }
 
 /// Parses one or more `.blood` source texts from a package into a single finalized Plasma `Contract`.

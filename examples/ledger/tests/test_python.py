@@ -6,6 +6,40 @@ sys.path.insert(0, str(ROOT / "examples/ledger/bindings/python"))
 
 from ledger import Candle, LedgerError_InsufficientFunds, LedgerLibrary
 
+
+class TestAuditSink:
+    def __init__(self) -> None:
+        self.fee_calls = 0
+        self.tx_calls = 0
+        self.fail_next = False
+        self.crash_next = False
+        self.big_reply = False
+        self.reentrant_target = None
+        self.saw_reentrant = False
+
+    def fee_override(self, amount_cents: int) -> int:
+        self.fee_calls += 1
+        return amount_cents // 10
+
+    def on_tx(self, owner: str, delta_cents: int) -> str:
+        self.tx_calls += 1
+        if self.reentrant_target is not None:
+            t = self.reentrant_target
+            self.reentrant_target = None
+            try:
+                t.deposit_audited(1, "nested", self)
+            except RuntimeError as e:
+                if "status 4" in str(e):
+                    self.saw_reentrant = True
+        if self.crash_next:
+            raise ValueError("unexpected python callback bug")
+        if self.fail_next:
+            raise LedgerError_InsufficientFunds(available=88, requested=delta_cents)
+        if self.big_reply:
+            return "P" * 5200
+        return f"py:{owner}:{delta_cents}"
+
+
 lib = LedgerLibrary(ROOT / "target/libledger_plasma.dylib")
 
 assert lib.add_cents(150, 275) == 425
@@ -38,4 +72,60 @@ with lib.create_ledger("Dave", 1000) as acct:
     assert len(big) > 6000
     assert "[299] owner=Dave balance=1300" in big
 
-print("PASS: Python 3 ctypes live test against Blood arm64 dylib!")
+    # Bidirectional foreign service tests
+    sink = TestAuditSink()
+    assert lib.audited_transfer("Dave", 1000, sink) == "py:Dave:900|net=900|fee=100"
+    assert sink.fee_calls == 1 and sink.tx_calls == 1
+
+    # Typed error propagation Python -> Blood -> Python
+    sink.fail_next = True
+    try:
+        lib.audited_transfer("Dave", 1000, sink)
+        raise AssertionError("expected LedgerError_InsufficientFunds")
+    except LedgerError_InsufficientFunds as e:
+        assert e.available == 88 and e.requested == 900
+    sink.fail_next = False
+
+    # Reverse spill (> 4 KiB)
+    sink.big_reply = True
+    big_x = lib.audited_transfer("Dave", 1000, sink)
+    assert len(big_x) > 5200 and big_x.endswith("|net=900|fee=100")
+    sink.big_reply = False
+
+    # Audited deposit rollback + re-entrancy protection (STATUS_REENTRANT = 4)
+    sink.fail_next = True
+    try:
+        acct.deposit_audited(500, "rejected", sink)
+        raise AssertionError("expected InsufficientFunds")
+    except LedgerError_InsufficientFunds:
+        pass
+    assert acct.balance() == 1300
+    sink.fail_next = False
+
+    sink.reentrant_target = acct
+    dep = acct.deposit_audited(400, "py-audit", sink)
+    assert sink.saw_reentrant
+    assert dep == "py:Dave:400|bal=1700"
+    assert acct.balance() == 1700
+
+    # Unexpected non-contract Python exception -> clean STATUS_CALLBACK_FAILED (5) with handle restoration!
+    sink.crash_next = True
+    try:
+        lib.audited_transfer("Dave", 1000, sink)
+        raise AssertionError("expected RuntimeError on callback crash")
+    except RuntimeError as e:
+        assert "status 5" in str(e), f"unexpected error: {e}"
+
+    try:
+        acct.deposit_audited(999, "crash", sink)
+        raise AssertionError("expected RuntimeError on stateful method callback crash")
+    except RuntimeError as e:
+        assert "status 5" in str(e), f"unexpected error: {e}"
+    assert acct.balance() == 1700
+    sink.crash_next = False
+
+    recovered = acct.deposit_audited(100, "after-crash", sink)
+    assert recovered == "py:Dave:100|bal=1800"
+    assert acct.balance() == 1800
+
+print("PASS: Python 3 ctypes live test (with bidirectional services, reverse spill, errors & re-entrancy)!")

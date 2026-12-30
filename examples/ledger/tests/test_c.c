@@ -1,7 +1,124 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "ledger.h"
+
+typedef struct {
+    int64_t fee_calls;
+    int64_t tx_calls;
+    int fail_mode;
+    int crash_mode;
+    int big_reply;
+    ledger_Ledger_handle reentrant_handle;
+    uint32_t reentrant_status;
+    const ledger_AuditSink_vtable *self_vt;
+} c_audit_ctx;
+
+static void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint32_t read_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void write_i64_le(uint8_t *p, int64_t v) {
+    uint64_t u = (uint64_t)v;
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)((u >> (i * 8)) & 0xffu);
+}
+
+static int64_t read_i64_le(const uint8_t *p) {
+    uint64_t u = 0;
+    for (int i = 0; i < 8; i++) u |= ((uint64_t)p[i]) << (i * 8);
+    return (int64_t)u;
+}
+
+static int64_t c_fee_override(uint64_t ctx_raw, int64_t amount_cents) {
+    c_audit_ctx *ctx = (c_audit_ctx *)(uintptr_t)ctx_raw;
+    ctx->fee_calls += 1;
+    return amount_cents / 20; /* 5% host fee override */
+}
+
+static uint32_t c_on_tx(
+    uint64_t ctx_raw,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    uint64_t *out_written,
+    uint64_t *out_handle
+) {
+    c_audit_ctx *ctx = (c_audit_ctx *)(uintptr_t)ctx_raw;
+    ctx->tx_calls += 1;
+
+    assert(in_len >= 4);
+    uint32_t slen = read_u32_le(in_ptr);
+    assert(in_len == 4 + slen + 8);
+    int64_t delta = read_i64_le(in_ptr + 4 + slen);
+
+    /* Optional re-entrancy probe against the same checked-out Ledger handle */
+    if (ctx->reentrant_handle != 0) {
+        uint8_t sub_in[16];
+        write_i64_le(sub_in, 1);
+        write_u32_le(sub_in + 8, 2);
+        sub_in[12] = 'r'; sub_in[13] = 'e';
+        uint8_t sub_out[64];
+        uint64_t sub_w = 0, sub_h = 0;
+        ledger_Ledger_handle h = ctx->reentrant_handle;
+        ctx->reentrant_handle = 0;
+        ctx->reentrant_status = ledger_ledger_deposit_audited(
+            h, ctx->self_vt, sub_in, 14, sub_out, sizeof(sub_out), &sub_w, &sub_h
+        );
+    }
+
+    if (ctx->crash_mode) {
+        *out_written = 0;
+        *out_handle = 0;
+        return PLASMA_STATUS_CALLBACK_FAILED;
+    }
+
+    if (ctx->fail_mode) {
+        /* Return Err(LedgerError.InsufficientFunds { available: 100, requested: delta }) */
+        assert(out_cap >= 21);
+        out_ptr[0] = 1;
+        write_u32_le(out_ptr + 1, LEDGER_LEDGER_ERROR_INSUFFICIENT_FUNDS);
+        write_i64_le(out_ptr + 5, 100);
+        write_i64_le(out_ptr + 13, delta);
+        *out_written = 21;
+        *out_handle = 0;
+        return PLASMA_STATUS_OK;
+    }
+
+    if (ctx->big_reply) {
+        /* > 5 KiB reply exercises reverse spill buffer via ledger_buf_create */
+        size_t payload_len = 5000;
+        size_t total = 1 + 4 + payload_len;
+        uint8_t *buf = (uint8_t *)malloc(total);
+        assert(buf != NULL);
+        buf[0] = 0;
+        write_u32_le(buf + 1, (uint32_t)payload_len);
+        memset(buf + 5, 'Z', payload_len);
+        *out_written = (uint64_t)total;
+        *out_handle = ledger_buf_create(buf, total);
+        free(buf);
+        return PLASMA_STATUS_OK;
+    }
+
+    char receipt[128];
+    int n = snprintf(receipt, sizeof(receipt), "c-ok:%.*s:%lld", (int)slen, (const char *)(in_ptr + 4), (long long)delta);
+    assert(n > 0 && (size_t)(1 + 4 + n) <= out_cap);
+    out_ptr[0] = 0;
+    write_u32_le(out_ptr + 1, (uint32_t)n);
+    memcpy(out_ptr + 5, receipt, (size_t)n);
+    *out_written = (uint64_t)(5 + n);
+    *out_handle = 0;
+    return PLASMA_STATUS_OK;
+}
 
 int main(void) {
     assert(ledger_abi_hash() == LEDGER_PLASMA_ABI_HASH);
@@ -16,6 +133,75 @@ int main(void) {
     assert(fabs(ledger_candle_mid(candles[0]) - 11.25) < 1e-9);
     assert(fabs(ledger_sum_candles(candles, 2) - 5.0) < 1e-9);
 
-    printf("PASS: C11 live test against Blood arm64 dylib!\n");
+    /* Bidirectional service call via C11 vtable */
+    c_audit_ctx ctx = { 0 };
+    ledger_AuditSink_vtable vt = {
+        .ctx = (uint64_t)(uintptr_t)&ctx,
+        .drop_fn = NULL,
+        .fn_fee_override = c_fee_override,
+        .fn_on_tx = c_on_tx,
+    };
+    ctx.self_vt = &vt;
+
+    /* 1. Normal audited_transfer (Direct fee_override + Wire on_tx) */
+    uint8_t in_buf[64];
+    write_u32_le(in_buf, 3);
+    memcpy(in_buf + 4, "Ada", 3);
+    write_i64_le(in_buf + 7, 1000);
+    uint8_t out_buf[4096];
+    uint64_t written = 0, spill = 0;
+    assert(ledger_audited_transfer(&vt, in_buf, 15, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && out_buf[0] == 0);
+    uint32_t rlen = read_u32_le(out_buf + 1);
+    assert(rlen == strlen("c-ok:Ada:950|net=950|fee=50"));
+    assert(memcmp(out_buf + 5, "c-ok:Ada:950|net=950|fee=50", rlen) == 0);
+    assert(ctx.fee_calls == 1 && ctx.tx_calls == 1);
+
+    /* 2. Typed error propagation from C service back into Blood fails { LedgerError } */
+    ctx.fail_mode = 1;
+    assert(ledger_audited_transfer(&vt, in_buf, 15, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill == 0 && out_buf[0] == 1);
+    assert(read_u32_le(out_buf + 1) == LEDGER_LEDGER_ERROR_INSUFFICIENT_FUNDS);
+    assert(read_i64_le(out_buf + 5) == 100);
+    assert(read_i64_le(out_buf + 13) == 950);
+    ctx.fail_mode = 0;
+
+    /* 3. Reverse spill (> 4 KiB) from C service back into Blood -> forward spill out to C */
+    ctx.big_reply = 1;
+    assert(ledger_audited_transfer(&vt, in_buf, 15, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+    assert(spill != 0 && written > 5000);
+    uint8_t *big_out = (uint8_t *)malloc((size_t)written);
+    assert(big_out != NULL);
+    assert(ledger_buf_drain(spill, big_out, (size_t)written) == written);
+    assert(big_out[0] == 0 && read_u32_le(big_out + 1) > 5000);
+    free(big_out);
+    ctx.big_reply = 0;
+
+    /* 4. Stateful Ledger.deposit_audited + live PLASMA_STATUS_REENTRANT (4) protection */
+    assert(ledger_ledger_new(in_buf, 15, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+    assert(out_buf[0] == 0);
+    ledger_Ledger_handle h = (ledger_Ledger_handle)read_i64_le(out_buf + 1);
+    ctx.reentrant_handle = h;
+    uint8_t dep_in[32];
+    write_i64_le(dep_in, 250);
+    write_u32_le(dep_in + 8, 5);
+    memcpy(dep_in + 12, "audit", 5);
+    assert(ledger_ledger_deposit_audited(h, &vt, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+    assert(ctx.reentrant_status == PLASMA_STATUS_REENTRANT);
+    assert(out_buf[0] == 0);
+    assert(ledger_ledger_balance(h) == 1250);
+
+    /* 5. Callback failure inside stateful method restores handle (no leak, no permanent .Busy!) */
+    ctx.crash_mode = 1;
+    assert(ledger_ledger_deposit_audited(h, &vt, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_CALLBACK_FAILED);
+    assert(ledger_ledger_balance(h) == 1250); /* unmutated & NOT poisoned */
+    ctx.crash_mode = 0;
+    assert(ledger_ledger_deposit_audited(h, &vt, dep_in, 17, out_buf, sizeof(out_buf), &written, &spill) == PLASMA_STATUS_OK);
+    assert(out_buf[0] == 0);
+    assert(ledger_ledger_balance(h) == 1500);
+
+    assert(ledger_ledger_drop(h) == 1u);
+
+    printf("PASS: C11 live test (with bidirectional services, reverse spill, errors & re-entrancy)!\n");
     return 0;
 }

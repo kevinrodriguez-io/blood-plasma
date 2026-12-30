@@ -3,8 +3,8 @@
   "module_name": "ledger",
   "blood_namespace": "ledger",
   "version": "0.1.0",
-  "abi_hash": 10418720579257065025,
-  "abi_hash_hex": "9096bb2a84ab5e41",
+  "abi_hash": 15436265235268178220,
+  "abi_hash_hex": "d638a17256df112c",
   "aliases": [],
   "records": [
     {
@@ -144,12 +144,14 @@
               "doc": ""
             }
           ],
+          "is_tuple": false,
           "doc": ""
         },
         {
           "name": "InvalidAmount",
           "tag": 1,
           "fields": [],
+          "is_tuple": false,
           "doc": ""
         }
       ],
@@ -176,7 +178,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             },
             {
               "name": "initial_cents",
@@ -185,7 +188,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             }
           ],
           "ret": {
@@ -227,7 +231,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             },
             {
               "name": "memo",
@@ -236,7 +241,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             }
           ],
           "ret": {
@@ -262,7 +268,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             },
             {
               "name": "memo",
@@ -271,7 +278,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             }
           ],
           "ret": {
@@ -313,7 +321,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             }
           ],
           "ret": {
@@ -326,6 +335,45 @@
           "is_async": false,
           "pass_mode": "Wire",
           "doc": "Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB)."
+        },
+        {
+          "name": "deposit_audited",
+          "c_symbol": "ledger_ledger_deposit_audited",
+          "kind": "MutMethod",
+          "params": [
+            {
+              "name": "amount",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false,
+              "is_byte_slice": false
+            },
+            {
+              "name": "memo",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false,
+              "is_byte_slice": false
+            }
+          ],
+          "ret": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "error_type": "LedgerError",
+          "needs_services": [
+            "AuditSink"
+          ],
+          "is_async": false,
+          "pass_mode": "Wire",
+          "doc": "Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`\nre-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`."
         }
       ],
       "doc": "Stateful cross-thread Blood ledger object exposed as SwiftUI `@Observable`\n`LedgerStore`, Kotlin Compose `LedgerStore`, Python `with` handle, etc."
@@ -336,6 +384,30 @@
       "name": "AuditSink",
       "ops": [
         {
+          "name": "fee_override",
+          "params": [
+            {
+              "name": "amount_cents",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false,
+              "is_byte_slice": false
+            }
+          ],
+          "ret": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "pass_mode": "Direct",
+          "wasm_import": "plasma_cb_ledger_audit_sink_fee_override",
+          "doc": "Tier 0 direct register callback into the foreign host."
+        },
+        {
           "name": "on_tx",
           "params": [
             {
@@ -345,7 +417,8 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             },
             {
               "name": "delta_cents",
@@ -354,16 +427,19 @@
                 "name": "",
                 "args": []
               },
-              "is_mut": false
+              "is_mut": false,
+              "is_byte_slice": false
             }
           ],
           "ret": {
-            "kind": "Unit",
+            "kind": "Str",
             "name": "",
             "args": []
           },
-          "error_type": "",
-          "doc": ""
+          "error_type": "LedgerError",
+          "pass_mode": "Wire",
+          "wasm_import": "plasma_cb_ledger_audit_sink_on_tx",
+          "doc": "Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`."
         }
       ],
       "doc": "Foreign host audit capability (`needs { AuditSink }`)."
@@ -381,7 +457,8 @@
             "name": "",
             "args": []
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         },
         {
           "name": "b",
@@ -390,7 +467,8 @@
             "name": "",
             "args": []
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         }
       ],
       "ret": {
@@ -415,7 +493,8 @@
             "name": "",
             "args": []
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         },
         {
           "name": "bps",
@@ -424,7 +503,8 @@
             "name": "",
             "args": []
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         }
       ],
       "ret": {
@@ -449,7 +529,8 @@
             "name": "Candle",
             "args": []
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         }
       ],
       "ret": {
@@ -480,7 +561,8 @@
               }
             ]
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         }
       ],
       "ret": {
@@ -505,7 +587,8 @@
             "name": "",
             "args": []
           },
-          "is_mut": false
+          "is_mut": false,
+          "is_byte_slice": false
         }
       ],
       "ret": {
@@ -518,6 +601,44 @@
       "is_async": false,
       "pass_mode": "Wire",
       "doc": "Tier 2 string roundtrip."
+    },
+    {
+      "name": "audited_transfer",
+      "c_symbol": "ledger_audited_transfer",
+      "params": [
+        {
+          "name": "owner",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false
+        },
+        {
+          "name": "amount",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false
+        }
+      ],
+      "ret": {
+        "kind": "Str",
+        "name": "",
+        "args": []
+      },
+      "error_type": "LedgerError",
+      "needs_services": [
+        "AuditSink"
+      ],
+      "is_async": false,
+      "pass_mode": "Wire",
+      "doc": "Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)\nand `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood)."
     }
   ]
 }

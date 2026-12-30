@@ -15,5 +15,11 @@ pub const STATUS_BAD_HANDLE: u32 = 2
 /// Status code: spill buffer allocation failed.
 pub const STATUS_ALLOC_FAILED: u32 = 3
 
+/// Status code: re-entrant call onto a Blood object handle already checked out by an active call.
+pub const STATUS_REENTRANT: u32 = 4
+
+/// Status code: foreign host service callback failed unexpectedly or panicked.
+pub const STATUS_CALLBACK_FAILED: u32 = 5
+
 /// Plasma runtime version.
 pub fn version() -> str { "0.1.0" }
