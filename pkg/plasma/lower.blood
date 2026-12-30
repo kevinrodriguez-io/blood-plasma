@@ -369,6 +369,28 @@ pub fn LoweredModule.find_record(m: LoweredModule, name: str) -> Option<LoweredR
     .None
 }
 
+/// Returns `preferred` if no parameter in `params` collides with it (in raw, snake, or camel case),
+/// otherwise returns `fallback` (appending `_` until collision-free).
+pub fn safe_injected_param(params: Vec<ParamDef>, preferred: str, fallback: str) -> str {
+    if !param_name_collides(params, preferred) { return preferred.clone() }
+    let cand = fallback.clone()
+    while param_name_collides(params, cand) {
+        cand = "${cand}_"
+    }
+    cand
+}
+
+priv fn param_name_collides(params: Vec<ParamDef>, name: str) -> bool {
+    let want_sn = to_snake(name)
+    let want_cm = to_camel(name)
+    for p in params {
+        if p.name == name || to_snake(p.name) == want_sn || to_camel(p.name) == want_cm {
+            return true
+        }
+    }
+    false
+}
+
 /// Reports whether a C-style enum appears in any Direct/Blittable export signature.
 pub fn LoweredModule.enum_used_in_direct(m: LoweredModule, enum_name: str) -> bool {
     for lf in m.functions {

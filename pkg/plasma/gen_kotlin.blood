@@ -1190,7 +1190,7 @@ priv fn emit_kt_wire_body(mut w: CodeWriter, mod_pascal: str, sym: str, params: 
     }
 }
 
-priv fn emit_kt_async_body(mut w: CodeWriter, mod_pascal: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool, error_type: str, ret: TypeRef, ctor_cls: str) {
+priv fn emit_kt_async_body(mut w: CodeWriter, mod_pascal: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool, error_type: str, ret: TypeRef, ctor_cls: str, ctor_drop_sym: str) {
     let sp = kt_svc_arg_prefix(svcs, include_handle)
     let sep = if sp.is_empty() { "" } else { ", " }
     w.line("coroutineContext.ensureActive()")
@@ -1198,7 +1198,21 @@ priv fn emit_kt_async_body(mut w: CodeWriter, mod_pascal: str, sym: str, params:
     for p in params { emit_kt_write(mut w, to_camel(p.name), p.ty, 0) }
     w.line("val asyncHandle = ${mod_pascal}Native.${sym}_start(${sp}${sep}w.toByteArray())")
     w.line("check(asyncHandle != 0L) { \"Blood Plasma async start failed\" }")
-    w.open("val outBytes = suspendCancellableCoroutine<ByteArray> { cont ->")
+    let track_ctor_leak = !ctor_cls.is_empty() && !ctor_drop_sym.is_empty()
+    if track_ctor_leak {
+        w.line("val createdHandle = AtomicLong(0L)")
+        w.open("fun dropCreatedIfLeaked() {")
+        w.line("val dh = createdHandle.getAndSet(0L)")
+        w.line("if (dh != 0L) ${mod_pascal}Native.${ctor_drop_sym}(dh)")
+        w.close("}")
+        w.open("val outBytes = try {")
+    }
+    let suspend_head = if track_ctor_leak {
+        "suspendCancellableCoroutine<ByteArray> { cont ->"
+    } else {
+        "val outBytes = suspendCancellableCoroutine<ByteArray> { cont ->"
+    }
+    w.open(suspend_head)
     w.line("val done = AtomicBoolean(false)")
     w.open("cont.invokeOnCancellation {")
     w.line("if (!done.get()) ${mod_pascal}Native.asyncCancel(asyncHandle)")
@@ -1208,7 +1222,24 @@ priv fn emit_kt_async_body(mut w: CodeWriter, mod_pascal: str, sym: str, params:
     w.open("try {")
     w.line("val bytes = ${mod_pascal}Native.asyncAwait(asyncHandle)")
     w.line("done.set(true)")
-    w.line("if (cont.isActive) cont.resume(bytes)")
+    if track_ctor_leak {
+        w.open("if (bytes.size >= ${if error_type.is_empty() { "8" } else { "9" }}) {")
+        w.line("val pr = PlasmaWireReader(bytes)")
+        if !error_type.is_empty() {
+            w.line("if (pr.readU8() == 0) createdHandle.set(pr.readI64())")
+        } else {
+            w.line("createdHandle.set(pr.readI64())")
+        }
+        w.close("}")
+        w.open("if (cont.isActive) {")
+        w.line("cont.resume(bytes)")
+        w.dedent()
+        w.open("} else {")
+        w.line("dropCreatedIfLeaked()")
+        w.close("}")
+    } else {
+        w.line("if (cont.isActive) cont.resume(bytes)")
+    }
     w.dedent()
     w.open("} catch (t: Throwable) {")
     w.line("done.set(true)")
@@ -1221,10 +1252,18 @@ priv fn emit_kt_async_body(mut w: CodeWriter, mod_pascal: str, sym: str, params:
     w.line("if (cont.isActive) cont.resumeWithException(t)")
     w.close("}")
     w.close("}")
+    if track_ctor_leak {
+        w.dedent()
+        w.open("} catch (t: Throwable) {")
+        w.line("dropCreatedIfLeaked()")
+        w.line("throw t")
+        w.close("}")
+    }
     if !error_type.is_empty() || !ctor_cls.is_empty() || ret.kind != .Unit {
         w.line("val r = PlasmaWireReader(outBytes)")
         if !error_type.is_empty() { w.line("if (r.readU8() != 0) throw dec_${to_snake(error_type)}(r)") }
         if !ctor_cls.is_empty() {
+            if track_ctor_leak { w.line("createdHandle.set(0L)") }
             w.line("return ${ctor_cls}(r.readI64())")
         } else if ret.kind != .Unit {
             w.line("return ${kt_read_expr(ret)}")
@@ -1232,19 +1271,28 @@ priv fn emit_kt_async_body(mut w: CodeWriter, mod_pascal: str, sym: str, params:
     }
 }
 
-priv fn emit_kt_sink_stream_body(mut w: CodeWriter, mod_pascal: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool, item_ty: TypeRef) {
+priv fn emit_kt_sink_stream_body(mut w: CodeWriter, mod_pascal: str, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, include_handle: bool, item_ty: TypeRef, cap_param: str) {
     let sp = kt_svc_arg_prefix(svcs, include_handle)
     let sep = if sp.is_empty() { "" } else { ", " }
     w.line("val w = PlasmaWireWriter()")
     for p in params { emit_kt_write(mut w, to_camel(p.name), p.ty, 0) }
-    w.line("val sub = ${mod_pascal}Native.${sym}_subscribe(${sp}${sep}w.toByteArray(), capacity.toInt())")
+    w.line("val sub = ${mod_pascal}Native.${sym}_subscribe(${sp}${sep}w.toByteArray(), ${cap_param}.toInt())")
     w.line("if (sub == 0L) { close(); return@callbackFlow }")
-    w.open("val job = plasmaExecutor.submit {")
+    w.line("val started = AtomicBoolean(false)")
+    w.line("val freed = AtomicBoolean(false)")
+    w.line("fun freeOnce() { if (freed.compareAndSet(false, true)) ${mod_pascal}Native.streamFree(sub) }")
+    w.open("val job = try {")
+    w.open("plasmaExecutor.submit {")
+    w.line("if (!started.compareAndSet(false, true)) return@submit")
     w.open("try {")
     w.open("while (true) {")
     w.line("val frame = ${mod_pascal}Native.streamNext(sub) ?: break")
-    w.line("val r = PlasmaWireReader(frame)")
-    w.line("val item = ${kt_read_expr(item_ty)}")
+    if item_ty.kind == .Unit {
+        w.line("val item = Unit")
+    } else {
+        w.line("val r = PlasmaWireReader(frame)")
+        w.line("val item = ${kt_read_expr(item_ty)}")
+    }
     w.open("if (trySendBlocking(item).isClosed) {")
     w.line("${mod_pascal}Native.streamClose(sub)")
     w.line("break")
@@ -1257,12 +1305,19 @@ priv fn emit_kt_sink_stream_body(mut w: CodeWriter, mod_pascal: str, sym: str, p
     w.dedent()
     w.open("} finally {")
     w.line("${mod_pascal}Native.streamClose(sub)")
-    w.line("${mod_pascal}Native.streamFree(sub)")
+    w.line("freeOnce()")
     w.close("}")
+    w.close("}")
+    w.dedent()
+    w.open("} catch (t: Throwable) {")
+    w.line("${mod_pascal}Native.streamClose(sub)")
+    w.line("freeOnce()")
+    w.line("throw t")
     w.close("}")
     w.open("awaitClose {")
     w.line("${mod_pascal}Native.streamClose(sub)")
     w.line("job.cancel(false)")
+    w.line("if (started.compareAndSet(false, true)) freeOnce()")
     w.close("}")
 }
 
@@ -1271,8 +1326,9 @@ priv fn emit_kt_fn(mut w: CodeWriter, mod_pascal: str, lf: LoweredFn) {
     if lf.uses_stream_sink {
         let base_ps = kt_param_sig_with_svcs(f.params, lf.svcs)
         let sep = if base_ps.is_empty() { "" } else { ", " }
-        w.open("fun ${to_camel(f.name)}(${base_ps}${sep}capacity: UInt = 64u): Flow<${kt_type(f.ret)}> = callbackFlow {")
-        emit_kt_sink_stream_body(mut w, mod_pascal, f.c_symbol, f.params, lf.svcs, false, f.ret)
+        let cap_p = safe_injected_param(f.params, "capacity", "streamCapacity")
+        w.open("fun ${to_camel(f.name)}(${base_ps}${sep}${cap_p}: UInt = 64u): Flow<${kt_type(f.ret)}> = callbackFlow {")
+        emit_kt_sink_stream_body(mut w, mod_pascal, f.c_symbol, f.params, lf.svcs, false, f.ret, cap_p)
         w.close("}")
         w.blank()
         return
@@ -1281,7 +1337,7 @@ priv fn emit_kt_fn(mut w: CodeWriter, mod_pascal: str, lf: LoweredFn) {
     let rt = if lf.is_void { "" } else { ": ${kt_type(f.ret)}" }
     w.open("${kw} ${to_camel(f.name)}(${kt_param_sig_with_svcs(f.params, lf.svcs)})${rt} {")
     if lf.is_async {
-        emit_kt_async_body(mut w, mod_pascal, f.c_symbol, f.params, lf.svcs, false, f.error_type, f.ret, "")
+        emit_kt_async_body(mut w, mod_pascal, f.c_symbol, f.params, lf.svcs, false, f.error_type, f.ret, "", "")
     } else if f.pass_mode != .Wire {
         let args = std.text.Builder.new()
         let cnt: u64 = 0
@@ -1300,6 +1356,7 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
     let o = lo.def
     w.open("class ${lo.name} internal constructor(internal val rawHandle: Long) : AutoCloseable {")
     w.line("private val closed = AtomicBoolean(false)")
+    w.line("internal fun isClosed(): Boolean = closed.get()")
     w.open("override fun close() {")
     w.open("if (closed.compareAndSet(false, true) && rawHandle != 0L) {")
     w.line("${mod_pascal}Native.${lo.drop_sym}(rawHandle)")
@@ -1314,7 +1371,7 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
         let kw = if lm.is_async { "suspend fun" } else { "fun" }
         w.open("${kw} ${cname}(${kt_param_sig_with_svcs(md.params, lm.svcs)}): ${lo.name} {")
         if lm.is_async {
-            emit_kt_async_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, false, md.error_type, md.ret, lo.name)
+            emit_kt_async_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, false, md.error_type, md.ret, lo.name, lo.drop_sym)
         } else if md.pass_mode != .Wire {
             let args = std.text.Builder.new()
             let cnt: u64 = 0
@@ -1334,9 +1391,10 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
         if lm.uses_stream_sink {
             let base_ps = kt_param_sig_with_svcs(md.params, lm.svcs)
             let sep = if base_ps.is_empty() { "" } else { ", " }
-            w.open("fun ${to_camel(md.name)}(${base_ps}${sep}capacity: UInt = 64u): Flow<${kt_type(md.ret)}> = callbackFlow {")
+            let cap_p = safe_injected_param(md.params, "capacity", "streamCapacity")
+            w.open("fun ${to_camel(md.name)}(${base_ps}${sep}${cap_p}: UInt = 64u): Flow<${kt_type(md.ret)}> = callbackFlow {")
             w.line("check(!closed.get()) { \"${lo.name} handle has been closed\" }")
-            emit_kt_sink_stream_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, true, md.ret)
+            emit_kt_sink_stream_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, true, md.ret, cap_p)
             w.close("}")
             w.blank()
             continue
@@ -1358,8 +1416,9 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
             for p in md.params { if cnt > 0 { call_args.push_str(", ") }; call_args.push_str(to_camel(p.name)); cnt += 1 }
             for s in lm.svcs { if cnt > 0 { call_args.push_str(", ") }; call_args.push_str(to_camel(s)); cnt += 1 }
             let ca = call_args.finish()
-            w.line("trySendBlocking(${mname}(${ca}))")
-            w.open("val job = plasmaExecutor.submit {")
+            w.open("val job = try {")
+            w.line("send(${mname}(${ca}))")
+            w.open("plasmaExecutor.submit {")
             w.open("try {")
             w.open("while (true) {")
             w.line("val cur = wh.get()")
@@ -1376,6 +1435,11 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
             w.line("unwatchOnce()")
             w.close("}")
             w.close("}")
+            w.dedent()
+            w.open("} catch (t: Throwable) {")
+            w.line("unwatchOnce()")
+            w.line("throw t")
+            w.close("}")
             w.open("awaitClose {")
             w.line("unwatchOnce()")
             w.line("job.cancel(false)")
@@ -1389,7 +1453,7 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
         w.open("${kw} ${to_camel(md.name)}(${kt_param_sig_with_svcs(md.params, lm.svcs)})${rt} {")
         w.line("check(!closed.get()) { \"${lo.name} handle has been closed\" }")
         if lm.is_async {
-            emit_kt_async_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, true, md.error_type, md.ret, "")
+            emit_kt_async_body(mut w, mod_pascal, md.c_symbol, md.params, lm.svcs, true, md.error_type, md.ret, "", "")
         } else if md.pass_mode != .Wire {
             let args = std.text.Builder.new()
             args.push_str(kt_svc_arg_prefix(lm.svcs, true))
@@ -1414,6 +1478,10 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
         w.open("class ${lo.name}Store(val core: ${lo.name}) : AutoCloseable {")
         w.line("private val listeners = CopyOnWriteArrayList<(${obs_ty}) -> Unit>()")
         w.line("private val refreshLock = Any()")
+        // Register push watcher BEFORE taking initial snapshot so no concurrent mutation is lost
+        if lo.has_watch {
+            w.line("private val watchHandle = AtomicLong(${mod_pascal}Native.${lo.watch_sym}(core.rawHandle))")
+        }
         if !snap_ty.is_empty() {
             w.line("@Volatile var state: ${snap_ty} = core.${snap_name}()")
             w.line("    private set")
@@ -1421,7 +1489,6 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
         w.line("@Volatile var revision: Long = 0L")
         w.line("    private set")
         if lo.has_watch {
-            w.line("private val watchHandle = AtomicLong(${mod_pascal}Native.${lo.watch_sym}(core.rawHandle))")
             w.open("init {")
             w.line("val whAtom = watchHandle")
             w.line("val wh = whAtom.get()")
@@ -1431,7 +1498,8 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
             w.open("plasmaExecutor.submit {")
             w.open("while (${mod_pascal}Native.watchNext(wh) != 0L) {")
             w.line("val store = weakSelf.get() ?: break")
-            w.line("try { store.refreshFromPush() } catch (_: Throwable) { break }")
+            w.line("if (store.core.isClosed()) break")
+            w.line("try { store.refreshFromPush() } catch (_: Throwable) { if (store.core.isClosed()) break }")
             w.close("}")
             w.line("val cur = whAtom.getAndSet(0L)")
             w.line("if (cur != 0L) ${mod_pascal}Native.${lo.unwatch_sym}(objH, cur)")
@@ -1439,19 +1507,30 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
             w.close("}")
             w.close("}")
             w.blank()
+            w.open("fun stopObserving() {")
+            w.line("val wh = watchHandle.getAndSet(0L)")
+            w.line("if (wh != 0L) ${mod_pascal}Native.${lo.unwatch_sym}(core.rawHandle, wh)")
+            w.close("}")
+            w.blank()
             w.open("private fun refreshFromPush() {")
-            w.open("synchronized(refreshLock) {")
             if !snap_ty.is_empty() {
-                w.line("val next = core.${snap_name}()")
-                w.line("if (next == state) return")
-                w.line("state = next")
+                w.open("val next: ${snap_ty} = synchronized(refreshLock) {")
+                w.line("if (core.isClosed()) return")
+                w.line("val n = core.${snap_name}()")
+                w.line("if (n == state) return")
+                w.line("state = n")
                 w.line("revision += 1L")
+                w.line("n")
+                w.close("}")
                 w.line("for (cb in listeners) cb(next)")
             } else {
+                w.open("val nextRev: Long = synchronized(refreshLock) {")
+                w.line("if (core.isClosed()) return")
                 w.line("revision += 1L")
-                w.line("for (cb in listeners) cb(revision)")
+                w.line("revision")
+                w.close("}")
+                w.line("for (cb in listeners) cb(nextRev)")
             }
-            w.close("}")
             w.close("}")
         }
         w.blank()
@@ -1462,16 +1541,21 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
         w.close("}")
         w.blank()
         w.open("fun refresh() {")
-        w.open("synchronized(refreshLock) {")
-        w.line("revision += 1L")
         if !snap_ty.is_empty() {
-            w.line("val next = core.${snap_name}()")
-            w.line("state = next")
+            w.open("val next: ${snap_ty} = synchronized(refreshLock) {")
+            w.line("revision += 1L")
+            w.line("val n = core.${snap_name}()")
+            w.line("state = n")
+            w.line("n")
+            w.close("}")
             w.line("for (cb in listeners) cb(next)")
         } else {
-            w.line("for (cb in listeners) cb(revision)")
+            w.open("val nextRev: Long = synchronized(refreshLock) {")
+            w.line("revision += 1L")
+            w.line("revision")
+            w.close("}")
+            w.line("for (cb in listeners) cb(nextRev)")
         }
-        w.close("}")
         w.close("}")
         for lm in lo.methods {
             let md = lm.def
@@ -1496,8 +1580,7 @@ priv fn emit_kt_object(mut w: CodeWriter, mod_pascal: str, lo: LoweredObject) {
         }
         if lo.has_watch {
             w.open("override fun close() {")
-            w.line("val wh = watchHandle.getAndSet(0L)")
-            w.line("if (wh != 0L) ${mod_pascal}Native.${lo.unwatch_sym}(core.rawHandle, wh)")
+            w.line("stopObserving()")
             w.line("core.close()")
             w.close("}")
         } else {

@@ -209,11 +209,14 @@ fn await_async_raw(handle: u64) -> Result<Vec<u8>, u32> {
 struct PlasmaFutureState<R> {
     result: Option<R>,
     waker: Option<Waker>,
+    completed: bool,
 }
 
 pub struct PlasmaFuture<T, E> {
     handle: Arc<AtomicU64>,
     started: bool,
+    completed: bool,
+    waiter: Option<std::thread::JoinHandle<()>>,
     state: Arc<(Mutex<PlasmaFutureState<Result<T, PlasmaAsyncError<E>>>>, Condvar)>,
     decoder: fn(Vec<u8>) -> Result<T, PlasmaAsyncError<E>>,
 }
@@ -223,7 +226,9 @@ impl<T: Send + 'static, E: Send + 'static> PlasmaFuture<T, E> {
         Self {
             handle: Arc::new(AtomicU64::new(handle)),
             started: false,
-            state: Arc::new((Mutex::new(PlasmaFutureState { result: None, waker: None }), Condvar::new())),
+            completed: false,
+            waiter: None,
+            state: Arc::new((Mutex::new(PlasmaFutureState { result: None, waker: None, completed: false }), Condvar::new())),
             decoder,
         }
     }
@@ -235,18 +240,30 @@ impl<T: Send + 'static, E: Send + 'static> PlasmaFuture<T, E> {
         }
     }
 
-    pub fn block_on(self) -> Result<T, PlasmaAsyncError<E>> {
-        if self.started {
-            let (mu, cv) = &*self.state;
-            let mut st = mu.lock().unwrap();
-            loop {
-                if let Some(res) = st.result.take() {
-                    self.handle.store(0, Ordering::Release);
-                    return res;
-                }
-                st = cv.wait(st).unwrap();
-            }
+    pub fn block_on(mut self) -> Result<T, PlasmaAsyncError<E>> {
+        if self.completed {
+            return Err(PlasmaAsyncError::Status(3));
         }
+        if self.started {
+            let res = {
+                let (mu, cv) = &*self.state;
+                let mut st = mu.lock().unwrap();
+                loop {
+                    if let Some(res) = st.result.take() {
+                        break res;
+                    }
+                    if st.completed {
+                        break Err(PlasmaAsyncError::Status(3));
+                    }
+                    st = cv.wait(st).unwrap();
+                }
+            };
+            self.completed = true;
+            self.handle.store(0, Ordering::Release);
+            if let Some(jh) = self.waiter.take() { let _ = jh.join(); }
+            return res;
+        }
+        self.completed = true;
         let h = self.handle.swap(0, Ordering::AcqRel);
         if h == 0 { return Err(PlasmaAsyncError::Status(3)); }
         match await_async_raw(h) {
@@ -262,24 +279,37 @@ impl<T: Send + 'static, E: Send + 'static> Future for PlasmaFuture<T, E> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
+        if this.completed {
+            return Poll::Ready(Err(PlasmaAsyncError::Status(3)));
+        }
         {
             let mut st = this.state.0.lock().unwrap();
             if let Some(res) = st.result.take() {
+                drop(st);
+                this.completed = true;
                 this.handle.store(0, Ordering::Release);
+                if let Some(jh) = this.waiter.take() { let _ = jh.join(); }
                 return Poll::Ready(res);
+            }
+            if st.completed {
+                drop(st);
+                this.completed = true;
+                this.handle.store(0, Ordering::Release);
+                if let Some(jh) = this.waiter.take() { let _ = jh.join(); }
+                return Poll::Ready(Err(PlasmaAsyncError::Status(3)));
             }
             st.waker = Some(cx.waker().clone());
         }
         if !this.started {
-            this.started = true;
             let h = this.handle.load(Ordering::Acquire);
             if h == 0 {
+                this.completed = true;
                 return Poll::Ready(Err(PlasmaAsyncError::Status(3)));
             }
             let state = Arc::clone(&this.state);
             let handle_ref = Arc::clone(&this.handle);
             let decoder = this.decoder;
-            std::thread::spawn(move || {
+            match std::thread::Builder::new().spawn(move || {
                 let raw = await_async_raw(h);
                 handle_ref.store(0, Ordering::Release);
                 let res = match raw {
@@ -291,11 +321,23 @@ impl<T: Send + 'static, E: Send + 'static> Future for PlasmaFuture<T, E> {
                 let waker = {
                     let mut st = state.0.lock().unwrap();
                     st.result = Some(res);
+                    st.completed = true;
                     state.1.notify_all();
                     st.waker.take()
                 };
                 if let Some(w) = waker { w.wake(); }
-            });
+            }) {
+                Ok(jh) => {
+                    this.started = true;
+                    this.waiter = Some(jh);
+                }
+                Err(_) => {
+                    this.completed = true;
+                    let fh = this.handle.swap(0, Ordering::AcqRel);
+                    if fh != 0 { unsafe { ffi::ledger_async_free(fh); } }
+                    return Poll::Ready(Err(PlasmaAsyncError::Status(5)));
+                }
+            }
         }
         Poll::Pending
     }
@@ -310,6 +352,9 @@ impl<T, E> Drop for PlasmaFuture<T, E> {
             } else {
                 unsafe { ffi::ledger_async_free(h); }
             }
+        }
+        if let Some(jh) = self.waiter.take() {
+            let _ = jh.join();
         }
     }
 }

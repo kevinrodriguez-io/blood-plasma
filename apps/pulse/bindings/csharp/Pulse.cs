@@ -157,6 +157,8 @@ internal static class PlasmaTransport
             return outArr;
         }
     }
+    public static Task<T> RunBlocking<T>(Func<T> fn) =>
+        Task.Factory.StartNew(fn, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 }
 
 [StructLayout(LayoutKind.Sequential)]

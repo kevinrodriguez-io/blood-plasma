@@ -422,6 +422,8 @@ export class LedgerModule {
 
   async fetchQuoteAsync(symbol, delayMs, options) {
     if (options?.signal?.aborted) throw plasmaAbortError();
+    await Promise.resolve();
+    if (options?.signal?.aborted) throw plasmaAbortError();
     const w = new PlasmaWireWriter();
     w.writeStr(symbol);
     w.writeU64(delayMs);
@@ -447,7 +449,8 @@ export class LedgerModule {
       while (true) {
         if (options?.signal?.aborted) throw plasmaAbortError();
         const polled = this.tryNextStreamFrame(sub);
-        if (polled.status === 2 || polled.status === 0 || polled.frame === null) break;
+        if (polled.status === 0) { await new Promise((res) => setTimeout(res, 0)); continue; }
+        if (polled.status === 2 || polled.frame === null) break;
         const r = new PlasmaWireReader(polled.frame);
         yield dec_candle(r);
       }

@@ -181,13 +181,23 @@ await assert.rejects(
   (e: unknown) => e instanceof Error && e.name === "AbortError",
 );
 
+// Synchronous abort right after calling async fn (before microtask resumes) aborts cleanly without executing/leaking
+const lateAc = new AbortController();
+const pendingQuote = mod.fetchQuoteAsync("BTC", 0n, { signal: lateAc.signal });
+lateAc.abort();
+await assert.rejects(
+  () => pendingQuote,
+  (e: unknown) => e instanceof Error && e.name === "AbortError",
+);
+
+// WASM32 inline overflow test: count=10 > capacity=2 must deliver ALL 10 items in exact FIFO order without truncation!
 const ticks: Array<{ ts: bigint; open: number; close: number }> = [];
-for await (const c of mod.streamTicks("BTC", 5, 0n, { capacity: 8 })) {
+for await (const c of mod.streamTicks("BTC", 10, 0n, { capacity: 2 })) {
   ticks.push(c);
 }
-assert.equal(ticks.length, 5);
+assert.equal(ticks.length, 10);
 assert.equal(ticks[0].ts, 1n);
-assert.equal(ticks[4].ts, 5n);
+assert.equal(ticks[9].ts, 10n);
 
 const streamAc = new AbortController();
 const partialTicks: Array<{ ts: bigint }> = [];

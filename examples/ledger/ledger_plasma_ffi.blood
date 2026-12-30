@@ -367,13 +367,11 @@ priv fn _dec_stream_ledger_stream_ticks_interval_ms(mut cur: plasma_rt.WireCurso
 
 priv fn _run_stream_ledger_stream_ticks(move job: _StreamJob_ledger_stream_ticks, threaded: bool) needs { std.tasks.Tasks } {
     let _StreamJob_ledger_stream_ticks { in_bytes, raw_sink, cancel } = move job
-    let effective_sink = if threaded { move raw_sink } else { plasma_rt.RawStreamSink.into_nonblocking(move raw_sink) }
-    let sink = plasma_rt.StreamSink.from_raw<Candle>(move effective_sink)
     let cur = plasma_rt.WireCursor.new()
     let p_symbol: str = match try _dec_stream_ledger_stream_ticks_symbol(mut cur, in_bytes) {
         .Ok(v) => v
         .Err(_) => {
-            plasma_rt.StreamSink.close(move sink)
+            plasma_rt.RawStreamSink.fail(move raw_sink)
             std.tasks.CancelSource.close(move cancel)
             return
         }
@@ -381,7 +379,7 @@ priv fn _run_stream_ledger_stream_ticks(move job: _StreamJob_ledger_stream_ticks
     let p_count: u32 = match try _dec_stream_ledger_stream_ticks_count(mut cur, in_bytes) {
         .Ok(v) => v
         .Err(_) => {
-            plasma_rt.StreamSink.close(move sink)
+            plasma_rt.RawStreamSink.fail(move raw_sink)
             std.tasks.CancelSource.close(move cancel)
             return
         }
@@ -389,7 +387,7 @@ priv fn _run_stream_ledger_stream_ticks(move job: _StreamJob_ledger_stream_ticks
     let p_interval_ms: u64 = match try _dec_stream_ledger_stream_ticks_interval_ms(mut cur, in_bytes) {
         .Ok(v) => v
         .Err(_) => {
-            plasma_rt.StreamSink.close(move sink)
+            plasma_rt.RawStreamSink.fail(move raw_sink)
             std.tasks.CancelSource.close(move cancel)
             return
         }
@@ -397,11 +395,13 @@ priv fn _run_stream_ledger_stream_ticks(move job: _StreamJob_ledger_stream_ticks
     match try cur.expect_eof(in_bytes) {
         .Ok(()) => {}
         .Err(_) => {
-            plasma_rt.StreamSink.close(move sink)
+            plasma_rt.RawStreamSink.fail(move raw_sink)
             std.tasks.CancelSource.close(move cancel)
             return
         }
     }
+    let effective_sink = if threaded { move raw_sink } else { plasma_rt.RawStreamSink.into_nonblocking(move raw_sink) }
+    let sink = plasma_rt.StreamSink.from_raw<Candle>(move effective_sink)
     let (_, _) = plasma_rt.run_cancellable_with<plasma_rt.StreamSink<Candle>, ()>(move sink, cancel, threaded, { move _plasma_sink =>
         stream_ticks(p_symbol, p_count, p_interval_ms, _plasma_sink)
         plasma_rt.StreamSink.close(move _plasma_sink)

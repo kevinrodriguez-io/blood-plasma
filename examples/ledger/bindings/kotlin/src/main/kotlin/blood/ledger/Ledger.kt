@@ -271,33 +271,45 @@ fun streamTicks(symbol: String, count: UInt, intervalMs: ULong, capacity: UInt =
     w.writeI64(intervalMs.toLong())
     val sub = LedgerNative.ledger_stream_ticks_subscribe(w.toByteArray(), capacity.toInt())
     if (sub == 0L) { close(); return@callbackFlow }
-    val job = plasmaExecutor.submit {
-        try {
-            while (true) {
-                val frame = LedgerNative.streamNext(sub) ?: break
-                val r = PlasmaWireReader(frame)
-                val item = dec_candle(r)
-                if (trySendBlocking(item).isClosed) {
-                    LedgerNative.streamClose(sub)
-                    break
+    val started = AtomicBoolean(false)
+    val freed = AtomicBoolean(false)
+    fun freeOnce() { if (freed.compareAndSet(false, true)) LedgerNative.streamFree(sub) }
+    val job = try {
+        plasmaExecutor.submit {
+            if (!started.compareAndSet(false, true)) return@submit
+            try {
+                while (true) {
+                    val frame = LedgerNative.streamNext(sub) ?: break
+                    val r = PlasmaWireReader(frame)
+                    val item = dec_candle(r)
+                    if (trySendBlocking(item).isClosed) {
+                        LedgerNative.streamClose(sub)
+                        break
+                    }
                 }
+                close()
+            } catch (t: Throwable) {
+                close(t)
+            } finally {
+                LedgerNative.streamClose(sub)
+                freeOnce()
             }
-            close()
-        } catch (t: Throwable) {
-            close(t)
-        } finally {
-            LedgerNative.streamClose(sub)
-            LedgerNative.streamFree(sub)
         }
+    } catch (t: Throwable) {
+        LedgerNative.streamClose(sub)
+        freeOnce()
+        throw t
     }
     awaitClose {
         LedgerNative.streamClose(sub)
         job.cancel(false)
+        if (started.compareAndSet(false, true)) freeOnce()
     }
 }
 
 class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable {
     private val closed = AtomicBoolean(false)
+    internal fun isClosed(): Boolean = closed.get()
     override fun close() {
         if (closed.compareAndSet(false, true) && rawHandle != 0L) {
             LedgerNative.ledger_ledger_drop(rawHandle)
@@ -384,21 +396,26 @@ class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable 
         val wh = AtomicLong(LedgerNative.ledger_ledger_watch(rawHandle))
         if (wh.get() == 0L) { close(); return@callbackFlow }
         fun unwatchOnce() { val cur = wh.getAndSet(0L); if (cur != 0L) LedgerNative.ledger_ledger_unwatch(rawHandle, cur) }
-        trySendBlocking(events())
-        val job = plasmaExecutor.submit {
-            try {
-                while (true) {
-                    val cur = wh.get()
-                    if (cur == 0L || LedgerNative.watchNext(cur) == 0L) break
-                    if (closed.get()) break
-                    if (trySendBlocking(events()).isClosed) break
+        val job = try {
+            send(events())
+            plasmaExecutor.submit {
+                try {
+                    while (true) {
+                        val cur = wh.get()
+                        if (cur == 0L || LedgerNative.watchNext(cur) == 0L) break
+                        if (closed.get()) break
+                        if (trySendBlocking(events()).isClosed) break
+                    }
+                    close()
+                } catch (t: Throwable) {
+                    if (closed.get()) close() else close(t)
+                } finally {
+                    unwatchOnce()
                 }
-                close()
-            } catch (t: Throwable) {
-                if (closed.get()) close() else close(t)
-            } finally {
-                unwatchOnce()
             }
+        } catch (t: Throwable) {
+            unwatchOnce()
+            throw t
         }
         awaitClose {
             unwatchOnce()
@@ -412,11 +429,11 @@ class Ledger internal constructor(internal val rawHandle: Long) : AutoCloseable 
 class LedgerStore(val core: Ledger) : AutoCloseable {
     private val listeners = CopyOnWriteArrayList<(AccountSnapshot) -> Unit>()
     private val refreshLock = Any()
+    private val watchHandle = AtomicLong(LedgerNative.ledger_ledger_watch(core.rawHandle))
     @Volatile var state: AccountSnapshot = core.snapshot()
         private set
     @Volatile var revision: Long = 0L
         private set
-    private val watchHandle = AtomicLong(LedgerNative.ledger_ledger_watch(core.rawHandle))
     init {
         val whAtom = watchHandle
         val wh = whAtom.get()
@@ -426,7 +443,8 @@ class LedgerStore(val core: Ledger) : AutoCloseable {
             plasmaExecutor.submit {
                 while (LedgerNative.watchNext(wh) != 0L) {
                     val store = weakSelf.get() ?: break
-                    try { store.refreshFromPush() } catch (_: Throwable) { break }
+                    if (store.core.isClosed()) break
+                    try { store.refreshFromPush() } catch (_: Throwable) { if (store.core.isClosed()) break }
                 }
                 val cur = whAtom.getAndSet(0L)
                 if (cur != 0L) LedgerNative.ledger_ledger_unwatch(objH, cur)
@@ -434,14 +452,21 @@ class LedgerStore(val core: Ledger) : AutoCloseable {
         }
     }
 
+    fun stopObserving() {
+        val wh = watchHandle.getAndSet(0L)
+        if (wh != 0L) LedgerNative.ledger_ledger_unwatch(core.rawHandle, wh)
+    }
+
     private fun refreshFromPush() {
-        synchronized(refreshLock) {
-            val next = core.snapshot()
-            if (next == state) return
-            state = next
+        val next: AccountSnapshot = synchronized(refreshLock) {
+            if (core.isClosed()) return
+            val n = core.snapshot()
+            if (n == state) return
+            state = n
             revision += 1L
-            for (cb in listeners) cb(next)
+            n
         }
+        for (cb in listeners) cb(next)
     }
 
     fun subscribe(listener: (AccountSnapshot) -> Unit): () -> Unit {
@@ -451,12 +476,13 @@ class LedgerStore(val core: Ledger) : AutoCloseable {
     }
 
     fun refresh() {
-        synchronized(refreshLock) {
+        val next: AccountSnapshot = synchronized(refreshLock) {
             revision += 1L
-            val next = core.snapshot()
-            state = next
-            for (cb in listeners) cb(next)
+            val n = core.snapshot()
+            state = n
+            n
         }
+        for (cb in listeners) cb(next)
     }
     fun deposit(amount: Long, memo: String): Long {
         val res = core.deposit(amount, memo)
@@ -474,8 +500,7 @@ class LedgerStore(val core: Ledger) : AutoCloseable {
         return res
     }
     override fun close() {
-        val wh = watchHandle.getAndSet(0L)
-        if (wh != 0L) LedgerNative.ledger_ledger_unwatch(core.rawHandle, wh)
+        stopObserving()
         core.close()
     }
 }

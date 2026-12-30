@@ -663,7 +663,6 @@ priv fn Parser.parse_fn_sig(mut p: Parser) -> ParsedSig fails { ParseError } {
                 if e == "std.tasks.Cancelled" {
                     fails_cancelled = true
                 } else if e == "Cancelled" {
-                    fails_cancelled = true
                     bare_cancelled_fail = true
                 } else if error_type.is_empty() {
                     error_type = leaf
@@ -1006,6 +1005,7 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                             params: op_params
                             ret: sig.ret
                             error_type: sig.error_type
+                            bare_cancelled_fail: sig.bare_cancelled_fail
                             doc: join_docs(op_docs)
                         })
                         op_docs = []
@@ -1045,12 +1045,6 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                     }
                 }
             }
-            let effective_err = if sig.error_type.is_empty() && sig.bare_cancelled_fail && c.find_error("Cancelled").is_some() {
-                "Cancelled"
-            } else {
-                sig.error_type.clone()
-            }
-            let effective_cancelled = if effective_err == "Cancelled" { false } else { sig.fails_cancelled }
             if !sig.owner.is_empty() {
                 let obj_idx = ensure_object(mut c, sig.owner)
                 let kind = MethodKind.Method
@@ -1099,14 +1093,15 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                     kind
                     params: method_params
                     ret: method_ret
-                    error_type: effective_err
+                    error_type: sig.error_type
                     needs_services: sig.needs_services
                     is_async: attrs.is_async
                     uses_stream_sink
                     sink_param_pos
                     sink_is_move
                     needs_tasks: sig.needs_tasks
-                    fails_cancelled: effective_cancelled
+                    fails_cancelled: sig.fails_cancelled
+                    bare_cancelled_fail: sig.bare_cancelled_fail
                     doc
                 })
             } else {
@@ -1143,7 +1138,7 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                     name: sig.name
                     params: fn_params
                     ret: fn_ret
-                    error_type: effective_err
+                    error_type: sig.error_type
                     needs_services: sig.needs_services
                     is_async: attrs.is_async
                     is_stream: attrs.is_stream
@@ -1151,7 +1146,8 @@ priv fn parse_into_contract(sf: SourceFile, mut c: Contract, mut has_ns: bool) f
                     sink_param_pos
                     sink_is_move
                     needs_tasks: sig.needs_tasks
-                    fails_cancelled: effective_cancelled
+                    fails_cancelled: sig.fails_cancelled
+                    bare_cancelled_fail: sig.bare_cancelled_fail
                     doc
                 })
             }
@@ -1210,6 +1206,13 @@ priv fn validate_async_and_streams(c: Contract) fails { ParseError } {
                 message: "async or StreamSink function '${f.name}' cannot combine with foreign @derive(plasma_rt.Service) needs; host vtables are call-scoped and Blood Thread.spawn workers cannot provide std.Unsafe"
             }
         }
+        if f.uses_stream_sink && !f.error_type.is_empty() {
+            fail ParseError {
+                file: ""
+                line: 0
+                message: "StreamSink producer '${f.name}' cannot declare domain error '${f.error_type}' (only fails { std.tasks.Cancelled } is supported on push streams; encode item-level errors in the streamed data type or use @derive(plasma_rt.Async))"
+            }
+        }
     }
     for o in c.objects {
         for m in o.methods {
@@ -1218,6 +1221,13 @@ priv fn validate_async_and_streams(c: Contract) fails { ParseError } {
                     file: ""
                     line: 0
                     message: "async or StreamSink method '${o.name}.${m.name}' cannot combine with foreign @derive(plasma_rt.Service) needs; host vtables are call-scoped and Blood Thread.spawn workers cannot provide std.Unsafe"
+                }
+            }
+            if m.uses_stream_sink {
+                fail ParseError {
+                    file: ""
+                    line: 0
+                    message: "StreamSink<T> is not supported on object instance method '${o.name}.${m.name}' (holding an exclusive object borrow across a long-lived stream blocks concurrent reads/mutations); use a standalone @derive(plasma_rt.Stream) function with StreamSink<T> or an @derive(plasma_rt.Stream) object observer method returning T"
                 }
             }
         }

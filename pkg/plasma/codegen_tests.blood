@@ -773,19 +773,60 @@ test "Issue #3 parser validations reject invalid async/stream/service combinatio
         """, "bad8")
     assert r8.is_err()
 
-    // 9. Local @derive(plasma_rt.Error) enum named `Cancelled` is preserved (not swallowed as std.tasks.Cancelled)
-    let c_local = plasma.parse_blood_source("""
-        namespace localerr
+    // 9. Object instance StreamSink<T> method rejected (prevents full-stream exclusive object lockout)
+    let r9 = try plasma.parse_blood_source("""
+        namespace bad9
+        @derive(plasma_rt.Object)
+        pub struct Box { priv n: i64 }
+        @derive(plasma_rt.Stream)
+        pub fn Box.tail(b: Box, sink: plasma_rt.StreamSink<i64>) { let _ = sink.send(b.n) }
+        """, "bad9")
+    assert r9.is_err()
+
+    // 10. StreamSink producer with domain fails { E } rejected (only std.tasks.Cancelled is permitted)
+    let r10 = try plasma.parse_blood_source("""
+        namespace bad10
         @derive(Copy, Eq, Show, plasma_rt.Error)
-        pub enum Cancelled { UserAbort }
-        @derive(plasma_rt.Async)
-        pub fn run_local() -> i64 fails { Cancelled } { fail .UserAbort }
-        """, "localerr")?
+        pub enum StreamErr { Boom }
+        @derive(plasma_rt.Stream)
+        pub fn bad_prod(sink: plasma_rt.StreamSink<i64>) fails { StreamErr, std.tasks.Cancelled } {
+            let _ = sink.send(1)
+        }
+        """, "bad10")
+    assert r10.is_err()
+
+    // 11. Local @derive(plasma_rt.Error) enum named `Cancelled` works across forward declarations,
+    // multi-file packages, service ops, AND combined `fails { Cancelled, std.tasks.Cancelled }`!
+    let c_local = plasma.parse_blood_files([
+        plasma.SourceFile { path: "a_fns.blood", content: """
+            namespace localerr
+            @derive(plasma_rt.Service)
+            pub service Hooks {
+                fn check() -> i64 fails { Cancelled }
+            }
+            @derive(plasma_rt.Export)
+            pub fn sync_local() -> i64 fails { Cancelled } { fail .UserAbort }
+            @derive(plasma_rt.Async)
+            pub fn run_local() -> i64 fails { Cancelled } { fail .UserAbort }
+            @derive(plasma_rt.Async)
+            pub fn run_both() -> i64 needs { std.tasks.Tasks } fails { Cancelled, std.tasks.Cancelled } { fail .UserAbort }
+            """ },
+        plasma.SourceFile { path: "b_errors.blood", content: """
+            namespace localerr
+            @derive(Copy, Eq, Show, plasma_rt.Error)
+            pub enum Cancelled { UserAbort }
+            """ },
+    ], "localerr")?
+    assert c_local.services[0].ops[0].error_type == "Cancelled"
     assert c_local.functions[0].error_type == "Cancelled"
-    assert c_local.functions[0].fails_cancelled == false
+    assert c_local.functions[0].pass_mode == .Wire
+    assert c_local.functions[1].error_type == "Cancelled"
+    assert c_local.functions[1].fails_cancelled == false
+    assert c_local.functions[2].error_type == "Cancelled"
+    assert c_local.functions[2].fails_cancelled == true
 }
 
-test "Issue #3 adversarial review hardening: SharedObjectBox, async ctors, watch ABI diff, and backend safety" {
+test "Issue #3 adversarial review hardening: SharedObjectBox, async ctors, watch ABI diff, Unit streams, and backend safety" {
     let src_v1 = """
         namespace vaultx
 
@@ -820,8 +861,14 @@ test "Issue #3 adversarial review hardening: SharedObjectBox, async ctors, watch
         pub fn Vault.snapshot(v: Vault) -> i64 { v.count }
 
         @derive(plasma_rt.Stream)
-        pub fn Vault.tail(v: Vault, sink: plasma_rt.StreamSink<i64>) needs { std.tasks.Tasks } {
-            let _ = sink.send(v.count)
+        pub fn Vault.pings(v: Vault) {}
+
+        @derive(plasma_rt.Async)
+        pub fn sum_async_slice(xs: [i64], ctx: i64, ct: i64, options: i64) -> i64 needs { std.tasks.Tasks } { 0 }
+
+        @derive(plasma_rt.Stream)
+        pub fn pulse_unit(capacity: u32, ctx: u32, ct: u32, options: u32, sink: plasma_rt.StreamSink<()>) needs { std.tasks.Tasks } {
+            let _ = sink.send(())
         }
 
         @derive(plasma_rt.Async)
@@ -857,11 +904,15 @@ test "Issue #3 adversarial review hardening: SharedObjectBox, async ctors, watch
     let m = plasma.lower_contract(c)
     assert m.objects[0].has_async_or_sink == true
     assert m.objects[0].has_watch == true
+    // Direct getter on a SharedObjectBox object is automatically promoted to Wire so .Busy/.Invalid never return silent 0
+    for lm in m.objects[0].methods {
+        if lm.def.name == "snapshot" { assert lm.def.pass_mode == .Wire }
+    }
 
     provide { std.sys.MemFs } {
         let _ = write_bundle(c, "/vxout", ["all"], true)?
 
-        // Blood glue: SharedObjectBox deferred drop, async ctor unboxed cancel guard, Ok-gated notify
+        // Blood glue: SharedObjectBox deferred drop, async ctor unboxed cancel guard, Ok-gated notify, RawStreamSink.fail
         let bf = std.sys.Fs.read_text("/vxout/blood/vaultx_plasma_ffi.blood")?
         assert !bf.contains("std.Unsafe")
         assert bf.contains("plasma_rt.handle_new_shared_obj(move obj)")
@@ -872,60 +923,95 @@ test "Issue #3 adversarial review hardening: SharedObjectBox, async ctors, watch
         assert bf.contains("plasma_rt.shared_obj_notify<Vault>(handle)")
         assert bf.contains("run_cancellable<Option<Result<Vault, VaultErr>>>")
         assert bf.contains("w.write_u64(plasma_rt.handle_new_shared_obj(move val))")
+        assert bf.contains("plasma_rt.RawStreamSink.fail(move raw_sink)")
 
         // C11: STREAM_POLL_ERROR
         let ch = std.sys.Fs.read_text("/vxout/c/vaultx.h")?
         assert ch.contains("#define PLASMA_STREAM_POLL_ERROR 3u")
 
-        // C++23: mutex state machine in AsyncTask + STREAM_POLL_ERROR
+        // C++23: mutex state machine in AsyncTask, PushStream<std::monostate> (never PushStream<void>), collision-safe capacity
         let cpp = std.sys.Fs.read_text("/vxout/cpp/vaultx.hpp")?
         assert cpp.contains("mutable std::mutex mu_")
         assert cpp.contains("PLASMA_STREAM_POLL_ERROR")
+        assert cpp.contains("PushStream<std::monostate>")
+        assert !cpp.contains("PushStream<void>")
+        assert cpp.contains("uint32_t stream_capacity = 64u")
 
-        // Rust: NoError, AtomicU64, catch_unwind, Condvar in block_on
+        // Rust: NoError, AtomicU64, catch_unwind, Condvar, Builder::new().spawn, JoinHandle waiter, stream_capacity
         let rs = std.sys.Fs.read_text("/vxout/rust/lib.rs")?
         assert rs.contains("pub struct NoError")
         assert rs.contains("AtomicU64::new(")
         assert rs.contains("std::panic::catch_unwind")
         assert rs.contains("Condvar::new()")
+        assert rs.contains("std::thread::Builder::new().spawn")
+        assert rs.contains("waiter: Option<std::thread::JoinHandle<()>>")
+        assert rs.contains("stream_capacity: u32")
 
-        // Swift 6: unfolding bounded AsyncStream, snapshotRawHandle, refreshFromPush
+        // Swift 6: unfolding bounded AsyncStream, lazy eventsStream, _trySnapshot, PlasmaAsyncDoneFlag, closeAndFreeAsync, streamCapacity
         let sw = std.sys.Fs.read_text("/vxout/swift/Sources/VaultxPlasma/Vaultx.swift")?
-        assert sw.contains("AsyncStream<Int64>(unfolding:")
+        assert sw.contains("AsyncStream<Void>(unfolding:")
+        assert sw.contains("AsyncStream<Void>(unfolding: { [weak self] in")
         assert sw.contains("snapshotRawHandle()")
-        assert sw.contains("refreshFromPush()")
+        assert sw.contains("internal func _trySnapshot()")
+        assert sw.contains("guard let next = core._trySnapshot() else { return }")
+        assert sw.contains("PlasmaAsyncDoneFlag")
+        assert sw.contains("closeAndFreeAsync()")
+        assert sw.contains("streamCapacity: UInt32 = 64")
 
-        // Kotlin & JNI: AtomicLong, WeakReference, refreshFromPush, STREAM_POLL_ERROR
+        // Kotlin & JNI: send() in eventsFlow, started/freeOnce, dropCreatedIfLeaked, stopObserving, streamCapacity
         let kt = std.sys.Fs.read_text("/vxout/kotlin/src/main/kotlin/blood/vaultx/Vaultx.kt")?
         assert kt.contains("AtomicLong")
         assert kt.contains("WeakReference")
-        assert kt.contains("refreshFromPush()")
+        assert kt.contains("send(pings())")
+        assert kt.contains("dropCreatedIfLeaked()")
+        assert kt.contains("if (started.compareAndSet(false, true)) freeOnce()")
+        assert kt.contains("fun stopObserving()")
+        assert kt.contains("streamCapacity: UInt = 64u")
         let jni = std.sys.Fs.read_text("/vxout/kotlin/jni/vaultx_jni.c")?
         assert jni.contains("PLASMA_STREAM_POLL_ERROR")
 
-        // Python: shield cancellation drain + lazy async def stream method
+        // Python: shield cancellation drain, aclose() propagation, run_in_executor stream_free, create_vault_open, stream_capacity
         let py = std.sys.Fs.read_text("/vxout/python/vaultx.py")?
         assert py.contains("asyncio.shield(fut)")
-        assert py.contains("async def tail(self, capacity: int = 64)")
+        assert py.contains("await _it.aclose()")
+        assert py.contains("self._lib.vaultx_stream_free")
+        assert py.contains("async def create_vault_open(")
+        assert py.contains("stream_capacity: int = 64")
 
-        // C#: NO class-level unsafe on PlasmaTransport or Vault (prevents CS4004 on await)
+        // C#: NO class-level unsafe, ReadOnlyMemory<long> (no CS4012), IAsyncEnumerable<PlasmaUnit> (no CS1547), RunBlocking, collision-safe params
         let cs = std.sys.Fs.read_text("/vxout/csharp/Vaultx.cs")?
         assert !cs.contains("static unsafe class PlasmaTransport")
         assert !cs.contains("sealed unsafe class Vault")
-        assert cs.contains("ThrowIfCancellationRequested()")
+        assert !cs.contains("IAsyncEnumerable<void>")
+        assert cs.contains("IAsyncEnumerable<PlasmaUnit>")
+        assert cs.contains("ReadOnlyMemory<long> xs")
+        assert cs.contains("TaskCreationOptions.LongRunning")
+        assert cs.contains("uint streamCapacity = 64u")
+        assert cs.contains("CancellationToken cancellationToken = default")
 
-        // Go: context.AfterFunc + secondary constructor naming NewVaultOpen
+        // Go: atomic.Uint64 handle, newVaultHandle, context.AfterFunc, <-chan struct{}, collision-safe plasmaCtx/streamCapacity
         let go = std.sys.Fs.read_text("/vxout/go/vaultx.go")?
+        assert go.contains("handle atomic.Uint64")
+        assert go.contains("func newVaultHandle(")
         assert go.contains("context.AfterFunc")
         assert go.contains("func NewVaultOpen(")
+        assert go.contains("<-chan struct{}")
+        assert go.contains("plasmaCtx context.Context")
+        assert go.contains("streamCapacity uint32")
 
-        // TS: consumed guard in drainAsync + status/frame object from tryNextStreamFrame
+        // TS & ESM: unique createVaultOpen, deferred microtask before callAsyncStart, status === 0 yield, plasmaOptions
         let ts = std.sys.Fs.read_text("/vxout/ts/vaultx.ts")?
         assert ts.contains("let consumed = false")
         assert ts.contains("status: number; frame: Uint8Array | null")
+        assert ts.contains("async createVaultOpen(")
+        assert ts.contains("if (polled.status === 0)")
+        assert ts.contains("plasmaOptions?: { signal?: AbortSignal")
 
-        // WIT: static async func for async constructor
+        // WIT: owned handle on async constructor (NOT borrow<vault>) and payload-less `-> stream;` (NOT `stream<_>`)
         let wit = std.sys.Fs.read_text("/vxout/wit/vaultx.wit")?
-        assert wit.contains("open: static async func(")
+        assert wit.contains("open: static async func(seed: s64) -> result<vault, vault-err>;")
+        assert !wit.contains("borrow<vault>")
+        assert wit.contains("-> stream;")
+        assert !wit.contains("stream<_>")
     }
 }

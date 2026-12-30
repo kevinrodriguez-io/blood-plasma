@@ -159,12 +159,33 @@ with lib.create_ledger("Dave", 1000) as acct:
         _unused_stream = lib.stream_ticks("UNUSED", 1000, 50, capacity=2)
         del _unused_stream
 
-        t1 = time.monotonic()
-        agen = lib.stream_ticks("LONG", 1000, 50, capacity=2)
-        first = await anext(agen)
-        assert first.ts == 1
-        await agen.aclose()
-        assert time.monotonic() - t1 < 2.0
+        # Verify aclose() synchronously tears down the inner _iter_stream (stream_close + stream_free)
+        closed_subs: list[int] = []
+        orig_iter_stream = lib._iter_stream
+        async def _tracking_iter_stream(sub_handle: int, decode_fn):
+            inner = orig_iter_stream(sub_handle, decode_fn)
+            try:
+                async for it in inner:
+                    yield it
+            finally:
+                await inner.aclose()
+                closed_subs.append(sub_handle)
+        lib._iter_stream = _tracking_iter_stream  # type: ignore[method-assign]
+        try:
+            t1 = time.monotonic()
+            agen = lib.stream_ticks("LONG", 1000, 50, capacity=2)
+            first = await anext(agen)
+            assert first.ts == 1
+            assert closed_subs == []
+            await agen.aclose()
+            assert len(closed_subs) == 1, f"expected synchronous aclose teardown, got {closed_subs}"
+            assert time.monotonic() - t1 < 2.0
+        finally:
+            lib._iter_stream = orig_iter_stream  # type: ignore[method-assign]
+
+        # Un-iterated events_stream() must not leak a watcher
+        _unused_ev = acct.events_stream()
+        del _unused_ev
 
         received: list[int] = []
         async def reader() -> None:

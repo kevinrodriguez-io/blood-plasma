@@ -142,8 +142,16 @@ private func plasmaTryCallWire(_ invoke: (UnsafeMutablePointer<UInt8>, Int, Unsa
 {{/if}}
 {{#if has_async}}
 
+private final class PlasmaAsyncDoneFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func markDone() { lock.lock(); done = true; lock.unlock() }
+    var isDone: Bool { lock.lock(); defer { lock.unlock() }; return done }
+}
+
 private func plasmaAwaitAsync(_ handle: UInt64) async throws -> [UInt8] {
     guard handle != 0 else { throw PlasmaRuntimeError.ffiStatus(3) }
+    let doneFlag = PlasmaAsyncDoneFlag()
     return try await withTaskCancellationHandler {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[UInt8], Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -151,6 +159,7 @@ private func plasmaAwaitAsync(_ handle: UInt64) async throws -> [UInt8] {
                 var spill: UInt64 = 0
                 let (st, bytes): (UInt32, [UInt8]) = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { scratch in
                     let s = {{pfx}}_async_await(handle, scratch.baseAddress, scratch.count, &written, &spill)
+                    doneFlag.markDone()
                     if s != 0 {
                         if spill != 0 { _ = {{pfx}}_buf_free(spill) }
                         return (s, [])
@@ -174,7 +183,9 @@ private func plasmaAwaitAsync(_ handle: UInt64) async throws -> [UInt8] {
             }
         }
     } onCancel: {
-        _ = {{pfx}}_async_cancel(handle)
+        if !doneFlag.isDone {
+            _ = {{pfx}}_async_cancel(handle)
+        }
     }
 }
 {{/if}}
@@ -201,16 +212,21 @@ private final class PlasmaStreamToken: @unchecked Sendable {
         if shouldClose { _ = {{pfx}}_stream_close(subHandle) }
     }
 
-    func closeAndFree() {
+    func closeAndFreeAsync() {
         close()
         lock.lock()
         let shouldFree = !freed && subHandle != 0
         freed = true
+        let h = subHandle
         lock.unlock()
-        if shouldFree { _ = {{pfx}}_stream_free(subHandle) }
+        if shouldFree {
+            DispatchQueue.global(qos: .utility).async {
+                _ = {{pfx}}_stream_free(h)
+            }
+        }
     }
 
-    deinit { closeAndFree() }
+    deinit { closeAndFreeAsync() }
 }
 
 private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
@@ -218,6 +234,10 @@ private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
     var spill: UInt64 = 0
     return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { scratch in
         let st = {{pfx}}_stream_next(subHandle, scratch.baseAddress, scratch.count, &written, &spill)
+        if st == 3 {
+            if spill != 0 { _ = {{pfx}}_buf_free(spill) }
+            fatalError("Blood Plasma stream error (status 3)")
+        }
         if st != 1 {
             if spill != 0 { _ = {{pfx}}_buf_free(spill) }
             return nil
@@ -870,7 +890,7 @@ priv fn emit_swift_async_body(mut w: CodeWriter, sym: str, params: Vec<ParamDef>
     }
 }
 
-priv fn emit_swift_sink_stream_body(mut w: CodeWriter, _m: LoweredModule, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_pfx: str, item_ty: TypeRef) {
+priv fn emit_swift_sink_stream_body(mut w: CodeWriter, _m: LoweredModule, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_pfx: str, item_ty: TypeRef, cap_param: str) {
     let wdecl = if params.is_empty() { "let" } else { "var" }
     let vt_args = swift_vtable_c_args(svcs)
     let vt_pfx = if vt_args.is_empty() { "" } else { "${vt_args}, " }
@@ -878,12 +898,12 @@ priv fn emit_swift_sink_stream_body(mut w: CodeWriter, _m: LoweredModule, sym: s
     for p in params { emit_swift_write(mut w, to_camel(p.name), p.ty, 0) }
     if svcs.is_empty() {
         w.open("let subHandle: UInt64 = w.bytes.withUnsafeBufferPointer { inBuf in")
-        w.line("${sym}_subscribe(${handle_pfx}inBuf.baseAddress, inBuf.count, capacity)")
+        w.line("${sym}_subscribe(${handle_pfx}inBuf.baseAddress, inBuf.count, ${cap_param})")
         w.close("}")
     } else {
         emit_swift_service_open(mut w, svcs, "let subHandle: UInt64 = ", "UInt64")
         w.open("w.bytes.withUnsafeBufferPointer { inBuf in")
-        w.line("${sym}_subscribe(${handle_pfx}${vt_pfx}inBuf.baseAddress, inBuf.count, capacity)")
+        w.line("${sym}_subscribe(${handle_pfx}${vt_pfx}inBuf.baseAddress, inBuf.count, ${cap_param})")
         w.close("}")
         emit_swift_service_close(mut w, svcs)
     }
@@ -898,9 +918,14 @@ priv fn emit_swift_sink_stream_body(mut w: CodeWriter, _m: LoweredModule, sym: s
     w.line("cont.resume(returning: nil)")
     w.line("return")
     w.close("}")
-    w.line("var r = PlasmaWireReader(bytes: frame)")
-    w.line("let item: ${swift_type(item_ty)} = ${swift_read_expr_bang(item_ty)}")
-    w.line("cont.resume(returning: item)")
+    if item_ty.kind == .Unit {
+        w.line("_ = frame")
+        w.line("cont.resume(returning: ())")
+    } else {
+        w.line("var r = PlasmaWireReader(bytes: frame)")
+        w.line("let item: ${swift_type(item_ty)} = ${swift_read_expr_bang(item_ty)}")
+        w.line("cont.resume(returning: item)")
+    }
     w.close("}")
     w.close("}")
     w.dedent()
@@ -918,9 +943,10 @@ priv fn emit_swift_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     if lf.uses_stream_sink {
         let base_ps = swift_param_sig_with_svcs(f.params, lf.svcs)
         let sep = if base_ps.is_empty() { "" } else { ", " }
+        let cap_p = safe_injected_param(f.params, "capacity", "streamCapacity")
         w.line("/// Zero-polling push-driven bounded `AsyncStream` backed by Blood `StreamSink<${swift_type(f.ret)}>`.")
-        w.open("public func ${to_camel(f.name)}(${base_ps}${sep}capacity: UInt32 = 64) -> AsyncStream<${swift_type(f.ret)}> {")
-        emit_swift_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret)
+        w.open("public func ${to_camel(f.name)}(${base_ps}${sep}${cap_p}: UInt32 = 64) -> AsyncStream<${swift_type(f.ret)}> {")
+        emit_swift_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret, cap_p)
         w.close("}")
         w.blank()
         return
@@ -955,15 +981,38 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
     if lo.has_watch {
         w.open("private final class PlasmaWatchToken_${lo.name}: @unchecked Sendable {")
         w.line("private let lock = NSLock()")
-        w.line("private let objHandle: UInt64")
+        w.line("private var objHandle: UInt64")
         w.line("private var watchHandle: UInt64")
+        w.line("private var started: Bool")
+        w.line("private var stopped = false")
         w.open("init(objHandle: UInt64, watchHandle: UInt64) {")
         w.line("self.objHandle = objHandle")
         w.line("self.watchHandle = watchHandle")
+        w.line("self.started = true")
+        w.close("}")
+        w.open("init() {")
+        w.line("self.objHandle = 0")
+        w.line("self.watchHandle = 0")
+        w.line("self.started = false")
+        w.close("}")
+        w.open("func ensureStarted(obj: ${lo.name}) -> (first: Bool, watchHandle: UInt64) {")
+        w.line("lock.lock(); defer { lock.unlock() }")
+        w.line("if stopped { return (false, 0) }")
+        w.open("if !started {")
+        w.line("started = true")
+        w.line("let h = obj.snapshotRawHandle()")
+        w.line("guard h != 0 else { stopped = true; return (false, 0) }")
+        w.line("let wh = ${lo.watch_sym}(h)")
+        w.line("guard wh != 0 else { stopped = true; return (false, 0) }")
+        w.line("objHandle = h")
+        w.line("watchHandle = wh")
+        w.line("return (true, wh)")
+        w.close("}")
+        w.line("return (false, watchHandle)")
         w.close("}")
         w.open("func stop() {")
-        w.line("lock.lock(); let wh = watchHandle; watchHandle = 0; lock.unlock()")
-        w.line("if wh != 0 { _ = ${lo.unwatch_sym}(objHandle, wh) }")
+        w.line("lock.lock(); stopped = true; let oh = objHandle; let wh = watchHandle; watchHandle = 0; lock.unlock()")
+        w.line("if wh != 0 { _ = ${lo.unwatch_sym}(oh, wh) }")
         w.close("}")
         w.line("deinit { stop() }")
         w.close("}")
@@ -1010,10 +1059,11 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
         } else if lm.uses_stream_sink {
             let mname = to_camel(md.name)
             let sep = if ps.is_empty() { "" } else { ", " }
+            let cap_p = safe_injected_param(md.params, "capacity", "streamCapacity")
             w.line("/// Zero-polling push-driven bounded `AsyncStream` backed by Blood `StreamSink`.")
-            w.open("public func ${mname}(${ps}${sep}capacity: UInt32 = 64) -> AsyncStream<${swift_type(md.ret)}> {")
+            w.open("public func ${mname}(${ps}${sep}${cap_p}: UInt32 = 64) -> AsyncStream<${swift_type(md.ret)}> {")
             w.line("let h = snapshotRawHandle()")
-            emit_swift_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "h, ", md.ret)
+            emit_swift_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "h, ", md.ret, cap_p)
             w.close("}")
         } else if md.kind == .Stream {
             let item_ty = swift_type(md.ret)
@@ -1033,31 +1083,34 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
                 nc_cnt += 1
             }
             let next_call_s = next_call.finish()
-            w.line("/// Zero-polling push-driven `AsyncStream` woken immediately on every Blood mutation.")
+            w.line("/// Lazy zero-polling push-driven `AsyncStream` woken immediately on every Blood mutation.")
             w.open("public func ${mname}Stream(${ps}) -> AsyncStream<${item_ty}> {")
-            w.line("let objHandle = snapshotRawHandle()")
-            w.line("let watchHandle = ${lo.watch_sym}(objHandle)")
-            w.open("return AsyncStream { continuation in")
-            w.open("guard watchHandle != 0 else {")
-            w.line("continuation.finish()")
-            w.line("return")
+            w.line("let token = PlasmaWatchToken_${lo.name}()")
+            w.open("return AsyncStream<${item_ty}>(unfolding: { [weak self] in")
+            w.line("guard let self else { token.stop(); return nil }")
+            w.line("let (isFirst, wh) = token.ensureStarted(obj: self)")
+            w.line("guard wh != 0 else { return nil }")
+            w.open("if isFirst {")
+            w.line("guard let initial = self.${mname}Next(${next_call_s}) else { token.stop(); return nil }")
+            w.line("return initial")
             w.close("}")
-            w.line("let token = PlasmaWatchToken_${lo.name}(objHandle: objHandle, watchHandle: watchHandle)")
-            w.open("if let initial = self.${mname}Next(${next_call_s}) {")
-            w.line("continuation.yield(initial)")
-            w.close("}")
-            w.open("continuation.onTermination = { _ in")
-            w.line("token.stop()")
-            w.close("}")
+            w.open("let rev: UInt64 = await withTaskCancellationHandler {")
+            w.open("await withCheckedContinuation { (cont: CheckedContinuation<UInt64, Never>) in")
             w.open("DispatchQueue.global(qos: .userInitiated).async {")
-            w.open("while ${m.sym_watch_next}(watchHandle) != 0 {")
-            w.line("guard let item = self.${mname}Next(${next_call_s}) else { break }")
-            w.line("if case .terminated = continuation.yield(item) { break }")
+            w.line("cont.resume(returning: ${m.sym_watch_next}(wh))")
             w.close("}")
+            w.close("}")
+            w.dedent()
+            w.open("} onCancel: {")
             w.line("token.stop()")
-            w.line("continuation.finish()")
             w.close("}")
-            w.close("}")
+            w.line("guard rev != 0 else { token.stop(); return nil }")
+            w.line("guard let item = self.${mname}Next(${next_call_s}) else { token.stop(); return nil }")
+            w.line("return item")
+            w.dedent()
+            w.open("}, onCancel: {")
+            w.line("token.stop()")
+            w.close("})")
             w.close("}")
             w.open("public func ${mname}Next(${ps}) -> ${item_ty}? {")
             w.line("let h = snapshotRawHandle()")
@@ -1076,10 +1129,15 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
                 w.close("}")
                 emit_swift_service_close(mut w, lm.svcs)
             }
-            w.line("guard let outBytes = outBytesOpt, !outBytes.isEmpty else { return nil }")
-            w.line("var r = PlasmaWireReader(bytes: outBytes)")
-            if lm.has_error { w.line("if try! r.readU8() != 0 { return nil }") }
-            w.line("return ${swift_read_expr_bang(md.ret)}")
+            w.line("guard let outBytes = outBytesOpt else { return nil }")
+            if lm.has_error || !lm.is_void {
+                w.line("var r = PlasmaWireReader(bytes: outBytes)")
+                if lm.has_error { w.line("guard !outBytes.isEmpty, (try? r.readU8()) == 0 else { return nil }") }
+                if !lm.is_void { w.line("return ${swift_read_expr_bang(md.ret)}") } else { w.line("return ()") }
+            } else {
+                w.line("_ = outBytes")
+                w.line("return ()")
+            }
             w.close("}")
         } else {
             let rt = if lm.is_void { "" } else { " -> ${swift_type(md.ret)}" }
@@ -1106,6 +1164,31 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
         }
         w.blank()
     }
+    if o.observable && lo.has_snapshot && lo.has_watch {
+        let snap_ty = swift_type(lo.snapshot_ret)
+        let snap_sym = ""
+        let snap_is_wire = true
+        for lm in lo.methods {
+            if lm.def.name == lo.snapshot_name && lm.def.kind == .Method {
+                snap_sym = lm.def.c_symbol.clone()
+                snap_is_wire = lm.def.pass_mode == .Wire
+            }
+        }
+        w.open("internal func _trySnapshot() -> ${snap_ty}? {")
+        w.line("let h = snapshotRawHandle()")
+        w.line("guard h != 0 else { return nil }")
+        if snap_is_wire {
+            w.open("guard let outBytes = plasmaTryCallWire({ o, cap, wr, sp in ${snap_sym}(h, nil, 0, o, cap, wr, sp) }) else {")
+            w.line("return nil")
+            w.close("}")
+            w.line("var r = PlasmaWireReader(bytes: outBytes)")
+            w.line("return ${swift_read_expr_bang(lo.snapshot_ret)}")
+        } else {
+            w.line("return ${to_camel(lo.snapshot_name)}()")
+        }
+        w.close("}")
+        w.blank()
+    }
     w.close("}")
     w.blank()
 
@@ -1126,13 +1209,16 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
         w.blank()
         w.open("public init(core: ${lo.name}) {")
         w.line("self.core = core")
-        if !snap_ty.is_empty() { w.line("self.state = core.${snap_name}()") }
         if lo.has_watch {
+            // Register watcher BEFORE taking the initial snapshot so no concurrent mutation is lost
             w.line("let objHandle = core.snapshotRawHandle()")
             w.line("let wh = ${lo.watch_sym}(objHandle)")
-            w.open("if wh != 0 {")
-            w.line("let token = PlasmaWatchToken_${lo.name}(objHandle: objHandle, watchHandle: wh)")
+            w.line("let token = wh != 0 ? PlasmaWatchToken_${lo.name}(objHandle: objHandle, watchHandle: wh) : nil")
             w.line("self.watchToken = token")
+        }
+        if !snap_ty.is_empty() { w.line("self.state = core.${snap_name}()") }
+        if lo.has_watch {
+            w.open("if let token, wh != 0 {")
             w.open("DispatchQueue.global(qos: .userInitiated).async { [weak self, weak token] in")
             w.open("while ${m.sym_watch_next}(wh) != 0 {")
             w.line("guard let store = self else { break }")
@@ -1140,9 +1226,6 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
             w.close("}")
             w.line("token?.stop()")
             w.close("}")
-            w.dedent()
-            w.open("} else {")
-            w.line("self.watchToken = nil")
             w.close("}")
         }
         w.close("}")
@@ -1152,11 +1235,12 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
             w.line("public func stopObserving() { watchToken?.stop() }")
             w.blank()
             w.open("private func refreshFromPush() {")
-            w.line("guard core.snapshotRawHandle() != 0 else { return }")
             if !snap_ty.is_empty() {
-                w.line("let next = core.${snap_name}()")
+                w.line("guard let next = core._trySnapshot() else { return }")
                 w.line("if next == self.state { return }")
                 w.line("self.state = next")
+            } else {
+                w.line("guard core.snapshotRawHandle() != 0 else { return }")
             }
             w.line("self.revision &+= 1")
             w.close("}")

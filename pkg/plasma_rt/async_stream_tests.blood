@@ -265,3 +265,52 @@ test "SharedObjectBox deferred drop succeeds while taken and tears down cleanly 
         .Invalid => assert false
     }
 }
+
+test "non-blocking WASM32 inline StreamSink overflows cleanly in exact FIFO order without truncation" {
+    let (owner, raw_sink, worker_cancel) = stream_channel_open(2u32)
+    let nb = RawStreamSink.into_nonblocking(move raw_sink)
+    let sink = StreamSink.from_raw<u64>(move nb)
+    // Push 10 items into a capacity-2 non-blocking sink (WASM32 inline path): NONE may be dropped!
+    for i in 1..=10u64 {
+        assert sink.send(i * 10) == true
+    }
+    StreamSink.close(move sink)
+    std.tasks.CancelSource.close(move worker_cancel)
+
+    let sub = stream_register(move owner, .None)
+    assert sub != 0
+    let got: Vec<u64> = []
+    let scratch: [u8; 64] = [0; 64]
+    while true {
+        let written: u64 = 0
+        let spill: u64 = 0
+        let st = stream_try_next(sub, mut scratch, mut written, mut spill)
+        if st == STREAM_POLL_ITEM {
+            let cur = WireCursor.new()
+            got.push(cur.read_u64(scratch[0..written])?)
+        } else {
+            assert st == STREAM_POLL_CLOSED
+            break
+        }
+    }
+    assert got.len() == 10
+    assert got[0] == 10
+    assert got[2] == 30
+    assert got[9] == 100
+    assert stream_free(sub) == true
+}
+
+test "RawStreamSink.fail surfaces STREAM_POLL_ERROR instead of silent EOF" {
+    let (owner, raw_sink, worker_cancel) = stream_channel_open(2u32)
+    RawStreamSink.fail(move raw_sink)
+    std.tasks.CancelSource.close(move worker_cancel)
+
+    let sub = stream_register(move owner, .None)
+    assert sub != 0
+    let scratch: [u8; 64] = [0; 64]
+    let written: u64 = 0
+    let spill: u64 = 0
+    assert stream_next(sub, mut scratch, mut written, mut spill) == STREAM_POLL_ERROR
+    assert stream_next(sub, mut scratch, mut written, mut spill) == STREAM_POLL_CLOSED
+    assert stream_free(sub) == true
+}

@@ -82,6 +82,9 @@ internal static class PlasmaHelpers
     }
 }
 
+{{#if has_streams}}
+public readonly record struct PlasmaUnit;
+{{/if}}
 internal static class PlasmaTransport
 {
     public unsafe delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
@@ -101,6 +104,8 @@ internal static class PlasmaTransport
             return outArr;
         }
     }
+    public static Task<T> RunBlocking<T>(Func<T> fn) =>
+        Task.Factory.StartNew(fn, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 {{#if has_async}}
     public unsafe delegate ulong AsyncStarter(byte* inPtr, nuint inLen);
     public static unsafe ulong StartAsync(ReadOnlySpan<byte> input, AsyncStarter starter)
@@ -128,7 +133,7 @@ internal static class PlasmaTransport
         if (handle == 0) throw new InvalidOperationException("Blood Plasma async start failed");
         var doneFlag = new int[1];
         using var reg = ct.Register(() => { if (Volatile.Read(ref doneFlag[0]) == 0) {{mod_pascal}}Plasma.Native.{{pfx}}_async_cancel(handle); });
-        return await Task.Run(() => AwaitAsyncBlocking(handle, doneFlag, ct)).ConfigureAwait(false);
+        return await RunBlocking(() => AwaitAsyncBlocking(handle, doneFlag, ct)).ConfigureAwait(false);
     }
 {{/if}}
 {{#if has_sink_streams}}
@@ -627,6 +632,26 @@ priv fn cs_param_sig(params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
+priv fn cs_async_type(t: TypeRef) -> str {
+    if t.kind == .Slice && t.args.len() > 0 {
+        return "ReadOnlyMemory<${cs_type(t.args[0])}>"
+    }
+    cs_type(t)
+}
+
+priv fn cs_stream_elem_type(t: TypeRef) -> str {
+    if t.kind == .Unit { return "PlasmaUnit" }
+    cs_type(t)
+}
+
+priv fn cs_async_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    let cnt: u64 = 0
+    for p in params { if cnt > 0 { b.push_str(", ") }; b.push_str("${cs_async_type(p.ty)} ${to_camel(p.name)}"); cnt += 1 }
+    for s in svcs { if cnt > 0 { b.push_str(", ") }; b.push_str("I${s} ${to_camel(s)}"); cnt += 1 }
+    b.finish()
+}
+
 priv fn cs_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
     let b = std.text.Builder.new()
     let cnt: u64 = 0
@@ -736,10 +761,13 @@ priv fn emit_cs_stream_sub_helper(mut w: CodeWriter, native_pfx: str, sym: str, 
     }
 }
 
-priv fn emit_cs_async_body(mut w: CodeWriter, sym: str, params: Vec<ParamDef>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
-    w.line("ct.ThrowIfCancellationRequested();")
+priv fn emit_cs_async_body(mut w: CodeWriter, sym: str, params: Vec<ParamDef>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str, ct_param: str) {
+    w.line("${ct_param}.ThrowIfCancellationRequested();")
     w.line("var w = new PlasmaWireWriter();")
-    for p in params { emit_cs_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params {
+        let pexpr = if p.ty.kind == .Slice { "${to_camel(p.name)}.Span" } else { to_camel(p.name) }
+        emit_cs_write(mut w, pexpr, p.ty, 0)
+    }
     if handle_expr.is_empty() {
         w.line("ulong asyncHandle = _Start_${sym}(w.AsSpan());")
     } else {
@@ -747,10 +775,10 @@ priv fn emit_cs_async_body(mut w: CodeWriter, sym: str, params: Vec<ParamDef>, h
     }
     let needs_bytes = !ctor_cls.is_empty() || ret.kind != .Unit || !error_type.is_empty()
     if !needs_bytes {
-        w.line("_ = await PlasmaTransport.AwaitAsync(asyncHandle, ct).ConfigureAwait(false);")
+        w.line("_ = await PlasmaTransport.AwaitAsync(asyncHandle, ${ct_param}).ConfigureAwait(false);")
         return
     }
-    w.line("var bytes = await PlasmaTransport.AwaitAsync(asyncHandle, ct).ConfigureAwait(false);")
+    w.line("var bytes = await PlasmaTransport.AwaitAsync(asyncHandle, ${ct_param}).ConfigureAwait(false);")
     if !ctor_cls.is_empty() {
         w.open("static ${ctor_cls} Decode(byte[] data) {")
         w.line("var r = new PlasmaWireReader(data);")
@@ -774,30 +802,40 @@ priv fn emit_cs_async_body(mut w: CodeWriter, sym: str, params: Vec<ParamDef>, h
     }
 }
 
-priv fn emit_cs_sink_stream_body(mut w: CodeWriter, m: LoweredModule, native_pfx: str, sym: str, params: Vec<ParamDef>, handle_expr: str, item_ty: TypeRef) {
-    w.line("ct.ThrowIfCancellationRequested();")
+priv fn emit_cs_sink_stream_body(mut w: CodeWriter, m: LoweredModule, native_pfx: str, sym: str, params: Vec<ParamDef>, handle_expr: str, item_ty: TypeRef, cap_param: str, ct_param: str) {
+    let elem_ty = cs_stream_elem_type(item_ty)
+    w.line("${ct_param}.ThrowIfCancellationRequested();")
     w.line("var w = new PlasmaWireWriter();")
-    for p in params { emit_cs_write(mut w, to_camel(p.name), p.ty, 0) }
+    for p in params {
+        let pexpr = if p.ty.kind == .Slice { "${to_camel(p.name)}.Span" } else { to_camel(p.name) }
+        emit_cs_write(mut w, pexpr, p.ty, 0)
+    }
     if handle_expr.is_empty() {
-        w.line("ulong sub = _Sub_${sym}(w.AsSpan(), capacity);")
+        w.line("ulong sub = _Sub_${sym}(w.AsSpan(), ${cap_param});")
     } else {
-        w.line("ulong sub = _Sub_${sym}(${handle_expr}, w.AsSpan(), capacity);")
+        w.line("ulong sub = _Sub_${sym}(${handle_expr}, w.AsSpan(), ${cap_param});")
     }
     w.line("if (sub == 0) yield break;")
-    w.open("static ${cs_type(item_ty)} Decode(byte[] data) {")
-    w.line("var r = new PlasmaWireReader(data);")
-    w.line("return ${cs_read_expr(item_ty)};")
-    w.close("}")
+    if item_ty.kind != .Unit {
+        w.open("static ${elem_ty} Decode(byte[] data) {")
+        w.line("var r = new PlasmaWireReader(data);")
+        w.line("return ${cs_read_expr(item_ty)};")
+        w.close("}")
+    }
     w.open("try {")
-    w.line("using var reg = ct.Register(() => ${native_pfx}.${m.sym_stream_close}(sub));")
+    w.line("using var reg = ${ct_param}.Register(() => ${native_pfx}.${m.sym_stream_close}(sub));")
     w.open("while (true) {")
-    w.line("ct.ThrowIfCancellationRequested();")
-    w.line("var frame = await Task.Run(() => PlasmaTransport.StreamNext(sub)).ConfigureAwait(false);")
+    w.line("${ct_param}.ThrowIfCancellationRequested();")
+    w.line("var frame = await PlasmaTransport.RunBlocking(() => PlasmaTransport.StreamNext(sub)).ConfigureAwait(false);")
     w.open("if (frame is null) {")
-    w.line("ct.ThrowIfCancellationRequested();")
+    w.line("${ct_param}.ThrowIfCancellationRequested();")
     w.line("yield break;")
     w.close("}")
-    w.line("yield return Decode(frame);")
+    if item_ty.kind == .Unit {
+        w.line("yield return default(PlasmaUnit);")
+    } else {
+        w.line("yield return Decode(frame);")
+    }
     w.close("}")
     w.dedent()
     w.open("} finally {")
@@ -810,23 +848,26 @@ priv fn emit_cs_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let f = lf.def
     if lf.is_async {
         emit_cs_async_start_helper(mut w, "Native", f.c_symbol, false)
-        let base_ps = cs_param_sig_with_svcs(f.params, lf.svcs)
+        let base_ps = cs_async_param_sig_with_svcs(f.params, lf.svcs)
         let sep = if base_ps.is_empty() { "" } else { ", " }
+        let ct_p = safe_injected_param(f.params, "ct", "cancellationToken")
         let ret_t = if lf.is_void { "Task" } else { "Task<${cs_type(f.ret)}>" }
-        w.line("public static async ${ret_t} ${to_pascal(f.name)}(${base_ps}${sep}CancellationToken ct = default)")
+        w.line("public static async ${ret_t} ${to_pascal(f.name)}(${base_ps}${sep}CancellationToken ${ct_p} = default)")
         w.open("{")
-        emit_cs_async_body(mut w, f.c_symbol, f.params, "", f.error_type, f.ret, "")
+        emit_cs_async_body(mut w, f.c_symbol, f.params, "", f.error_type, f.ret, "", ct_p)
         w.close("}")
         w.blank()
         return
     }
     if lf.uses_stream_sink {
         emit_cs_stream_sub_helper(mut w, "Native", f.c_symbol, false)
-        let base_ps = cs_param_sig_with_svcs(f.params, lf.svcs)
+        let base_ps = cs_async_param_sig_with_svcs(f.params, lf.svcs)
         let sep = if base_ps.is_empty() { "" } else { ", " }
-        w.line("public static async IAsyncEnumerable<${cs_type(f.ret)}> ${to_pascal(f.name)}(${base_ps}${sep}uint capacity = 64u, [EnumeratorCancellation] CancellationToken ct = default)")
+        let cap_p = safe_injected_param(f.params, "capacity", "streamCapacity")
+        let ct_p = safe_injected_param(f.params, "ct", "cancellationToken")
+        w.line("public static async IAsyncEnumerable<${cs_stream_elem_type(f.ret)}> ${to_pascal(f.name)}(${base_ps}${sep}uint ${cap_p} = 64u, [EnumeratorCancellation] CancellationToken ${ct_p} = default)")
         w.open("{")
-        emit_cs_sink_stream_body(mut w, m, "Native", f.c_symbol, f.params, "", f.ret)
+        emit_cs_sink_stream_body(mut w, m, "Native", f.c_symbol, f.params, "", f.ret, cap_p, ct_p)
         w.close("}")
         w.blank()
         return
@@ -853,14 +894,16 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
     for lm in lo.methods {
         let md = lm.def
         let ps = cs_param_sig_with_svcs(md.params, lm.svcs)
+        let aps = cs_async_param_sig_with_svcs(md.params, lm.svcs)
         if md.kind == .Constructor {
             let cname = if md.name == "new" { "Create" } else { to_pascal(md.name) }
             if lm.is_async {
                 emit_cs_async_start_helper(mut w, native_pfx, md.c_symbol, false)
-                let sep = if ps.is_empty() { "" } else { ", " }
-                w.line("public static async Task<${lo.name}> ${cname}(${ps}${sep}CancellationToken ct = default)")
+                let sep = if aps.is_empty() { "" } else { ", " }
+                let ct_p = safe_injected_param(md.params, "ct", "cancellationToken")
+                w.line("public static async Task<${lo.name}> ${cname}(${aps}${sep}CancellationToken ${ct_p} = default)")
                 w.open("{")
-                emit_cs_async_body(mut w, md.c_symbol, md.params, "", md.error_type, md.ret, lo.name)
+                emit_cs_async_body(mut w, md.c_symbol, md.params, "", md.error_type, md.ret, lo.name, ct_p)
                 w.close("}")
                 continue
             }
@@ -876,22 +919,25 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
             w.close("}")
         } else if lm.is_async {
             emit_cs_async_start_helper(mut w, native_pfx, md.c_symbol, true)
-            let sep = if ps.is_empty() { "" } else { ", " }
+            let sep = if aps.is_empty() { "" } else { ", " }
+            let ct_p = safe_injected_param(md.params, "ct", "cancellationToken")
             let ret_t = if lm.is_void { "Task" } else { "Task<${cs_type(md.ret)}>" }
-            w.line("public async ${ret_t} ${to_pascal(md.name)}(${ps}${sep}CancellationToken ct = default)")
+            w.line("public async ${ret_t} ${to_pascal(md.name)}(${aps}${sep}CancellationToken ${ct_p} = default)")
             w.open("{")
             w.line("ulong h = RawHandle;")
             w.line("if (h == 0) throw new ObjectDisposedException(nameof(${lo.name}));")
-            emit_cs_async_body(mut w, md.c_symbol, md.params, "h", md.error_type, md.ret, "")
+            emit_cs_async_body(mut w, md.c_symbol, md.params, "h", md.error_type, md.ret, "", ct_p)
             w.close("}")
         } else if lm.uses_stream_sink {
             emit_cs_stream_sub_helper(mut w, native_pfx, md.c_symbol, true)
-            let sep = if ps.is_empty() { "" } else { ", " }
-            w.line("public async IAsyncEnumerable<${cs_type(md.ret)}> ${to_pascal(md.name)}(${ps}${sep}uint capacity = 64u, [EnumeratorCancellation] CancellationToken ct = default)")
+            let sep = if aps.is_empty() { "" } else { ", " }
+            let cap_p = safe_injected_param(md.params, "capacity", "streamCapacity")
+            let ct_p = safe_injected_param(md.params, "ct", "cancellationToken")
+            w.line("public async IAsyncEnumerable<${cs_stream_elem_type(md.ret)}> ${to_pascal(md.name)}(${aps}${sep}uint ${cap_p} = 64u, [EnumeratorCancellation] CancellationToken ${ct_p} = default)")
             w.open("{")
             w.line("ulong h = RawHandle;")
             w.line("if (h == 0) throw new ObjectDisposedException(nameof(${lo.name}));")
-            emit_cs_sink_stream_body(mut w, m, native_pfx, md.c_symbol, md.params, "h", md.ret)
+            emit_cs_sink_stream_body(mut w, m, native_pfx, md.c_symbol, md.params, "h", md.ret, cap_p, ct_p)
             w.close("}")
         } else {
             w.line("public unsafe ${cs_type(md.ret)} ${to_pascal(md.name)}(${ps})")
@@ -907,32 +953,52 @@ priv fn emit_cs_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
             emit_cs_svc_close(mut w, lm.svcs)
             w.close("}")
             if md.kind == .Stream {
-                let sep = if ps.is_empty() { "" } else { ", " }
+                let sep = if aps.is_empty() { "" } else { ", " }
+                let ct_p = safe_injected_param(md.params, "ct", "cancellationToken")
                 let call_args = std.text.Builder.new()
                 let ci: u64 = 0
-                for p in md.params { if ci > 0 { call_args.push_str(", ") }; call_args.push_str(to_camel(p.name)); ci += 1 }
+                for p in md.params {
+                    if ci > 0 { call_args.push_str(", ") }
+                    if p.ty.kind == .Slice {
+                        call_args.push_str("${to_camel(p.name)}.Span")
+                    } else {
+                        call_args.push_str(to_camel(p.name))
+                    }
+                    ci += 1
+                }
                 for s in lm.svcs { if ci > 0 { call_args.push_str(", ") }; call_args.push_str(to_camel(s)); ci += 1 }
                 let ca = call_args.finish()
-                w.line("public async IAsyncEnumerable<${cs_type(md.ret)}> ${to_pascal(md.name)}Stream(${ps}${sep}[EnumeratorCancellation] CancellationToken ct = default)")
+                w.line("public async IAsyncEnumerable<${cs_stream_elem_type(md.ret)}> ${to_pascal(md.name)}Stream(${aps}${sep}[EnumeratorCancellation] CancellationToken ${ct_p} = default)")
                 w.open("{")
+                w.line("${ct_p}.ThrowIfCancellationRequested();")
                 w.line("ulong h = RawHandle;")
                 w.line("if (h == 0) throw new ObjectDisposedException(nameof(${lo.name}));")
                 w.line("long wh = (long)${native_pfx}.${lo.watch_sym}(h);")
                 w.line("if (wh == 0) yield break;")
                 w.line("void Unwatch() { long cur = Interlocked.Exchange(ref wh, 0); if (cur != 0) ${native_pfx}.${lo.unwatch_sym}(h, (ulong)cur); }")
                 w.open("try {")
-                w.line("using var reg = ct.Register(Unwatch);")
-                w.line("yield return ${to_pascal(md.name)}(${ca});")
+                w.line("using var reg = ${ct_p}.Register(Unwatch);")
+                if lm.is_void {
+                    w.line("${to_pascal(md.name)}(${ca});")
+                    w.line("yield return default(PlasmaUnit);")
+                } else {
+                    w.line("yield return ${to_pascal(md.name)}(${ca});")
+                }
                 w.open("while (true) {")
-                w.line("ct.ThrowIfCancellationRequested();")
+                w.line("${ct_p}.ThrowIfCancellationRequested();")
                 w.line("ulong curWh = (ulong)Volatile.Read(ref wh);")
-                w.line("if (curWh == 0) { ct.ThrowIfCancellationRequested(); yield break; }")
-                w.line("ulong rev = await Task.Run(() => ${native_pfx}.${m.sym_watch_next}(curWh)).ConfigureAwait(false);")
+                w.line("if (curWh == 0) { ${ct_p}.ThrowIfCancellationRequested(); yield break; }")
+                w.line("ulong rev = await PlasmaTransport.RunBlocking(() => ${native_pfx}.${m.sym_watch_next}(curWh)).ConfigureAwait(false);")
                 w.open("if (rev == 0 || RawHandle == 0) {")
-                w.line("ct.ThrowIfCancellationRequested();")
+                w.line("${ct_p}.ThrowIfCancellationRequested();")
                 w.line("yield break;")
                 w.close("}")
-                w.line("yield return ${to_pascal(md.name)}(${ca});")
+                if lm.is_void {
+                    w.line("${to_pascal(md.name)}(${ca});")
+                    w.line("yield return default(PlasmaUnit);")
+                } else {
+                    w.line("yield return ${to_pascal(md.name)}(${ca});")
+                }
                 w.close("}")
                 w.dedent()
                 w.open("} finally {")

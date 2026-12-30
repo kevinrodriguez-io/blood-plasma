@@ -156,7 +156,7 @@ public static partial class LedgerPlasma
             using var reg = ct.Register(() => Native.ledger_stream_close(sub));
             while (true) {
                 ct.ThrowIfCancellationRequested();
-                var frame = await Task.Run(() => PlasmaTransport.StreamNext(sub)).ConfigureAwait(false);
+                var frame = await PlasmaTransport.RunBlocking(() => PlasmaTransport.StreamNext(sub)).ConfigureAwait(false);
                 if (frame is null) {
                     ct.ThrowIfCancellationRequested();
                     yield break;
@@ -230,6 +230,7 @@ internal static class PlasmaHelpers
     }
 }
 
+public readonly record struct PlasmaUnit;
 internal static class PlasmaTransport
 {
     public unsafe delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
@@ -249,6 +250,8 @@ internal static class PlasmaTransport
             return outArr;
         }
     }
+    public static Task<T> RunBlocking<T>(Func<T> fn) =>
+        Task.Factory.StartNew(fn, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     public unsafe delegate ulong AsyncStarter(byte* inPtr, nuint inLen);
     public static unsafe ulong StartAsync(ReadOnlySpan<byte> input, AsyncStarter starter)
     {
@@ -275,7 +278,7 @@ internal static class PlasmaTransport
         if (handle == 0) throw new InvalidOperationException("Blood Plasma async start failed");
         var doneFlag = new int[1];
         using var reg = ct.Register(() => { if (Volatile.Read(ref doneFlag[0]) == 0) LedgerPlasma.Native.ledger_async_cancel(handle); });
-        return await Task.Run(() => AwaitAsyncBlocking(handle, doneFlag, ct)).ConfigureAwait(false);
+        return await RunBlocking(() => AwaitAsyncBlocking(handle, doneFlag, ct)).ConfigureAwait(false);
     }
     public unsafe delegate ulong StreamSubscriber(byte* inPtr, nuint inLen, uint capacity);
     public static unsafe ulong SubscribeStream(ReadOnlySpan<byte> input, uint capacity, StreamSubscriber subscriber)
@@ -552,6 +555,7 @@ public sealed class Ledger : IDisposable
     }
     public async IAsyncEnumerable<AccountSnapshot> EventsStream([EnumeratorCancellation] CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         ulong h = RawHandle;
         if (h == 0) throw new ObjectDisposedException(nameof(Ledger));
         long wh = (long)LedgerPlasma.Native.ledger_ledger_watch(h);
@@ -564,7 +568,7 @@ public sealed class Ledger : IDisposable
                 ct.ThrowIfCancellationRequested();
                 ulong curWh = (ulong)Volatile.Read(ref wh);
                 if (curWh == 0) { ct.ThrowIfCancellationRequested(); yield break; }
-                ulong rev = await Task.Run(() => LedgerPlasma.Native.ledger_watch_next(curWh)).ConfigureAwait(false);
+                ulong rev = await PlasmaTransport.RunBlocking(() => LedgerPlasma.Native.ledger_watch_next(curWh)).ConfigureAwait(false);
                 if (rev == 0 || RawHandle == 0) {
                     ct.ThrowIfCancellationRequested();
                     yield break;

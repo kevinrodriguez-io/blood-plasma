@@ -428,9 +428,10 @@ func StreamTicks(ctx context.Context, symbol string, count uint32, intervalMs ui
 	return out, nil
 }
 
-type Ledger struct { handle uint64 }
+type Ledger struct { handle atomic.Uint64 }
+func newLedgerHandle(h uint64) *Ledger { o := &Ledger{}; o.handle.Store(h); return o }
 func (o *Ledger) Close() error {
-	if o.handle != 0 { C.ledger_ledger_drop(C.uint64_t(o.handle)); o.handle = 0 }
+	if h := o.handle.Swap(0); h != 0 { C.ledger_ledger_drop(C.uint64_t(h)) }
 	return nil
 }
 
@@ -445,11 +446,11 @@ func NewLedger(owner string, initialCents int64) (*Ledger, error) {
 	if err != nil { return nil, err }
 	r := &wireReader{data: bytes}
 	if r.readU8() != 0 { return nil, dec_ledger_error(r) }
-	return &Ledger{handle: r.readU64()}, nil
+	return newLedgerHandle(r.readU64()), nil
 }
 
 func (o *Ledger) Balance() int64 {
-	return int64(C.ledger_ledger_balance(C.uint64_t(o.handle)))
+	return int64(C.ledger_ledger_balance(C.uint64_t(o.handle.Load())))
 }
 
 func (o *Ledger) Deposit(amount int64, memo string) (int64, error) {
@@ -458,7 +459,7 @@ func (o *Ledger) Deposit(amount int64, memo string) (int64, error) {
 	w.writeStr(memo)
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
-		return C.ledger_ledger_deposit(C.uint64_t(o.handle), inPtr, inLen, outP, cap, wr, sp)
+		return C.ledger_ledger_deposit(C.uint64_t(o.handle.Load()), inPtr, inLen, outP, cap, wr, sp)
 	})
 	var zero int64
 	if err != nil { return zero, err }
@@ -475,7 +476,7 @@ func (o *Ledger) Withdraw(amount int64, memo string) (int64, error) {
 	w.writeStr(memo)
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
-		return C.ledger_ledger_withdraw(C.uint64_t(o.handle), inPtr, inLen, outP, cap, wr, sp)
+		return C.ledger_ledger_withdraw(C.uint64_t(o.handle.Load()), inPtr, inLen, outP, cap, wr, sp)
 	})
 	var zero int64
 	if err != nil { return zero, err }
@@ -490,7 +491,7 @@ func (o *Ledger) Snapshot() (AccountSnapshot, error) {
 	w := &wireWriter{}
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
-		return C.ledger_ledger_snapshot(C.uint64_t(o.handle), inPtr, inLen, outP, cap, wr, sp)
+		return C.ledger_ledger_snapshot(C.uint64_t(o.handle.Load()), inPtr, inLen, outP, cap, wr, sp)
 	})
 	var zero AccountSnapshot
 	if err != nil { return zero, err }
@@ -505,7 +506,7 @@ func (o *Ledger) LargeReport(repeats uint32) (string, error) {
 	w.writeU32(repeats)
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
-		return C.ledger_ledger_large_report(C.uint64_t(o.handle), inPtr, inLen, outP, cap, wr, sp)
+		return C.ledger_ledger_large_report(C.uint64_t(o.handle.Load()), inPtr, inLen, outP, cap, wr, sp)
 	})
 	var zero string
 	if err != nil { return zero, err }
@@ -524,7 +525,7 @@ func (o *Ledger) DepositAudited(amount int64, memo string, auditSink AuditSink) 
 	w.writeStr(memo)
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
-		return C.ledger_ledger_deposit_audited(C.uint64_t(o.handle), &vt_auditSink, inPtr, inLen, outP, cap, wr, sp)
+		return C.ledger_ledger_deposit_audited(C.uint64_t(o.handle.Load()), &vt_auditSink, inPtr, inLen, outP, cap, wr, sp)
 	})
 	var zero string
 	if err != nil { return zero, err }
@@ -539,7 +540,7 @@ func (o *Ledger) Events() (AccountSnapshot, error) {
 	w := &wireWriter{}
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
-		return C.ledger_ledger_events(C.uint64_t(o.handle), inPtr, inLen, outP, cap, wr, sp)
+		return C.ledger_ledger_events(C.uint64_t(o.handle.Load()), inPtr, inLen, outP, cap, wr, sp)
 	})
 	var zero AccountSnapshot
 	if err != nil { return zero, err }
@@ -551,7 +552,8 @@ func (o *Ledger) Events() (AccountSnapshot, error) {
 
 func (o *Ledger) WatchEvents(ctx context.Context) <-chan AccountSnapshot {
 	out := make(chan AccountSnapshot, 1)
-	objH := C.uint64_t(o.handle)
+	if ctx.Err() != nil { close(out); return out }
+	objH := C.uint64_t(o.handle.Load())
 	wh := C.ledger_ledger_watch(objH)
 	if wh == 0 { close(out); return out }
 	go func() {

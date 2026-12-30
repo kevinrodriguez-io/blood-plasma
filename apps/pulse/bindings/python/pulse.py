@@ -178,6 +178,9 @@ class PulseLibrary:
     def __init__(self, lib_path: str | Path) -> None:
         self._lib = ctypes.CDLL(str(lib_path))
         self._lib.pulse_abi_hash.restype = ctypes.c_uint64
+        got = int(self._lib.pulse_abi_hash())
+        if got != PLASMA_ABI_HASH:
+            raise RuntimeError(f"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}")
         self._lib.pulse_wire_version.restype = ctypes.c_uint32
         self._lib.pulse_buf_drain.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
         self._lib.pulse_buf_drain.restype = ctypes.c_uint64
@@ -193,9 +196,6 @@ class PulseLibrary:
         self._lib.pulse_watch_next.restype = ctypes.c_uint64
         self._lib.pulse_watch_try_next.argtypes = [ctypes.c_uint64]
         self._lib.pulse_watch_try_next.restype = ctypes.c_uint64
-        got = int(self._lib.pulse_abi_hash())
-        if got != PLASMA_ABI_HASH:
-            raise RuntimeError(f"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}")
         self._lib.pulse_priority_score.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
         self._lib.pulse_priority_score.restype = ctypes.c_uint32
         self._lib.pulse_summarize_samples.argtypes = [ctypes.c_void_p, ctypes.c_size_t]

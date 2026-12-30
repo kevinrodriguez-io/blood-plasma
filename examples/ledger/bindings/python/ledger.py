@@ -208,6 +208,9 @@ class LedgerLibrary:
     def __init__(self, lib_path: str | Path) -> None:
         self._lib = ctypes.CDLL(str(lib_path))
         self._lib.ledger_abi_hash.restype = ctypes.c_uint64
+        got = int(self._lib.ledger_abi_hash())
+        if got != PLASMA_ABI_HASH:
+            raise RuntimeError(f"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}")
         self._lib.ledger_wire_version.restype = ctypes.c_uint32
         self._lib.ledger_buf_drain.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
         self._lib.ledger_buf_drain.restype = ctypes.c_uint64
@@ -239,9 +242,6 @@ class LedgerLibrary:
         self._lib.ledger_watch_next.restype = ctypes.c_uint64
         self._lib.ledger_watch_try_next.argtypes = [ctypes.c_uint64]
         self._lib.ledger_watch_try_next.restype = ctypes.c_uint64
-        got = int(self._lib.ledger_abi_hash())
-        if got != PLASMA_ABI_HASH:
-            raise RuntimeError(f"Blood Plasma ABI mismatch: expected 0x{PLASMA_ABI_HASH:016x}, got 0x{got:016x}")
         self._lib.ledger_add_cents.argtypes = [ctypes.c_int64, ctypes.c_int64]
         self._lib.ledger_add_cents.restype = ctypes.c_int64
         self._lib.ledger_fee_bps.argtypes = [ctypes.c_int64, ctypes.c_uint32]
@@ -316,10 +316,9 @@ class LedgerLibrary:
             return int(fn(*vt_ptrs, in_buf, len(payload)))
         return int(fn(handle, *vt_ptrs, in_buf, len(payload)))
 
-    async def _await_async(self, async_handle: int) -> bytes:
+    async def _await_async(self, async_handle: int, drop_ctor_fn: Any = None, ctor_has_error: bool = False) -> bytes:
         if async_handle == 0:
             raise RuntimeError("Plasma async start failed")
-        loop = asyncio.get_running_loop()
         def _blocking_await() -> tuple[int, bytes]:
             scratch = (ctypes.c_uint8 * 4096)()
             written = ctypes.c_uint64(0)
@@ -337,7 +336,13 @@ class LedgerLibrary:
                 raise
             self._lib.ledger_buf_drain(spill.value, out_arr, written.value)
             return 0, bytes(out_arr)
-        fut = loop.run_in_executor(None, _blocking_await)
+        fut: Any = None
+        try:
+            loop = asyncio.get_running_loop()
+            fut = loop.run_in_executor(None, _blocking_await)
+        except BaseException:
+            self._lib.ledger_async_free(async_handle)
+            raise
         try:
             st, data = await asyncio.shield(fut)
         except asyncio.CancelledError:
@@ -347,6 +352,14 @@ class LedgerLibrary:
                     await asyncio.shield(fut)
                 except asyncio.CancelledError:
                     pass
+            if drop_ctor_fn is not None and not fut.cancelled() and fut.exception() is None:
+                done_st, done_data = fut.result()
+                if done_st == 0 and done_data:
+                    pr = PlasmaWireReader(done_data)
+                    if not ctor_has_error or pr.read_u8() == 0:
+                        leaked_h = pr.read_u64()
+                        if leaked_h != 0:
+                            drop_ctor_fn(leaked_h)
             raise
         if st == 6:
             raise asyncio.CancelledError("Blood Plasma async operation cancelled")
@@ -385,8 +398,9 @@ class LedgerLibrary:
     async def _iter_stream(self, sub_handle: int, decode_fn: Any) -> AsyncIterator[Any]:
         if sub_handle == 0:
             return
-        loop = asyncio.get_running_loop()
+        loop: Any = None
         try:
+            loop = asyncio.get_running_loop()
             while True:
                 fut = loop.run_in_executor(None, self._stream_next_blocking, sub_handle)
                 try:
@@ -404,7 +418,15 @@ class LedgerLibrary:
                 yield decode_fn(PlasmaWireReader(frame))
         finally:
             self._lib.ledger_stream_close(sub_handle)
-            self._lib.ledger_stream_free(sub_handle)
+            if loop is not None:
+                free_fut = loop.run_in_executor(None, self._lib.ledger_stream_free, sub_handle)
+                while not free_fut.done():
+                    try:
+                        await asyncio.shield(free_fut)
+                    except asyncio.CancelledError:
+                        pass
+            else:
+                self._lib.ledger_stream_free(sub_handle)
 
     def add_cents(self, a: int, b: int) -> int:
         return self._lib.ledger_add_cents(a, b)
@@ -451,8 +473,12 @@ class LedgerLibrary:
         w.write_u32(count)
         w.write_u64(interval_ms)
         sub = self._subscribe_stream("ledger_stream_ticks_subscribe", w.finish(), capacity)
-        async for _item in self._iter_stream(sub, lambda r: _dec_candle(r)):
-            yield _item
+        _it = self._iter_stream(sub, lambda r: _dec_candle(r))
+        try:
+            async for _item in _it:
+                yield _item
+        finally:
+            await _it.aclose()
 
     def create_ledger(self, owner: str, initial_cents: int) -> Ledger:
         w = PlasmaWireWriter()
@@ -532,7 +558,6 @@ class Ledger:
     async def events_stream(self) -> AsyncIterator[AccountSnapshot]:
         wh = self.watch()
         if wh == 0: return
-        loop = asyncio.get_running_loop()
         unwatched = False
         def _unwatch_once() -> None:
             nonlocal unwatched
@@ -540,6 +565,7 @@ class Ledger:
                 unwatched = True
                 self.unwatch(wh)
         try:
+            loop = asyncio.get_running_loop()
             yield self.events()
             while True:
                 fut = loop.run_in_executor(None, self.watch_next, wh)

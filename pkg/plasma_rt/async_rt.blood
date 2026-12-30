@@ -103,7 +103,7 @@ priv fn async_handle_teardown(move h: AsyncHandle) {
 /// safe to call concurrently from any thread while another thread is parked in `async_await`).
 pub fn async_cancel(handle: u64) -> bool {
     if handle == 0 { return false }
-    std.hot.try_with_box<AsyncHandle, bool>(handle, { h =>
+    hot_with_shared<AsyncHandle, bool>(handle, { h =>
         std.tasks.CancelSource.cancel(h.cancel)
         true
     }) ?? false
@@ -123,7 +123,7 @@ pub fn async_await(
     if handle == 0 { return STATUS_BAD_HANDLE }
     // Share the atomic-RC channel handle and release the `std.hot` box immediately so
     // `async_cancel(handle)` can run concurrently without contention!
-    let ch_opt = std.hot.try_with_box<AsyncHandle, std.sync.Shared<std.sync.Channel<AsyncOutcome>>>(
+    let ch_opt = hot_with_shared<AsyncHandle, std.sync.Shared<std.sync.Channel<AsyncOutcome>>>(
         handle,
         { h => std.sync.Shared.share(h.ch) },
     )
@@ -157,7 +157,7 @@ pub fn async_poll(
     out_written = 0
     out_handle = 0
     if handle == 0 { return STATUS_BAD_HANDLE }
-    let ch_opt = std.hot.try_with_box<AsyncHandle, std.sync.Shared<std.sync.Channel<AsyncOutcome>>>(
+    let ch_opt = hot_with_shared<AsyncHandle, std.sync.Shared<std.sync.Channel<AsyncOutcome>>>(
         handle,
         { h => std.sync.Shared.share(h.ch) },
     )
@@ -183,7 +183,7 @@ pub fn async_poll(
 /// Idempotent and safe to call if the caller drops a task before calling `async_await`.
 pub fn async_free(handle: u64) -> bool {
     if handle == 0 { return false }
-    let .Some(h) = std.hot.try_box_into_inner<AsyncHandle>(handle) else { return false }
+    let .Some(h) = hot_take_shared<AsyncHandle>(handle) else { return false }
     async_handle_teardown(move h)
     true
 }
@@ -202,6 +202,9 @@ pub fn run_cancellable<R: ?Discard>(
     }
     scope {
         let scope_tok = std.tasks.scope_token()
+        if std.tasks.CancelSource.is_cancelled(cancel) {
+            std.tasks.CancelToken.cancel(scope_tok)
+        }
         let watcher = fork {
             std.tasks.CancelToken.wait(std.tasks.CancelSource.token(cancel))
             std.tasks.CancelToken.cancel(scope_tok)
@@ -228,6 +231,9 @@ pub fn run_cancellable_with<A: ?Discard, R: ?Discard>(
     }
     scope {
         let scope_tok = std.tasks.scope_token()
+        if std.tasks.CancelSource.is_cancelled(cancel) {
+            std.tasks.CancelToken.cancel(scope_tok)
+        }
         let watcher = fork {
             std.tasks.CancelToken.wait(std.tasks.CancelSource.token(cancel))
             std.tasks.CancelToken.cancel(scope_tok)

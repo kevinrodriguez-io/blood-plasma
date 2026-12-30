@@ -205,6 +205,7 @@
           "sink_is_move": false,
           "needs_tasks": false,
           "fails_cancelled": false,
+          "bare_cancelled_fail": false,
           "pass_mode": "Wire",
           "doc": "Constructs a new `Ledger` handle (validates initial balance >= 0)."
         },
@@ -226,6 +227,7 @@
           "sink_is_move": false,
           "needs_tasks": false,
           "fails_cancelled": false,
+          "bare_cancelled_fail": false,
           "pass_mode": "Direct",
           "doc": "Tier 0 direct handle read: returns current balance in cents."
         },
@@ -268,6 +270,7 @@
           "sink_is_move": false,
           "needs_tasks": false,
           "fails_cancelled": false,
+          "bare_cancelled_fail": false,
           "pass_mode": "Wire",
           "doc": "Deposits positive cents and records a memo note."
         },
@@ -310,6 +313,7 @@
           "sink_is_move": false,
           "needs_tasks": false,
           "fails_cancelled": false,
+          "bare_cancelled_fail": false,
           "pass_mode": "Wire",
           "doc": "Withdraws positive cents or raises typed `LedgerError.InsufficientFunds`."
         },
@@ -331,6 +335,7 @@
           "sink_is_move": false,
           "needs_tasks": false,
           "fails_cancelled": false,
+          "bare_cancelled_fail": false,
           "pass_mode": "Wire",
           "doc": "Returns a rich snapshot (strings, `Vec<str>`, `Option<str>`) for SwiftUI/Compose UI binding."
         },
@@ -363,6 +368,7 @@
           "sink_is_move": false,
           "needs_tasks": false,
           "fails_cancelled": false,
+          "bare_cancelled_fail": false,
           "pass_mode": "Wire",
           "doc": "Generates a large multi-kilobyte report to exercise the spill-buffer drain path (> 4 KiB)."
         },
@@ -407,6 +413,7 @@
           "sink_is_move": false,
           "needs_tasks": false,
           "fails_cancelled": false,
+          "bare_cancelled_fail": false,
           "pass_mode": "Wire",
           "doc": "Audited deposit on a stateful `Ledger` handle: exercises `try_box_claim` / `try_box_put`\nre-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`."
         },
@@ -428,6 +435,7 @@
           "sink_is_move": false,
           "needs_tasks": false,
           "fails_cancelled": false,
+          "bare_cancelled_fail": false,
           "pass_mode": "Wire",
           "doc": "Push-notified reactive state stream on `Ledger` (zero polling: every `deposit` / `withdraw`\nimmediately push-wakes SwiftUI `@Observable`, Compose `StateFlow`, and stream subscribers)."
         }
@@ -459,6 +467,7 @@
             "args": []
           },
           "error_type": "",
+          "bare_cancelled_fail": false,
           "pass_mode": "Direct",
           "wasm_import": "plasma_cb_ledger_audit_sink_fee_override",
           "doc": "Tier 0 direct register callback into the foreign host."
@@ -493,6 +502,7 @@
             "args": []
           },
           "error_type": "LedgerError",
+          "bare_cancelled_fail": false,
           "pass_mode": "Wire",
           "wasm_import": "plasma_cb_ledger_audit_sink_on_tx",
           "doc": "Tier 2 wire callback with typed error propagation back into Blood `fails { LedgerError }`."
@@ -541,6 +551,7 @@
       "sink_is_move": false,
       "needs_tasks": false,
       "fails_cancelled": false,
+      "bare_cancelled_fail": false,
       "pass_mode": "Direct",
       "doc": "Tier 0 direct register call: adds two cent amounts."
     },
@@ -583,6 +594,7 @@
       "sink_is_move": false,
       "needs_tasks": false,
       "fails_cancelled": false,
+      "bare_cancelled_fail": false,
       "pass_mode": "Direct",
       "doc": "Tier 0 direct register call: computes basis-point fee."
     },
@@ -615,6 +627,7 @@
       "sink_is_move": false,
       "needs_tasks": false,
       "fails_cancelled": false,
+      "bare_cancelled_fail": false,
       "pass_mode": "Blittable",
       "doc": "Tier 1 blittable POD struct by value."
     },
@@ -653,6 +666,7 @@
       "sink_is_move": false,
       "needs_tasks": false,
       "fails_cancelled": false,
+      "bare_cancelled_fail": false,
       "pass_mode": "Blittable",
       "doc": "Tier 1 zero-copy contiguous `[Candle]` slice summation."
     },
@@ -685,6 +699,7 @@
       "sink_is_move": false,
       "needs_tasks": false,
       "fails_cancelled": false,
+      "bare_cancelled_fail": false,
       "pass_mode": "Wire",
       "doc": "Tier 2 string roundtrip."
     },
@@ -729,6 +744,7 @@
       "sink_is_move": false,
       "needs_tasks": false,
       "fails_cancelled": false,
+      "bare_cancelled_fail": false,
       "pass_mode": "Wire",
       "doc": "Bidirectional foreign-service transfer: invokes foreign `AuditSink.fee_override` (Direct)\nand `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood)."
     },
@@ -771,6 +787,7 @@
       "sink_is_move": false,
       "needs_tasks": true,
       "fails_cancelled": true,
+      "bare_cancelled_fail": false,
       "pass_mode": "Wire",
       "doc": "Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.\nCancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately."
     },
@@ -823,6 +840,7 @@
       "sink_is_move": false,
       "needs_tasks": true,
       "fails_cancelled": false,
+      "bare_cancelled_fail": false,
       "pass_mode": "Wire",
       "doc": "Push-driven bounded candle stream with backpressure and immediate foreign wakeups."
     }

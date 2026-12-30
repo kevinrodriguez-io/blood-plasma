@@ -41,3 +41,48 @@ pub const STREAM_POLL_ERROR: u32 = 3
 
 /// Plasma runtime version.
 pub fn version() -> str { "0.1.0" }
+
+/// Borrows a short-lived `std.hot` runtime handle box (e.g. `AsyncHandle`, `StreamSubHandle`,
+/// `WatchHandle`, `SharedObjectBox`), retrying transient `.Busy` contention (~20 ns atomic
+/// share/cancel windows) so concurrent `async_cancel`/`stream_close`/`watch_next` never drop
+/// signals, while returning `.None` immediately on `.Invalid`.
+pub fn hot_with_shared<T: std.Storable + ?Discard, R: ?Discard>(
+    raw: u64,
+    f: (T) -> R from { f },
+) -> Option<R> {
+    if raw == 0 { return .None }
+    let key = std.hot.box_key<T>()
+    while true {
+        match std.hot.try_box_lease<T>(raw, key) {
+            .Claimed { value } => {
+                let (lease, v) = move value
+                let res = f(v)
+                std.hot.box_restore(move lease, move v)
+                return .Some(move res)
+            }
+            .Invalid => return .None
+            .Busy => {}
+        }
+    }
+    .None
+}
+
+/// Retires and extracts a short-lived `std.hot` runtime handle box, waiting out transient
+/// ~20 ns `.Busy` borrows so concurrent `async_free`/`stream_free`/`unwatch`/`drop` never
+/// leak handles, while returning `.None` immediately on `.Invalid`.
+pub fn hot_take_shared<T: std.Storable + ?Discard>(raw: u64) -> Option<T> {
+    if raw == 0 { return .None }
+    let key = std.hot.box_key<T>()
+    while true {
+        match std.hot.try_box_lease<T>(raw, key) {
+            .Claimed { value } => {
+                let (lease, v) = move value
+                std.hot.box_retire(move lease)
+                return .Some(move v)
+            }
+            .Invalid => return .None
+            .Busy => {}
+        }
+    }
+    .None
+}

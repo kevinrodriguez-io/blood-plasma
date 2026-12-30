@@ -19,11 +19,15 @@ import (
 	{{#if has_services}}
 	"runtime/cgo"
 	{{/if}}
+	{{#if has_objects}}
+	"sync/atomic"
+	{{else}}
 	{{#if has_async}}
 	"sync/atomic"
 	{{else}}
 	{{#if has_streams}}
 	"sync/atomic"
+	{{/if}}
 	{{/if}}
 	{{/if}}
 	"unsafe"
@@ -613,7 +617,7 @@ priv fn emit_go_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
                 w.close("}")
             }
         }
-        .Object => w.line("w.writeU64(${expr}.handle)")
+        .Object => w.line("w.writeU64(${expr}.handle.Load())")
         _ => {}
     }
 }
@@ -646,7 +650,7 @@ priv fn emit_go_read_assign(mut w: CodeWriter, target: str, t: TypeRef, d: u64) 
                 w.close("}")
             }
         }
-        .Object => w.line("${target} = &${t.name}{handle: r.readU64()}")
+        .Object => w.line("${target} = new${t.name}Handle(r.readU64())")
         .Opt => {
             if t.args.len() > 0 {
                 w.open("if r.readU8() != 0 { var ov_${d} ${go_type(t.args[0])}")
@@ -716,6 +720,8 @@ priv fn go_marshal_args(mut w: CodeWriter, m: LoweredModule, params: Vec<ParamDe
                 w.line("c_${pn} := *(*C.${m.pfx}_${p.ty.name})(unsafe.Pointer(&${pn}))")
             }
             args.push_str("c_${pn}")
+        } else if p.ty.kind == .Object {
+            args.push_str("C.uint64_t(${pn}.handle.Load())")
         } else {
             args.push_str("${go_cgo_type(p.ty)}(${pn})")
         }
@@ -738,7 +744,7 @@ priv fn emit_go_wire_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, 
         w.line("if err != nil { return nil, err }")
         w.line("r := &wireReader{data: bytes}")
         if !error_type.is_empty() { w.line("if r.readU8() != 0 { return nil, dec_${to_snake(error_type)}(r) }") }
-        w.line("return &${ctor_cls}{handle: r.readU64()}, nil")
+        w.line("return new${ctor_cls}Handle(r.readU64()), nil")
         return
     }
     if rt.is_empty() {
@@ -765,15 +771,20 @@ priv fn emit_go_wire_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, 
     }
 }
 
-priv fn emit_go_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
+priv fn go_stream_elem_type(t: TypeRef) -> str {
+    if t.kind == .Unit { return "struct{}" }
+    go_type(t)
+}
+
+priv fn emit_go_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str, ctx_param: str) {
     let rt = go_type(ret)
     if !ctor_cls.is_empty() {
-        w.line("if err := ctx.Err(); err != nil { return nil, err }")
+        w.line("if err := ${ctx_param}.Err(); err != nil { return nil, err }")
     } else if rt.is_empty() {
-        w.line("if err := ctx.Err(); err != nil { return err }")
+        w.line("if err := ${ctx_param}.Err(); err != nil { return err }")
     } else {
         w.line("var zero ${rt}")
-        w.line("if err := ctx.Err(); err != nil { return zero, err }")
+        w.line("if err := ${ctx_param}.Err(); err != nil { return zero, err }")
     }
     w.line("w := &wireWriter{}")
     for p in params { emit_go_write(mut w, to_camel(p.name), p.ty, 0) }
@@ -781,12 +792,12 @@ priv fn emit_go_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>,
     w.line("h := C.${c_sym}_start(${go_vt_prefix(svcs, handle_expr)}inPtr, inLen)")
     let needs_reader = !ctor_cls.is_empty() || !error_type.is_empty() || !rt.is_empty()
     let bytes_lhs = if needs_reader { "bytes" } else { "_" }
-    w.line("${bytes_lhs}, err := awaitAsync(ctx, h)")
+    w.line("${bytes_lhs}, err := awaitAsync(${ctx_param}, h)")
     if !ctor_cls.is_empty() {
         w.line("if err != nil { return nil, err }")
         w.line("r := &wireReader{data: bytes}")
         if !error_type.is_empty() { w.line("if r.readU8() != 0 { return nil, dec_${to_snake(error_type)}(r) }") }
-        w.line("return &${ctor_cls}{handle: r.readU64()}, nil")
+        w.line("return new${ctor_cls}Handle(r.readU64()), nil")
         return
     }
     if rt.is_empty() {
@@ -812,21 +823,21 @@ priv fn emit_go_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>,
     }
 }
 
-priv fn emit_go_sink_stream_body(mut w: CodeWriter, m: LoweredModule, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef) {
-    let it = go_type(item_ty)
-    w.line("if err := ctx.Err(); err != nil { return nil, err }")
-    w.line("if capacity == 0 { capacity = 64 }")
+priv fn emit_go_sink_stream_body(mut w: CodeWriter, m: LoweredModule, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef, ctx_param: str, cap_param: str) {
+    let it = go_stream_elem_type(item_ty)
+    w.line("if err := ${ctx_param}.Err(); err != nil { return nil, err }")
+    w.line("if ${cap_param} == 0 { ${cap_param} = 64 }")
     w.line("w := &wireWriter{}")
     for p in params { emit_go_write(mut w, to_camel(p.name), p.ty, 0) }
     w.line("inPtr, inLen := bytesPtr(w.buf)")
-    w.line("sub := C.${c_sym}_subscribe(${go_vt_prefix(svcs, handle_expr)}inPtr, inLen, C.uint32_t(capacity))")
+    w.line("sub := C.${c_sym}_subscribe(${go_vt_prefix(svcs, handle_expr)}inPtr, inLen, C.uint32_t(${cap_param}))")
     w.line("if sub == 0 { return nil, fmt.Errorf(\"plasma stream subscribe failed\") }")
     w.line("out := make(chan ${it}, 1)")
     w.open("go func() {")
     w.line("defer close(out)")
     w.line("var closed atomic.Bool")
     w.line("cancelDone := make(chan struct{})")
-    w.open("stop := context.AfterFunc(ctx, func() {")
+    w.open("stop := context.AfterFunc(${ctx_param}, func() {")
     w.line("defer close(cancelDone)")
     w.line("if !closed.Load() { C.${m.sym_stream_close}(sub) }")
     w.close("})")
@@ -837,14 +848,20 @@ priv fn emit_go_sink_stream_body(mut w: CodeWriter, m: LoweredModule, c_sym: str
     w.line("C.${m.sym_stream_free}(sub)")
     w.close("}()")
     w.open("for {")
-    w.line("frame, st := streamNextFrame(sub)")
-    w.line("if st != C.PLASMA_STREAM_POLL_ITEM { return }")
-    w.line("r := &wireReader{data: frame}")
-    w.line("var item ${it}")
-    emit_go_read_assign(mut w, "item", item_ty, 0)
+    if item_ty.kind == .Unit {
+        w.line("_, st := streamNextFrame(sub)")
+        w.line("if st != C.PLASMA_STREAM_POLL_ITEM { return }")
+        w.line("var item struct{}")
+    } else {
+        w.line("frame, st := streamNextFrame(sub)")
+        w.line("if st != C.PLASMA_STREAM_POLL_ITEM { return }")
+        w.line("r := &wireReader{data: frame}")
+        w.line("var item ${it}")
+        emit_go_read_assign(mut w, "item", item_ty, 0)
+    }
     w.open("select {")
     w.line("case out <- item:")
-    w.line("case <-ctx.Done():")
+    w.line("case <-${ctx_param}.Done():")
     w.line("\tC.${m.sym_stream_close}(sub)")
     w.line("\treturn")
     w.close("}")
@@ -860,19 +877,23 @@ priv fn emit_go_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let rt = go_type(f.ret)
     if lf.is_async {
         let sep = if ps.is_empty() { "" } else { ", " }
+        let ctx_p = safe_injected_param(f.params, "ctx", "plasmaCtx")
         let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
-        w.open("func ${fname}(ctx context.Context${sep}${ps}) ${ret_sig} {")
+        w.open("func ${fname}(${ctx_p} context.Context${sep}${ps}) ${ret_sig} {")
         emit_go_svc_setup(mut w, lf.svcs)
-        emit_go_async_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
+        emit_go_async_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "", ctx_p)
         w.close("}")
         w.blank()
         return
     }
     if lf.uses_stream_sink {
         let sep = if ps.is_empty() { "" } else { ", " }
-        w.open("func ${fname}(ctx context.Context${sep}${ps}, capacity uint32) (<-chan ${rt}, error) {")
+        let ctx_p = safe_injected_param(f.params, "ctx", "plasmaCtx")
+        let cap_p = safe_injected_param(f.params, "capacity", "streamCapacity")
+        let elem_t = go_stream_elem_type(f.ret)
+        w.open("func ${fname}(${ctx_p} context.Context${sep}${ps}, ${cap_p} uint32) (<-chan ${elem_t}, error) {")
         emit_go_svc_setup(mut w, lf.svcs)
-        emit_go_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret)
+        emit_go_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret, ctx_p, cap_p)
         w.close("}")
         w.blank()
         return
@@ -899,9 +920,10 @@ priv fn emit_go_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
 }
 
 priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
-    w.line("type ${lo.name} struct { handle uint64 }")
+    w.line("type ${lo.name} struct { handle atomic.Uint64 }")
+    w.line("func new${lo.name}Handle(h uint64) *${lo.name} { o := &${lo.name}{}; o.handle.Store(h); return o }")
     w.open("func (o *${lo.name}) Close() error {")
-    w.line("if o.handle != 0 { C.${lo.drop_sym}(C.uint64_t(o.handle)); o.handle = 0 }")
+    w.line("if h := o.handle.Swap(0); h != 0 { C.${lo.drop_sym}(C.uint64_t(h)) }")
     w.line("return nil")
     w.close("}")
     w.blank()
@@ -912,9 +934,10 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
             let ctor_fn = if md.name == "new" { "New${lo.name}" } else { "New${lo.name}${to_pascal(md.name)}" }
             if lm.is_async {
                 let sep = if ps.is_empty() { "" } else { ", " }
-                w.open("func ${ctor_fn}(ctx context.Context${sep}${ps}) (*${lo.name}, error) {")
+                let ctx_p = safe_injected_param(md.params, "ctx", "plasmaCtx")
+                w.open("func ${ctor_fn}(${ctx_p} context.Context${sep}${ps}) (*${lo.name}, error) {")
                 emit_go_svc_setup(mut w, lm.svcs)
-                emit_go_async_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
+                emit_go_async_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name, ctx_p)
                 w.close("}")
                 w.blank()
                 continue
@@ -923,7 +946,7 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 w.open("func ${ctor_fn}(${ps}) *${lo.name} {")
                 emit_go_svc_setup(mut w, lm.svcs)
                 let call_args = go_marshal_args(mut w, m, md.params, lm.svcs, "")
-                w.line("return &${lo.name}{handle: uint64(C.${md.c_symbol}(${call_args}))}")
+                w.line("return new${lo.name}Handle(uint64(C.${md.c_symbol}(${call_args})))")
                 w.close("}")
             } else {
                 w.open("func ${ctor_fn}(${ps}) (*${lo.name}, error) {")
@@ -935,18 +958,21 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
         } else if lm.is_async {
             let rt = go_type(md.ret)
             let sep = if ps.is_empty() { "" } else { ", " }
+            let ctx_p = safe_injected_param(md.params, "ctx", "plasmaCtx")
             let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
-            w.open("func (o *${lo.name}) ${to_pascal(md.name)}(ctx context.Context${sep}${ps}) ${ret_sig} {")
+            w.open("func (o *${lo.name}) ${to_pascal(md.name)}(${ctx_p} context.Context${sep}${ps}) ${ret_sig} {")
             emit_go_svc_setup(mut w, lm.svcs)
-            emit_go_async_body(mut w, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle)", md.error_type, md.ret, "")
+            emit_go_async_body(mut w, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle.Load())", md.error_type, md.ret, "", ctx_p)
             w.close("}")
             w.blank()
         } else if lm.uses_stream_sink {
-            let rt = go_type(md.ret)
+            let elem_t = go_stream_elem_type(md.ret)
             let sep = if ps.is_empty() { "" } else { ", " }
-            w.open("func (o *${lo.name}) ${to_pascal(md.name)}(ctx context.Context${sep}${ps}, capacity uint32) (<-chan ${rt}, error) {")
+            let ctx_p = safe_injected_param(md.params, "ctx", "plasmaCtx")
+            let cap_p = safe_injected_param(md.params, "capacity", "streamCapacity")
+            w.open("func (o *${lo.name}) ${to_pascal(md.name)}(${ctx_p} context.Context${sep}${ps}, ${cap_p} uint32) (<-chan ${elem_t}, error) {")
             emit_go_svc_setup(mut w, lm.svcs)
-            emit_go_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle)", md.ret)
+            emit_go_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle.Load())", md.ret, ctx_p, cap_p)
             w.close("}")
             w.blank()
         } else {
@@ -954,7 +980,7 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
             if md.pass_mode != .Wire {
                 w.open("func (o *${lo.name}) ${to_pascal(md.name)}(${ps}) ${rt} {")
                 emit_go_svc_setup(mut w, lm.svcs)
-                let call_args = go_marshal_args(mut w, m, md.params, lm.svcs, "C.uint64_t(o.handle)")
+                let call_args = go_marshal_args(mut w, m, md.params, lm.svcs, "C.uint64_t(o.handle.Load())")
                 if rt.is_empty() {
                     w.line("C.${md.c_symbol}(${call_args})")
                 } else {
@@ -965,20 +991,23 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
                 w.open("func (o *${lo.name}) ${to_pascal(md.name)}(${ps}) ${ret_sig} {")
                 emit_go_svc_setup(mut w, lm.svcs)
-                emit_go_wire_body(mut w, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle)", md.error_type, md.ret, "")
+                emit_go_wire_body(mut w, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle.Load())", md.error_type, md.ret, "")
                 w.close("}")
             }
             w.blank()
             if md.kind == .Stream {
+                let elem_t = go_stream_elem_type(md.ret)
                 let sep = if ps.is_empty() { "" } else { ", " }
+                let ctx_p = safe_injected_param(md.params, "ctx", "plasmaCtx")
                 let call_args = std.text.Builder.new()
                 let ci: u64 = 0
                 for p in md.params { if ci > 0 { call_args.push_str(", ") }; call_args.push_str(to_camel(p.name)); ci += 1 }
                 for s in lm.svcs { if ci > 0 { call_args.push_str(", ") }; call_args.push_str(to_camel(s)); ci += 1 }
                 let ca = call_args.finish()
-                w.open("func (o *${lo.name}) Watch${to_pascal(md.name)}(ctx context.Context${sep}${ps}) <-chan ${rt} {")
-                w.line("out := make(chan ${rt}, 1)")
-                w.line("objH := C.uint64_t(o.handle)")
+                w.open("func (o *${lo.name}) Watch${to_pascal(md.name)}(${ctx_p} context.Context${sep}${ps}) <-chan ${elem_t} {")
+                w.line("out := make(chan ${elem_t}, 1)")
+                w.line("if ${ctx_p}.Err() != nil { close(out); return out }")
+                w.line("objH := C.uint64_t(o.handle.Load())")
                 w.line("wh := C.${lo.watch_sym}(objH)")
                 w.line("if wh == 0 { close(out); return out }")
                 w.open("go func() {")
@@ -987,7 +1016,7 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 w.line("whAtom.Store(uint64(wh))")
                 w.line("unwatch := func() { if cur := whAtom.Swap(0); cur != 0 { C.${lo.unwatch_sym}(objH, C.uint64_t(cur)) } }")
                 w.line("cancelDone := make(chan struct{})")
-                w.open("stop := context.AfterFunc(ctx, func() {")
+                w.open("stop := context.AfterFunc(${ctx_p}, func() {")
                 w.line("defer close(cancelDone)")
                 w.line("unwatch()")
                 w.close("})")
@@ -995,21 +1024,38 @@ priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
                 w.line("unwatch()")
                 w.line("if !stop() { <-cancelDone }")
                 w.close("}()")
-                w.open("if initial, err := o.${to_pascal(md.name)}(${ca}); err == nil {")
-                w.open("select {")
-                w.line("case out <- initial:")
-                w.line("case <-ctx.Done(): return")
-                w.close("}")
-                w.close("}")
+                if md.ret.kind == .Unit {
+                    w.open("if err := o.${to_pascal(md.name)}(${ca}); err == nil {")
+                    w.open("select {")
+                    w.line("case out <- struct{}{}:")
+                    w.line("case <-${ctx_p}.Done(): return")
+                    w.close("}")
+                    w.close("}")
+                } else {
+                    w.open("if initial, err := o.${to_pascal(md.name)}(${ca}); err == nil {")
+                    w.open("select {")
+                    w.line("case out <- initial:")
+                    w.line("case <-${ctx_p}.Done(): return")
+                    w.close("}")
+                    w.close("}")
+                }
                 w.open("for {")
                 w.line("curWh := whAtom.Load()")
                 w.line("if curWh == 0 || C.${m.sym_watch_next}(C.uint64_t(curWh)) == 0 { return }")
-                w.line("snap, err := o.${to_pascal(md.name)}(${ca})")
-                w.line("if err != nil { return }")
-                w.open("select {")
-                w.line("case out <- snap:")
-                w.line("case <-ctx.Done(): return")
-                w.close("}")
+                if md.ret.kind == .Unit {
+                    w.line("if err := o.${to_pascal(md.name)}(${ca}); err != nil { return }")
+                    w.open("select {")
+                    w.line("case out <- struct{}{}:")
+                    w.line("case <-${ctx_p}.Done(): return")
+                    w.close("}")
+                } else {
+                    w.line("snap, err := o.${to_pascal(md.name)}(${ca})")
+                    w.line("if err != nil { return }")
+                    w.open("select {")
+                    w.line("case out <- snap:")
+                    w.line("case <-${ctx_p}.Done(): return")
+                    w.close("}")
+                }
                 w.close("}")
                 w.close("}()")
                 w.line("return out")

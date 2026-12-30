@@ -184,7 +184,12 @@ struct SwiftLiveTest {
         precondition(seenLong == 2)
         precondition(dropStart.duration(to: .now) < .seconds(2), "Early stream break took too long")
 
-        // 11. Zero-polling push `eventsStream()` wakes immediately on mutation
+        // 11. Lazy `eventsStream()` dropped un-iterated leaks zero GCD threads/WatchHandles,
+        // and when iterated wakes immediately on mutation
+        do {
+            let _unusedEvents = ledger.eventsStream()
+            _ = _unusedEvents
+        }
         let evTask = Task { () -> [Int64] in
             var balances: [Int64] = []
             for await snap in ledger.eventsStream() {

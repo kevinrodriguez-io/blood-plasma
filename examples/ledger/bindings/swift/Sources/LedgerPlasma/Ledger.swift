@@ -149,8 +149,16 @@ private func plasmaTryCallWire(_ invoke: (UnsafeMutablePointer<UInt8>, Int, Unsa
     }
 }
 
+private final class PlasmaAsyncDoneFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func markDone() { lock.lock(); done = true; lock.unlock() }
+    var isDone: Bool { lock.lock(); defer { lock.unlock() }; return done }
+}
+
 private func plasmaAwaitAsync(_ handle: UInt64) async throws -> [UInt8] {
     guard handle != 0 else { throw PlasmaRuntimeError.ffiStatus(3) }
+    let doneFlag = PlasmaAsyncDoneFlag()
     return try await withTaskCancellationHandler {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[UInt8], Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -158,6 +166,7 @@ private func plasmaAwaitAsync(_ handle: UInt64) async throws -> [UInt8] {
                 var spill: UInt64 = 0
                 let (st, bytes): (UInt32, [UInt8]) = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { scratch in
                     let s = ledger_async_await(handle, scratch.baseAddress, scratch.count, &written, &spill)
+                    doneFlag.markDone()
                     if s != 0 {
                         if spill != 0 { _ = ledger_buf_free(spill) }
                         return (s, [])
@@ -181,7 +190,9 @@ private func plasmaAwaitAsync(_ handle: UInt64) async throws -> [UInt8] {
             }
         }
     } onCancel: {
-        _ = ledger_async_cancel(handle)
+        if !doneFlag.isDone {
+            _ = ledger_async_cancel(handle)
+        }
     }
 }
 
@@ -206,16 +217,21 @@ private final class PlasmaStreamToken: @unchecked Sendable {
         if shouldClose { _ = ledger_stream_close(subHandle) }
     }
 
-    func closeAndFree() {
+    func closeAndFreeAsync() {
         close()
         lock.lock()
         let shouldFree = !freed && subHandle != 0
         freed = true
+        let h = subHandle
         lock.unlock()
-        if shouldFree { _ = ledger_stream_free(subHandle) }
+        if shouldFree {
+            DispatchQueue.global(qos: .utility).async {
+                _ = ledger_stream_free(h)
+            }
+        }
     }
 
-    deinit { closeAndFree() }
+    deinit { closeAndFreeAsync() }
 }
 
 private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
@@ -223,6 +239,10 @@ private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
     var spill: UInt64 = 0
     return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { scratch in
         let st = ledger_stream_next(subHandle, scratch.baseAddress, scratch.count, &written, &spill)
+        if st == 3 {
+            if spill != 0 { _ = ledger_buf_free(spill) }
+            fatalError("Blood Plasma stream error (status 3)")
+        }
         if st != 1 {
             if spill != 0 { _ = ledger_buf_free(spill) }
             return nil
@@ -485,15 +505,38 @@ public func streamTicks(symbol: String, count: UInt32, intervalMs: UInt64, capac
 
 private final class PlasmaWatchToken_Ledger: @unchecked Sendable {
     private let lock = NSLock()
-    private let objHandle: UInt64
+    private var objHandle: UInt64
     private var watchHandle: UInt64
+    private var started: Bool
+    private var stopped = false
     init(objHandle: UInt64, watchHandle: UInt64) {
         self.objHandle = objHandle
         self.watchHandle = watchHandle
+        self.started = true
+    }
+    init() {
+        self.objHandle = 0
+        self.watchHandle = 0
+        self.started = false
+    }
+    func ensureStarted(obj: Ledger) -> (first: Bool, watchHandle: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        if stopped { return (false, 0) }
+        if !started {
+            started = true
+            let h = obj.snapshotRawHandle()
+            guard h != 0 else { stopped = true; return (false, 0) }
+            let wh = ledger_ledger_watch(h)
+            guard wh != 0 else { stopped = true; return (false, 0) }
+            objHandle = h
+            watchHandle = wh
+            return (true, wh)
+        }
+        return (false, watchHandle)
     }
     func stop() {
-        lock.lock(); let wh = watchHandle; watchHandle = 0; lock.unlock()
-        if wh != 0 { _ = ledger_ledger_unwatch(objHandle, wh) }
+        lock.lock(); stopped = true; let oh = objHandle; let wh = watchHandle; watchHandle = 0; lock.unlock()
+        if wh != 0 { _ = ledger_ledger_unwatch(oh, wh) }
     }
     deinit { stop() }
 }
@@ -588,31 +631,32 @@ public final class Ledger: @unchecked Sendable {
         return try! { (r: inout PlasmaWireReader) throws -> String in try r.readStr() }(&r)
     }
 
-    /// Zero-polling push-driven `AsyncStream` woken immediately on every Blood mutation.
+    /// Lazy zero-polling push-driven `AsyncStream` woken immediately on every Blood mutation.
     public func eventsStream() -> AsyncStream<AccountSnapshot> {
-        let objHandle = snapshotRawHandle()
-        let watchHandle = ledger_ledger_watch(objHandle)
-        return AsyncStream { continuation in
-            guard watchHandle != 0 else {
-                continuation.finish()
-                return
+        let token = PlasmaWatchToken_Ledger()
+        return AsyncStream<AccountSnapshot>(unfolding: { [weak self] in
+            guard let self else { token.stop(); return nil }
+            let (isFirst, wh) = token.ensureStarted(obj: self)
+            guard wh != 0 else { return nil }
+            if isFirst {
+                guard let initial = self.eventsNext() else { token.stop(); return nil }
+                return initial
             }
-            let token = PlasmaWatchToken_Ledger(objHandle: objHandle, watchHandle: watchHandle)
-            if let initial = self.eventsNext() {
-                continuation.yield(initial)
-            }
-            continuation.onTermination = { _ in
-                token.stop()
-            }
-            DispatchQueue.global(qos: .userInitiated).async {
-                while ledger_watch_next(watchHandle) != 0 {
-                    guard let item = self.eventsNext() else { break }
-                    if case .terminated = continuation.yield(item) { break }
+            let rev: UInt64 = await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<UInt64, Never>) in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        cont.resume(returning: ledger_watch_next(wh))
+                    }
                 }
+            } onCancel: {
                 token.stop()
-                continuation.finish()
             }
-        }
+            guard rev != 0 else { token.stop(); return nil }
+            guard let item = self.eventsNext() else { token.stop(); return nil }
+            return item
+        }, onCancel: {
+            token.stop()
+        })
     }
     public func eventsNext() -> AccountSnapshot? {
         let h = snapshotRawHandle()
@@ -621,7 +665,17 @@ public final class Ledger: @unchecked Sendable {
         let outBytesOpt: [UInt8]? = w.bytes.withUnsafeBufferPointer { inBuf in
             plasmaTryCallWire { o, cap, wr, sp in ledger_ledger_events(h, inBuf.baseAddress, inBuf.count, o, cap, wr, sp) }
         }
-        guard let outBytes = outBytesOpt, !outBytes.isEmpty else { return nil }
+        guard let outBytes = outBytesOpt else { return nil }
+        var r = PlasmaWireReader(bytes: outBytes)
+        return try! { (r: inout PlasmaWireReader) throws -> AccountSnapshot in try dec_account_snapshot(&r) }(&r)
+    }
+
+    internal func _trySnapshot() -> AccountSnapshot? {
+        let h = snapshotRawHandle()
+        guard h != 0 else { return nil }
+        guard let outBytes = plasmaTryCallWire({ o, cap, wr, sp in ledger_ledger_snapshot(h, nil, 0, o, cap, wr, sp) }) else {
+            return nil
+        }
         var r = PlasmaWireReader(bytes: outBytes)
         return try! { (r: inout PlasmaWireReader) throws -> AccountSnapshot in try dec_account_snapshot(&r) }(&r)
     }
@@ -641,12 +695,12 @@ public final class LedgerStore {
 
     public init(core: Ledger) {
         self.core = core
-        self.state = core.snapshot()
         let objHandle = core.snapshotRawHandle()
         let wh = ledger_ledger_watch(objHandle)
-        if wh != 0 {
-            let token = PlasmaWatchToken_Ledger(objHandle: objHandle, watchHandle: wh)
-            self.watchToken = token
+        let token = wh != 0 ? PlasmaWatchToken_Ledger(objHandle: objHandle, watchHandle: wh) : nil
+        self.watchToken = token
+        self.state = core.snapshot()
+        if let token, wh != 0 {
             DispatchQueue.global(qos: .userInitiated).async { [weak self, weak token] in
                 while ledger_watch_next(wh) != 0 {
                     guard let store = self else { break }
@@ -654,8 +708,6 @@ public final class LedgerStore {
                 }
                 token?.stop()
             }
-        } else {
-            self.watchToken = nil
         }
     }
 
@@ -663,8 +715,7 @@ public final class LedgerStore {
     public func stopObserving() { watchToken?.stop() }
 
     private func refreshFromPush() {
-        guard core.snapshotRawHandle() != 0 else { return }
-        let next = core.snapshot()
+        guard let next = core._trySnapshot() else { return }
         if next == self.state { return }
         self.state = next
         self.revision &+= 1

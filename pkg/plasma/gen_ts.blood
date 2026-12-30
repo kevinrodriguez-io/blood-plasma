@@ -613,10 +613,11 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         if lf.is_async {
             let base_ps = if is_ts { ts_param_sig_with_svcs(f.params, lf.svcs) } else { js_param_names_with_svcs(f.params, lf.svcs) }
             let sep = if base_ps.is_empty() { "" } else { ", " }
-            let opt_p = if is_ts { "options?: { signal?: AbortSignal }" } else { "options" }
+            let opt_name = safe_injected_param(f.params, "options", "plasmaOptions")
+            let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal }" } else { opt_name.clone() }
             let rt = if is_ts { ": Promise<${ts_type(f.ret)}>" } else { "" }
             w.open("async ${to_camel(f.name)}(${base_ps}${sep}${opt_p})${rt} {")
-            emit_ts_async_body(mut w, "this", f.c_symbol, f.params, lf.svcs, f.error_type, f.ret, "", is_ts)
+            emit_ts_async_body(mut w, "this", f.c_symbol, f.params, lf.svcs, f.error_type, f.ret, "", opt_name, is_ts)
             w.close("}")
             w.blank()
             continue
@@ -624,10 +625,11 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         if lf.uses_stream_sink {
             let base_ps = if is_ts { ts_param_sig_with_svcs(f.params, lf.svcs) } else { js_param_names_with_svcs(f.params, lf.svcs) }
             let sep = if base_ps.is_empty() { "" } else { ", " }
-            let opt_p = if is_ts { "options?: { signal?: AbortSignal; capacity?: number }" } else { "options" }
+            let opt_name = safe_injected_param(f.params, "options", "plasmaOptions")
+            let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal; capacity?: number }" } else { opt_name.clone() }
             let rt = if is_ts { ": AsyncGenerator<${ts_type(f.ret)}, void, void>" } else { "" }
             w.open("async *${to_camel(f.name)}(${base_ps}${sep}${opt_p})${rt} {")
-            emit_ts_sink_stream_body(mut w, m, "this", f.c_symbol, f.params, lf.svcs, f.ret, is_ts)
+            emit_ts_sink_stream_body(mut w, m, "this", f.c_symbol, f.params, lf.svcs, f.ret, opt_name, is_ts)
             w.close("}")
             w.blank()
             continue
@@ -647,19 +649,21 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         for lm in lo.methods {
             let md = lm.def
             if md.kind != .Constructor { continue }
+            let ctor_fn = if md.name == "new" { "create${lo.name}" } else { "create${lo.name}${to_pascal(md.name)}" }
             if lm.is_async {
                 let base_ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
                 let sep = if base_ps.is_empty() { "" } else { ", " }
-                let opt_p = if is_ts { "options?: { signal?: AbortSignal }" } else { "options" }
+                let opt_name = safe_injected_param(md.params, "options", "plasmaOptions")
+                let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal }" } else { opt_name.clone() }
                 let rt = if is_ts { ": Promise<${lo.name}>" } else { "" }
-                w.open("async create${lo.name}(${base_ps}${sep}${opt_p})${rt} {")
-                emit_ts_async_body(mut w, "this", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, lo.name, is_ts)
+                w.open("async ${ctor_fn}(${base_ps}${sep}${opt_p})${rt} {")
+                emit_ts_async_body(mut w, "this", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, lo.name, opt_name, is_ts)
                 w.close("}")
                 continue
             }
             let ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
             let rt = if is_ts { ": ${lo.name}" } else { "" }
-            w.open("create${lo.name}(${ps})${rt} {")
+            w.open("${ctor_fn}(${ps})${rt} {")
             emit_ts_svc_wrap_open(mut w, "this", lm.svcs, true)
             emit_ts_call_body(mut w, m.c, "this", md.c_symbol, md.pass_mode, md.params, lm.svcs, md.error_type, md.ret, lo.name, is_ts)
             emit_ts_svc_wrap_close(mut w, lm.svcs)
@@ -700,20 +704,22 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             if lm.is_async {
                 let base_ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
                 let sep = if base_ps.is_empty() { "" } else { ", " }
-                let opt_p = if is_ts { "options?: { signal?: AbortSignal }" } else { "options" }
+                let opt_name = safe_injected_param(md.params, "options", "plasmaOptions")
+                let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal }" } else { opt_name.clone() }
                 let rt = if is_ts { ": Promise<${ts_type(md.ret)}>" } else { "" }
                 w.open("async ${to_camel(md.name)}(${base_ps}${sep}${opt_p})${rt} {")
-                emit_ts_async_body(mut w, "this.mod", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, "", is_ts)
+                emit_ts_async_body(mut w, "this.mod", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, "", opt_name, is_ts)
                 w.close("}")
                 continue
             }
             if lm.uses_stream_sink {
                 let base_ps = if is_ts { ts_param_sig_with_svcs(md.params, lm.svcs) } else { js_param_names_with_svcs(md.params, lm.svcs) }
                 let sep = if base_ps.is_empty() { "" } else { ", " }
-                let opt_p = if is_ts { "options?: { signal?: AbortSignal; capacity?: number }" } else { "options" }
+                let opt_name = safe_injected_param(md.params, "options", "plasmaOptions")
+                let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal; capacity?: number }" } else { opt_name.clone() }
                 let rt = if is_ts { ": AsyncGenerator<${ts_type(md.ret)}, void, void>" } else { "" }
                 w.open("async *${to_camel(md.name)}(${base_ps}${sep}${opt_p})${rt} {")
-                emit_ts_sink_stream_body(mut w, m, "this.mod", md.c_symbol, md.params, lm.svcs, md.ret, is_ts)
+                emit_ts_sink_stream_body(mut w, m, "this.mod", md.c_symbol, md.params, lm.svcs, md.ret, opt_name, is_ts)
                 w.close("}")
                 continue
             }
@@ -744,6 +750,7 @@ priv fn emit_ts_async_body(
     error_type: str,
     ret: TypeRef,
     ctor_cls: str,
+    opt_name: str,
     is_ts: bool,
 ) {
     let is_method = mod_expr == "this.mod"
@@ -753,7 +760,11 @@ priv fn emit_ts_async_body(
     } else {
         if vt_list.is_empty() { "" } else { ", undefined, [${vt_list}]" }
     }
-    w.line("if (options?.signal?.aborted) throw plasmaAbortError();")
+    w.line("if (${opt_name}?.signal?.aborted) throw plasmaAbortError();")
+    // Yield a microtask BEFORE starting inline WASM32 execution so synchronous `ac.abort()`
+    // right after calling an async fn/ctor aborts cleanly without boxing & leaking a handle
+    w.line("await Promise.resolve();")
+    w.line("if (${opt_name}?.signal?.aborted) throw plasmaAbortError();")
     w.line("const w = new PlasmaWireWriter();")
     for p in params { emit_ts_write(mut w, to_camel(p.name), p.ty, 0) }
     if svcs.is_empty() {
@@ -766,7 +777,7 @@ priv fn emit_ts_async_body(
         emit_ts_svc_wrap_close(mut w, svcs)
         w.close("})();")
     }
-    w.line("const out = await ${mod_expr}.drainAsync(asyncHandle, options?.signal);")
+    w.line("const out = await ${mod_expr}.drainAsync(asyncHandle, ${opt_name}?.signal);")
     if !error_type.is_empty() || !ctor_cls.is_empty() || ret.kind != .Unit {
         w.line("const r = new PlasmaWireReader(out);")
         if !error_type.is_empty() { w.line("if (r.readU8() !== 0) throw dec_${to_snake(error_type)}(r);") }
@@ -788,6 +799,7 @@ priv fn emit_ts_sink_stream_body(
     params: Vec<ParamDef>,
     svcs: Vec<str>,
     item_ty: TypeRef,
+    opt_name: str,
     is_ts: bool,
 ) {
     let is_method = mod_expr == "this.mod"
@@ -797,10 +809,10 @@ priv fn emit_ts_sink_stream_body(
     } else {
         if vt_list.is_empty() { "" } else { ", undefined, [${vt_list}]" }
     }
-    w.line("if (options?.signal?.aborted) throw plasmaAbortError();")
+    w.line("if (${opt_name}?.signal?.aborted) throw plasmaAbortError();")
     w.line("const w = new PlasmaWireWriter();")
     for p in params { emit_ts_write(mut w, to_camel(p.name), p.ty, 0) }
-    w.line("const cap = options?.capacity ?? 64;")
+    w.line("const cap = ${opt_name}?.capacity ?? 64;")
     if svcs.is_empty() {
         w.line("const sub = ${mod_expr}.callStreamSubscribe(\"${sym}_subscribe\", w.finish(), cap${sub_tail});")
     } else {
@@ -813,18 +825,24 @@ priv fn emit_ts_sink_stream_body(
     }
     w.line("if (sub === 0n) return;")
     w.line("const onAbort = () => { ${mod_expr}.exports.${m.sym_stream_close}(sub); };")
-    w.line("options?.signal?.addEventListener(\"abort\", onAbort, { once: true });")
+    w.line("${opt_name}?.signal?.addEventListener(\"abort\", onAbort, { once: true });")
     w.open("try {")
     w.open("while (true) {")
-    w.line("if (options?.signal?.aborted) throw plasmaAbortError();")
+    w.line("if (${opt_name}?.signal?.aborted) throw plasmaAbortError();")
     w.line("const polled = ${mod_expr}.tryNextStreamFrame(sub);")
-    w.line("if (polled.status === 2 || polled.status === 0 || polled.frame === null) break;")
-    w.line("const r = new PlasmaWireReader(polled.frame);")
-    w.line("yield ${ts_or_js_read_expr(item_ty, is_ts)};")
+    let void_p = if is_ts { "<void>" } else { "" }
+    w.line("if (polled.status === 0) { await new Promise${void_p}((res) => setTimeout(res, 0)); continue; }")
+    w.line("if (polled.status === 2 || polled.frame === null) break;")
+    if item_ty.kind == .Unit {
+        w.line("yield undefined;")
+    } else {
+        w.line("const r = new PlasmaWireReader(polled.frame);")
+        w.line("yield ${ts_or_js_read_expr(item_ty, is_ts)};")
+    }
     w.close("}")
     w.dedent()
     w.open("} finally {")
-    w.line("options?.signal?.removeEventListener(\"abort\", onAbort);")
+    w.line("${opt_name}?.signal?.removeEventListener(\"abort\", onAbort);")
     w.line("${mod_expr}.exports.${m.sym_stream_close}(sub);")
     w.line("${mod_expr}.exports.${m.sym_stream_free}(sub);")
     w.close("}")

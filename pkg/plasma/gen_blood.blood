@@ -1808,11 +1808,9 @@ priv fn emit_blood_stream_sink_export(
 
     w.open("priv fn _run_stream_${sym}(move job: _StreamJob_${sym}, threaded: bool) needs { std.tasks.Tasks } {")
     w.line("let _StreamJob_${sym} { ${destruct_s} } = move job")
-    w.line("let effective_sink = if threaded { move raw_sink } else { plasma_rt.RawStreamSink.into_nonblocking(move raw_sink) }")
-    w.line("let sink = plasma_rt.StreamSink.from_raw<${item_blood}>(move effective_sink)")
     if params.is_empty() {
         w.open("if !in_bytes.is_empty() {")
-        w.line("plasma_rt.StreamSink.close(move sink)")
+        w.line("plasma_rt.RawStreamSink.fail(move raw_sink)")
         w.line("std.tasks.CancelSource.close(move cancel)")
         w.line("return")
         w.close("}")
@@ -1822,7 +1820,7 @@ priv fn emit_blood_stream_sink_export(
             w.open("let p_${p.name}: ${blood_owned_type_str(p.ty)} = match try _dec_stream_${sym}_${p.name}(mut cur, in_bytes) {")
             w.line(".Ok(v) => v")
             w.open(".Err(_) => {")
-            w.line("plasma_rt.StreamSink.close(move sink)")
+            w.line("plasma_rt.RawStreamSink.fail(move raw_sink)")
             w.line("std.tasks.CancelSource.close(move cancel)")
             w.line("return")
             w.close("}")
@@ -1831,12 +1829,14 @@ priv fn emit_blood_stream_sink_export(
         w.open("match try cur.expect_eof(in_bytes) {")
         w.line(".Ok(()) => {}")
         w.open(".Err(_) => {")
-        w.line("plasma_rt.StreamSink.close(move sink)")
+        w.line("plasma_rt.RawStreamSink.fail(move raw_sink)")
         w.line("std.tasks.CancelSource.close(move cancel)")
         w.line("return")
         w.close("}")
         w.close("}")
     }
+    w.line("let effective_sink = if threaded { move raw_sink } else { plasma_rt.RawStreamSink.into_nonblocking(move raw_sink) }")
+    w.line("let sink = plasma_rt.StreamSink.from_raw<${item_blood}>(move effective_sink)")
 
     // Build call arguments placing `_plasma_sink` at `sink_param_pos`
     let call_args = std.text.Builder.new()
@@ -1853,14 +1853,14 @@ priv fn emit_blood_stream_sink_export(
         }
     }
     let non_recv_args = call_args.finish()
-    let can_fail = !error_type.is_empty() || fails_cancelled
+    let _ = error_type
 
     w.open("let (_, _) = plasma_rt.run_cancellable_with<plasma_rt.StreamSink<${item_blood}>, ()>(move sink, cancel, threaded, { move _plasma_sink =>")
     if is_method {
         let call_s = "${call_target}(obj, ${non_recv_args})"
         w.open("match plasma_rt.shared_obj_take<${obj_name}>(handle) {")
         w.open(".Taken { cell: _plasma_cell, value: obj } => {")
-        if can_fail { w.line("let _ = try ${call_s}") } else { w.line(call_s) }
+        if fails_cancelled { w.line("let _ = try ${call_s}") } else { w.line(call_s) }
         w.line("plasma_rt.shared_obj_put(move _plasma_cell, move obj)")
         if !sink_is_move { w.line("plasma_rt.StreamSink.close(move _plasma_sink)") }
         w.close("}")
@@ -1870,7 +1870,7 @@ priv fn emit_blood_stream_sink_export(
         w.close("}")
     } else {
         let call_s = "${call_target}(${non_recv_args})"
-        if can_fail { w.line("let _ = try ${call_s}") } else { w.line(call_s) }
+        if fails_cancelled { w.line("let _ = try ${call_s}") } else { w.line(call_s) }
         if !sink_is_move { w.line("plasma_rt.StreamSink.close(move _plasma_sink)") }
     }
     w.close("})")

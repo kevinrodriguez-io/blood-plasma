@@ -183,6 +183,7 @@ pub struct FnDef {
     pub sink_is_move: bool = false
     pub needs_tasks: bool = false
     pub fails_cancelled: bool = false
+    pub bare_cancelled_fail: bool = false
     pub pass_mode: PassMode = .Direct
     pub doc: str = ""
 }
@@ -202,6 +203,7 @@ pub struct MethodDef {
     pub sink_is_move: bool = false
     pub needs_tasks: bool = false
     pub fails_cancelled: bool = false
+    pub bare_cancelled_fail: bool = false
     pub pass_mode: PassMode = .Direct
     pub doc: str = ""
 }
@@ -220,6 +222,7 @@ pub struct ServiceOpDef {
     pub params: Vec<ParamDef> = []
     pub ret: TypeRef
     pub error_type: str = ""
+    pub bare_cancelled_fail: bool = false
     pub pass_mode: PassMode = .Wire
     pub wasm_import: str = ""
     pub doc: str = ""
@@ -563,11 +566,23 @@ pub fn Contract.finalize(mut c: Contract) {
         c.errors[i].is_c_style = c_style
         c.errors[i].is_error = true
     }
+    let local_cancelled_err = resolve_error_alias(snap2, "Cancelled")
+    let has_local_cancelled = snap2.find_error(local_cancelled_err).is_some()
     for i in 0..c.functions.len() {
         for j in 0..c.functions[i].params.len() {
             resolve_param_def(snap2, mut c.functions[i].params[j])
         }
         resolve_type_ref(snap2, mut c.functions[i].ret, 0)
+        if c.functions[i].bare_cancelled_fail {
+            if has_local_cancelled {
+                if c.functions[i].error_type.is_empty() {
+                    c.functions[i].error_type = local_cancelled_err.clone()
+                }
+            } else {
+                c.functions[i].fails_cancelled = true
+            }
+            c.functions[i].bare_cancelled_fail = false
+        }
         if !c.functions[i].error_type.is_empty() {
             c.functions[i].error_type = resolve_error_alias(snap2, c.functions[i].error_type)
         }
@@ -579,6 +594,16 @@ pub fn Contract.finalize(mut c: Contract) {
                 resolve_param_def(snap2, mut c.objects[i].methods[j].params[k])
             }
             resolve_type_ref(snap2, mut c.objects[i].methods[j].ret, 0)
+            if c.objects[i].methods[j].bare_cancelled_fail {
+                if has_local_cancelled {
+                    if c.objects[i].methods[j].error_type.is_empty() {
+                        c.objects[i].methods[j].error_type = local_cancelled_err.clone()
+                    }
+                } else {
+                    c.objects[i].methods[j].fails_cancelled = true
+                }
+                c.objects[i].methods[j].bare_cancelled_fail = false
+            }
             if !c.objects[i].methods[j].error_type.is_empty() {
                 c.objects[i].methods[j].error_type = resolve_error_alias(snap2, c.objects[i].methods[j].error_type)
             }
@@ -591,6 +616,12 @@ pub fn Contract.finalize(mut c: Contract) {
                 resolve_param_def(snap2, mut c.services[i].ops[j].params[k])
             }
             resolve_type_ref(snap2, mut c.services[i].ops[j].ret, 0)
+            if c.services[i].ops[j].bare_cancelled_fail {
+                if has_local_cancelled && c.services[i].ops[j].error_type.is_empty() {
+                    c.services[i].ops[j].error_type = local_cancelled_err.clone()
+                }
+                c.services[i].ops[j].bare_cancelled_fail = false
+            }
             if !c.services[i].ops[j].error_type.is_empty() {
                 c.services[i].ops[j].error_type = resolve_error_alias(snap2, c.services[i].ops[j].error_type)
             }
@@ -700,12 +731,22 @@ pub fn Contract.finalize(mut c: Contract) {
     }
     for i in 0..c.objects.len() {
         let obj_sn = to_snake(c.objects[i].name)
+        let obj_uses_shared_box = false
+        for m in c.objects[i].methods {
+            if m.kind != .Constructor && (m.is_async || m.uses_stream_sink) {
+                obj_uses_shared_box = true
+            }
+        }
         for j in 0..c.objects[i].methods.len() {
             if c.objects[i].methods[j].c_symbol.is_empty() {
                 let m_sn = to_snake(c.objects[i].methods[j].name)
                 c.objects[i].methods[j].c_symbol = "${prefix}_${obj_sn}_${m_sn}"
             }
             if c.objects[i].methods[j].kind == .Stream || c.objects[i].methods[j].is_async {
+                c.objects[i].methods[j].pass_mode = .Wire
+            } else if obj_uses_shared_box && c.objects[i].methods[j].kind != .Constructor {
+                // Objects backed by SharedObjectBox always use Wire on instance methods so .Busy/.Invalid
+                // surface explicit STATUS_REENTRANT / STATUS_BAD_HANDLE instead of silent 0 / dropped writes
                 c.objects[i].methods[j].pass_mode = .Wire
             } else if !c.objects[i].methods[j].needs_services.is_empty() {
                 // Constructors & methods with foreign services always use Wire so callback failures, traps & STATUS_REENTRANT surface cleanly

@@ -322,15 +322,38 @@ public func formatBadge(title: String, urgency: UInt32, impact: UInt32) throws(P
 
 private final class PlasmaWatchToken_PulseBoard: @unchecked Sendable {
     private let lock = NSLock()
-    private let objHandle: UInt64
+    private var objHandle: UInt64
     private var watchHandle: UInt64
+    private var started: Bool
+    private var stopped = false
     init(objHandle: UInt64, watchHandle: UInt64) {
         self.objHandle = objHandle
         self.watchHandle = watchHandle
+        self.started = true
+    }
+    init() {
+        self.objHandle = 0
+        self.watchHandle = 0
+        self.started = false
+    }
+    func ensureStarted(obj: PulseBoard) -> (first: Bool, watchHandle: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        if stopped { return (false, 0) }
+        if !started {
+            started = true
+            let h = obj.snapshotRawHandle()
+            guard h != 0 else { stopped = true; return (false, 0) }
+            let wh = pulse_pulse_board_watch(h)
+            guard wh != 0 else { stopped = true; return (false, 0) }
+            objHandle = h
+            watchHandle = wh
+            return (true, wh)
+        }
+        return (false, watchHandle)
     }
     func stop() {
-        lock.lock(); let wh = watchHandle; watchHandle = 0; lock.unlock()
-        if wh != 0 { _ = pulse_pulse_board_unwatch(objHandle, wh) }
+        lock.lock(); stopped = true; let oh = objHandle; let wh = watchHandle; watchHandle = 0; lock.unlock()
+        if wh != 0 { _ = pulse_pulse_board_unwatch(oh, wh) }
     }
     deinit { stop() }
 }
@@ -419,6 +442,16 @@ public final class PulseBoard: @unchecked Sendable {
         return try! { (r: inout PlasmaWireReader) throws -> String in try r.readStr() }(&r)
     }
 
+    internal func _trySnapshot() -> BoardSnapshot? {
+        let h = snapshotRawHandle()
+        guard h != 0 else { return nil }
+        guard let outBytes = plasmaTryCallWire({ o, cap, wr, sp in pulse_pulse_board_snapshot(h, nil, 0, o, cap, wr, sp) }) else {
+            return nil
+        }
+        var r = PlasmaWireReader(bytes: outBytes)
+        return try! { (r: inout PlasmaWireReader) throws -> BoardSnapshot in try dec_board_snapshot(&r) }(&r)
+    }
+
 }
 
 #if canImport(Observation)
@@ -434,12 +467,12 @@ public final class PulseBoardStore {
 
     public init(core: PulseBoard) {
         self.core = core
-        self.state = core.snapshot()
         let objHandle = core.snapshotRawHandle()
         let wh = pulse_pulse_board_watch(objHandle)
-        if wh != 0 {
-            let token = PlasmaWatchToken_PulseBoard(objHandle: objHandle, watchHandle: wh)
-            self.watchToken = token
+        let token = wh != 0 ? PlasmaWatchToken_PulseBoard(objHandle: objHandle, watchHandle: wh) : nil
+        self.watchToken = token
+        self.state = core.snapshot()
+        if let token, wh != 0 {
             DispatchQueue.global(qos: .userInitiated).async { [weak self, weak token] in
                 while pulse_watch_next(wh) != 0 {
                     guard let store = self else { break }
@@ -447,8 +480,6 @@ public final class PulseBoardStore {
                 }
                 token?.stop()
             }
-        } else {
-            self.watchToken = nil
         }
     }
 
@@ -456,8 +487,7 @@ public final class PulseBoardStore {
     public func stopObserving() { watchToken?.stop() }
 
     private func refreshFromPush() {
-        guard core.snapshotRawHandle() != 0 else { return }
-        let next = core.snapshot()
+        guard let next = core._trySnapshot() else { return }
         if next == self.state { return }
         self.state = next
         self.revision &+= 1
