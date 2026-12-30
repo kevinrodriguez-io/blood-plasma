@@ -36,8 +36,14 @@ const C_HEADER_PREAMBLE: str = r#"
 extern "C" {
 #endif
 
-#define {{mod_screaming}}_PLASMA_ABI_HASH UINT64_C(0x{{abi_hash_hex}})
-#define {{mod_screaming}}_PLASMA_WIRE_VERSION 1u
+#define {{rt_guard_pfx}}{{mod_screaming}}_PLASMA_ABI_HASH UINT64_C(0x{{abi_hash_hex}})
+#define {{rt_guard_pfx}}{{mod_screaming}}_PLASMA_WIRE_VERSION 1u
+#ifndef {{mod_screaming}}_PLASMA_ABI_HASH
+#define {{mod_screaming}}_PLASMA_ABI_HASH {{rt_guard_pfx}}{{mod_screaming}}_PLASMA_ABI_HASH
+#endif
+#ifndef {{mod_screaming}}_PLASMA_WIRE_VERSION
+#define {{mod_screaming}}_PLASMA_WIRE_VERSION {{rt_guard_pfx}}{{mod_screaming}}_PLASMA_WIRE_VERSION
+#endif
 #ifndef PLASMA_STATUS_OK
 #define PLASMA_STATUS_OK 0u
 #define PLASMA_STATUS_BAD_INPUT 1u
@@ -47,6 +53,7 @@ extern "C" {
 #define PLASMA_STATUS_CALLBACK_FAILED 5u
 #define PLASMA_STATUS_CANCELLED 6u
 #define PLASMA_STATUS_PENDING 7u
+#define PLASMA_STATUS_POISONED 8u
 #endif
 {{#if has_sink_streams}}
 #ifndef PLASMA_STREAM_POLL_EMPTY

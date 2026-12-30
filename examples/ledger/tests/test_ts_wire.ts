@@ -242,6 +242,39 @@ assert.throws(
 );
 assert.equal(acct.noteAt(0n), "payroll");
 assert.equal(mod.lastTrap(), null);
+
+// Async and stream producer traps on WASM32 surface as catchable PlasmaTrapError
+await assert.rejects(
+  () => mod.fetchQuoteAsync("__TRAP__", 0n),
+  (e: unknown) =>
+    e instanceof PlasmaTrapError &&
+    e.code === 1 &&
+    e.trapMessage.includes("integer_overflow"),
+);
+await assert.rejects(
+  async () => {
+    for await (const _c of mod.streamTicks("__TRAP__", 2, 0n, { capacity: 4 })) {
+      // drains until trap
+    }
+  },
+  (e: unknown) =>
+    e instanceof PlasmaTrapError &&
+    e.code === 1 &&
+    e.trapMessage.includes("integer_overflow"),
+);
+
+// Mutating service-method trap poisons handle -> Plasma FFI error 8 + clean close()
+const doomed = mod.createLedger("DoomedSvc", 100n);
+assert.throws(
+  () => doomed.depositAudited(0x7fffffffffffffffn, "ov"),
+  (e: unknown) =>
+    e instanceof PlasmaTrapError &&
+    e.code === 1 &&
+    e.trapMessage.includes("integer_overflow"),
+);
+assert.throws(() => doomed.noteAt(0n), /Plasma FFI error 8/);
+doomed.close();
+
 acct.close();
 
 // 5. Verify zero-bundler Browser ESM (`ledger.mjs`) executes live WASM32 bidirectional services + async + streams + traps!

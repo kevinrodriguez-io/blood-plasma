@@ -174,16 +174,24 @@ pub fn Ledger.deposit_audited(mut l: Ledger, amount: i64, memo: str) -> str need
 
 /// Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.
 /// Cancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.
+/// Passing `symbol == "__TRAP__"` triggers an `integer_overflow` trap on the worker thread
+/// to exercise cross-thread trap propagation into caller TLS.
 @derive(plasma_rt.Async)
 pub fn fetch_quote_async(symbol: str, delay_ms: u64) -> str needs { std.tasks.Tasks } fails { LedgerError, std.tasks.Cancelled } {
     if symbol.is_empty() { fail .InvalidAmount }
     if delay_ms > 0 {
         std.tasks.sleep(std.time.millis(delay_ms.to_i64()))?
     }
+    if symbol == "__TRAP__" {
+        let x: i64 = std.u64.black_box(9223372036854775807u64).to_i64()
+        let _ = std.u64.black_box((x + 1).to_u64())
+    }
     "QUOTE:${symbol}@${delay_ms}ms"
 }
 
 /// Push-driven bounded candle stream with backpressure and immediate foreign wakeups.
+/// Passing `symbol == "__TRAP__"` emits `count` candles and then triggers an `integer_overflow`
+/// trap on the producer worker thread to exercise buffered-drain + mid-stream trap propagation.
 @derive(plasma_rt.Stream)
 pub fn stream_ticks(symbol: str, count: u32, interval_ms: u64, sink: plasma_rt.StreamSink<Candle>) needs { std.tasks.Tasks } {
     let base: f64 = if symbol.is_empty() { 10.0 } else { 100.0 }
@@ -198,6 +206,10 @@ pub fn stream_ticks(symbol: str, count: u32, interval_ms: u64, sink: plasma_rt.S
         if interval_ms > 0 && i + 1 < count.to_u64() {
             std.tasks.sleep(std.time.millis(interval_ms.to_i64())) catch { std.tasks.Cancelled { .. } => break }
         }
+    }
+    if symbol == "__TRAP__" {
+        let x: i64 = std.u64.black_box(9223372036854775807u64).to_i64()
+        let _ = std.u64.black_box((x + 1).to_u64())
     }
 }
 

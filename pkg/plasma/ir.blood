@@ -816,6 +816,10 @@ pub fn compute_abi_hash(c: Contract) -> u64 {
     h.write_u64(plasma_rt.WIRE_VERSION.to_u64())
     h.write_str(c.module_name)
     h.write_str(c.blood_namespace)
+    if c.effective_rt_prefix() != "blood" {
+        h.write_str("RT")
+        h.write_str(c.effective_rt_prefix())
+    }
     for r in c.records {
         h.write_str("R")
         h.write_str(r.name)

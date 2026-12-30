@@ -856,7 +856,7 @@
       "fails_cancelled": true,
       "bare_cancelled_fail": false,
       "pass_mode": "Wire",
-      "doc": "Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.\nCancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately."
+      "doc": "Zero-polling async quote fetch bridged to Blood `std.tasks` + `CancelSource`.\nCancelling the foreign Task/Job/AbortSignal/Context wakes `std.tasks.sleep` immediately.\nPassing `symbol == \"__TRAP__\"` triggers an `integer_overflow` trap on the worker thread\nto exercise cross-thread trap propagation into caller TLS."
     },
     {
       "name": "stream_ticks",
@@ -909,7 +909,7 @@
       "fails_cancelled": false,
       "bare_cancelled_fail": false,
       "pass_mode": "Wire",
-      "doc": "Push-driven bounded candle stream with backpressure and immediate foreign wakeups."
+      "doc": "Push-driven bounded candle stream with backpressure and immediate foreign wakeups.\nPassing `symbol == \"__TRAP__\"` emits `count` candles and then triggers an `integer_overflow`\ntrap on the producer worker thread to exercise buffered-drain + mid-stream trap propagation."
     }
   ]
 }

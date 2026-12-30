@@ -27,10 +27,10 @@ class PlasmaTrapError(val code: Int, val trapMessage: String) :
 
 class PlasmaThreadGuard : AutoCloseable {
     private val closed = AtomicBoolean(false)
-    init { LedgerPlasma.registerCurrentThread() }
+    init { LedgerNative.guardEnter() }
     override fun close() {
         if (closed.compareAndSet(false, true)) {
-            LedgerPlasma.unregisterCurrentThread()
+            LedgerNative.guardLeave()
         }
     }
 }
@@ -56,12 +56,12 @@ object LedgerPlasma {
         LedgerNative.unregisterCurrentThread()
     }
 
-    fun lastTrap(): PlasmaTrapError? {
-        val code = LedgerNative.lastTrapCode()
-        if (code == 0) return null
-        val msg = LedgerNative.lastTrapMsg() ?: "unknown Blood trap"
-        return PlasmaTrapError(code, msg)
-    }
+    /**
+     * Atomically reads the current carrier OS thread's Blood trap code and UTF-8 message
+     * in a single JNI transition (safe on Java 21+ virtual threads). On native targets,
+     * Blood TLS trap state persists until the next Blood FFI call overwrites it.
+     */
+    fun lastTrap(): PlasmaTrapError? = LedgerNative.lastTrap()
 
     fun verifyAbi() {
         val actual = LedgerNative.abiHash().toULong()
@@ -74,6 +74,9 @@ object LedgerPlasma {
 internal object LedgerNative {
     @JvmStatic external fun registerCurrentThread()
     @JvmStatic external fun unregisterCurrentThread()
+    @JvmStatic external fun guardEnter()
+    @JvmStatic external fun guardLeave()
+    @JvmStatic external fun lastTrap(): PlasmaTrapError?
     @JvmStatic external fun lastTrapCode(): Int
     @JvmStatic external fun lastTrapMsg(): String?
     @JvmStatic external fun abiHash(): Long

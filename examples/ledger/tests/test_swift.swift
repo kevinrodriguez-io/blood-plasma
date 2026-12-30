@@ -239,7 +239,60 @@ struct SwiftLiveTest {
         let okNote = try ledger.tryNoteAt(idx: 0)
         precondition(okNote == "payroll")
         precondition(LedgerPlasma.lastTrap() == nil)
+
+        // Cross-thread async worker trap propagates cleanly as PlasmaTrapError
+        var caughtAsyncTrap = false
+        do {
+            _ = try await fetchQuoteAsync(symbol: "__TRAP__", delayMs: 0)
+        } catch let trap as PlasmaTrapError {
+            precondition(trap.code == 1 && trap.message.contains("integer_overflow"), "unexpected async trap: \(trap)")
+            caughtAsyncTrap = true
+        }
+        precondition(caughtAsyncTrap, "Expected PlasmaTrapError from trapped async worker")
+
+        // Cross-thread StreamSink worker trap yields buffered items first, then throws PlasmaTrapError via tryStreamTicks
+        var trapStreamTs: [Int64] = []
+        var caughtStreamTrap = false
+        do {
+            for try await c in tryStreamTicks(symbol: "__TRAP__", count: 2, intervalMs: 0, capacity: 4) {
+                trapStreamTs.append(c.ts)
+            }
+        } catch let trap as PlasmaTrapError {
+            precondition(trap.code == 1 && trap.message.contains("integer_overflow"), "unexpected stream trap: \(trap)")
+            caughtStreamTrap = true
+        }
+        precondition(trapStreamTs == [1, 2], "Expected buffered items before stream trap, got \(trapStreamTs)")
+        precondition(caughtStreamTrap, "Expected PlasmaTrapError from trapped stream producer")
+
+        // Service-method mutating trap poisons handle -> status 8 (NOT status 4) + clean close()
+        let doomedSvc = try Ledger.tryCreate(owner: "DoomedSvc", initialCents: 100)
+        var caughtSvcTrap = false
+        do {
+            _ = try doomedSvc.tryDepositAudited(amount: Int64.max, memo: "ov", auditSink: sink)
+        } catch let trap as PlasmaTrapError {
+            precondition(trap.code == 1 && trap.message.contains("integer_overflow"))
+            caughtSvcTrap = true
+        }
+        precondition(caughtSvcTrap, "Expected PlasmaTrapError on depositAudited overflow")
+
+        var caughtPoison = false
+        do {
+            _ = try doomedSvc.tryNoteAt(idx: 0)
+        } catch PlasmaRuntimeError.ffiStatus(8) {
+            caughtPoison = true
+        }
+        precondition(caughtPoison, "Expected PlasmaRuntimeError.ffiStatus(8) on poisoned Ledger handle")
+        doomedSvc.close()
+
+        // Nested guard + explicit unregister + re-entry must never double-leave
+        let nestedGuard = PlasmaThreadGuard()
+        let ok5 = try tryCheckedPositive(n: 5)
+        precondition(ok5 == 5)
+        nestedGuard.leave()
         threadGuard.leave()
+        LedgerPlasma.unregisterCurrentThread()
+        let ok6 = try tryCheckedPositive(n: 6)
+        precondition(ok6 == 6)
 
         ledger.close()
         print("PASS: Swift 6 + SwiftUI @Observable live test (with services, async/cancel, push streams, @Observable push & trap firewall)!")

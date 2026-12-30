@@ -38,14 +38,30 @@ python3 "$TESTS/test_python.py"
 echo "==> 6. Go (cgo -race)"
 (cd "$BINDINGS/go" && CGO_LDFLAGS="-L$TARGET -lledger_plasma -Wl,-rpath,$TARGET" go test -race -count=1 -v .)
 
-echo "==> 7. JVM / Kotlin JNI Native Bridge"
-JAVA_HOME_DIR="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}"
-clang -shared -fPIC -Wall -Wextra -Werror -I"$JAVA_HOME_DIR/include" -I"$JAVA_HOME_DIR/include/darwin" \
+echo "==> 7. JVM / Kotlin JNI Native Bridge (-Xcheck:jni)"
+UNAME_S="$(uname -s)"
+if [ "$UNAME_S" = "Darwin" ]; then
+  SHLIB_EXT="dylib"
+  JNI_OS_DIR="darwin"
+else
+  SHLIB_EXT="so"
+  JNI_OS_DIR="linux"
+fi
+if [ -n "${JAVA_HOME:-}" ]; then
+  JAVA_HOME_DIR="$JAVA_HOME"
+elif [ -d "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home" ]; then
+  JAVA_HOME_DIR="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
+elif [ "$UNAME_S" = "Darwin" ] && [ -x /usr/libexec/java_home ]; then
+  JAVA_HOME_DIR="$(/usr/libexec/java_home)"
+else
+  JAVA_HOME_DIR="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+fi
+clang -shared -fPIC -Wall -Wextra -Werror -I"$JAVA_HOME_DIR/include" -I"$JAVA_HOME_DIR/include/$JNI_OS_DIR" \
   -I"$BINDINGS/kotlin/jni" "$BINDINGS/kotlin/jni/ledger_jni.c" \
-  -L"$TARGET" -lledger_plasma -Wl,-rpath,"$TARGET" -o "$TARGET/libledger_jni.dylib"
+  -L"$TARGET" -lledger_plasma -Wl,-rpath,"$TARGET" -o "$TARGET/libledger_jni.$SHLIB_EXT"
 mkdir -p "$TARGET/jni_classes"
 "$JAVA_HOME_DIR/bin/javac" -d "$TARGET/jni_classes" "$TESTS/PlasmaTrapError.java" "$TESTS/LedgerNative.java"
-"$JAVA_HOME_DIR/bin/java" -cp "$TARGET/jni_classes" blood.ledger.LedgerNative "$TARGET/libledger_jni.dylib"
+"$JAVA_HOME_DIR/bin/java" -Xcheck:jni -cp "$TARGET/jni_classes" blood.ledger.LedgerNative "$TARGET/libledger_jni.$SHLIB_EXT"
 
 echo "==> 8. TypeScript / Node (Erasable TS Wire Codec)"
 node "$TESTS/test_ts_wire.ts"

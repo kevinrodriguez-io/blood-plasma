@@ -180,6 +180,8 @@ export function enc_ledger_error(w: PlasmaWireWriter, err: LedgerError): void {
   }
 }
 
+/* Note: WASM exports are instance-scoped (`blood_alloc`, `blood_free`, `__blood_last_trap_ptr`),
+ * so multiple WASM modules isolate naturally per instance; `--rt-prefix` applies to native linkage. */
 export interface LedgerWasmExports {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?: () => void;
@@ -354,6 +356,8 @@ export class LedgerModule {
     return new PlasmaTrapError(code, msg, line);
   }
 
+  /* Reads and clears the WASM instance's 16-byte trap record (note: WASM clears on read,
+   * whereas native bindings preserve TLS trap state until the next Blood FFI call overwrites it). */
   lastTrap(): PlasmaTrapError | null {
     return this._readWasmTrap();
   }
@@ -377,6 +381,7 @@ export class LedgerModule {
     const e = this.exports;
     const outCap = 4096;
     let inPtr = 0, outPtr = 0, metaPtr = 0;
+    let spillHandled = false;
     try {
       if (input.length > 0) {
         inPtr = e.blood_alloc(input.length, 16) >>> 0;
@@ -386,6 +391,9 @@ export class LedgerModule {
       outPtr = e.blood_alloc(outCap, 16) >>> 0;
       metaPtr = e.blood_alloc(16, 8) >>> 0;
       if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (scratch)");
+      const initDv = new DataView(e.memory.buffer);
+      initDv.setBigUint64(metaPtr, 0n, true);
+      initDv.setBigUint64(metaPtr + 8, 0n, true);
       const fn = e[sym] as (...args: unknown[]) => number;
       const st = this._callWasm(() =>
         handle !== undefined
@@ -395,17 +403,32 @@ export class LedgerModule {
       const dv = new DataView(e.memory.buffer);
       const written = Number(dv.getBigUint64(metaPtr, true));
       const spill = dv.getBigUint64(metaPtr + 8, true);
-      if (st !== 0) { if (spill !== 0n) e.ledger_buf_free(spill); throw new Error(`Plasma FFI error ${st}`); }
-      if (spill === 0n) return new Uint8Array(e.memory.buffer, outPtr, written).slice();
+      if (st !== 0) {
+        spillHandled = true;
+        if (spill !== 0n) e.ledger_buf_free(spill);
+        if (st === 8) throw new Error("Plasma FFI error 8 (object handle poisoned by earlier Blood trap)");
+        throw new Error(`Plasma FFI error ${st}`);
+      }
+      if (spill === 0n) {
+        spillHandled = true;
+        return new Uint8Array(e.memory.buffer, outPtr, written).slice();
+      }
       let bigPtr = 0;
       try {
         bigPtr = e.blood_alloc(written, 16) >>> 0;
         if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (spill)");
+        spillHandled = true;
         e.ledger_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
-      } catch (err) { if (bigPtr === 0) e.ledger_buf_free(spill); throw err; }
-      finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } catch (err) {
+        if (!spillHandled) { spillHandled = true; e.ledger_buf_free(spill); }
+        throw err;
+      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
+      if (metaPtr !== 0 && !spillHandled) {
+        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+        if (leakedSpill !== 0n) e.ledger_buf_free(leakedSpill);
+      }
       if (inPtr !== 0) e.blood_free(inPtr, input.length);
       if (outPtr !== 0) e.blood_free(outPtr, outCap);
       if (metaPtr !== 0) e.blood_free(metaPtr, 16);
@@ -442,30 +465,46 @@ export class LedgerModule {
     const outCap = 4096;
     let outPtr = 0, metaPtr = 0;
     let consumed = false;
+    let spillHandled = false;
     try {
       await Promise.resolve();
       if (signal?.aborted) throw plasmaAbortError();
       outPtr = e.blood_alloc(outCap, 16) >>> 0;
       metaPtr = e.blood_alloc(16, 8) >>> 0;
       if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (async scratch)");
+      const initDv = new DataView(e.memory.buffer);
+      initDv.setBigUint64(metaPtr, 0n, true);
+      initDv.setBigUint64(metaPtr + 8, 0n, true);
       consumed = true;
       const st = this._callWasm(() => e.ledger_async_await(asyncHandle, outPtr, outCap, metaPtr, metaPtr + 8));
       const dv = new DataView(e.memory.buffer);
       const written = Number(dv.getBigUint64(metaPtr, true));
       const spill = dv.getBigUint64(metaPtr + 8, true);
-      if (st === 6) { if (spill !== 0n) e.ledger_buf_free(spill); throw plasmaAbortError(); }
-      if (st !== 0) { if (spill !== 0n) e.ledger_buf_free(spill); throw new Error(`Plasma async FFI error ${st}`); }
-      if (spill === 0n) return new Uint8Array(e.memory.buffer, outPtr, written).slice();
+      if (st === 6) { spillHandled = true; if (spill !== 0n) e.ledger_buf_free(spill); throw plasmaAbortError(); }
+      if (st !== 0) {
+        spillHandled = true;
+        if (spill !== 0n) e.ledger_buf_free(spill);
+        if (st === 8) throw new Error("Plasma async FFI error 8 (object handle poisoned by earlier Blood trap)");
+        throw new Error(`Plasma async FFI error ${st}`);
+      }
+      if (spill === 0n) { spillHandled = true; return new Uint8Array(e.memory.buffer, outPtr, written).slice(); }
       let bigPtr = 0;
       try {
         bigPtr = e.blood_alloc(written, 16) >>> 0;
         if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (async spill)");
+        spillHandled = true;
         e.ledger_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
-      } catch (err) { if (bigPtr === 0) e.ledger_buf_free(spill); throw err; }
-      finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } catch (err) {
+        if (!spillHandled) { spillHandled = true; e.ledger_buf_free(spill); }
+        throw err;
+      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
       signal?.removeEventListener("abort", onAbort);
+      if (metaPtr !== 0 && !spillHandled) {
+        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+        if (leakedSpill !== 0n) e.ledger_buf_free(leakedSpill);
+      }
       if (!consumed) e.ledger_async_free(asyncHandle);
       if (outPtr !== 0) e.blood_free(outPtr, outCap);
       if (metaPtr !== 0) e.blood_free(metaPtr, 16);
@@ -497,26 +536,37 @@ export class LedgerModule {
     const e = this.exports;
     const outCap = 4096;
     let outPtr = 0, metaPtr = 0;
+    let spillHandled = false;
     try {
       outPtr = e.blood_alloc(outCap, 16) >>> 0;
       metaPtr = e.blood_alloc(16, 8) >>> 0;
       if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (stream scratch)");
+      const initDv = new DataView(e.memory.buffer);
+      initDv.setBigUint64(metaPtr, 0n, true);
+      initDv.setBigUint64(metaPtr + 8, 0n, true);
       const st = this._callWasm(() => e.ledger_stream_try_next(subHandle, outPtr, outCap, metaPtr, metaPtr + 8));
       const dv = new DataView(e.memory.buffer);
       const written = Number(dv.getBigUint64(metaPtr, true));
       const spill = dv.getBigUint64(metaPtr + 8, true);
-      if (st === 3) { if (spill !== 0n) e.ledger_buf_free(spill); throw new Error("Plasma stream spill allocation failed"); }
-      if (st !== 1) { if (spill !== 0n) e.ledger_buf_free(spill); return { status: st, frame: null }; }
-      if (spill === 0n) return { status: 1, frame: new Uint8Array(e.memory.buffer, outPtr, written).slice() };
+      if (st === 3) { spillHandled = true; if (spill !== 0n) e.ledger_buf_free(spill); throw new Error("Plasma stream spill allocation failed"); }
+      if (st !== 1) { spillHandled = true; if (spill !== 0n) e.ledger_buf_free(spill); return { status: st, frame: null }; }
+      if (spill === 0n) { spillHandled = true; return { status: 1, frame: new Uint8Array(e.memory.buffer, outPtr, written).slice() }; }
       let bigPtr = 0;
       try {
         bigPtr = e.blood_alloc(written, 16) >>> 0;
         if (bigPtr === 0) throw new Error("Plasma WASM allocation failed (stream spill)");
+        spillHandled = true;
         e.ledger_buf_drain(spill, bigPtr, written);
         return { status: 1, frame: new Uint8Array(e.memory.buffer, bigPtr, written).slice() };
-      } catch (err) { if (bigPtr === 0) e.ledger_buf_free(spill); throw err; }
-      finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } catch (err) {
+        if (!spillHandled) { spillHandled = true; e.ledger_buf_free(spill); }
+        throw err;
+      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
+      if (metaPtr !== 0 && !spillHandled) {
+        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+        if (leakedSpill !== 0n) e.ledger_buf_free(leakedSpill);
+      }
       if (outPtr !== 0) e.blood_free(outPtr, outCap);
       if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
@@ -639,12 +689,12 @@ export class Ledger {
   handle: bigint;
   constructor(mod: LedgerModule, handle: bigint) { this.mod = mod; this.handle = handle; }
   close(): void {
-    if (this.handle !== 0n) { (this.mod.exports.ledger_ledger_drop as (h: bigint) => number)(this.handle); this.handle = 0n; }
+    if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.mod._callWasm(() => (this.mod.exports.ledger_ledger_drop as (h: bigint) => number)(h)); }
   }
   [Symbol.dispose](): void { this.close(); }
-  watch(): bigint { return BigInt.asUintN(64, (this.mod.exports.ledger_ledger_watch as (h: bigint) => bigint)(this.handle)); }
-  watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod.exports.ledger_watch_try_next(watchHandle)); }
-  unwatch(watchHandle: bigint): void { (this.mod.exports.ledger_ledger_unwatch as (h: bigint, wh: bigint) => number)(this.handle, watchHandle); }
+  watch(): bigint { return BigInt.asUintN(64, this.mod._callWasm(() => (this.mod.exports.ledger_ledger_watch as (h: bigint) => bigint)(this.handle))); }
+  watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.ledger_watch_try_next(watchHandle))); }
+  unwatch(watchHandle: bigint): void { this.mod._callWasm(() => (this.mod.exports.ledger_ledger_unwatch as (h: bigint, wh: bigint) => number)(this.handle, watchHandle)); }
   balance(): bigint {
     return this.mod._callWasm(() => (this.mod.exports.ledger_ledger_balance as (...a: unknown[]) => bigint)(this.handle));
   }

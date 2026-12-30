@@ -23,32 +23,59 @@ class PlasmaTrapError(RuntimeError):
         super().__init__(f"Blood Plasma trap (code {code}): {trap_message}")
 
 class _PlasmaThreadToken:
-    __slots__ = ("_leave_fn",)
+    __slots__ = ("_enter_fn", "_leave_fn", "_registered", "_guard_depth")
     def __init__(self, enter_fn: Any, leave_fn: Any) -> None:
+        self._enter_fn = enter_fn
+        self._leave_fn = None
+        self._registered = False
+        self._guard_depth = 0
         enter_fn()
         self._leave_fn = leave_fn
+        self._registered = True
+    def ensure_entered(self) -> None:
+        if not self._registered:
+            self._enter_fn()
+            self._registered = True
+    def guard_enter(self) -> None:
+        self.ensure_entered()
+        self._guard_depth += 1
+    def guard_leave(self) -> None:
+        if self._guard_depth > 0:
+            self._guard_depth -= 1
+            if self._guard_depth == 0 and self._registered:
+                self._registered = False
+                fn = self._leave_fn
+                if fn is not None:
+                    try:
+                        fn()
+                    except Exception:
+                        pass
     def leave(self) -> None:
-        fn = self._leave_fn
-        if fn is not None:
-            self._leave_fn = None
-            try:
-                fn()
-            except Exception:
-                pass
+        self._guard_depth = 0
+        if self._registered:
+            self._registered = False
+            fn = self._leave_fn
+            if fn is not None:
+                try:
+                    fn()
+                except Exception:
+                    pass
     def __del__(self) -> None:
         self.leave()
 
 class PlasmaThreadGuard:
-    """Context manager for explicit Blood runtime thread registration and teardown."""
+    """Context manager for explicit Blood runtime thread registration and teardown.
+    Shares refcounted per-thread state with automatic TLS registration so nested guards
+    and `unregister_current_thread()` never double-call `thread_leave()`."""
     __slots__ = ("_lib", "_active")
     def __init__(self, lib: Any) -> None:
         self._lib = lib
         self._active = True
-        lib.register_current_thread()
+        lib._guard_enter()
     def close(self) -> None:
         if self._active:
             self._active = False
-            self._lib.unregister_current_thread()
+            self._lib._guard_leave()
     def __enter__(self) -> PlasmaThreadGuard: return self
     def __exit__(self, *_: object) -> None: self.close()
 
@@ -333,12 +360,34 @@ class LedgerLibrary:
         self._lib.ledger_ledger_events.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
         self._lib.ledger_ledger_events.restype = ctypes.c_uint32
 
-    def _ensure_thread(self) -> None:
-        if getattr(self._tls, "token", None) is None:
-            self._tls.token = _PlasmaThreadToken(
+    def _ensure_thread(self) -> _PlasmaThreadToken:
+        tok = getattr(self._tls, "token", None)
+        if tok is None:
+            tok = _PlasmaThreadToken(
                 self._lib.blood_thread_enter,
                 self._lib.blood_thread_leave,
             )
+            self._tls.token = tok
+        else:
+            tok.ensure_entered()
+        return tok
+
+    def _guard_enter(self) -> None:
+        tok = getattr(self._tls, "token", None)
+        if tok is None:
+            tok = _PlasmaThreadToken(
+                self._lib.blood_thread_enter,
+                self._lib.blood_thread_leave,
+            )
+            self._tls.token = tok
+            tok._guard_depth = 1
+        else:
+            tok.guard_enter()
+
+    def _guard_leave(self) -> None:
+        tok = getattr(self._tls, "token", None)
+        if tok is not None:
+            tok.guard_leave()
 
     def register_current_thread(self) -> None:
         self._ensure_thread()
@@ -346,15 +395,13 @@ class LedgerLibrary:
     def unregister_current_thread(self) -> None:
         tok = getattr(self._tls, "token", None)
         if tok is not None:
-            self._tls.token = None
             tok.leave()
-        else:
-            self._lib.blood_thread_leave()
 
     def thread_scope(self) -> PlasmaThreadGuard:
         return PlasmaThreadGuard(self)
 
     def last_trap(self) -> PlasmaTrapError | None:
+        """Reads the current thread's Blood trap state (persists until overwritten by the next FFI call)."""
         code = int(self._lib.blood_last_trap_code())
         if code == 0:
             return None
@@ -384,6 +431,8 @@ class LedgerLibrary:
             raise trap
         if st != 0:
             if spill.value != 0: self._lib.ledger_buf_free(spill.value)
+            if st == 8:
+                raise RuntimeError(f"Plasma FFI call {sym} failed with status 8 (object handle poisoned by earlier Blood trap)")
             raise RuntimeError(f"Plasma FFI call {sym} failed with status {st}")
         if spill.value == 0:
             return bytes(scratch[:written.value])
@@ -403,7 +452,10 @@ class LedgerLibrary:
             res = int(fn(*vt_ptrs, in_buf, len(payload)))
         else:
             res = int(fn(handle, *vt_ptrs, in_buf, len(payload)))
-        self._check_trap()
+        trap = self.last_trap()
+        if trap is not None:
+            if res != 0: self._lib.ledger_async_free(res)
+            raise trap
         return res
 
     async def _await_async(self, async_handle: int, drop_ctor_fn: Any = None, ctor_has_error: bool = False) -> bytes:
@@ -463,6 +515,8 @@ class LedgerLibrary:
         if st == 6:
             raise asyncio.CancelledError("Blood Plasma async operation cancelled")
         if st != 0:
+            if st == 8:
+                raise RuntimeError("Plasma async FFI failed with status 8 (object handle poisoned by earlier Blood trap)")
             raise RuntimeError(f"Plasma async FFI failed with status {st}")
         return data
 
@@ -474,7 +528,12 @@ class LedgerLibrary:
             res = int(fn(*vt_ptrs, in_buf, len(payload), int(capacity)))
         else:
             res = int(fn(handle, *vt_ptrs, in_buf, len(payload), int(capacity)))
-        self._check_trap()
+        trap = self.last_trap()
+        if trap is not None:
+            if res != 0:
+                self._lib.ledger_stream_close(res)
+                self._lib.ledger_stream_free(res)
+            raise trap
         return res
 
     def _stream_next_blocking(self, sub_handle: int) -> bytes | None:

@@ -4,23 +4,112 @@ package ledger
 
 /*
 #include "ledger.h"
+#include <stdlib.h>
+typedef struct { int registered; uint32_t guard_depth; } plasma_go_blood_ledger_tls_state;
 #ifndef _WIN32
 #include <pthread.h>
-static pthread_key_t plasma_go_ledger_tls_key;
-static pthread_once_t plasma_go_ledger_tls_once = PTHREAD_ONCE_INIT;
-static int plasma_go_ledger_tls_ready = 0;
-static void plasma_go_ledger_tls_dtor(void *val) { if (val) blood_thread_leave(); }
-static void plasma_go_ledger_tls_init(void) { if (pthread_key_create(&plasma_go_ledger_tls_key, plasma_go_ledger_tls_dtor) == 0) plasma_go_ledger_tls_ready = 1; }
-static inline void plasma_go_ledger_ensure_thread(void) {
-    pthread_once(&plasma_go_ledger_tls_once, plasma_go_ledger_tls_init);
-    if (plasma_go_ledger_tls_ready && pthread_getspecific(plasma_go_ledger_tls_key) == NULL) {
-        blood_thread_enter();
-        pthread_setspecific(plasma_go_ledger_tls_key, (void *)(uintptr_t)1);
+static pthread_key_t plasma_go_blood_ledger_tls_key;
+static pthread_once_t plasma_go_blood_ledger_tls_once = PTHREAD_ONCE_INIT;
+static int plasma_go_blood_ledger_tls_ready = 0;
+static void plasma_go_blood_ledger_tls_dtor(void *val) {
+    plasma_go_blood_ledger_tls_state *st = (plasma_go_blood_ledger_tls_state *)val;
+    if (st) {
+        if (st->registered) { st->registered = 0; blood_thread_leave(); }
+        free(st);
+    }
+}
+static void plasma_go_blood_ledger_tls_init(void) { if (pthread_key_create(&plasma_go_blood_ledger_tls_key, plasma_go_blood_ledger_tls_dtor) == 0) plasma_go_blood_ledger_tls_ready = 1; }
+#if defined(__GNUC__) || defined(__clang__)
+static void __attribute__((destructor)) plasma_go_blood_ledger_tls_fini(void) {
+    if (plasma_go_blood_ledger_tls_ready) { plasma_go_blood_ledger_tls_ready = 0; pthread_key_delete(plasma_go_blood_ledger_tls_key); }
+}
+#endif
+static inline plasma_go_blood_ledger_tls_state *plasma_go_blood_ledger_get_state(int create) {
+    pthread_once(&plasma_go_blood_ledger_tls_once, plasma_go_blood_ledger_tls_init);
+    if (!plasma_go_blood_ledger_tls_ready) return NULL;
+    plasma_go_blood_ledger_tls_state *st = (plasma_go_blood_ledger_tls_state *)pthread_getspecific(plasma_go_blood_ledger_tls_key);
+    if (!st && create) {
+        st = (plasma_go_blood_ledger_tls_state *)calloc(1, sizeof(plasma_go_blood_ledger_tls_state));
+        if (st) pthread_setspecific(plasma_go_blood_ledger_tls_key, st);
+    }
+    return st;
+}
+static inline void plasma_go_blood_ledger_clear_state(void) {
+    if (!plasma_go_blood_ledger_tls_ready) return;
+    plasma_go_blood_ledger_tls_state *st = (plasma_go_blood_ledger_tls_state *)pthread_getspecific(plasma_go_blood_ledger_tls_key);
+    if (st) {
+        pthread_setspecific(plasma_go_blood_ledger_tls_key, NULL);
+        if (st->registered) { st->registered = 0; blood_thread_leave(); }
+        free(st);
     }
 }
 #else
-static inline void plasma_go_ledger_ensure_thread(void) { blood_thread_enter(); }
+#include <windows.h>
+static DWORD plasma_go_blood_ledger_fls_idx = FLS_OUT_OF_INDEXES;
+static INIT_ONCE plasma_go_blood_ledger_fls_once = INIT_ONCE_STATIC_INIT;
+static VOID WINAPI plasma_go_blood_ledger_fls_dtor(PVOID val) {
+    plasma_go_blood_ledger_tls_state *st = (plasma_go_blood_ledger_tls_state *)val;
+    if (st) {
+        if (st->registered) { st->registered = 0; blood_thread_leave(); }
+        free(st);
+    }
+}
+static BOOL CALLBACK plasma_go_blood_ledger_fls_init(PINIT_ONCE o, PVOID p, PVOID *ctx) {
+    (void)o; (void)p; (void)ctx;
+    plasma_go_blood_ledger_fls_idx = FlsAlloc(plasma_go_blood_ledger_fls_dtor);
+    return TRUE;
+}
+static inline plasma_go_blood_ledger_tls_state *plasma_go_blood_ledger_get_state(int create) {
+    InitOnceExecuteOnce(&plasma_go_blood_ledger_fls_once, plasma_go_blood_ledger_fls_init, NULL, NULL);
+    if (plasma_go_blood_ledger_fls_idx == FLS_OUT_OF_INDEXES) return NULL;
+    plasma_go_blood_ledger_tls_state *st = (plasma_go_blood_ledger_tls_state *)FlsGetValue(plasma_go_blood_ledger_fls_idx);
+    if (!st && create) {
+        st = (plasma_go_blood_ledger_tls_state *)calloc(1, sizeof(plasma_go_blood_ledger_tls_state));
+        if (st) FlsSetValue(plasma_go_blood_ledger_fls_idx, st);
+    }
+    return st;
+}
+static inline void plasma_go_blood_ledger_clear_state(void) {
+    if (plasma_go_blood_ledger_fls_idx == FLS_OUT_OF_INDEXES) return;
+    plasma_go_blood_ledger_tls_state *st = (plasma_go_blood_ledger_tls_state *)FlsGetValue(plasma_go_blood_ledger_fls_idx);
+    if (st) {
+        FlsSetValue(plasma_go_blood_ledger_fls_idx, NULL);
+        if (st->registered) { st->registered = 0; blood_thread_leave(); }
+        free(st);
+    }
+}
 #endif
+static inline void plasma_go_blood_ledger_ensure_thread(void) {
+    plasma_go_blood_ledger_tls_state *st = plasma_go_blood_ledger_get_state(1);
+    if (!st) { blood_thread_enter(); return; }
+    if (!st->registered) { blood_thread_enter(); st->registered = 1; }
+}
+static inline void plasma_go_blood_ledger_guard_enter(void) {
+    plasma_go_blood_ledger_tls_state *st = plasma_go_blood_ledger_get_state(1);
+    if (!st) { blood_thread_enter(); return; }
+    if (!st->registered) { blood_thread_enter(); st->registered = 1; }
+    st->guard_depth += 1;
+}
+static inline void plasma_go_blood_ledger_guard_leave(void) {
+    plasma_go_blood_ledger_tls_state *st = plasma_go_blood_ledger_get_state(0);
+    if (!st) return;
+    if (st->guard_depth > 0) {
+        st->guard_depth -= 1;
+        if (st->guard_depth == 0 && st->registered) {
+            st->registered = 0;
+            blood_thread_leave();
+        }
+    }
+}
+static inline void plasma_go_blood_ledger_unregister_thread(void) {
+    plasma_go_blood_ledger_clear_state();
+}
+static inline const char *plasma_go_blood_ledger_last_trap(int32_t *out_code) {
+    int32_t code = blood_last_trap_code();
+    if (out_code) *out_code = code;
+    if (code == 0) return NULL;
+    return blood_last_trap_msg();
+}
 #include <string.h>
 extern int64_t plasma_go_cb_ledger_audit_sink_fee_override(uint64_t ctx, int64_t p_amount_cents);
 static inline int64_t plasma_go_wrap_ledger_audit_sink_fee_override(uint64_t ctx, int64_t p_amount_cents) {
@@ -67,24 +156,59 @@ func (e *PlasmaTrapError) Error() string {
 	return fmt.Sprintf("Blood Plasma trap (code %d): %s", e.Code, e.Message)
 }
 
+// RegisterCurrentThread registers the caller's pinned OS thread with Blood's runtime.
+// Pair with runtime.LockOSThread() / runtime.UnlockOSThread() or use EnterThread().
 func RegisterCurrentThread() {
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 }
 
+// UnregisterCurrentThread detaches the current OS thread from Blood's runtime if registered
+// and clears the TLS slot so OS thread exit never double-calls thread_leave().
 func UnregisterCurrentThread() {
-	C.blood_thread_leave()
+	C.plasma_go_blood_ledger_unregister_thread()
 }
 
+// ThreadGuard pins the calling goroutine to its OS thread and manages nested Blood
+// runtime registration/teardown cleanly (0 -> 1 enters, 1 -> 0 leaves).
+type ThreadGuard struct {
+	active bool
+}
+
+func EnterThread() *ThreadGuard {
+	runtime.LockOSThread()
+	C.plasma_go_blood_ledger_guard_enter()
+	return &ThreadGuard{active: true}
+}
+
+func (g *ThreadGuard) Leave() {
+	if g == nil || !g.active {
+		return
+	}
+	g.active = false
+	C.plasma_go_blood_ledger_guard_leave()
+	runtime.UnlockOSThread()
+}
+
+// LastTrap atomically reads the current OS thread's Blood trap code and message in a
+// single cgo call while pinned to the OS thread (eliminating torn TLS reads).
+// Note: on native targets, Blood TLS trap state persists until the next Blood FFI call
+// on the same OS thread overwrites it.
 func LastTrap() *PlasmaTrapError {
-	code := int32(C.blood_last_trap_code())
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var code C.int32_t
+	raw := C.plasma_go_blood_ledger_last_trap(&code)
 	if code == 0 {
 		return nil
 	}
-	msg := C.GoString(C.blood_last_trap_msg())
+	msg := ""
+	if raw != nil {
+		msg = C.GoString(raw)
+	}
 	if msg == "" {
 		msg = "unknown"
 	}
-	return &PlasmaTrapError{Code: code, Message: msg}
+	return &PlasmaTrapError{Code: int32(code), Message: msg}
 }
 
 func CheckTrap() error {
@@ -94,10 +218,17 @@ func CheckTrap() error {
 	return nil
 }
 
+func formatStatusError(st uint32) error {
+	if st == uint32(C.PLASMA_STATUS_POISONED) {
+		return fmt.Errorf("plasma FFI failed with status 8 (object handle poisoned by earlier Blood trap)")
+	}
+	return fmt.Errorf("plasma FFI failed with status %d", st)
+}
+
 func VerifyABI() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	got := uint64(C.ledger_abi_hash())
 	if trap := LastTrap(); trap != nil {
 		return trap
@@ -141,7 +272,7 @@ func (r *wireReader) readBytes() []byte { n := int(r.readU32()); b := append([]b
 func callWire(fn func(outPtr *C.uint8_t, outCap C.size_t, written *C.uint64_t, spill *C.uint64_t) C.uint32_t) ([]byte, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	var scratch [4096]byte
 	var written, spill C.uint64_t
 	st := fn((*C.uint8_t)(unsafe.Pointer(&scratch[0])), C.size_t(len(scratch)), &written, &spill)
@@ -151,7 +282,7 @@ func callWire(fn func(outPtr *C.uint8_t, outCap C.size_t, written *C.uint64_t, s
 	}
 	if st != 0 {
 		if spill != 0 { C.ledger_buf_free(spill) }
-		return nil, fmt.Errorf("plasma FFI failed with status %d", uint32(st))
+		return nil, formatStatusError(uint32(st))
 	}
 	if spill == 0 { return append([]byte(nil), scratch[:int(written)]...), nil }
 	out := make([]byte, int(written))
@@ -174,13 +305,13 @@ func awaitAsync(ctx context.Context, handle C.uint64_t) ([]byte, error) {
 	stop := context.AfterFunc(ctx, func() {
 		defer close(cancelDone)
 		if h := active.Swap(0); h != 0 {
-			C.plasma_go_ledger_ensure_thread()
+			C.plasma_go_blood_ledger_ensure_thread()
 			C.ledger_async_cancel(C.uint64_t(h))
 		}
 	})
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	var scratch [4096]byte
 	var written, spill C.uint64_t
 	st := C.ledger_async_await(handle, (*C.uint8_t)(unsafe.Pointer(&scratch[0])), C.size_t(len(scratch)), &written, &spill)
@@ -199,7 +330,7 @@ func awaitAsync(ctx context.Context, handle C.uint64_t) ([]byte, error) {
 	}
 	if st != 0 {
 		if spill != 0 { C.ledger_buf_free(spill) }
-		return nil, fmt.Errorf("plasma async FFI failed with status %d", uint32(st))
+		return nil, formatStatusError(uint32(st))
 	}
 	if spill == 0 { return append([]byte(nil), scratch[:int(written)]...), nil }
 	out := make([]byte, int(written))
@@ -207,10 +338,17 @@ func awaitAsync(ctx context.Context, handle C.uint64_t) ([]byte, error) {
 	return out, nil
 }
 
+// PlasmaStreamEvent wraps a streamed value or a mid-stream Blood trap / runtime error
+// delivered by trap-safe `Try*` stream APIs.
+type PlasmaStreamEvent[T any] struct {
+	Value T
+	Err   error
+}
+
 func streamNextFrame(sub C.uint64_t) ([]byte, uint32, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	var scratch [4096]byte
 	var written, spill C.uint64_t
 	st := C.ledger_stream_next(sub, (*C.uint8_t)(unsafe.Pointer(&scratch[0])), C.size_t(len(scratch)), &written, &spill)
@@ -393,62 +531,67 @@ func plasma_go_cb_ledger_audit_sink_on_tx(ctx C.uint64_t, inPtr *C.uint8_t, inLe
 	return C.PLASMA_STATUS_OK
 }
 
+// AddCents invokes Blood directly without LockOSThread; use TryAddCents for trap-safe error reporting.
 func AddCents(a int64, b int64) int64 {
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	return int64(C.ledger_add_cents(C.int64_t(a), C.int64_t(b)))
 }
 func TryAddCents(a int64, b int64) (int64, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	res := int64(C.ledger_add_cents(C.int64_t(a), C.int64_t(b)))
 	if trap := LastTrap(); trap != nil { var zero int64; return zero, trap }
 	return res, nil
 }
 
+// FeeBps invokes Blood directly without LockOSThread; use TryFeeBps for trap-safe error reporting.
 func FeeBps(amountCents int64, bps uint32) int64 {
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	return int64(C.ledger_fee_bps(C.int64_t(amountCents), C.uint32_t(bps)))
 }
 func TryFeeBps(amountCents int64, bps uint32) (int64, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	res := int64(C.ledger_fee_bps(C.int64_t(amountCents), C.uint32_t(bps)))
 	if trap := LastTrap(); trap != nil { var zero int64; return zero, trap }
 	return res, nil
 }
 
+// CheckedPositive invokes Blood directly without LockOSThread; use TryCheckedPositive for trap-safe error reporting.
 func CheckedPositive(n int64) int64 {
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	return int64(C.ledger_checked_positive(C.int64_t(n)))
 }
 func TryCheckedPositive(n int64) (int64, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	res := int64(C.ledger_checked_positive(C.int64_t(n)))
 	if trap := LastTrap(); trap != nil { var zero int64; return zero, trap }
 	return res, nil
 }
 
+// CandleMid invokes Blood directly without LockOSThread; use TryCandleMid for trap-safe error reporting.
 func CandleMid(c Candle) float64 {
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	c_c := *(*C.ledger_Candle)(unsafe.Pointer(&c))
 	return float64(C.ledger_candle_mid(c_c))
 }
 func TryCandleMid(c Candle) (float64, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	c_c := *(*C.ledger_Candle)(unsafe.Pointer(&c))
 	res := float64(C.ledger_candle_mid(c_c))
 	if trap := LastTrap(); trap != nil { var zero float64; return zero, trap }
 	return res, nil
 }
 
+// SumCandles invokes Blood directly without LockOSThread; use TrySumCandles for trap-safe error reporting.
 func SumCandles(candles []Candle) float64 {
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	var p_candles *C.ledger_Candle
 	if len(candles) > 0 { p_candles = (*C.ledger_Candle)(unsafe.Pointer(&candles[0])) }
 	return float64(C.ledger_sum_candles(p_candles, C.size_t(len(candles))))
@@ -456,7 +599,7 @@ func SumCandles(candles []Candle) float64 {
 func TrySumCandles(candles []Candle) (float64, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	var p_candles *C.ledger_Candle
 	if len(candles) > 0 { p_candles = (*C.ledger_Candle)(unsafe.Pointer(&candles[0])) }
 	res := float64(C.ledger_sum_candles(p_candles, C.size_t(len(candles))))
@@ -507,11 +650,15 @@ func FetchQuoteAsync(ctx context.Context, symbol string, delayMs uint64) (string
 	w.writeU64(delayMs)
 	inPtr, inLen := bytesPtr(w.buf)
 	runtime.LockOSThread()
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	h := C.ledger_fetch_quote_async_start(inPtr, inLen)
 	startTrap := LastTrap()
+	if startTrap != nil {
+		if h != 0 { C.ledger_async_free(h) }
+		runtime.UnlockOSThread()
+		return zero, startTrap
+	}
 	runtime.UnlockOSThread()
-	if startTrap != nil { return zero, startTrap }
 	bytes, err := awaitAsync(ctx, h)
 	if err != nil { return zero, err }
 	r := &wireReader{data: bytes}
@@ -521,6 +668,7 @@ func FetchQuoteAsync(ctx context.Context, symbol string, delayMs uint64) (string
 	return res, nil
 }
 
+// StreamTicks subscribes to a push stream; use TryStreamTicks to observe mid-stream Blood traps.
 func StreamTicks(ctx context.Context, symbol string, count uint32, intervalMs uint64, capacity uint32) (<-chan Candle, error) {
 	if err := ctx.Err(); err != nil { return nil, err }
 	if capacity == 0 { capacity = 64 }
@@ -529,8 +677,16 @@ func StreamTicks(ctx context.Context, symbol string, count uint32, intervalMs ui
 	w.writeU32(count)
 	w.writeU64(intervalMs)
 	inPtr, inLen := bytesPtr(w.buf)
-	C.plasma_go_ledger_ensure_thread()
+	runtime.LockOSThread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	sub := C.ledger_stream_ticks_subscribe(inPtr, inLen, C.uint32_t(capacity))
+	startTrap := LastTrap()
+	if startTrap != nil {
+		if sub != 0 { C.ledger_stream_close(sub); C.ledger_stream_free(sub) }
+		runtime.UnlockOSThread()
+		return nil, startTrap
+	}
+	runtime.UnlockOSThread()
 	if sub == 0 { return nil, fmt.Errorf("plasma stream subscribe failed") }
 	out := make(chan Candle, 1)
 	go func() {
@@ -539,12 +695,12 @@ func StreamTicks(ctx context.Context, symbol string, count uint32, intervalMs ui
 		cancelDone := make(chan struct{})
 		stop := context.AfterFunc(ctx, func() {
 			defer close(cancelDone)
-			if !closed.Load() { C.plasma_go_ledger_ensure_thread(); C.ledger_stream_close(sub) }
+			if !closed.Load() { C.plasma_go_blood_ledger_ensure_thread(); C.ledger_stream_close(sub) }
 		})
 		defer func() {
 			closed.Store(true)
 			if !stop() { <-cancelDone }
-			C.plasma_go_ledger_ensure_thread()
+			C.plasma_go_blood_ledger_ensure_thread()
 			C.ledger_stream_close(sub)
 			C.ledger_stream_free(sub)
 		}()
@@ -565,10 +721,77 @@ func StreamTicks(ctx context.Context, symbol string, count uint32, intervalMs ui
 	return out, nil
 }
 
+// TryStreamTicks subscribes to a push stream and surfaces mid-stream Blood traps via PlasmaStreamEvent.Err.
+func TryStreamTicks(ctx context.Context, symbol string, count uint32, intervalMs uint64, capacity uint32) (<-chan PlasmaStreamEvent[Candle], error) {
+	if err := ctx.Err(); err != nil { return nil, err }
+	if capacity == 0 { capacity = 64 }
+	w := &wireWriter{}
+	w.writeStr(symbol)
+	w.writeU32(count)
+	w.writeU64(intervalMs)
+	inPtr, inLen := bytesPtr(w.buf)
+	runtime.LockOSThread()
+	C.plasma_go_blood_ledger_ensure_thread()
+	sub := C.ledger_stream_ticks_subscribe(inPtr, inLen, C.uint32_t(capacity))
+	startTrap := LastTrap()
+	if startTrap != nil {
+		if sub != 0 { C.ledger_stream_close(sub); C.ledger_stream_free(sub) }
+		runtime.UnlockOSThread()
+		return nil, startTrap
+	}
+	runtime.UnlockOSThread()
+	if sub == 0 { return nil, fmt.Errorf("plasma stream subscribe failed") }
+	out := make(chan PlasmaStreamEvent[Candle], 1)
+	go func() {
+		defer close(out)
+		var closed atomic.Bool
+		cancelDone := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(cancelDone)
+			if !closed.Load() { C.plasma_go_blood_ledger_ensure_thread(); C.ledger_stream_close(sub) }
+		})
+		defer func() {
+			closed.Store(true)
+			if !stop() { <-cancelDone }
+			C.plasma_go_blood_ledger_ensure_thread()
+			C.ledger_stream_close(sub)
+			C.ledger_stream_free(sub)
+		}()
+		for {
+			frame, st, err := streamNextFrame(sub)
+			if err != nil {
+				select {
+					case out <- PlasmaStreamEvent[Candle]{Err: err}:
+					case <-ctx.Done():
+				}
+				return
+			}
+			if st == C.PLASMA_STREAM_POLL_ERROR {
+				select {
+					case out <- PlasmaStreamEvent[Candle]{Err: fmt.Errorf("plasma stream error (status %d)", st)}:
+					case <-ctx.Done():
+				}
+				return
+			}
+			if st != C.PLASMA_STREAM_POLL_ITEM { return }
+			r := &wireReader{data: frame}
+			var item Candle
+			item = dec_candle(r)
+			select {
+				case out <- PlasmaStreamEvent[Candle]{Value: item}:
+				case <-ctx.Done():
+					C.ledger_stream_close(sub)
+					return
+			}
+		}
+	}()
+	return out, nil
+}
+
 type Ledger struct { handle atomic.Uint64 }
 func newLedgerHandle(h uint64) *Ledger { o := &Ledger{}; o.handle.Store(h); return o }
 func (o *Ledger) Close() error {
-	if h := o.handle.Swap(0); h != 0 { C.plasma_go_ledger_ensure_thread(); C.ledger_ledger_drop(C.uint64_t(h)) }
+	if h := o.handle.Swap(0); h != 0 { C.plasma_go_blood_ledger_ensure_thread(); C.ledger_ledger_drop(C.uint64_t(h)) }
 	return nil
 }
 
@@ -587,13 +810,13 @@ func NewLedger(owner string, initialCents int64) (*Ledger, error) {
 }
 
 func (o *Ledger) Balance() int64 {
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	return int64(C.ledger_ledger_balance(C.uint64_t(o.handle.Load())))
 }
 func (o *Ledger) TryBalance() (int64, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	res := int64(C.ledger_ledger_balance(C.uint64_t(o.handle.Load())))
 	if trap := LastTrap(); trap != nil { var zero int64; return zero, trap }
 	return res, nil
@@ -714,7 +937,7 @@ func (o *Ledger) Events() (AccountSnapshot, error) {
 func (o *Ledger) WatchEvents(ctx context.Context) <-chan AccountSnapshot {
 	out := make(chan AccountSnapshot, 1)
 	if ctx.Err() != nil { close(out); return out }
-	C.plasma_go_ledger_ensure_thread()
+	C.plasma_go_blood_ledger_ensure_thread()
 	objH := C.uint64_t(o.handle.Load())
 	wh := C.ledger_ledger_watch(objH)
 	if wh == 0 { close(out); return out }
@@ -722,7 +945,7 @@ func (o *Ledger) WatchEvents(ctx context.Context) <-chan AccountSnapshot {
 		defer close(out)
 		var whAtom atomic.Uint64
 		whAtom.Store(uint64(wh))
-		unwatch := func() { if cur := whAtom.Swap(0); cur != 0 { C.plasma_go_ledger_ensure_thread(); C.ledger_ledger_unwatch(objH, C.uint64_t(cur)) } }
+		unwatch := func() { if cur := whAtom.Swap(0); cur != 0 { C.plasma_go_blood_ledger_ensure_thread(); C.ledger_ledger_unwatch(objH, C.uint64_t(cur)) } }
 		cancelDone := make(chan struct{})
 		stop := context.AfterFunc(ctx, func() {
 			defer close(cancelDone)
@@ -741,7 +964,7 @@ func (o *Ledger) WatchEvents(ctx context.Context) <-chan AccountSnapshot {
 		for {
 			curWh := whAtom.Load()
 			if curWh == 0 { return }
-			C.plasma_go_ledger_ensure_thread()
+			C.plasma_go_blood_ledger_ensure_thread()
 			if C.ledger_watch_next(C.uint64_t(curWh)) == 0 { return }
 			snap, err := o.Events()
 			if err != nil { return }

@@ -70,7 +70,7 @@ int main() {
                     std::cerr << "Worker error: " << e.what() << "\n";
                     errors.fetch_add(1);
                 }
-                // Thread exits -> thread_local ~AutoThreadRegistration() invokes blood_thread_leave()
+                // Thread exits -> thread_local ~AutoThreadState() invokes blood_thread_leave()
             });
         }
 
@@ -96,6 +96,6 @@ int main() {
 
     std::cout << "PASS: C++23 16-thread PulseBoard stress (" << kWaves << " waves x " << kThreads
               << " OS threads = " << expected << " tasks, " << completed.load()
-              << " completed, zero leaks)!\n";
+              << " completed, clean thread teardown)!\n";
     return 0;
 }

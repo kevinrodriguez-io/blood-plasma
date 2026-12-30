@@ -269,4 +269,63 @@ func TestLedgerLive(t *testing.T) {
 	if note, err := acct.NoteAt(0); err != nil || note != "payroll" {
 		t.Fatalf("post-trap NoteAt(0) = %q, %v", note, err)
 	}
+
+	// Cross-thread async worker trap propagates cleanly as *PlasmaTrapError
+	_, err = FetchQuoteAsync(context.Background(), "__TRAP__", 0)
+	var asyncTrap *PlasmaTrapError
+	if !errors.As(err, &asyncTrap) || asyncTrap.Code != 1 || !strings.Contains(asyncTrap.Message, "integer_overflow") {
+		t.Fatalf("expected async integer_overflow PlasmaTrapError, got: %v", err)
+	}
+
+	// Cross-thread StreamSink worker trap yields buffered items first, then surfaces *PlasmaTrapError via TryStreamTicks
+	evStream, err := TryStreamTicks(context.Background(), "__TRAP__", 2, 0, 4)
+	if err != nil {
+		t.Fatalf("TryStreamTicks subscribe failed: %v", err)
+	}
+	var seenTs []int64
+	var streamTrap *PlasmaTrapError
+	for ev := range evStream {
+		if ev.Err != nil {
+			errors.As(ev.Err, &streamTrap)
+			break
+		}
+		seenTs = append(seenTs, ev.Value.Ts)
+	}
+	if len(seenTs) != 2 || seenTs[0] != 1 || seenTs[1] != 2 {
+		t.Fatalf("expected 2 buffered ticks before stream trap, got: %v", seenTs)
+	}
+	if streamTrap == nil || streamTrap.Code != 1 || !strings.Contains(streamTrap.Message, "integer_overflow") {
+		t.Fatalf("expected stream integer_overflow PlasmaTrapError, got: %v", streamTrap)
+	}
+
+	// Service-method mutating trap poisons handle -> status 8 (NOT status 4) + clean Close()
+	doomed, err := NewLedger("DoomedSvc", 100)
+	if err != nil {
+		t.Fatalf("NewLedger(DoomedSvc): %v", err)
+	}
+	_, err = doomed.DepositAudited(math.MaxInt64, "ov", sink)
+	var svcTrap *PlasmaTrapError
+	if !errors.As(err, &svcTrap) || svcTrap.Code != 1 || !strings.Contains(svcTrap.Message, "integer_overflow") {
+		t.Fatalf("expected DepositAudited overflow trap, got: %v", err)
+	}
+	_, err = doomed.Deposit(1, "after")
+	if err == nil || !strings.Contains(err.Error(), "status 8") {
+		t.Fatalf("expected status 8 on poisoned handle, got: %v", err)
+	}
+	if err := doomed.Close(); err != nil {
+		t.Fatalf("Close on poisoned handle failed: %v", err)
+	}
+
+	// Nested EnterThread() guards + explicit UnregisterCurrentThread() + re-entry
+	g1 := EnterThread()
+	g2 := EnterThread()
+	if v, err := TryCheckedPositive(5); err != nil || v != 5 {
+		t.Fatalf("TryCheckedPositive(5) = %d, %v", v, err)
+	}
+	g2.Leave()
+	g1.Leave()
+	UnregisterCurrentThread()
+	if v, err := TryCheckedPositive(6); err != nil || v != 6 {
+		t.Fatalf("TryCheckedPositive(6) after unregister = %d, %v", v, err)
+	}
 }

@@ -92,11 +92,30 @@ struct DualStaticlibSwiftApp {
         precondition(firstNote == "init")
         precondition(LedgerPlasma.lastTrap() == nil)
         precondition(PulsePlasma.lastTrap() == nil)
+
+        // 5. Prove REVERSE TLS & trap isolation: trapping inside pulse_rt does NOT affect ledger_rt!
+        var caughtPulseReq = false
+        do {
+            _ = try tryCheckedUrgency(urgency: 0)
+        } catch let trap {
+            precondition(trap.code == 5 && trap.message.contains("requires_violation"), "unexpected pulse trap: \(trap)")
+            precondition(PulsePlasma.lastTrap()?.code == 5)
+            // Ledger runtime's isolated TLS trap state is completely untouched!
+            precondition(LedgerPlasma.lastTrap() == nil, "ledger_rt trap state leaked from pulse_rt!")
+            caughtPulseReq = true
+        }
+        precondition(caughtPulseReq, "Expected PulsePlasma.TrapError on checkedUrgency(0)")
+
+        let okUrg = try tryCheckedUrgency(urgency: 7)
+        precondition(okUrg == 7)
+        precondition(PulsePlasma.lastTrap() == nil)
+        precondition(LedgerPlasma.lastTrap() == nil)
+
         let prio = try tryPriorityScore(urgency: 9, impact: 9)
         precondition(prio == 90)
 
         ledger.close()
         board.close()
-        print("PASS: Dual-staticlib Swift binary (--rt-prefix ledger_rt + --rt-prefix pulse_rt) linked & verified with 16-thread concurrency and isolated trap firewalls!")
+        print("PASS: Dual-staticlib Swift binary (--rt-prefix ledger_rt + --rt-prefix pulse_rt) linked & verified with 16-thread concurrency and bidirectional isolated trap firewalls!")
     }
 }

@@ -127,7 +127,7 @@ public final class PulseStressTest {
         if (PulseNative.pulse_pulse_board_drop(board) != 1) {
             throw new AssertionError("drop failed");
         }
-        System.out.printf("PASS: Kotlin/JVM JNI 16-thread PulseBoard stress (%d waves x %d OS threads = %d tasks, %d completed, zero leaks)!%n",
+        System.out.printf("PASS: Kotlin/JVM JNI 16-thread PulseBoard stress (%d waves x %d OS threads = %d tasks, %d completed, clean thread teardown)!%n",
                 waves, numThreads, expected, completed.get());
     }
 }

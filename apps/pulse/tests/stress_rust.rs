@@ -156,7 +156,7 @@ fn main() {
     drop(shared_safe);
 
     println!(
-        "PASS: Rust 16-thread PulseBoard stress ({} waves x {} OS threads = {} tasks, {} completed, zero leaks)!",
+        "PASS: Rust 16-thread PulseBoard stress ({} waves x {} OS threads = {} tasks, {} completed, clean thread teardown)!",
         WAVES,
         NUM_THREADS,
         expected,

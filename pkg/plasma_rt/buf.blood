@@ -109,22 +109,67 @@ pub fn expect_cb_ok<T>(move res: Result<T, WireError>) -> T {
     }
 }
 
+priv linear struct CbStatusCell {
+    code: u32
+    obj_flags: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+}
+
 /// Allocates a thread-local per-call status cell (`0` = ok) used by generated
 /// `layer <S>.Foreign` bridges to propagate `STATUS_CALLBACK_FAILED` / `STATUS_ALLOC_FAILED`
 /// / `STATUS_BAD_INPUT` cleanly back to the `@export` boundary without trapping across
-/// a claimed `std.hot.BoxLease<T>`.
+/// a claimed object cell.
 pub fn cb_status_new() -> u64 {
-    match std.hot.try_box_new<u32>(0u32) {
+    let cell = CbStatusCell { code: 0u32, obj_flags: .None }
+    match std.hot.try_box_new<CbStatusCell>(move cell) {
         .Ok(h) => h
-        .Err(_) => 0
+        .Err(returned) => {
+            let CbStatusCell { code: _, obj_flags } = move returned
+            if move obj_flags is .Some(f) { obj_flags_release(move f) }
+            0
+        }
     }
+}
+
+/// Allocates a per-call status cell attached to an object handle's atomic flags so
+/// `cb_enter`/`cb_leave` track live foreign callbacks on WASM32 (distinguishing active
+/// `STATUS_REENTRANT` callbacks from post-trap `STATUS_POISONED` locks).
+pub fn cb_status_new_with_flags(move flags: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    let cell = CbStatusCell { code: 0u32, obj_flags: .Some(move flags) }
+    match std.hot.try_box_new<CbStatusCell>(move cell) {
+        .Ok(h) => h
+        .Err(returned) => {
+            let CbStatusCell { code: _, obj_flags } = move returned
+            if move obj_flags is .Some(f) { obj_flags_release(move f) }
+            0
+        }
+    }
+}
+
+/// Marks the associated object handle (if any) as currently inside a foreign service callback.
+pub fn cb_enter(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_with_box<CbStatusCell, ()>(handle, { cur =>
+        if cur.obj_flags is .Some(f) {
+            obj_flags_set(f, OBJ_FLAG_IN_CALLBACK)
+        }
+    })
+}
+
+/// Clears the in-callback marker on the associated object handle after a foreign callback returns.
+pub fn cb_leave(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_with_box<CbStatusCell, ()>(handle, { cur =>
+        if cur.obj_flags is .Some(f) {
+            obj_flags_clear(f, OBJ_FLAG_IN_CALLBACK)
+        }
+    })
 }
 
 /// Records the first non-zero foreign callback error status into a per-call status cell.
 pub fn cb_status_set(handle: u64, code: u32) {
     if handle == 0 || code == 0 { return }
-    let _ = std.hot.try_with_box_mut<u32, ()>(handle, { mut cur: u32 =>
-        if cur == 0 { cur = code }
+    let _ = std.hot.try_with_box_mut<CbStatusCell, ()>(handle, { mut cur =>
+        if cur.code == 0 { cur.code = code }
     })
 }
 
@@ -132,5 +177,12 @@ pub fn cb_status_set(handle: u64, code: u32) {
 /// or the first non-zero `STATUS_*` failure code recorded during the call.
 pub fn cb_status_take(handle: u64) -> u32 {
     if handle == 0 { return 0 }
-    std.hot.try_box_into_inner<u32>(handle) ?? 0
+    match std.hot.try_box_into_inner<CbStatusCell>(handle) {
+        .Some(cell) => {
+            let CbStatusCell { code, obj_flags } = move cell
+            if move obj_flags is .Some(f) { obj_flags_release(move f) }
+            code
+        }
+        .None => 0
+    }
 }

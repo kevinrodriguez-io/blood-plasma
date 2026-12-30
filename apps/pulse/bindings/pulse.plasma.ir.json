@@ -4,8 +4,8 @@
   "blood_namespace": "pulse",
   "version": "0.1.0",
   "rt_prefix": "blood",
-  "abi_hash": 17191484225250069179,
-  "abi_hash_hex": "ee946bd187c30abb",
+  "abi_hash": 16110556408280987792,
+  "abi_hash_hex": "df9431b2297b3890",
   "aliases": [],
   "records": [
     {
@@ -592,6 +592,39 @@
       "bare_cancelled_fail": false,
       "pass_mode": "Direct",
       "doc": "Tier 0 direct register call: computes weighted priority score (0..100)."
+    },
+    {
+      "name": "checked_urgency",
+      "c_symbol": "pulse_checked_urgency",
+      "params": [
+        {
+          "name": "urgency",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false
+        }
+      ],
+      "ret": {
+        "kind": "U32",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": "Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation`\nwhen `urgency == 0 || urgency > 10`; used to verify bidirectional dual-staticlib TLS isolation)."
     },
     {
       "name": "summarize_samples",

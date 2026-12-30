@@ -118,7 +118,10 @@ priv fn _cb_dec_audit_sink_on_tx(data: [u8]) -> Result<str, LedgerError> fails {
 pub layer AuditSink.Foreign(_plasma_vt: AuditSink_VTable, _plasma_cb_st: u64): AuditSink needs { _PlasmaRaw_AuditSink, _PlasmaWasm_AuditSink } {
     fn fee_override(_p_amount_cents: i64) -> i64 {
         if std.os.target() is .Wasm {
-            _PlasmaWasm_AuditSink.fee_override(_plasma_vt.ctx, _p_amount_cents)
+            plasma_rt.cb_enter(_plasma_cb_st)
+            let _wret = _PlasmaWasm_AuditSink.fee_override(_plasma_vt.ctx, _p_amount_cents)
+            plasma_rt.cb_leave(_plasma_cb_st)
+            _wret
         } else {
             _PlasmaRaw_AuditSink.fee_override(_plasma_vt.fn_fee_override, _plasma_vt.ctx, _p_amount_cents)
         }
@@ -132,7 +135,10 @@ pub layer AuditSink.Foreign(_plasma_vt: AuditSink_VTable, _plasma_cb_st: u64): A
         let _plasma_written: u64 = 0
         let _plasma_handle: u64 = 0
         let _plasma_st = if std.os.target() is .Wasm {
-            _PlasmaWasm_AuditSink.on_tx(_plasma_vt.ctx, _plasma_in, mut _plasma_scratch, mut _plasma_written, mut _plasma_handle)
+            plasma_rt.cb_enter(_plasma_cb_st)
+            let _wst = _PlasmaWasm_AuditSink.on_tx(_plasma_vt.ctx, _plasma_in, mut _plasma_scratch, mut _plasma_written, mut _plasma_handle)
+            plasma_rt.cb_leave(_plasma_cb_st)
+            _wst
         } else {
             _PlasmaRaw_AuditSink.on_tx(_plasma_vt.fn_on_tx, _plasma_vt.ctx, _plasma_in, mut _plasma_scratch, mut _plasma_written, mut _plasma_handle)
         }
@@ -260,10 +266,10 @@ pub fn ledger_audited_transfer(vt_audit_sink: AuditSink_VTable, in_buf: [u8], mu
 priv linear struct _AsyncJob_ledger_fetch_quote_async {
     in_bytes: Vec<u8>
     comp: plasma_rt.AsyncCompleter
-    cancel: std.tasks.CancelSource
+    cancel: plasma_rt.PlasmaCancel
 }
 
-priv fn _exec_async_ledger_fetch_quote_async(data: [u8], cancel: std.tasks.CancelSource, threaded: bool) -> (u32, Vec<u8>) needs { std.tasks.Tasks } {
+priv fn _exec_async_ledger_fetch_quote_async(data: [u8], cancel: plasma_rt.PlasmaCancel, threaded: bool) -> (u32, Vec<u8>) needs { std.tasks.Tasks } {
     let cur = plasma_rt.WireCursor.new()
     let p_symbol: str = match try _dec_async_ledger_fetch_quote_async_symbol(mut cur, data) {
         .Ok(v) => v
@@ -321,7 +327,7 @@ priv fn _run_async_ledger_fetch_quote_async(move job: _AsyncJob_ledger_fetch_quo
     let _AsyncJob_ledger_fetch_quote_async { in_bytes, comp, cancel } = move job
     let (st, bytes) = _exec_async_ledger_fetch_quote_async(in_bytes, cancel, threaded)
     plasma_rt.AsyncCompleter.complete(move comp, st, move bytes)
-    std.tasks.CancelSource.close(move cancel)
+    plasma_rt.PlasmaCancel.close(move cancel)
 }
 
 @export("ledger_fetch_quote_async_start")
@@ -352,7 +358,7 @@ pub fn ledger_fetch_quote_async_start(in_buf: [u8]) -> u64 {
 priv linear struct _StreamJob_ledger_stream_ticks {
     in_bytes: Vec<u8>
     raw_sink: plasma_rt.RawStreamSink
-    cancel: std.tasks.CancelSource
+    cancel: plasma_rt.PlasmaCancel
 }
 
 priv fn _dec_stream_ledger_stream_ticks_symbol(mut cur: plasma_rt.WireCursor, data: [u8]) -> str fails { plasma_rt.WireError } {
@@ -377,7 +383,7 @@ priv fn _run_stream_ledger_stream_ticks(move job: _StreamJob_ledger_stream_ticks
         .Ok(v) => v
         .Err(_) => {
             plasma_rt.RawStreamSink.fail(move raw_sink)
-            std.tasks.CancelSource.close(move cancel)
+            plasma_rt.PlasmaCancel.close(move cancel)
             return
         }
     }
@@ -385,7 +391,7 @@ priv fn _run_stream_ledger_stream_ticks(move job: _StreamJob_ledger_stream_ticks
         .Ok(v) => v
         .Err(_) => {
             plasma_rt.RawStreamSink.fail(move raw_sink)
-            std.tasks.CancelSource.close(move cancel)
+            plasma_rt.PlasmaCancel.close(move cancel)
             return
         }
     }
@@ -393,7 +399,7 @@ priv fn _run_stream_ledger_stream_ticks(move job: _StreamJob_ledger_stream_ticks
         .Ok(v) => v
         .Err(_) => {
             plasma_rt.RawStreamSink.fail(move raw_sink)
-            std.tasks.CancelSource.close(move cancel)
+            plasma_rt.PlasmaCancel.close(move cancel)
             return
         }
     }
@@ -401,7 +407,7 @@ priv fn _run_stream_ledger_stream_ticks(move job: _StreamJob_ledger_stream_ticks
         .Ok(()) => {}
         .Err(_) => {
             plasma_rt.RawStreamSink.fail(move raw_sink)
-            std.tasks.CancelSource.close(move cancel)
+            plasma_rt.PlasmaCancel.close(move cancel)
             return
         }
     }
@@ -411,7 +417,7 @@ priv fn _run_stream_ledger_stream_ticks(move job: _StreamJob_ledger_stream_ticks
         stream_ticks(p_symbol, p_count, p_interval_ms, _plasma_sink)
         plasma_rt.StreamSink.close(move _plasma_sink)
     })
-    std.tasks.CancelSource.close(move cancel)
+    plasma_rt.PlasmaCancel.close(move cancel)
 }
 
 @export("ledger_stream_ticks_subscribe")
@@ -487,31 +493,20 @@ pub fn ledger_ledger_new(in_buf: [u8], mut out_buf: [u8], mut out_written: u64, 
 
 @export("ledger_ledger_balance")
 pub fn ledger_ledger_balance(handle: u64) -> i64 {
-    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<Ledger>(handle) else { return 0 }
-    let _snap: plasma_rt.SharedObjCall<Ledger> = std.sync.Shared.with_mutex(_pcell, { _pst =>
-        if _pst.dropped {
-            plasma_rt.SharedObjCall<Ledger>.Invalid
-        } else {
-            match _pst.value {
-                .Some(obj) => plasma_rt.SharedObjCall<Ledger>.Ok { value: obj.clone() }
-                .None => plasma_rt.SharedObjCall<Ledger>.Busy
-            }
-        }
-    })
-    plasma_rt.shared_obj_release_cell<Ledger>(move _pcell)
-    let _call_res: plasma_rt.SharedObjCall<i64> = match move _snap {
-        .Invalid => .Invalid
-        .Busy => .Busy
-        .Ok { value: obj } => {
-            .Ok { value: Ledger.balance(obj) }
-        }
+    let (_read_st, _read_opt) = plasma_rt.shared_obj_read_unpack(plasma_rt.shared_obj_acquire_read<Ledger>(handle))
+    let .Some(_obj_pair) = move _read_opt else {
+        if _read_st == plasma_rt.STATUS_POISONED { plasma_rt.poisoned_handle_trap() }
+        return 0
     }
-    match _call_res {
-        .Ok { value: _res } => {
-            _res
-        }
-        _ => 0
+    let (_obj_arc, _prcan) = move _obj_pair
+    let _read_res: i64 = if std.os.target() is .Wasm || plasma_rt.obj_unit_guard_is_poisoned(_prcan) {
+        std.sync.Shared.with(_obj_arc, { obj => Ledger.balance(obj) })
+    } else {
+        std.sync.Shared.with_mutex(_prcan, { mut _ => std.sync.Shared.with(_obj_arc, { obj => Ledger.balance(obj) }) })
     }
+    plasma_rt.obj_unit_guard_release(move _prcan)
+    std.sync.Shared.release(move _obj_arc)
+    _read_res
 }
 
 priv fn _body_ledger_ledger_deposit(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> fails { plasma_rt.WireError } {
@@ -519,26 +514,53 @@ priv fn _body_ledger_ledger_deposit(handle: u64, data: [u8]) -> plasma_rt.Shared
     let p_amount: i64 = plasma_rt.Data.decode_wire(mut cur, data)?
     let p_memo: str = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<Ledger>(handle) else { return .Invalid }
+    let .Some(_pquad) = plasma_rt.shared_obj_acquire_cell<Ledger>(handle) else { return .Invalid }
+    let (_pcell, _pflags, _psvc, _prcan) = move _pquad
+    let _fl0 = plasma_rt.obj_flags_load(_pflags)
+    if (_fl0 & plasma_rt.OBJ_FLAG_DROPPED) != 0 {
+        plasma_rt.obj_flags_release(move _pflags)
+        plasma_rt.obj_unit_guard_release(move _psvc)
+        plasma_rt.obj_unit_guard_release(move _prcan)
+        plasma_rt.shared_obj_release_cell<Ledger>(move _pcell)
+        return .Invalid
+    }
+    if (_fl0 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_cell_is_poisoned<Ledger>(_pcell) || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) {
+        plasma_rt.obj_flags_release(move _pflags)
+        plasma_rt.obj_unit_guard_release(move _psvc)
+        plasma_rt.obj_unit_guard_release(move _prcan)
+        plasma_rt.shared_obj_release_cell<Ledger>(move _pcell)
+        return .Poisoned
+    }
     let call_res: plasma_rt.SharedObjCall<Result<i64, LedgerError>> = std.sync.Shared.with_mutex(_pcell, { mut _pst =>
-        if _pst.dropped {
-            plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Invalid
-        } else {
-            let _taken = std.mem.replace(mut _pst.value, .None)
-            match move _taken {
-                .Some(obj) => {
-                    let _v = try Ledger.deposit(mut obj, p_amount, p_memo)
-                    _pst.value = .Some(move obj)
-                    plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Ok { value: move _v }
+        let _fl1 = plasma_rt.obj_flags_load(_pflags)
+        if (_fl1 & plasma_rt.OBJ_FLAG_DROPPED) != 0 { return plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Invalid }
+        if (_fl1 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) { return plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Poisoned }
+        let _taken = std.mem.replace(mut _pst.value, .None)
+        match move _taken {
+            .Some(_arc) => {
+                match plasma_rt.shared_try_unwrap_exclusive<Ledger>(move _arc, _prcan) {
+                    .Ok(obj) => {
+                        let _v = try Ledger.deposit(mut obj, p_amount, p_memo)
+                        plasma_rt.shared_obj_cell_restore<Ledger>(mut _pst, std.sync.Shared.new(move obj))
+                        plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Ok { value: move _v }
+                    }
+                    .Err(_still) => {
+                        plasma_rt.shared_obj_cell_restore<Ledger>(mut _pst, move _still)
+                        plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Poisoned
+                    }
                 }
-                .None => plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Busy
             }
+            .None => plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Busy
         }
     })
+    plasma_rt.obj_flags_release(move _pflags)
+    plasma_rt.obj_unit_guard_release(move _psvc)
+    plasma_rt.obj_unit_guard_release(move _prcan)
     plasma_rt.shared_obj_release_cell<Ledger>(move _pcell)
     match move call_res {
         .Invalid => .Invalid
         .Busy => .Busy
+        .Poisoned => .Poisoned
         .Ok { value: res } => {
             let w = plasma_rt.WireWriter.new()
             match res {
@@ -570,6 +592,11 @@ pub fn ledger_ledger_deposit(handle: u64, in_buf: [u8], mut out_buf: [u8], mut o
             out_handle = 0
             plasma_rt.STATUS_REENTRANT
         }
+        .Ok(.Poisoned) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_POISONED
+        }
         .Ok(.Invalid) => {
             out_written = 0
             out_handle = 0
@@ -588,26 +615,53 @@ priv fn _body_ledger_ledger_withdraw(handle: u64, data: [u8]) -> plasma_rt.Share
     let p_amount: i64 = plasma_rt.Data.decode_wire(mut cur, data)?
     let p_memo: str = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<Ledger>(handle) else { return .Invalid }
+    let .Some(_pquad) = plasma_rt.shared_obj_acquire_cell<Ledger>(handle) else { return .Invalid }
+    let (_pcell, _pflags, _psvc, _prcan) = move _pquad
+    let _fl0 = plasma_rt.obj_flags_load(_pflags)
+    if (_fl0 & plasma_rt.OBJ_FLAG_DROPPED) != 0 {
+        plasma_rt.obj_flags_release(move _pflags)
+        plasma_rt.obj_unit_guard_release(move _psvc)
+        plasma_rt.obj_unit_guard_release(move _prcan)
+        plasma_rt.shared_obj_release_cell<Ledger>(move _pcell)
+        return .Invalid
+    }
+    if (_fl0 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_cell_is_poisoned<Ledger>(_pcell) || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) {
+        plasma_rt.obj_flags_release(move _pflags)
+        plasma_rt.obj_unit_guard_release(move _psvc)
+        plasma_rt.obj_unit_guard_release(move _prcan)
+        plasma_rt.shared_obj_release_cell<Ledger>(move _pcell)
+        return .Poisoned
+    }
     let call_res: plasma_rt.SharedObjCall<Result<i64, LedgerError>> = std.sync.Shared.with_mutex(_pcell, { mut _pst =>
-        if _pst.dropped {
-            plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Invalid
-        } else {
-            let _taken = std.mem.replace(mut _pst.value, .None)
-            match move _taken {
-                .Some(obj) => {
-                    let _v = try Ledger.withdraw(mut obj, p_amount, p_memo)
-                    _pst.value = .Some(move obj)
-                    plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Ok { value: move _v }
+        let _fl1 = plasma_rt.obj_flags_load(_pflags)
+        if (_fl1 & plasma_rt.OBJ_FLAG_DROPPED) != 0 { return plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Invalid }
+        if (_fl1 & plasma_rt.OBJ_FLAG_POISONED) != 0 || plasma_rt.obj_svc_guard_is_poisoned(_psvc, _pflags) { return plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Poisoned }
+        let _taken = std.mem.replace(mut _pst.value, .None)
+        match move _taken {
+            .Some(_arc) => {
+                match plasma_rt.shared_try_unwrap_exclusive<Ledger>(move _arc, _prcan) {
+                    .Ok(obj) => {
+                        let _v = try Ledger.withdraw(mut obj, p_amount, p_memo)
+                        plasma_rt.shared_obj_cell_restore<Ledger>(mut _pst, std.sync.Shared.new(move obj))
+                        plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Ok { value: move _v }
+                    }
+                    .Err(_still) => {
+                        plasma_rt.shared_obj_cell_restore<Ledger>(mut _pst, move _still)
+                        plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Poisoned
+                    }
                 }
-                .None => plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Busy
             }
+            .None => plasma_rt.SharedObjCall<Result<i64, LedgerError>>.Busy
         }
     })
+    plasma_rt.obj_flags_release(move _pflags)
+    plasma_rt.obj_unit_guard_release(move _psvc)
+    plasma_rt.obj_unit_guard_release(move _prcan)
     plasma_rt.shared_obj_release_cell<Ledger>(move _pcell)
     match move call_res {
         .Invalid => .Invalid
         .Busy => .Busy
+        .Poisoned => .Poisoned
         .Ok { value: res } => {
             let w = plasma_rt.WireWriter.new()
             match res {
@@ -639,6 +693,11 @@ pub fn ledger_ledger_withdraw(handle: u64, in_buf: [u8], mut out_buf: [u8], mut 
             out_handle = 0
             plasma_rt.STATUS_REENTRANT
         }
+        .Ok(.Poisoned) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_POISONED
+        }
         .Ok(.Invalid) => {
             out_written = 0
             out_handle = 0
@@ -653,28 +712,25 @@ pub fn ledger_ledger_withdraw(handle: u64, in_buf: [u8], mut out_buf: [u8], mut 
 }
 
 priv fn _body_ledger_ledger_snapshot(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> {
-    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<Ledger>(handle) else { return .Invalid }
-    let _snap: plasma_rt.SharedObjCall<Ledger> = std.sync.Shared.with_mutex(_pcell, { _pst =>
-        if _pst.dropped {
-            plasma_rt.SharedObjCall<Ledger>.Invalid
-        } else {
-            match _pst.value {
-                .Some(obj) => plasma_rt.SharedObjCall<Ledger>.Ok { value: obj.clone() }
-                .None => plasma_rt.SharedObjCall<Ledger>.Busy
-            }
-        }
-    })
-    plasma_rt.shared_obj_release_cell<Ledger>(move _pcell)
-    let call_res: plasma_rt.SharedObjCall<AccountSnapshot> = match move _snap {
-        .Invalid => .Invalid
-        .Busy => .Busy
-        .Ok { value: obj } => {
-            .Ok { value: Ledger.snapshot(obj) }
-        }
+    let (_read_st, _read_opt) = plasma_rt.shared_obj_read_unpack(plasma_rt.shared_obj_acquire_read<Ledger>(handle))
+    let .Some(_obj_pair) = move _read_opt else {
+        if _read_st == plasma_rt.STATUS_POISONED { return .Poisoned }
+        if _read_st == plasma_rt.STATUS_REENTRANT { return .Busy }
+        return .Invalid
     }
+    let (_obj_arc, _prcan) = move _obj_pair
+    let _read_val: AccountSnapshot = if std.os.target() is .Wasm || plasma_rt.obj_unit_guard_is_poisoned(_prcan) {
+        std.sync.Shared.with(_obj_arc, { obj => Ledger.snapshot(obj) })
+    } else {
+        std.sync.Shared.with_mutex(_prcan, { mut _ => std.sync.Shared.with(_obj_arc, { obj => Ledger.snapshot(obj) }) })
+    }
+    plasma_rt.obj_unit_guard_release(move _prcan)
+    std.sync.Shared.release(move _obj_arc)
+    let call_res: plasma_rt.SharedObjCall<AccountSnapshot> = .Ok { value: move _read_val }
     match move call_res {
         .Invalid => .Invalid
         .Busy => .Busy
+        .Poisoned => .Poisoned
         .Ok { value: val } => {
             let w = plasma_rt.WireWriter.new()
             plasma_rt.Data.encode_wire(val, mut w)
@@ -699,6 +755,11 @@ pub fn ledger_ledger_snapshot(handle: u64, in_buf: [u8], mut out_buf: [u8], mut 
             out_handle = 0
             plasma_rt.STATUS_REENTRANT
         }
+        .Poisoned => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_POISONED
+        }
         .Invalid => {
             out_written = 0
             out_handle = 0
@@ -711,28 +772,25 @@ priv fn _body_ledger_ledger_large_report(handle: u64, data: [u8]) -> plasma_rt.S
     let cur = plasma_rt.WireCursor.new()
     let p_repeats: u32 = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<Ledger>(handle) else { return .Invalid }
-    let _snap: plasma_rt.SharedObjCall<Ledger> = std.sync.Shared.with_mutex(_pcell, { _pst =>
-        if _pst.dropped {
-            plasma_rt.SharedObjCall<Ledger>.Invalid
-        } else {
-            match _pst.value {
-                .Some(obj) => plasma_rt.SharedObjCall<Ledger>.Ok { value: obj.clone() }
-                .None => plasma_rt.SharedObjCall<Ledger>.Busy
-            }
-        }
-    })
-    plasma_rt.shared_obj_release_cell<Ledger>(move _pcell)
-    let call_res: plasma_rt.SharedObjCall<str> = match move _snap {
-        .Invalid => .Invalid
-        .Busy => .Busy
-        .Ok { value: obj } => {
-            .Ok { value: Ledger.large_report(obj, p_repeats) }
-        }
+    let (_read_st, _read_opt) = plasma_rt.shared_obj_read_unpack(plasma_rt.shared_obj_acquire_read<Ledger>(handle))
+    let .Some(_obj_pair) = move _read_opt else {
+        if _read_st == plasma_rt.STATUS_POISONED { return .Poisoned }
+        if _read_st == plasma_rt.STATUS_REENTRANT { return .Busy }
+        return .Invalid
     }
+    let (_obj_arc, _prcan) = move _obj_pair
+    let _read_val: str = if std.os.target() is .Wasm || plasma_rt.obj_unit_guard_is_poisoned(_prcan) {
+        std.sync.Shared.with(_obj_arc, { obj => Ledger.large_report(obj, p_repeats) })
+    } else {
+        std.sync.Shared.with_mutex(_prcan, { mut _ => std.sync.Shared.with(_obj_arc, { obj => Ledger.large_report(obj, p_repeats) }) })
+    }
+    plasma_rt.obj_unit_guard_release(move _prcan)
+    std.sync.Shared.release(move _obj_arc)
+    let call_res: plasma_rt.SharedObjCall<str> = .Ok { value: move _read_val }
     match move call_res {
         .Invalid => .Invalid
         .Busy => .Busy
+        .Poisoned => .Poisoned
         .Ok { value: val } => {
             let w = plasma_rt.WireWriter.new()
             plasma_rt.Data.encode_wire(val, mut w)
@@ -752,6 +810,11 @@ pub fn ledger_ledger_large_report(handle: u64, in_buf: [u8], mut out_buf: [u8], 
             out_handle = 0
             plasma_rt.STATUS_REENTRANT
         }
+        .Ok(.Poisoned) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_POISONED
+        }
         .Ok(.Invalid) => {
             out_written = 0
             out_handle = 0
@@ -769,28 +832,25 @@ priv fn _body_ledger_ledger_note_at(handle: u64, data: [u8]) -> plasma_rt.Shared
     let cur = plasma_rt.WireCursor.new()
     let p_idx: u64 = plasma_rt.Data.decode_wire(mut cur, data)?
     cur.expect_eof(data)?
-    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<Ledger>(handle) else { return .Invalid }
-    let _snap: plasma_rt.SharedObjCall<Ledger> = std.sync.Shared.with_mutex(_pcell, { _pst =>
-        if _pst.dropped {
-            plasma_rt.SharedObjCall<Ledger>.Invalid
-        } else {
-            match _pst.value {
-                .Some(obj) => plasma_rt.SharedObjCall<Ledger>.Ok { value: obj.clone() }
-                .None => plasma_rt.SharedObjCall<Ledger>.Busy
-            }
-        }
-    })
-    plasma_rt.shared_obj_release_cell<Ledger>(move _pcell)
-    let call_res: plasma_rt.SharedObjCall<str> = match move _snap {
-        .Invalid => .Invalid
-        .Busy => .Busy
-        .Ok { value: obj } => {
-            .Ok { value: Ledger.note_at(obj, p_idx) }
-        }
+    let (_read_st, _read_opt) = plasma_rt.shared_obj_read_unpack(plasma_rt.shared_obj_acquire_read<Ledger>(handle))
+    let .Some(_obj_pair) = move _read_opt else {
+        if _read_st == plasma_rt.STATUS_POISONED { return .Poisoned }
+        if _read_st == plasma_rt.STATUS_REENTRANT { return .Busy }
+        return .Invalid
     }
+    let (_obj_arc, _prcan) = move _obj_pair
+    let _read_val: str = if std.os.target() is .Wasm || plasma_rt.obj_unit_guard_is_poisoned(_prcan) {
+        std.sync.Shared.with(_obj_arc, { obj => Ledger.note_at(obj, p_idx) })
+    } else {
+        std.sync.Shared.with_mutex(_prcan, { mut _ => std.sync.Shared.with(_obj_arc, { obj => Ledger.note_at(obj, p_idx) }) })
+    }
+    plasma_rt.obj_unit_guard_release(move _prcan)
+    std.sync.Shared.release(move _obj_arc)
+    let call_res: plasma_rt.SharedObjCall<str> = .Ok { value: move _read_val }
     match move call_res {
         .Invalid => .Invalid
         .Busy => .Busy
+        .Poisoned => .Poisoned
         .Ok { value: val } => {
             let w = plasma_rt.WireWriter.new()
             plasma_rt.Data.encode_wire(val, mut w)
@@ -809,6 +869,11 @@ pub fn ledger_ledger_note_at(handle: u64, in_buf: [u8], mut out_buf: [u8], mut o
             out_written = 0
             out_handle = 0
             plasma_rt.STATUS_REENTRANT
+        }
+        .Ok(.Poisoned) => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_POISONED
         }
         .Ok(.Invalid) => {
             out_written = 0
@@ -853,14 +918,15 @@ pub fn ledger_ledger_deposit_audited(handle: u64, vt_audit_sink: AuditSink_VTabl
         }
         .Some(_plasma_pair) => {
             let (_plasma_cell, obj) = move _plasma_pair
-            let _plasma_cb_st = plasma_rt.cb_status_new()
+            let _plasma_cb_st = plasma_rt.cb_status_new_with_flags(plasma_rt.shared_obj_cell_flags(_plasma_cell))
             if _plasma_cb_st == 0 {
                 plasma_rt.shared_obj_put(move _plasma_cell, move obj)
                 out_written = 0
                 out_handle = 0
                 return plasma_rt.STATUS_ALLOC_FAILED
             }
-            let res =
+            let _plasma_svc_guard = plasma_rt.shared_obj_cell_service_guard(_plasma_cell)
+            let res = std.sync.Shared.with_mutex(_plasma_svc_guard, { mut _ =>
                 provide { std.Unsafe } {
                     provide { _PlasmaRaw_AuditSink, _PlasmaWasm_AuditSink } {
                         provide { AuditSink.Foreign(vt_audit_sink, _plasma_cb_st) } {
@@ -868,6 +934,8 @@ pub fn ledger_ledger_deposit_audited(handle: u64, vt_audit_sink: AuditSink_VTabl
                         }
                     }
                 }
+            })
+            plasma_rt.obj_unit_guard_release(move _plasma_svc_guard)
             plasma_rt.shared_obj_put(move _plasma_cell, move obj)
             let _cb_err = plasma_rt.cb_status_take(_plasma_cb_st)
             if _cb_err != 0 {
@@ -893,28 +961,25 @@ pub fn ledger_ledger_deposit_audited(handle: u64, vt_audit_sink: AuditSink_VTabl
 }
 
 priv fn _body_ledger_ledger_events(handle: u64, data: [u8]) -> plasma_rt.SharedObjCall<Vec<u8>> {
-    let .Some(_pcell) = plasma_rt.shared_obj_acquire_cell<Ledger>(handle) else { return .Invalid }
-    let _snap: plasma_rt.SharedObjCall<Ledger> = std.sync.Shared.with_mutex(_pcell, { _pst =>
-        if _pst.dropped {
-            plasma_rt.SharedObjCall<Ledger>.Invalid
-        } else {
-            match _pst.value {
-                .Some(obj) => plasma_rt.SharedObjCall<Ledger>.Ok { value: obj.clone() }
-                .None => plasma_rt.SharedObjCall<Ledger>.Busy
-            }
-        }
-    })
-    plasma_rt.shared_obj_release_cell<Ledger>(move _pcell)
-    let call_res: plasma_rt.SharedObjCall<AccountSnapshot> = match move _snap {
-        .Invalid => .Invalid
-        .Busy => .Busy
-        .Ok { value: obj } => {
-            .Ok { value: Ledger.events(obj) }
-        }
+    let (_read_st, _read_opt) = plasma_rt.shared_obj_read_unpack(plasma_rt.shared_obj_acquire_read<Ledger>(handle))
+    let .Some(_obj_pair) = move _read_opt else {
+        if _read_st == plasma_rt.STATUS_POISONED { return .Poisoned }
+        if _read_st == plasma_rt.STATUS_REENTRANT { return .Busy }
+        return .Invalid
     }
+    let (_obj_arc, _prcan) = move _obj_pair
+    let _read_val: AccountSnapshot = if std.os.target() is .Wasm || plasma_rt.obj_unit_guard_is_poisoned(_prcan) {
+        std.sync.Shared.with(_obj_arc, { obj => Ledger.events(obj) })
+    } else {
+        std.sync.Shared.with_mutex(_prcan, { mut _ => std.sync.Shared.with(_obj_arc, { obj => Ledger.events(obj) }) })
+    }
+    plasma_rt.obj_unit_guard_release(move _prcan)
+    std.sync.Shared.release(move _obj_arc)
+    let call_res: plasma_rt.SharedObjCall<AccountSnapshot> = .Ok { value: move _read_val }
     match move call_res {
         .Invalid => .Invalid
         .Busy => .Busy
+        .Poisoned => .Poisoned
         .Ok { value: val } => {
             let w = plasma_rt.WireWriter.new()
             plasma_rt.Data.encode_wire(val, mut w)
@@ -938,6 +1003,11 @@ pub fn ledger_ledger_events(handle: u64, in_buf: [u8], mut out_buf: [u8], mut ou
             out_written = 0
             out_handle = 0
             plasma_rt.STATUS_REENTRANT
+        }
+        .Poisoned => {
+            out_written = 0
+            out_handle = 0
+            plasma_rt.STATUS_POISONED
         }
         .Invalid => {
             out_written = 0

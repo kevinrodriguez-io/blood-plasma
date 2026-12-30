@@ -2,6 +2,7 @@
 // Safe Rust Bindings | ABI Hash: 0xbaad5ab2af874a7c | RT Prefix: blood
 #![allow(dead_code, unused_imports, unused_variables, clippy::all)]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fmt;
@@ -126,6 +127,17 @@ impl fmt::Display for PlasmaTrapError {
 
 impl std::error::Error for PlasmaTrapError {}
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NoError;
+
+impl fmt::Display for NoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no error")
+    }
+}
+
+impl std::error::Error for NoError {}
+
 #[derive(Debug, PartialEq)]
 pub enum PlasmaCallError<E> {
     Trap(PlasmaTrapError),
@@ -137,6 +149,7 @@ impl<E: fmt::Display> fmt::Display for PlasmaCallError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Trap(t) => write!(f, "{}", t),
+            Self::Status(8) => write!(f, "Blood Plasma FFI status error: 8 (object handle poisoned by earlier trap)"),
             Self::Status(st) => write!(f, "Blood Plasma FFI status error: {}", st),
             Self::Error(e) => write!(f, "{}", e),
         }
@@ -145,42 +158,97 @@ impl<E: fmt::Display> fmt::Display for PlasmaCallError<E> {
 
 impl<E: fmt::Debug + fmt::Display> std::error::Error for PlasmaCallError<E> {}
 
-struct PlasmaThreadSlot;
+struct PlasmaThreadSlot {
+    registered: Cell<bool>,
+    guard_depth: Cell<u32>,
+}
+
+impl PlasmaThreadSlot {
+    fn new() -> Self {
+        Self {
+            registered: Cell::new(false),
+            guard_depth: Cell::new(0),
+        }
+    }
+
+    fn ensure_entered(&self) {
+        if !self.registered.get() {
+            unsafe { ffi::blood_thread_enter(); }
+            self.registered.set(true);
+        }
+    }
+
+    fn guard_enter(&self) {
+        self.ensure_entered();
+        self.guard_depth.set(self.guard_depth.get().saturating_add(1));
+    }
+
+    fn guard_leave(&self) {
+        let d = self.guard_depth.get();
+        if d > 0 {
+            self.guard_depth.set(d - 1);
+            if d == 1 && self.registered.get() {
+                self.registered.set(false);
+                unsafe { ffi::blood_thread_leave(); }
+            }
+        }
+    }
+
+    fn unregister(&self) {
+        self.guard_depth.set(0);
+        if self.registered.get() {
+            self.registered.set(false);
+            unsafe { ffi::blood_thread_leave(); }
+        }
+    }
+}
+
 impl Drop for PlasmaThreadSlot {
     fn drop(&mut self) {
-        unsafe { ffi::blood_thread_leave(); }
+        if self.registered.get() {
+            self.registered.set(false);
+            unsafe { ffi::blood_thread_leave(); }
+        }
     }
 }
 
 thread_local! {
-    static PLASMA_THREAD_REG: PlasmaThreadSlot = {
-        unsafe { ffi::blood_thread_enter(); }
-        PlasmaThreadSlot
-    };
+    static PLASMA_THREAD_REG: PlasmaThreadSlot = PlasmaThreadSlot::new();
 }
 
 #[inline]
 pub fn ensure_thread_registered() {
-    let _ = PLASMA_THREAD_REG.try_with(|_| {});
+    let _ = PLASMA_THREAD_REG.try_with(|slot| slot.ensure_entered());
 }
 
+#[inline]
+pub fn unregister_current_thread() {
+    let _ = PLASMA_THREAD_REG.try_with(|slot| slot.unregister());
+}
+
+/// Scoped RAII helper for explicit Blood runtime thread registration and teardown.
+/// Shares refcounted per-thread state with automatic TLS registration so nested guards
+/// and `unregister_current_thread()` never double-call `thread_leave()`.
 pub struct PlasmaThreadGuard {
     _private: (),
 }
 
 impl PlasmaThreadGuard {
     pub fn enter() -> Self {
-        unsafe { ffi::blood_thread_enter(); }
+        let _ = PLASMA_THREAD_REG.try_with(|slot| slot.guard_enter());
         Self { _private: () }
     }
 }
 
 impl Drop for PlasmaThreadGuard {
     fn drop(&mut self) {
-        unsafe { ffi::blood_thread_leave(); }
+        let _ = PLASMA_THREAD_REG.try_with(|slot| slot.guard_leave());
     }
 }
 
+/// Reads the current thread's Blood trap state (non-clearing on native targets until the
+/// next Blood FFI call on this thread overwrites TLS). Use `try_*` functions and methods for
+/// non-panicking trap handling; unprefixed wrappers panic on Blood traps.
 pub fn last_trap() -> Option<PlasmaTrapError> {
     let code = unsafe { ffi::blood_last_trap_code() };
     if code == 0 {
@@ -281,17 +349,6 @@ fn call_wire<F>(f: F) -> Vec<u8> where F: FnOnce(*mut u8, usize, *mut u64, *mut 
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct NoError;
-
-impl fmt::Display for NoError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "no error")
-    }
-}
-
-impl std::error::Error for NoError {}
-
 #[derive(Debug, PartialEq)]
 pub enum PlasmaAsyncError<E> {
     Cancelled,
@@ -305,6 +362,7 @@ impl<E: fmt::Display> fmt::Display for PlasmaAsyncError<E> {
         match self {
             Self::Cancelled => write!(f, "Blood Plasma async operation cancelled"),
             Self::Trap(t) => write!(f, "{}", t),
+            Self::Status(8) => write!(f, "Blood Plasma async FFI error: status 8 (object handle poisoned by earlier trap)"),
             Self::Status(st) => write!(f, "Blood Plasma async FFI error (status {})", st),
             Self::Error(e) => write!(f, "{}", e),
         }
@@ -351,6 +409,7 @@ struct PlasmaFutureState<R> {
 
 pub struct PlasmaFuture<T, E> {
     handle: Arc<AtomicU64>,
+    start_trap: Option<PlasmaTrapError>,
     started: bool,
     completed: bool,
     waiter: Option<std::thread::JoinHandle<()>>,
@@ -362,6 +421,19 @@ impl<T: Send + 'static, E: Send + 'static> PlasmaFuture<T, E> {
     fn new(handle: u64, decoder: fn(Vec<u8>) -> Result<T, PlasmaAsyncError<E>>) -> Self {
         Self {
             handle: Arc::new(AtomicU64::new(handle)),
+            start_trap: None,
+            started: false,
+            completed: false,
+            waiter: None,
+            state: Arc::new((Mutex::new(PlasmaFutureState { result: None, waker: None, completed: false }), Condvar::new())),
+            decoder,
+        }
+    }
+
+    fn new_trapped(trap: PlasmaTrapError, decoder: fn(Vec<u8>) -> Result<T, PlasmaAsyncError<E>>) -> Self {
+        Self {
+            handle: Arc::new(AtomicU64::new(0)),
+            start_trap: Some(trap),
             started: false,
             completed: false,
             waiter: None,
@@ -379,6 +451,10 @@ impl<T: Send + 'static, E: Send + 'static> PlasmaFuture<T, E> {
     }
 
     pub fn block_on(mut self) -> Result<T, PlasmaAsyncError<E>> {
+        if let Some(trap) = self.start_trap.take() {
+            self.completed = true;
+            return Err(PlasmaAsyncError::Trap(trap));
+        }
         if self.completed {
             return Err(PlasmaAsyncError::Status(3));
         }
@@ -418,6 +494,10 @@ impl<T: Send + 'static, E: Send + 'static> Future for PlasmaFuture<T, E> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
+        if let Some(trap) = this.start_trap.take() {
+            this.completed = true;
+            return Poll::Ready(Err(PlasmaAsyncError::Trap(trap)));
+        }
         if this.completed {
             return Poll::Ready(Err(PlasmaAsyncError::Status(3)));
         }
@@ -502,6 +582,7 @@ impl<T, E> Drop for PlasmaFuture<T, E> {
 
 pub struct PlasmaStream<T> {
     sub_handle: AtomicU64,
+    start_trap: Mutex<Option<PlasmaTrapError>>,
     decoder: fn(Vec<u8>) -> T,
 }
 
@@ -510,7 +591,19 @@ unsafe impl<T: Send> Sync for PlasmaStream<T> {}
 
 impl<T> PlasmaStream<T> {
     fn new(sub_handle: u64, decoder: fn(Vec<u8>) -> T) -> Self {
-        Self { sub_handle: AtomicU64::new(sub_handle), decoder }
+        Self {
+            sub_handle: AtomicU64::new(sub_handle),
+            start_trap: Mutex::new(None),
+            decoder,
+        }
+    }
+
+    fn new_trapped(trap: PlasmaTrapError, decoder: fn(Vec<u8>) -> T) -> Self {
+        Self {
+            sub_handle: AtomicU64::new(0),
+            start_trap: Mutex::new(Some(trap)),
+            decoder,
+        }
     }
 
     pub fn close(&self) {
@@ -523,6 +616,9 @@ impl<T> PlasmaStream<T> {
 
     pub fn try_next_item(&self) -> Result<Option<T>, PlasmaTrapError> {
         ensure_thread_registered();
+        if let Some(trap) = self.start_trap.lock().unwrap().take() {
+            return Err(trap);
+        }
         let h = self.sub_handle.load(Ordering::Acquire);
         if h == 0 { return Ok(None); }
         let mut scratch = [0u8; 4096];
@@ -777,14 +873,14 @@ pub fn greet_owner(name: &str) -> String {
     let r = &mut r;
     r.read_str()
 }
-pub fn try_greet_owner(name: &str) -> Result<String, PlasmaTrapError> {
+pub fn try_greet_owner(name: &str) -> Result<String, PlasmaCallError<NoError>> {
     let mut w_buf = WireWriter::new();
     let w = &mut w_buf;
     w.write_str(&name);
     let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::ledger_greet_owner(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
         Ok(b) => b,
-        Err(PlasmaCallError::Trap(t)) => return Err(t),
-        Err(PlasmaCallError::Status(s)) => return Err(PlasmaTrapError::new(-(s as i32), format!("Plasma FFI status error {}", s))),
+        Err(PlasmaCallError::Trap(t)) => return Err(PlasmaCallError::Trap(t)),
+        Err(PlasmaCallError::Status(s)) => return Err(PlasmaCallError::Status(s)),
         Err(PlasmaCallError::Error(())) => unreachable!(),
     };
     let mut r_obj = WireReader::new(&bytes);
@@ -830,13 +926,18 @@ pub fn fetch_quote_async(symbol: &str, delay_ms: u64) -> PlasmaFuture<String, Le
     let w = &mut w_buf;
     w.write_str(&symbol);
     w.write_u64(delay_ms);
-    let handle = unsafe { ffi::ledger_fetch_quote_async_start(w.buf.as_ptr(), w.buf.len()) };
-    PlasmaFuture::new(handle, |bytes| -> Result<String, PlasmaAsyncError<LedgerError>> {
+    let decoder: fn(Vec<u8>) -> Result<String, PlasmaAsyncError<LedgerError>> = |bytes| {
         let mut r = WireReader::new(&bytes);
         if r.read_u8() != 0 { return Err(PlasmaAsyncError::Error(dec_ledger_error(&mut r))); }
         let r = &mut r;
         Ok(r.read_str())
-    })
+    };
+    let handle = unsafe { ffi::ledger_fetch_quote_async_start(w.buf.as_ptr(), w.buf.len()) };
+    if let Some(trap) = last_trap() {
+        if handle != 0 { unsafe { ffi::ledger_async_free(handle); } }
+        return PlasmaFuture::new_trapped(trap, decoder);
+    }
+    PlasmaFuture::new(handle, decoder)
 }
 
 pub fn stream_ticks(symbol: &str, count: u32, interval_ms: u64, capacity: u32) -> PlasmaStream<Candle> {
@@ -846,12 +947,17 @@ pub fn stream_ticks(symbol: &str, count: u32, interval_ms: u64, capacity: u32) -
     w.write_str(&symbol);
     w.write_u32(count);
     w.write_u64(interval_ms);
-    let sub = unsafe { ffi::ledger_stream_ticks_subscribe(w.buf.as_ptr(), w.buf.len(), capacity) };
-    PlasmaStream::new(sub, |bytes| -> Candle {
+    let decoder: fn(Vec<u8>) -> Candle = |bytes| {
         let mut r_obj = WireReader::new(&bytes);
         let r = &mut r_obj;
         dec_candle(r)
-    })
+    };
+    let sub = unsafe { ffi::ledger_stream_ticks_subscribe(w.buf.as_ptr(), w.buf.len(), capacity) };
+    if let Some(trap) = last_trap() {
+        if sub != 0 { unsafe { ffi::ledger_stream_close(sub); ffi::ledger_stream_free(sub); } }
+        return PlasmaStream::new_trapped(trap, decoder);
+    }
+    PlasmaStream::new(sub, decoder)
 }
 
 pub struct LedgerWatcher {
@@ -990,12 +1096,12 @@ impl Ledger {
         let r = &mut r;
         dec_account_snapshot(r)
     }
-    pub fn try_snapshot(&self) -> Result<AccountSnapshot, PlasmaTrapError> {
+    pub fn try_snapshot(&self) -> Result<AccountSnapshot, PlasmaCallError<NoError>> {
         let w = WireWriter::new();
         let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_snapshot(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
             Ok(b) => b,
-            Err(PlasmaCallError::Trap(t)) => return Err(t),
-            Err(PlasmaCallError::Status(s)) => return Err(PlasmaTrapError::new(-(s as i32), format!("Plasma FFI status error {}", s))),
+            Err(PlasmaCallError::Trap(t)) => return Err(PlasmaCallError::Trap(t)),
+            Err(PlasmaCallError::Status(s)) => return Err(PlasmaCallError::Status(s)),
             Err(PlasmaCallError::Error(())) => unreachable!(),
         };
         let mut r_obj = WireReader::new(&bytes);
@@ -1011,14 +1117,14 @@ impl Ledger {
         let r = &mut r;
         r.read_str()
     }
-    pub fn try_large_report(&self, repeats: u32) -> Result<String, PlasmaTrapError> {
+    pub fn try_large_report(&self, repeats: u32) -> Result<String, PlasmaCallError<NoError>> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
         w.write_u32(repeats);
         let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_large_report(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
             Ok(b) => b,
-            Err(PlasmaCallError::Trap(t)) => return Err(t),
-            Err(PlasmaCallError::Status(s)) => return Err(PlasmaTrapError::new(-(s as i32), format!("Plasma FFI status error {}", s))),
+            Err(PlasmaCallError::Trap(t)) => return Err(PlasmaCallError::Trap(t)),
+            Err(PlasmaCallError::Status(s)) => return Err(PlasmaCallError::Status(s)),
             Err(PlasmaCallError::Error(())) => unreachable!(),
         };
         let mut r_obj = WireReader::new(&bytes);
@@ -1034,14 +1140,14 @@ impl Ledger {
         let r = &mut r;
         r.read_str()
     }
-    pub fn try_note_at(&self, idx: u64) -> Result<String, PlasmaTrapError> {
+    pub fn try_note_at(&self, idx: u64) -> Result<String, PlasmaCallError<NoError>> {
         let mut w_buf = WireWriter::new();
         let w = &mut w_buf;
         w.write_u64(idx);
         let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_note_at(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
             Ok(b) => b,
-            Err(PlasmaCallError::Trap(t)) => return Err(t),
-            Err(PlasmaCallError::Status(s)) => return Err(PlasmaTrapError::new(-(s as i32), format!("Plasma FFI status error {}", s))),
+            Err(PlasmaCallError::Trap(t)) => return Err(PlasmaCallError::Trap(t)),
+            Err(PlasmaCallError::Status(s)) => return Err(PlasmaCallError::Status(s)),
             Err(PlasmaCallError::Error(())) => unreachable!(),
         };
         let mut r_obj = WireReader::new(&bytes);
@@ -1086,12 +1192,12 @@ impl Ledger {
         let r = &mut r;
         dec_account_snapshot(r)
     }
-    pub fn try_events(&self) -> Result<AccountSnapshot, PlasmaTrapError> {
+    pub fn try_events(&self) -> Result<AccountSnapshot, PlasmaCallError<NoError>> {
         let w = WireWriter::new();
         let bytes = match call_wire_checked(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_events(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) }) {
             Ok(b) => b,
-            Err(PlasmaCallError::Trap(t)) => return Err(t),
-            Err(PlasmaCallError::Status(s)) => return Err(PlasmaTrapError::new(-(s as i32), format!("Plasma FFI status error {}", s))),
+            Err(PlasmaCallError::Trap(t)) => return Err(PlasmaCallError::Trap(t)),
+            Err(PlasmaCallError::Status(s)) => return Err(PlasmaCallError::Status(s)),
             Err(PlasmaCallError::Error(())) => unreachable!(),
         };
         let mut r_obj = WireReader::new(&bytes);

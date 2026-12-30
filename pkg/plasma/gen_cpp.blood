@@ -41,28 +41,50 @@ struct PlasmaTrapError : public std::runtime_error {
     const std::string &trap_message() const noexcept { return trap_message_; }
 };
 
-class ThreadGuard {
-    bool active_ = false;
-public:
-    ThreadGuard() noexcept {
-        ::{{sym_rt_thread_enter}}();
-        active_ = true;
-    }
-    ThreadGuard(const ThreadGuard&) = delete;
-    ThreadGuard& operator=(const ThreadGuard&) = delete;
-    ~ThreadGuard() noexcept {
-        if (active_) ::{{sym_rt_thread_leave}}();
-    }
-};
-
 namespace detail {
-struct AutoThreadRegistration {
-    AutoThreadRegistration() noexcept { ::{{sym_rt_thread_enter}}(); }
-    ~AutoThreadRegistration() noexcept { ::{{sym_rt_thread_leave}}(); }
+struct AutoThreadState {
+    bool registered = false;
+    uint32_t guard_depth = 0;
+
+    void ensure_entered() noexcept {
+        if (!registered) {
+            ::{{sym_rt_thread_enter}}();
+            registered = true;
+        }
+    }
+    void guard_enter() noexcept {
+        ensure_entered();
+        guard_depth += 1;
+    }
+    void guard_leave() noexcept {
+        if (guard_depth > 0) {
+            guard_depth -= 1;
+            if (guard_depth == 0 && registered) {
+                registered = false;
+                ::{{sym_rt_thread_leave}}();
+            }
+        }
+    }
+    void unregister() noexcept {
+        guard_depth = 0;
+        if (registered) {
+            registered = false;
+            ::{{sym_rt_thread_leave}}();
+        }
+    }
+    ~AutoThreadState() noexcept {
+        if (registered) {
+            registered = false;
+            ::{{sym_rt_thread_leave}}();
+        }
+    }
 };
+inline AutoThreadState &thread_state() noexcept {
+    thread_local AutoThreadState st;
+    return st;
+}
 inline void ensure_thread_registered() noexcept {
-    thread_local AutoThreadRegistration reg;
-    (void)reg;
+    thread_state().ensure_entered();
 }
 inline std::optional<PlasmaTrapError> read_last_trap() {
     int32_t code = ::{{sym_rt_last_trap_code}}();
@@ -73,16 +95,41 @@ inline std::optional<PlasmaTrapError> read_last_trap() {
 inline void check_trap() {
     if (auto trap = read_last_trap()) throw std::move(*trap);
 }
+inline std::string format_status_error(uint32_t st) {
+    if (st == PLASMA_STATUS_POISONED) {
+        return "plasma FFI call failed with status 8 (object handle poisoned by earlier Blood trap)";
+    }
+    return "plasma FFI call failed with status " + std::to_string(st);
+}
 } // namespace detail
+
+/// Scoped RAII helper for explicit Blood runtime thread registration and teardown.
+/// Shares refcounted per-thread state with automatic TLS registration so nested guards
+/// and `unregister_current_thread()` never double-call `thread_leave()`.
+class ThreadGuard {
+    bool active_ = false;
+public:
+    ThreadGuard() noexcept {
+        detail::thread_state().guard_enter();
+        active_ = true;
+    }
+    ThreadGuard(const ThreadGuard&) = delete;
+    ThreadGuard& operator=(const ThreadGuard&) = delete;
+    ~ThreadGuard() noexcept {
+        if (active_) detail::thread_state().guard_leave();
+    }
+};
 
 inline void register_current_thread() noexcept {
     detail::ensure_thread_registered();
 }
 
 inline void unregister_current_thread() noexcept {
-    ::{{sym_rt_thread_leave}}();
+    detail::thread_state().unregister();
 }
 
+/// Reads the current thread's Blood trap state (non-clearing on native targets until the
+/// next Blood FFI call on this thread overwrites TLS).
 inline std::optional<PlasmaTrapError> last_trap() {
     return detail::read_last_trap();
 }
@@ -137,7 +184,7 @@ inline std::vector<uint8_t> call_wire(Call &&fn) {
     }
     if (st != PLASMA_STATUS_OK) {
         if (spill != 0) {{pfx}}_buf_free(spill);
-        throw std::runtime_error("plasma FFI call failed with status " + std::to_string(st));
+        throw std::runtime_error(format_status_error(st));
     }
     if (spill == 0) {
         return std::vector<uint8_t>(scratch.begin(), scratch.begin() + static_cast<size_t>(written));
@@ -243,7 +290,7 @@ public:
         }
         if (st != PLASMA_STATUS_OK) {
             if (spill != 0) ::{{pfx}}_buf_free(spill);
-            throw std::runtime_error("plasma async FFI failed with status " + std::to_string(st));
+            throw std::runtime_error(detail::format_status_error(st));
         }
         std::vector<uint8_t> out;
         if (spill == 0) {
@@ -431,7 +478,7 @@ pub fn gen_cpp(c: Contract) -> str {
     w.blank()
 
     // Standalone functions & RAII Move-only Object handles
-    for lf in m.functions { emit_cpp_function(mut w, lf) }
+    for lf in m.functions { emit_cpp_function(mut w, m.pfx, lf) }
     for lo in m.objects { emit_cpp_object(mut w, m, lo) }
 
     w.line("} // namespace ${m.pfx}")
@@ -881,13 +928,16 @@ priv fn emit_cpp_wire_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>,
     }
 }
 
-priv fn emit_cpp_async_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
+priv fn emit_cpp_async_body(mut w: CodeWriter, pfx: str, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
     let ok_ty = if !ctor_cls.is_empty() { ctor_cls.clone() } else { cpp_type(ret) }
     w.line("detail::ensure_thread_registered();")
     w.line("detail::WireWriter w;")
     for p in params { emit_cpp_write(mut w, p.name, p.ty, 0) }
     w.line("uint64_t h = ::${c_sym}_start(${cpp_wire_vt_prefix(svcs, handle_expr)}w.buf.data(), w.buf.size());")
-    w.line("detail::check_trap();")
+    w.open("if (auto trap = detail::read_last_trap()) {")
+    w.line("if (h != 0) ::${pfx}_async_free(h);")
+    w.line("throw std::move(*trap);")
+    w.close("}")
     w.open("return AsyncTask<${ok_ty}>(h, +[](std::span<const uint8_t> bytes) -> ${ok_ty} {")
     w.line("detail::WireReader r{bytes.data(), bytes.size(), 0};")
     if !error_type.is_empty() {
@@ -910,13 +960,16 @@ priv fn cpp_stream_elem_type(t: TypeRef) -> str {
     cpp_type(t)
 }
 
-priv fn emit_cpp_sink_stream_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef, cap_param: str) {
+priv fn emit_cpp_sink_stream_body(mut w: CodeWriter, pfx: str, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, item_ty: TypeRef, cap_param: str) {
     let it = cpp_stream_elem_type(item_ty)
     w.line("detail::ensure_thread_registered();")
     w.line("detail::WireWriter w;")
     for p in params { emit_cpp_write(mut w, p.name, p.ty, 0) }
     w.line("uint64_t sub = ::${c_sym}_subscribe(${cpp_wire_vt_prefix(svcs, handle_expr)}w.buf.data(), w.buf.size(), ${cap_param});")
-    w.line("detail::check_trap();")
+    w.open("if (auto trap = detail::read_last_trap()) {")
+    w.line("if (sub != 0) { ::${pfx}_stream_close(sub); ::${pfx}_stream_free(sub); }")
+    w.line("throw std::move(*trap);")
+    w.close("}")
     w.open("return PushStream<${it}>(sub, +[](std::span<const uint8_t> bytes) -> ${it} {")
     if item_ty.kind == .Unit {
         w.line("(void)bytes;")
@@ -930,14 +983,14 @@ priv fn emit_cpp_sink_stream_body(mut w: CodeWriter, c_sym: str, params: Vec<Par
     w.close("});")
 }
 
-priv fn emit_cpp_function(mut w: CodeWriter, lf: LoweredFn) {
+priv fn emit_cpp_function(mut w: CodeWriter, pfx: str, lf: LoweredFn) {
     let f = lf.def
     let ps = cpp_param_sig_with_svcs(f.params, lf.svcs)
     let rt = cpp_type(f.ret)
     if lf.is_async {
         w.open("inline AsyncTask<${rt}> ${f.name}(${ps}) {")
         for s in lf.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
-        emit_cpp_async_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
+        emit_cpp_async_body(mut w, pfx, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
         w.close("}")
         w.blank()
         return
@@ -948,7 +1001,7 @@ priv fn emit_cpp_function(mut w: CodeWriter, lf: LoweredFn) {
         let elem_t = cpp_stream_elem_type(f.ret)
         w.open("inline PushStream<${elem_t}> ${f.name}(${ps}${sep}uint32_t ${cap_p} = 64u) {")
         for s in lf.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
-        emit_cpp_sink_stream_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.ret, cap_p)
+        emit_cpp_sink_stream_body(mut w, pfx, f.c_symbol, f.params, lf.svcs, "", f.ret, cap_p)
         w.close("}")
         w.blank()
         return
@@ -1005,7 +1058,7 @@ priv fn emit_cpp_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) 
             if lm.is_async {
                 w.open("static AsyncTask<${lo.name}> ${ctor_name}(${ps}) {")
                 for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
-                emit_cpp_async_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
+                emit_cpp_async_body(mut w, m.pfx, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
                 w.close("}")
                 continue
             }
@@ -1025,7 +1078,7 @@ priv fn emit_cpp_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) 
             let cq = if md.kind == .MutMethod { "" } else { " const" }
             w.open("AsyncTask<${rt}> ${md.name}(${ps})${cq} {")
             for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
-            emit_cpp_async_body(mut w, md.c_symbol, md.params, lm.svcs, "handle_", md.error_type, md.ret, "")
+            emit_cpp_async_body(mut w, m.pfx, md.c_symbol, md.params, lm.svcs, "handle_", md.error_type, md.ret, "")
             w.close("}")
         } else if lm.uses_stream_sink {
             let elem_t = cpp_stream_elem_type(md.ret)
@@ -1033,7 +1086,7 @@ priv fn emit_cpp_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) 
             let cap_p = safe_injected_param(md.params, "capacity", "stream_capacity")
             w.open("PushStream<${elem_t}> ${md.name}(${ps}${sep}uint32_t ${cap_p} = 64u) const {")
             for s in lm.svcs { w.line("auto vt_${to_snake(s)} = detail::make_vt_${to_snake(s)}(${to_snake(s)});") }
-            emit_cpp_sink_stream_body(mut w, md.c_symbol, md.params, lm.svcs, "handle_", md.ret, cap_p)
+            emit_cpp_sink_stream_body(mut w, m.pfx, md.c_symbol, md.params, lm.svcs, "handle_", md.ret, cap_p)
             w.close("}")
         } else {
             let rt = cpp_type(md.ret)

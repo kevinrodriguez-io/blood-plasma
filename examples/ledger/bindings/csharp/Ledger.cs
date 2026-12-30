@@ -281,6 +281,8 @@ internal static class PlasmaThreadHook
 {
     [ThreadStatic]
     private static bool _registered;
+    [ThreadStatic]
+    private static uint _guardDepth;
 
     public static void EnsureRegistered()
     {
@@ -291,29 +293,54 @@ internal static class PlasmaThreadHook
         }
     }
 
-    public static void RegisterCurrentThread()
+    public static void RegisterCurrentThread() => EnsureRegistered();
+
+    public static void GuardEnter()
     {
-        _ = LedgerPlasma.Native.blood_thread_enter();
-        _registered = true;
+        EnsureRegistered();
+        _guardDepth += 1u;
+    }
+
+    public static void GuardLeave()
+    {
+        if (_guardDepth > 0u)
+        {
+            _guardDepth -= 1u;
+            if (_guardDepth == 0u && _registered)
+            {
+                _registered = false;
+                LedgerPlasma.Native.blood_thread_leave();
+            }
+        }
     }
 
     public static void UnregisterCurrentThread()
     {
-        _registered = false;
-        LedgerPlasma.Native.blood_thread_leave();
+        _guardDepth = 0u;
+        if (_registered)
+        {
+            _registered = false;
+            LedgerPlasma.Native.blood_thread_leave();
+        }
     }
 }
 
+/// <summary>
+/// Scoped helper for deterministic Blood runtime thread registration and teardown.
+/// Note: .NET <c>[ThreadStatic]</c> fields do not run destructors on OS thread exit; wrap
+/// short-lived worker threads in <c>using var _ = new PlasmaThreadGuard();</c> or call
+/// <c>UnregisterCurrentThread()</c> before the thread exits.
+/// </summary>
 public sealed class PlasmaThreadGuard : IDisposable
 {
     private bool _active = true;
-    public PlasmaThreadGuard() => PlasmaThreadHook.RegisterCurrentThread();
+    public PlasmaThreadGuard() => PlasmaThreadHook.GuardEnter();
     public void Dispose()
     {
         if (_active)
         {
             _active = false;
-            PlasmaThreadHook.UnregisterCurrentThread();
+            PlasmaThreadHook.GuardLeave();
         }
     }
 }
@@ -335,6 +362,11 @@ internal static class PlasmaTransport
         if (trap is not null) throw trap;
     }
 
+    private static string FormatStatusError(uint st) =>
+        st == 8u
+            ? "Plasma FFI failed with status 8 (object handle poisoned by earlier Blood trap)"
+            : $"Plasma FFI failed with status {st}";
+
     public unsafe delegate uint WireInvoker(byte* inPtr, nuint inLen, byte* outPtr, nuint outCap, out ulong written, out ulong spill);
     public static unsafe byte[] CallWire(ReadOnlySpan<byte> input, WireInvoker invoker)
     {
@@ -345,7 +377,7 @@ internal static class PlasmaTransport
             uint st = invoker(inPtr, (nuint)input.Length, scratch, 4096, out ulong written, out ulong spill);
             var trap = LastTrap();
             if (trap is not null) { if (spill != 0) LedgerPlasma.Native.ledger_buf_free(spill); throw trap; }
-            if (st != 0) { if (spill != 0) LedgerPlasma.Native.ledger_buf_free(spill); throw new InvalidOperationException($"Plasma FFI failed with status {st}"); }
+            if (st != 0) { if (spill != 0) LedgerPlasma.Native.ledger_buf_free(spill); throw new InvalidOperationException(FormatStatusError(st)); }
             if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
             byte[] outArr;
             try { outArr = new byte[(int)written]; } catch { LedgerPlasma.Native.ledger_buf_free(spill); throw; }
@@ -362,7 +394,12 @@ internal static class PlasmaTransport
         fixed (byte* inPtr = input)
         {
             ulong h = starter(inPtr, (nuint)input.Length);
-            CheckTrap();
+            var trap = LastTrap();
+            if (trap is not null)
+            {
+                if (h != 0) LedgerPlasma.Native.ledger_async_free(h);
+                throw trap;
+            }
             return h;
         }
     }
@@ -375,7 +412,7 @@ internal static class PlasmaTransport
         var trap = LastTrap();
         if (trap is not null) { if (spill != 0) LedgerPlasma.Native.ledger_buf_free(spill); throw trap; }
         if (st == 6u) { if (spill != 0) LedgerPlasma.Native.ledger_buf_free(spill); throw new OperationCanceledException(ct); }
-        if (st != 0) { if (spill != 0) LedgerPlasma.Native.ledger_buf_free(spill); throw new InvalidOperationException($"Plasma async FFI failed with status {st}"); }
+        if (st != 0) { if (spill != 0) LedgerPlasma.Native.ledger_buf_free(spill); throw new InvalidOperationException(FormatStatusError(st)); }
         if (spill == 0) return new ReadOnlySpan<byte>(scratch, (int)written).ToArray();
         byte[] outArr;
         try { outArr = new byte[(int)written]; } catch { LedgerPlasma.Native.ledger_buf_free(spill); throw; }
@@ -396,7 +433,16 @@ internal static class PlasmaTransport
         fixed (byte* inPtr = input)
         {
             ulong sub = subscriber(inPtr, (nuint)input.Length, capacity);
-            CheckTrap();
+            var trap = LastTrap();
+            if (trap is not null)
+            {
+                if (sub != 0)
+                {
+                    LedgerPlasma.Native.ledger_stream_close(sub);
+                    LedgerPlasma.Native.ledger_stream_free(sub);
+                }
+                throw trap;
+            }
             return sub;
         }
     }

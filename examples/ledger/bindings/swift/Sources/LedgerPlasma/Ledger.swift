@@ -69,6 +69,18 @@ public struct PlasmaTrapError: Error, Sendable, Equatable, Hashable, LocalizedEr
     }
 }
 
+private final class PlasmaThreadBox {
+    var registered: Bool = false
+    var guardDepth: UInt32 = 0
+
+    deinit {
+        if registered {
+            registered = false
+            blood_thread_leave()
+        }
+    }
+}
+
 private final class PlasmaThreadLifecycle: @unchecked Sendable {
     static let shared = PlasmaThreadLifecycle()
 #if canImport(Darwin) || canImport(Glibc) || canImport(Musl)
@@ -77,68 +89,108 @@ private final class PlasmaThreadLifecycle: @unchecked Sendable {
 
     private init() {
         var k: pthread_key_t = 0
-        let rc = pthread_key_create(&k) { _ in
-            blood_thread_leave()
+        let rc = pthread_key_create(&k) { raw in
+            Unmanaged<PlasmaThreadBox>.fromOpaque(raw).release()
         }
         self.key = k
         self.keyReady = (rc == 0)
     }
 
+    deinit {
+        if keyReady {
+            _ = pthread_key_delete(key)
+        }
+    }
+
+    private func currentBox(create: Bool) -> PlasmaThreadBox? {
+        guard keyReady else { return nil }
+        if let ptr = pthread_getspecific(key) {
+            return Unmanaged<PlasmaThreadBox>.fromOpaque(ptr).takeUnretainedValue()
+        }
+        guard create else { return nil }
+        let box = PlasmaThreadBox()
+        _ = pthread_setspecific(key, Unmanaged.passRetained(box).toOpaque())
+        return box
+    }
+#else
+    private static let dictKey = "blood.plasma.thread.blood.ledger"
+    private init() {}
+
+    private func currentBox(create: Bool) -> PlasmaThreadBox? {
+        let dict = Thread.current.threadDictionary
+        if let existing = dict[Self.dictKey] as? PlasmaThreadBox {
+            return existing
+        }
+        guard create else { return nil }
+        let box = PlasmaThreadBox()
+        dict[Self.dictKey] = box
+        return box
+    }
+#endif
+
     @inline(__always)
     func ensureRegistered() {
-        guard keyReady else {
+        guard let box = currentBox(create: true) else {
             _ = blood_thread_enter()
             return
         }
-        if pthread_getspecific(key) == nil {
+        if !box.registered {
             _ = blood_thread_enter()
-            _ = pthread_setspecific(key, UnsafeRawPointer(bitPattern: 1))
+            box.registered = true
         }
     }
 
     func registerExplicit() {
-        _ = blood_thread_enter()
-        if keyReady && pthread_getspecific(key) == nil {
-            _ = pthread_setspecific(key, UnsafeRawPointer(bitPattern: 1))
+        ensureRegistered()
+    }
+
+    func guardEnter() {
+        guard let box = currentBox(create: true) else {
+            _ = blood_thread_enter()
+            return
+        }
+        if !box.registered {
+            _ = blood_thread_enter()
+            box.registered = true
+        }
+        box.guardDepth &+= 1
+    }
+
+    func guardLeave() {
+        guard let box = currentBox(create: false) else { return }
+        if box.guardDepth > 0 {
+            box.guardDepth &-= 1
+            if box.guardDepth == 0 && box.registered {
+                box.registered = false
+                blood_thread_leave()
+            }
         }
     }
 
     func unregisterExplicit() {
-        if keyReady && pthread_getspecific(key) != nil {
-            _ = pthread_setspecific(key, nil)
+        guard let box = currentBox(create: false) else { return }
+        box.guardDepth = 0
+        if box.registered {
+            box.registered = false
+            blood_thread_leave()
         }
-        blood_thread_leave()
     }
-#else
-    private init() {}
-
-    @inline(__always)
-    func ensureRegistered() {
-        _ = blood_thread_enter()
-    }
-
-    func registerExplicit() {
-        _ = blood_thread_enter()
-    }
-
-    func unregisterExplicit() {
-        blood_thread_leave()
-    }
-#endif
 }
 
 /// Scoped RAII helper for explicit Blood runtime thread registration and teardown.
+/// Shares refcounted per-thread state with automatic TLS registration so nested guards
+/// and `unregisterCurrentThread()` never double-call `thread_leave()`.
 public final class PlasmaThreadGuard {
     private var active = true
 
     public init() {
-        PlasmaThreadLifecycle.shared.registerExplicit()
+        PlasmaThreadLifecycle.shared.guardEnter()
     }
 
     public func leave() {
         guard active else { return }
         active = false
-        PlasmaThreadLifecycle.shared.unregisterExplicit()
+        PlasmaThreadLifecycle.shared.guardLeave()
     }
 
     deinit { leave() }
@@ -161,6 +213,7 @@ public enum PlasmaRuntimeError: Error, Sendable, Equatable, LocalizedError {
         switch self {
         case let .abiMismatch(e, a): return "Plasma ABI mismatch: expected 0x\(String(e, radix: 16)), got 0x\(String(a, radix: 16))"
         case let .layoutMismatch(t, es, asz, ea, aal): return "Plasma layout mismatch for \(t): expected \(es)B align \(ea), got \(asz)B align \(aal)"
+        case .ffiStatus(8): return "Plasma FFI call failed with status 8 (object handle poisoned by earlier Blood trap)"
         case let .ffiStatus(s): return "Plasma FFI call failed with status \(s)"
         case let .wireDecode(m): return "Plasma wire decode error: \(m)"
         case .handleClosed: return "Blood object handle has been closed"
@@ -385,19 +438,19 @@ private final class PlasmaStreamToken: @unchecked Sendable {
     deinit { closeAndFreeAsync() }
 }
 
-private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
+private func plasmaStreamNextThrowing(_ subHandle: UInt64) throws -> [UInt8]? {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     var written: UInt64 = 0
     var spill: UInt64 = 0
-    return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { scratch in
+    return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { scratch in
         let st = ledger_stream_next(subHandle, scratch.baseAddress, scratch.count, &written, &spill)
         if let trap = LedgerPlasma.lastTrap() {
             if spill != 0 { _ = ledger_buf_free(spill) }
-            fatalError("Blood Plasma stream trap (code \(trap.code)): \(trap.message)")
+            throw trap
         }
         if st == 3 {
             if spill != 0 { _ = ledger_buf_free(spill) }
-            fatalError("Blood Plasma stream error (status 3)")
+            throw PlasmaRuntimeError.ffiStatus(3)
         }
         if st != 1 {
             if spill != 0 { _ = ledger_buf_free(spill) }
@@ -411,6 +464,16 @@ private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
             _ = ledger_buf_drain(spill, dst.baseAddress, dst.count)
         }
         return out
+    }
+}
+
+private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
+    do {
+        return try plasmaStreamNextThrowing(subHandle)
+    } catch let trap as PlasmaTrapError {
+        fatalError("Blood Plasma stream trap (code \(trap.code)): \(trap.message)")
+    } catch {
+        fatalError("Blood Plasma stream error: \(error)")
     }
 }
 
@@ -572,6 +635,7 @@ public func addCents(a: Int64, b: Int64) -> Int64 {
     return _raw
 }
 
+/// Trap-safe throwing variant of `addCents` (throws `PlasmaTrapError` instead of calling `fatalError`).
 public func tryAddCents(a: Int64, b: Int64) throws(PlasmaTrapError) -> Int64 {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let _raw: Int64 = ledger_add_cents(a, b)
@@ -586,6 +650,7 @@ public func feeBps(amountCents: Int64, bps: UInt32) -> Int64 {
     return _raw
 }
 
+/// Trap-safe throwing variant of `feeBps` (throws `PlasmaTrapError` instead of calling `fatalError`).
 public func tryFeeBps(amountCents: Int64, bps: UInt32) throws(PlasmaTrapError) -> Int64 {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let _raw: Int64 = ledger_fee_bps(amountCents, bps)
@@ -600,6 +665,7 @@ public func checkedPositive(n: Int64) -> Int64 {
     return _raw
 }
 
+/// Trap-safe throwing variant of `checkedPositive` (throws `PlasmaTrapError` instead of calling `fatalError`).
 public func tryCheckedPositive(n: Int64) throws(PlasmaTrapError) -> Int64 {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let _raw: Int64 = ledger_checked_positive(n)
@@ -614,6 +680,7 @@ public func candleMid(c: Candle) -> Double {
     return _raw
 }
 
+/// Trap-safe throwing variant of `candleMid` (throws `PlasmaTrapError` instead of calling `fatalError`).
 public func tryCandleMid(c: Candle) throws(PlasmaTrapError) -> Double {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let _raw: Double = ledger_candle_mid(c.toC())
@@ -631,6 +698,7 @@ public func sumCandles(candles: [Candle]) -> Double {
     return _raw
 }
 
+/// Trap-safe throwing variant of `sumCandles` (throws `PlasmaTrapError` instead of calling `fatalError`).
 public func trySumCandles(candles: [Candle]) throws(PlasmaTrapError) -> Double {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     let cItems = candles.map { $0.toC() }
@@ -651,6 +719,7 @@ public func greetOwner(name: String) -> String {
     return try! { (r: inout PlasmaWireReader) throws -> String in try r.readStr() }(&r)
 }
 
+/// Trap-safe throwing variant of `greetOwner` (throws `PlasmaTrapError` instead of calling `fatalError`).
 public func tryGreetOwner(name: String) throws -> String {
     var w = PlasmaWireWriter()
     w.writeStr(name)
@@ -679,6 +748,7 @@ public func auditedTransfer(owner: String, amount: Int64, auditSink: any AuditSi
     return try! { (r: inout PlasmaWireReader) throws -> String in try r.readStr() }(&r)
 }
 
+/// Trap-safe throwing variant of `auditedTransfer` (throws `PlasmaTrapError` instead of calling `fatalError`).
 public func tryAuditedTransfer(owner: String, amount: Int64, auditSink: any AuditSink) throws -> String {
     var w = PlasmaWireWriter()
     w.writeStr(owner)
@@ -706,7 +776,10 @@ public func fetchQuoteAsync(symbol: String, delayMs: UInt64) async throws -> Str
     let asyncHandle: UInt64 = w.bytes.withUnsafeBufferPointer { inBuf in
         ledger_fetch_quote_async_start(inBuf.baseAddress, inBuf.count)
     }
-    try plasmaCheckTrap()
+    if let startTrap = LedgerPlasma.lastTrap() {
+        if asyncHandle != 0 { _ = ledger_async_free(asyncHandle) }
+        throw startTrap
+    }
     let outBytes = try await plasmaAwaitAsync(asyncHandle)
     var r = PlasmaWireReader(bytes: outBytes)
     if try r.readU8() != 0 { throw try dec_ledger_error(&r) }
@@ -714,6 +787,7 @@ public func fetchQuoteAsync(symbol: String, delayMs: UInt64) async throws -> Str
 }
 
 /// Zero-polling push-driven bounded `AsyncStream` backed by Blood `StreamSink<Candle>`.
+/// Traps terminate with `fatalError`; use `tryStreamTicks` to catch `PlasmaTrapError`.
 public func streamTicks(symbol: String, count: UInt32, intervalMs: UInt64, capacity: UInt32 = 64) -> AsyncStream<Candle> {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     var w = PlasmaWireWriter()
@@ -723,6 +797,12 @@ public func streamTicks(symbol: String, count: UInt32, intervalMs: UInt64, capac
     let subHandle: UInt64 = w.bytes.withUnsafeBufferPointer { inBuf in
         ledger_stream_ticks_subscribe(inBuf.baseAddress, inBuf.count, capacity)
     }
+    let startTrap = LedgerPlasma.lastTrap()
+    if startTrap != nil && subHandle != 0 {
+        _ = ledger_stream_close(subHandle)
+        _ = ledger_stream_free(subHandle)
+    }
+    if let startTrap { fatalError("Blood Plasma stream trap (code \(startTrap.code)): \(startTrap.message)") }
     let subToken = PlasmaStreamToken(subHandle: subHandle)
     return AsyncStream<Candle>(unfolding: {
         guard subToken.isOpen else { return nil }
@@ -744,6 +824,53 @@ public func streamTicks(symbol: String, count: UInt32, intervalMs: UInt64, capac
         }
     }, onCancel: {
         subToken.close()
+    })
+}
+
+/// Trap-safe throwing `AsyncThrowingStream` backed by Blood `StreamSink<Candle>`.
+public func tryStreamTicks(symbol: String, count: UInt32, intervalMs: UInt64, capacity: UInt32 = 64) -> AsyncThrowingStream<Candle, Error> {
+    PlasmaThreadLifecycle.shared.ensureRegistered()
+    var w = PlasmaWireWriter()
+    w.writeStr(symbol)
+    w.writeU32(count)
+    w.writeU64(intervalMs)
+    let subHandle: UInt64 = w.bytes.withUnsafeBufferPointer { inBuf in
+        ledger_stream_ticks_subscribe(inBuf.baseAddress, inBuf.count, capacity)
+    }
+    let startTrap = LedgerPlasma.lastTrap()
+    if startTrap != nil && subHandle != 0 {
+        _ = ledger_stream_close(subHandle)
+        _ = ledger_stream_free(subHandle)
+    }
+    if let startTrap {
+        return AsyncThrowingStream<Candle, Error>(unfolding: {
+            throw startTrap
+        })
+    }
+    let subToken = PlasmaStreamToken(subHandle: subHandle)
+    return AsyncThrowingStream<Candle, Error>(unfolding: {
+        guard subToken.isOpen else { return nil }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Candle?, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        guard let frame = try plasmaStreamNextThrowing(subToken.subHandle) else {
+                            subToken.close()
+                            cont.resume(returning: nil)
+                            return
+                        }
+                        var r = PlasmaWireReader(bytes: frame)
+                        let item: Candle = try dec_candle(&r)
+                        cont.resume(returning: item)
+                    } catch {
+                        subToken.close()
+                        cont.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            subToken.close()
+        }
     })
 }
 

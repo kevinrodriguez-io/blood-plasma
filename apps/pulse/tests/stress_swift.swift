@@ -99,6 +99,6 @@ struct SwiftPulse16ThreadStress {
         precondition(claimed.value > 0 && claimed.value == completed.value)
         precondition(PulsePlasma.lastTrap() == nil)
         board.close()
-        print("PASS: Swift 6 16-thread PulseBoard stress (\(waves) waves x \(numThreads) OS threads = \(expectedTasks) tasks, \(completed.value) completed, zero leaks)!")
+        print("PASS: Swift 6 16-thread PulseBoard stress (\(waves) waves x \(numThreads) OS threads = \(expectedTasks) tasks, \(completed.value) completed, clean thread teardown)!")
     }
 }

@@ -38,28 +38,50 @@ struct PlasmaTrapError : public std::runtime_error {
     const std::string &trap_message() const noexcept { return trap_message_; }
 };
 
-class ThreadGuard {
-    bool active_ = false;
-public:
-    ThreadGuard() noexcept {
-        ::blood_thread_enter();
-        active_ = true;
-    }
-    ThreadGuard(const ThreadGuard&) = delete;
-    ThreadGuard& operator=(const ThreadGuard&) = delete;
-    ~ThreadGuard() noexcept {
-        if (active_) ::blood_thread_leave();
-    }
-};
-
 namespace detail {
-struct AutoThreadRegistration {
-    AutoThreadRegistration() noexcept { ::blood_thread_enter(); }
-    ~AutoThreadRegistration() noexcept { ::blood_thread_leave(); }
+struct AutoThreadState {
+    bool registered = false;
+    uint32_t guard_depth = 0;
+
+    void ensure_entered() noexcept {
+        if (!registered) {
+            ::blood_thread_enter();
+            registered = true;
+        }
+    }
+    void guard_enter() noexcept {
+        ensure_entered();
+        guard_depth += 1;
+    }
+    void guard_leave() noexcept {
+        if (guard_depth > 0) {
+            guard_depth -= 1;
+            if (guard_depth == 0 && registered) {
+                registered = false;
+                ::blood_thread_leave();
+            }
+        }
+    }
+    void unregister() noexcept {
+        guard_depth = 0;
+        if (registered) {
+            registered = false;
+            ::blood_thread_leave();
+        }
+    }
+    ~AutoThreadState() noexcept {
+        if (registered) {
+            registered = false;
+            ::blood_thread_leave();
+        }
+    }
 };
+inline AutoThreadState &thread_state() noexcept {
+    thread_local AutoThreadState st;
+    return st;
+}
 inline void ensure_thread_registered() noexcept {
-    thread_local AutoThreadRegistration reg;
-    (void)reg;
+    thread_state().ensure_entered();
 }
 inline std::optional<PlasmaTrapError> read_last_trap() {
     int32_t code = ::blood_last_trap_code();
@@ -70,16 +92,41 @@ inline std::optional<PlasmaTrapError> read_last_trap() {
 inline void check_trap() {
     if (auto trap = read_last_trap()) throw std::move(*trap);
 }
+inline std::string format_status_error(uint32_t st) {
+    if (st == PLASMA_STATUS_POISONED) {
+        return "plasma FFI call failed with status 8 (object handle poisoned by earlier Blood trap)";
+    }
+    return "plasma FFI call failed with status " + std::to_string(st);
+}
 } // namespace detail
+
+/// Scoped RAII helper for explicit Blood runtime thread registration and teardown.
+/// Shares refcounted per-thread state with automatic TLS registration so nested guards
+/// and `unregister_current_thread()` never double-call `thread_leave()`.
+class ThreadGuard {
+    bool active_ = false;
+public:
+    ThreadGuard() noexcept {
+        detail::thread_state().guard_enter();
+        active_ = true;
+    }
+    ThreadGuard(const ThreadGuard&) = delete;
+    ThreadGuard& operator=(const ThreadGuard&) = delete;
+    ~ThreadGuard() noexcept {
+        if (active_) detail::thread_state().guard_leave();
+    }
+};
 
 inline void register_current_thread() noexcept {
     detail::ensure_thread_registered();
 }
 
 inline void unregister_current_thread() noexcept {
-    ::blood_thread_leave();
+    detail::thread_state().unregister();
 }
 
+/// Reads the current thread's Blood trap state (non-clearing on native targets until the
+/// next Blood FFI call on this thread overwrites TLS).
 inline std::optional<PlasmaTrapError> last_trap() {
     return detail::read_last_trap();
 }
@@ -134,7 +181,7 @@ inline std::vector<uint8_t> call_wire(Call &&fn) {
     }
     if (st != PLASMA_STATUS_OK) {
         if (spill != 0) ledger_buf_free(spill);
-        throw std::runtime_error("plasma FFI call failed with status " + std::to_string(st));
+        throw std::runtime_error(format_status_error(st));
     }
     if (spill == 0) {
         return std::vector<uint8_t>(scratch.begin(), scratch.begin() + static_cast<size_t>(written));
@@ -239,7 +286,7 @@ public:
         }
         if (st != PLASMA_STATUS_OK) {
             if (spill != 0) ::ledger_buf_free(spill);
-            throw std::runtime_error("plasma async FFI failed with status " + std::to_string(st));
+            throw std::runtime_error(detail::format_status_error(st));
         }
         std::vector<uint8_t> out;
         if (spill == 0) {
@@ -553,7 +600,10 @@ inline AsyncTask<std::string> fetch_quote_async(std::string_view symbol, uint64_
     w.write_str(symbol);
     w.write_le<uint64_t>(delay_ms);
     uint64_t h = ::ledger_fetch_quote_async_start(w.buf.data(), w.buf.size());
-    detail::check_trap();
+    if (auto trap = detail::read_last_trap()) {
+        if (h != 0) ::ledger_async_free(h);
+        throw std::move(*trap);
+    }
     return AsyncTask<std::string>(h, +[](std::span<const uint8_t> bytes) -> std::string {
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         if (r.read_u8() != 0) throw detail::decode_ledger_error(r);
@@ -570,7 +620,10 @@ inline PushStream<Candle> stream_ticks(std::string_view symbol, uint32_t count, 
     w.write_le<uint32_t>(count);
     w.write_le<uint64_t>(interval_ms);
     uint64_t sub = ::ledger_stream_ticks_subscribe(w.buf.data(), w.buf.size(), capacity);
-    detail::check_trap();
+    if (auto trap = detail::read_last_trap()) {
+        if (sub != 0) { ::ledger_stream_close(sub); ::ledger_stream_free(sub); }
+        throw std::move(*trap);
+    }
     return PushStream<Candle>(sub, +[](std::span<const uint8_t> bytes) -> Candle {
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         Candle item{};

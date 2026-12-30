@@ -35,6 +35,18 @@ public struct PlasmaTrapError: Error, Sendable, Equatable, Hashable, LocalizedEr
     }
 }
 
+private final class PlasmaThreadBox {
+    var registered: Bool = false
+    var guardDepth: UInt32 = 0
+
+    deinit {
+        if registered {
+            registered = false
+            {{sym_rt_thread_leave}}()
+        }
+    }
+}
+
 private final class PlasmaThreadLifecycle: @unchecked Sendable {
     static let shared = PlasmaThreadLifecycle()
 #if canImport(Darwin) || canImport(Glibc) || canImport(Musl)
@@ -43,68 +55,108 @@ private final class PlasmaThreadLifecycle: @unchecked Sendable {
 
     private init() {
         var k: pthread_key_t = 0
-        let rc = pthread_key_create(&k) { _ in
-            {{sym_rt_thread_leave}}()
+        let rc = pthread_key_create(&k) { raw in
+            Unmanaged<PlasmaThreadBox>.fromOpaque(raw).release()
         }
         self.key = k
         self.keyReady = (rc == 0)
     }
 
+    deinit {
+        if keyReady {
+            _ = pthread_key_delete(key)
+        }
+    }
+
+    private func currentBox(create: Bool) -> PlasmaThreadBox? {
+        guard keyReady else { return nil }
+        if let ptr = pthread_getspecific(key) {
+            return Unmanaged<PlasmaThreadBox>.fromOpaque(ptr).takeUnretainedValue()
+        }
+        guard create else { return nil }
+        let box = PlasmaThreadBox()
+        _ = pthread_setspecific(key, Unmanaged.passRetained(box).toOpaque())
+        return box
+    }
+#else
+    private static let dictKey = "blood.plasma.thread.{{rt_prefix}}.{{pfx}}"
+    private init() {}
+
+    private func currentBox(create: Bool) -> PlasmaThreadBox? {
+        let dict = Thread.current.threadDictionary
+        if let existing = dict[Self.dictKey] as? PlasmaThreadBox {
+            return existing
+        }
+        guard create else { return nil }
+        let box = PlasmaThreadBox()
+        dict[Self.dictKey] = box
+        return box
+    }
+#endif
+
     @inline(__always)
     func ensureRegistered() {
-        guard keyReady else {
+        guard let box = currentBox(create: true) else {
             _ = {{sym_rt_thread_enter}}()
             return
         }
-        if pthread_getspecific(key) == nil {
+        if !box.registered {
             _ = {{sym_rt_thread_enter}}()
-            _ = pthread_setspecific(key, UnsafeRawPointer(bitPattern: 1))
+            box.registered = true
         }
     }
 
     func registerExplicit() {
-        _ = {{sym_rt_thread_enter}}()
-        if keyReady && pthread_getspecific(key) == nil {
-            _ = pthread_setspecific(key, UnsafeRawPointer(bitPattern: 1))
+        ensureRegistered()
+    }
+
+    func guardEnter() {
+        guard let box = currentBox(create: true) else {
+            _ = {{sym_rt_thread_enter}}()
+            return
+        }
+        if !box.registered {
+            _ = {{sym_rt_thread_enter}}()
+            box.registered = true
+        }
+        box.guardDepth &+= 1
+    }
+
+    func guardLeave() {
+        guard let box = currentBox(create: false) else { return }
+        if box.guardDepth > 0 {
+            box.guardDepth &-= 1
+            if box.guardDepth == 0 && box.registered {
+                box.registered = false
+                {{sym_rt_thread_leave}}()
+            }
         }
     }
 
     func unregisterExplicit() {
-        if keyReady && pthread_getspecific(key) != nil {
-            _ = pthread_setspecific(key, nil)
+        guard let box = currentBox(create: false) else { return }
+        box.guardDepth = 0
+        if box.registered {
+            box.registered = false
+            {{sym_rt_thread_leave}}()
         }
-        {{sym_rt_thread_leave}}()
     }
-#else
-    private init() {}
-
-    @inline(__always)
-    func ensureRegistered() {
-        _ = {{sym_rt_thread_enter}}()
-    }
-
-    func registerExplicit() {
-        _ = {{sym_rt_thread_enter}}()
-    }
-
-    func unregisterExplicit() {
-        {{sym_rt_thread_leave}}()
-    }
-#endif
 }
 
 /// Scoped RAII helper for explicit Blood runtime thread registration and teardown.
+/// Shares refcounted per-thread state with automatic TLS registration so nested guards
+/// and `unregisterCurrentThread()` never double-call `thread_leave()`.
 public final class PlasmaThreadGuard {
     private var active = true
 
     public init() {
-        PlasmaThreadLifecycle.shared.registerExplicit()
+        PlasmaThreadLifecycle.shared.guardEnter()
     }
 
     public func leave() {
         guard active else { return }
         active = false
-        PlasmaThreadLifecycle.shared.unregisterExplicit()
+        PlasmaThreadLifecycle.shared.guardLeave()
     }
 
     deinit { leave() }
@@ -127,6 +179,7 @@ public enum PlasmaRuntimeError: Error, Sendable, Equatable, LocalizedError {
         switch self {
         case let .abiMismatch(e, a): return "Plasma ABI mismatch: expected 0x\(String(e, radix: 16)), got 0x\(String(a, radix: 16))"
         case let .layoutMismatch(t, es, asz, ea, aal): return "Plasma layout mismatch for \(t): expected \(es)B align \(ea), got \(asz)B align \(aal)"
+        case .ffiStatus(8): return "Plasma FFI call failed with status 8 (object handle poisoned by earlier Blood trap)"
         case let .ffiStatus(s): return "Plasma FFI call failed with status \(s)"
         case let .wireDecode(m): return "Plasma wire decode error: \(m)"
         case .handleClosed: return "Blood object handle has been closed"
@@ -356,19 +409,19 @@ private final class PlasmaStreamToken: @unchecked Sendable {
     deinit { closeAndFreeAsync() }
 }
 
-private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
+private func plasmaStreamNextThrowing(_ subHandle: UInt64) throws -> [UInt8]? {
     PlasmaThreadLifecycle.shared.ensureRegistered()
     var written: UInt64 = 0
     var spill: UInt64 = 0
-    return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { scratch in
+    return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { scratch in
         let st = {{pfx}}_stream_next(subHandle, scratch.baseAddress, scratch.count, &written, &spill)
         if let trap = {{mod_pascal}}Plasma.lastTrap() {
             if spill != 0 { _ = {{pfx}}_buf_free(spill) }
-            fatalError("Blood Plasma stream trap (code \(trap.code)): \(trap.message)")
+            throw trap
         }
         if st == 3 {
             if spill != 0 { _ = {{pfx}}_buf_free(spill) }
-            fatalError("Blood Plasma stream error (status 3)")
+            throw PlasmaRuntimeError.ffiStatus(3)
         }
         if st != 1 {
             if spill != 0 { _ = {{pfx}}_buf_free(spill) }
@@ -382,6 +435,16 @@ private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
             _ = {{pfx}}_buf_drain(spill, dst.baseAddress, dst.count)
         }
         return out
+    }
+}
+
+private func plasmaStreamNext(_ subHandle: UInt64) -> [UInt8]? {
+    do {
+        return try plasmaStreamNextThrowing(subHandle)
+    } catch let trap as PlasmaTrapError {
+        fatalError("Blood Plasma stream trap (code \(trap.code)): \(trap.message)")
+    } catch {
+        fatalError("Blood Plasma stream error: \(error)")
     }
 }
 {{/if}}
@@ -1042,7 +1105,7 @@ priv fn emit_swift_wire_call(mut w: CodeWriter, sym: str, params: Vec<ParamDef>,
     }
 }
 
-priv fn emit_swift_async_body(mut w: CodeWriter, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_pfx: str, error_type: str, ret: TypeRef, is_ctor: bool, is_void: bool) {
+priv fn emit_swift_async_body(mut w: CodeWriter, m: LoweredModule, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_pfx: str, error_type: str, ret: TypeRef, is_ctor: bool, is_void: bool) {
     let wdecl = if params.is_empty() { "let" } else { "var" }
     let vt_args = swift_vtable_c_args(svcs)
     let vt_pfx = if vt_args.is_empty() { "" } else { "${vt_args}, " }
@@ -1061,7 +1124,10 @@ priv fn emit_swift_async_body(mut w: CodeWriter, sym: str, params: Vec<ParamDef>
         w.close("}")
         emit_swift_service_close(mut w, svcs)
     }
-    w.line("try plasmaCheckTrap()")
+    w.open("if let startTrap = ${m.mod_pascal}Plasma.lastTrap() {")
+    w.line("if asyncHandle != 0 { _ = ${m.pfx}_async_free(asyncHandle) }")
+    w.line("throw startTrap")
+    w.close("}")
     w.line("let outBytes = try await plasmaAwaitAsync(asyncHandle)")
     if is_ctor {
         w.line("var r = PlasmaWireReader(bytes: outBytes)")
@@ -1076,7 +1142,7 @@ priv fn emit_swift_async_body(mut w: CodeWriter, sym: str, params: Vec<ParamDef>
     }
 }
 
-priv fn emit_swift_sink_stream_body(mut w: CodeWriter, _m: LoweredModule, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_pfx: str, item_ty: TypeRef, cap_param: str) {
+priv fn emit_swift_sink_stream_body(mut w: CodeWriter, m: LoweredModule, sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_pfx: str, item_ty: TypeRef, cap_param: str, throwing: bool) {
     let wdecl = if params.is_empty() { "let" } else { "var" }
     let vt_args = swift_vtable_c_args(svcs)
     let vt_pfx = if vt_args.is_empty() { "" } else { "${vt_args}, " }
@@ -1094,6 +1160,52 @@ priv fn emit_swift_sink_stream_body(mut w: CodeWriter, _m: LoweredModule, sym: s
         w.close("}")
         emit_swift_service_close(mut w, svcs)
     }
+    w.line("let startTrap = ${m.mod_pascal}Plasma.lastTrap()")
+    w.open("if startTrap != nil && subHandle != 0 {")
+    w.line("_ = ${m.sym_stream_close}(subHandle)")
+    w.line("_ = ${m.sym_stream_free}(subHandle)")
+    w.close("}")
+    if throwing {
+        w.open("if let startTrap {")
+        w.open("return AsyncThrowingStream<${swift_type(item_ty)}, Error>(unfolding: {")
+        w.line("throw startTrap")
+        w.close("})")
+        w.close("}")
+        w.line("let subToken = PlasmaStreamToken(subHandle: subHandle)")
+        w.open("return AsyncThrowingStream<${swift_type(item_ty)}, Error>(unfolding: {")
+        w.line("guard subToken.isOpen else { return nil }")
+        w.open("return try await withTaskCancellationHandler {")
+        w.open("try await withCheckedThrowingContinuation { (cont: CheckedContinuation<${swift_type(item_ty)}?, Error>) in")
+        w.open("DispatchQueue.global(qos: .userInitiated).async {")
+        w.open("do {")
+        w.open("guard let frame = try plasmaStreamNextThrowing(subToken.subHandle) else {")
+        w.line("subToken.close()")
+        w.line("cont.resume(returning: nil)")
+        w.line("return")
+        w.close("}")
+        if item_ty.kind == .Unit {
+            w.line("_ = frame")
+            w.line("cont.resume(returning: ())")
+        } else {
+            w.line("var r = PlasmaWireReader(bytes: frame)")
+            w.line("let item: ${swift_type(item_ty)} = ${swift_read_expr(item_ty)}")
+            w.line("cont.resume(returning: item)")
+        }
+        w.dedent()
+        w.open("} catch {")
+        w.line("subToken.close()")
+        w.line("cont.resume(throwing: error)")
+        w.close("}")
+        w.close("}")
+        w.close("}")
+        w.dedent()
+        w.open("} onCancel: {")
+        w.line("subToken.close()")
+        w.close("}")
+        w.close("})")
+        return
+    }
+    w.line("if let startTrap { fatalError(\"Blood Plasma stream trap (code \\(startTrap.code)): \\(startTrap.message)\") }")
     w.line("let subToken = PlasmaStreamToken(subHandle: subHandle)")
     w.open("return AsyncStream<${swift_type(item_ty)}>(unfolding: {")
     w.line("guard subToken.isOpen else { return nil }")
@@ -1132,8 +1244,14 @@ priv fn emit_swift_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
         let sep = if base_ps.is_empty() { "" } else { ", " }
         let cap_p = safe_injected_param(f.params, "capacity", "streamCapacity")
         w.line("/// Zero-polling push-driven bounded `AsyncStream` backed by Blood `StreamSink<${swift_type(f.ret)}>`.")
+        w.line("/// Traps terminate with `fatalError`; use `try${to_pascal(f.name)}` to catch `PlasmaTrapError`.")
         w.open("public func ${to_camel(f.name)}(${base_ps}${sep}${cap_p}: UInt32 = 64) -> AsyncStream<${swift_type(f.ret)}> {")
-        emit_swift_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret, cap_p)
+        emit_swift_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret, cap_p, false)
+        w.close("}")
+        w.blank()
+        w.line("/// Trap-safe throwing `AsyncThrowingStream` backed by Blood `StreamSink<${swift_type(f.ret)}>`.")
+        w.open("public func try${to_pascal(f.name)}(${base_ps}${sep}${cap_p}: UInt32 = 64) -> AsyncThrowingStream<${swift_type(f.ret)}, Error> {")
+        emit_swift_sink_stream_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.ret, cap_p, true)
         w.close("}")
         w.blank()
         return
@@ -1143,7 +1261,7 @@ priv fn emit_swift_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     let rt = if lf.is_void { "" } else { " -> ${swift_type(f.ret)}" }
     w.open("public func ${to_camel(f.name)}(${ps})${tc}${rt} {")
     if lf.is_async {
-        emit_swift_async_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, false, lf.is_void)
+        emit_swift_async_body(mut w, m, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, false, lf.is_void)
     } else if f.pass_mode != .Wire {
         emit_swift_direct_invoke(mut w, m, f.c_symbol, f.params, lf.svcs, lf.slice_indices, f.ret, "", false)
     } else {
@@ -1160,6 +1278,7 @@ priv fn emit_swift_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     w.blank()
     if !lf.is_async {
         let try_tc = if f.pass_mode != .Wire && !lf.has_error { " throws(PlasmaTrapError)" } else { " throws" }
+        w.line("/// Trap-safe throwing variant of `${to_camel(f.name)}` (throws `PlasmaTrapError` instead of calling `fatalError`).")
         w.open("public func try${to_pascal(f.name)}(${ps})${try_tc}${rt} {")
         if f.pass_mode != .Wire {
             emit_swift_direct_invoke(mut w, m, f.c_symbol, f.params, lf.svcs, lf.slice_indices, f.ret, "", true)
@@ -1235,6 +1354,10 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
     w.line("deinit { close() }")
     w.blank()
 
+    let has_create_method = false
+    for lm_chk in lo.methods {
+        if lm_chk.def.name == "create" { has_create_method = true }
+    }
     for lm in lo.methods {
         let md = lm.def
         let ps = swift_param_sig_with_svcs(md.params, lm.svcs)
@@ -1244,7 +1367,7 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
         if md.kind == .Constructor {
             w.open("public convenience init(${ps})${tc} {")
             if lm.is_async {
-                emit_swift_async_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, true, false)
+                emit_swift_async_body(mut w, m, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, true, false)
             } else if md.pass_mode != .Wire {
                 w.open("let h: UInt64 = { () -> UInt64 in")
                 emit_swift_direct_invoke(mut w, m, md.c_symbol, md.params, lm.svcs, lm.slice_indices, TypeRef.prim(.U64), "", false)
@@ -1258,7 +1381,11 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
             }
             w.close("}")
             if !lm.is_async {
-                let cname = if md.name == "new" { "Create" } else { to_pascal(md.name) }
+                let cname = if md.name == "new" {
+                    if has_create_method { "New" } else { "Create" }
+                } else {
+                    to_pascal(md.name)
+                }
                 let try_tc = if md.pass_mode != .Wire && !lm.has_error { " throws(PlasmaTrapError)" } else { " throws" }
                 w.open("public static func try${cname}(${ps})${try_tc} -> ${lo.name} {")
                 if md.pass_mode != .Wire {
@@ -1281,7 +1408,12 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
             w.line("/// Zero-polling push-driven bounded `AsyncStream` backed by Blood `StreamSink`.")
             w.open("public func ${mname}(${ps}${sep}${cap_p}: UInt32 = 64) -> AsyncStream<${swift_type(md.ret)}> {")
             w.line("let h = snapshotRawHandle()")
-            emit_swift_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "h, ", md.ret, cap_p)
+            emit_swift_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "h, ", md.ret, cap_p, false)
+            w.close("}")
+            w.line("/// Trap-safe throwing `AsyncThrowingStream` backed by Blood `StreamSink`.")
+            w.open("public func try${to_pascal(md.name)}(${ps}${sep}${cap_p}: UInt32 = 64) -> AsyncThrowingStream<${swift_type(md.ret)}, Error> {")
+            w.line("let h = snapshotRawHandle()")
+            emit_swift_sink_stream_body(mut w, m, md.c_symbol, md.params, lm.svcs, "h, ", md.ret, cap_p, true)
             w.close("}")
         } else if md.kind == .Stream {
             let item_ty = swift_type(md.ret)
@@ -1363,7 +1495,7 @@ priv fn emit_swift_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject
             w.open("public func ${to_camel(md.name)}(${ps})${tc}${rt} {")
             if lm.is_async {
                 w.line("let h = snapshotRawHandle()")
-                emit_swift_async_body(mut w, md.c_symbol, md.params, lm.svcs, "h, ", md.error_type, md.ret, false, lm.is_void)
+                emit_swift_async_body(mut w, m, md.c_symbol, md.params, lm.svcs, "h, ", md.error_type, md.ret, false, lm.is_void)
             } else if md.pass_mode != .Wire {
                 emit_swift_direct_invoke(mut w, m, md.c_symbol, md.params, lm.svcs, lm.slice_indices, md.ret, "snapshotRawHandle()", false)
             } else {

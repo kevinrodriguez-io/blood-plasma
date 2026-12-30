@@ -240,22 +240,78 @@ fn main() {
         assert!(req_err.message.contains("requires_violation"), "unexpected trap: {:?}", req_err);
         assert_eq!(ledger_plasma::try_checked_positive(9).unwrap(), 9);
 
-        let bc_err = acct.try_note_at(999).unwrap_err();
-        assert_ne!(bc_err.code, 0);
-        assert!(bc_err.message.contains("bounds_check"), "unexpected trap: {:?}", bc_err);
+        match acct.try_note_at(999).unwrap_err() {
+            ledger_plasma::PlasmaCallError::Trap(bc_err) => {
+                assert_ne!(bc_err.code, 0);
+                assert!(bc_err.message.contains("bounds_check"), "unexpected trap: {:?}", bc_err);
+            }
+            other => panic!("expected PlasmaCallError::Trap, got {:?}", other),
+        }
         assert_eq!(acct.try_note_at(0).unwrap(), "payroll");
         assert!(ledger_plasma::last_trap().is_none());
 
-        // Mutating method trap returns PlasmaCallError::Trap and Drop cleans up without trapping
+        // Cross-thread async worker trap surfaces cleanly via both block_on() and Future::poll()
+        match ledger_plasma::fetch_quote_async("__TRAP__", 0).block_on().unwrap_err() {
+            ledger_plasma::PlasmaAsyncError::Trap(t) => {
+                assert_eq!(t.code, 1);
+                assert!(t.message.contains("integer_overflow"), "unexpected async trap: {:?}", t);
+            }
+            other => panic!("expected PlasmaAsyncError::Trap, got {:?}", other),
+        }
+        match drive_future(ledger_plasma::fetch_quote_async("__TRAP__", 0)).unwrap_err() {
+            ledger_plasma::PlasmaAsyncError::Trap(t) => {
+                assert_eq!(t.code, 1);
+                assert!(t.message.contains("integer_overflow"), "unexpected polled async trap: {:?}", t);
+            }
+            other => panic!("expected PlasmaAsyncError::Trap, got {:?}", other),
+        }
+
+        // Cross-thread StreamSink worker trap yields buffered items first, then surfaces PlasmaTrapError
+        let trap_stream = ledger_plasma::stream_ticks("__TRAP__", 2, 0, 4);
+        assert_eq!(trap_stream.try_next_item().unwrap().unwrap().ts, 1);
+        assert_eq!(trap_stream.try_next_item().unwrap().unwrap().ts, 2);
+        let stream_trap = trap_stream.try_next_item().unwrap_err();
+        assert_eq!(stream_trap.code, 1);
+        assert!(stream_trap.message.contains("integer_overflow"), "unexpected stream trap: {:?}", stream_trap);
+        drop(trap_stream);
+
+        // Mutating method trap poisons handle -> subsequent calls return Status(8) and Drop cleans up
         let mut doomed = ledger_plasma::Ledger::new("Doomed", 100).unwrap();
         match doomed.try_deposit(i64::MAX, "overflow").unwrap_err() {
             ledger_plasma::PlasmaCallError::Trap(t) => {
-                assert_ne!(t.code, 0);
+                assert_eq!(t.code, 1);
                 assert!(t.message.contains("integer_overflow"), "unexpected trap: {:?}", t);
             }
             other => panic!("expected PlasmaCallError::Trap, got {:?}", other),
         }
+        match doomed.try_note_at(0).unwrap_err() {
+            ledger_plasma::PlasmaCallError::Status(8) => {}
+            other => panic!("expected PlasmaCallError::Status(8) on poisoned handle, got {:?}", other),
+        }
         drop(doomed);
+
+        // Service-method trap also poisons handle -> Status(8) (never Status(4)) and Drop cleans up
+        let mut doomed_svc = ledger_plasma::Ledger::new("DoomedSvc", 100).unwrap();
+        match doomed_svc.try_deposit_audited(i64::MAX, "overflow", &sink).unwrap_err() {
+            ledger_plasma::PlasmaCallError::Trap(t) => {
+                assert_eq!(t.code, 1);
+                assert!(t.message.contains("integer_overflow"), "unexpected svc trap: {:?}", t);
+            }
+            other => panic!("expected PlasmaCallError::Trap, got {:?}", other),
+        }
+        match doomed_svc.try_deposit(1, "after").unwrap_err() {
+            ledger_plasma::PlasmaCallError::Status(8) => {}
+            other => panic!("expected PlasmaCallError::Status(8) after service trap, got {:?}", other),
+        }
+        drop(doomed_svc);
+
+        // Nested guard + explicit unregister + re-entry must never double-leave
+        {
+            let _nested = ledger_plasma::PlasmaThreadGuard::enter();
+            assert_eq!(ledger_plasma::try_checked_positive(3).unwrap(), 3);
+        }
+        ledger_plasma::unregister_current_thread();
+        assert_eq!(ledger_plasma::try_checked_positive(4).unwrap(), 4);
         assert!(ledger_plasma::last_trap().is_none());
     }
 

@@ -7,6 +7,9 @@ import java.nio.charset.StandardCharsets;
 public final class LedgerNative {
     public static native void registerCurrentThread();
     public static native void unregisterCurrentThread();
+    public static native void guardEnter();
+    public static native void guardLeave();
+    public static native PlasmaTrapError lastTrap();
     public static native int lastTrapCode();
     public static native String lastTrapMsg();
     public static native long abiHash();
@@ -289,12 +292,77 @@ public final class LedgerNative {
         ByteBuffer noteBuf = ByteBuffer.wrap(noteWire).order(ByteOrder.LITTLE_ENDIAN);
         int noteLen = noteBuf.getInt();
         String noteStr = new String(noteWire, 4, noteLen, StandardCharsets.UTF_8);
-        if (!"jni-audit".equals(noteStr) || lastTrapCode() != 0) {
+        if (!"jni-audit".equals(noteStr) || lastTrapCode() != 0 || lastTrap() != null) {
             throw new AssertionError("post-trap note_at failed: " + noteStr);
         }
 
+        // Cross-thread async worker trap propagates cleanly as PlasmaTrapError
+        long trapAh = ledger_fetch_quote_async_start(packStrI64("__TRAP__", 0L));
+        if (trapAh == 0L) throw new AssertionError("JNI trap async start failed");
+        boolean sawAsyncTrap = false;
+        try {
+            asyncAwait(trapAh);
+        } catch (PlasmaTrapError e) {
+            if (e.code == 1 && e.trapMessage.contains("integer_overflow")) sawAsyncTrap = true;
+        }
+        if (!sawAsyncTrap) throw new AssertionError("Expected PlasmaTrapError from trapped JNI async worker");
+
+        // Cross-thread StreamSink worker trap yields buffered items first, then throws PlasmaTrapError
+        byte[] tsb = "__TRAP__".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer tsbb = ByteBuffer.allocate(4 + tsb.length + 4 + 8).order(ByteOrder.LITTLE_ENDIAN);
+        tsbb.putInt(tsb.length).put(tsb).putInt(2).putLong(0L);
+        long trapSub = ledger_stream_ticks_subscribe(tsbb.array(), 4);
+        if (trapSub == 0L) throw new AssertionError("JNI trap stream subscribe failed");
+        int seenTrapTicks = 0;
+        boolean sawStreamTrap = false;
+        try {
+            while (true) {
+                byte[] frame = streamNext(trapSub);
+                if (frame == null) break;
+                seenTrapTicks++;
+                long ts = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getLong();
+                if (ts != seenTrapTicks) throw new AssertionError("unexpected trap stream ts: " + ts);
+            }
+        } catch (PlasmaTrapError e) {
+            if (e.code == 1 && e.trapMessage.contains("integer_overflow")) sawStreamTrap = true;
+        } finally {
+            streamFree(trapSub);
+        }
+        if (seenTrapTicks != 2 || !sawStreamTrap) {
+            throw new AssertionError("Expected 2 buffered ticks + stream PlasmaTrapError, got ticks=" + seenTrapTicks + " trap=" + sawStreamTrap);
+        }
+
+        // Service-method mutating trap poisons handle -> status 8 (NOT status 4) + clean drop
+        byte[] doomedWire = ledger_ledger_new(packStrI64("DoomedSvc", 100L));
+        long doomedHandle = ByteBuffer.wrap(doomedWire).order(ByteOrder.LITTLE_ENDIAN).getLong(1);
+        boolean sawSvcTrap = false;
+        try {
+            ledger_ledger_deposit_audited(doomedHandle, sink, packI64Str(Long.MAX_VALUE, "ov"));
+        } catch (PlasmaTrapError e) {
+            if (e.code == 1 && e.trapMessage.contains("integer_overflow")) sawSvcTrap = true;
+        }
+        if (!sawSvcTrap) throw new AssertionError("Expected PlasmaTrapError on JNI deposit_audited overflow");
+
+        boolean sawPoison = false;
+        try {
+            ledger_ledger_note_at(doomedHandle, okIdx);
+        } catch (IllegalStateException e) {
+            if (e.getMessage() != null && e.getMessage().contains("status 8")) sawPoison = true;
+        }
+        if (!sawPoison) throw new AssertionError("Expected status 8 on poisoned JNI handle");
+        if (ledger_ledger_drop(doomedHandle) != 1) throw new AssertionError("drop on poisoned JNI handle failed");
+
+        // Nested guardEnter/guardLeave + unregisterCurrentThread + re-entry
+        guardEnter();
+        guardEnter();
+        if (ledger_checked_positive(7L) != 7L) throw new AssertionError("nested guard call failed");
+        guardLeave();
+        guardLeave();
+
         if (ledger_ledger_drop(handle) != 1) throw new AssertionError("drop failed");
         unregisterCurrentThread();
-        System.out.println("PASS: JVM/Kotlin JNI native bridge live test (with services, async/cancel, push streams, watch & trap firewall)!");
+        if (ledger_checked_positive(8L) != 8L) throw new AssertionError("re-entry after unregister failed");
+        unregisterCurrentThread();
+        System.out.println("PASS: JVM/Kotlin JNI native bridge live test (with services, async/cancel, push streams, watch, trap firewall & poison)!");
     }
 }

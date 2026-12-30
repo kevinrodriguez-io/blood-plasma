@@ -394,6 +394,8 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
         }
         c.rt_prefix = rt_prefix.clone()
+        c.abi_hash = plasma.compute_abi_hash(c)
+        c.abi_hash_hex = std.text.fmt_hex_u64(c.abi_hash, 16)
         // When --blood-out is set and --targets wasn't specified, skip emitting duplicate out_dir/blood/
         let eff_targets: Vec<str> = if !blood_out.is_empty() && targets.is_empty() {
             ["c", "cpp", "rust", "swift", "kotlin", "ts", "python", "csharp", "go"]
