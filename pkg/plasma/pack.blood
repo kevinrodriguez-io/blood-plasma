@@ -1,0 +1,1462 @@
+namespace plasma
+
+/// Result summary emitted by `plasma pack <platform>`.
+@derive(Eq, Show)
+pub struct PackResult {
+    pub platform: str
+    pub out_dir: str
+    pub artifacts: Vec<str> = []
+    pub commands: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+/// Failure emitted when a packaging step (toolchain discovery, compilation, linking, or archive assembly) fails.
+@derive(Eq, Show)
+pub struct PackError {
+    pub step: str
+    pub message: str
+}
+
+/// Runs `plasma pack <platform>` for `c` using `cfg`.
+/// Supported platforms: `apple`, `web`, `android`, `kmp`, `python`, `rust`, `go`, `csharp`, `cpp`, `all`.
+pub fn pack_platform(platform: str, c: Contract, cfg: PackConfig)
+    -> Vec<PackResult>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    let base_out = if cfg.out_dir.is_empty() { "dist" } else { cfg.out_dir.clone() }
+    if platform == "all" {
+        let targets: Vec<str> = ["apple", "web", "android", "kmp", "python", "rust", "go", "csharp", "cpp"]
+        let results: Vec<PackResult> = []
+        for t in targets {
+            let sub = cfg.clone()
+            sub.out_dir = std.path.join(base_out, t)
+            let one = pack_single(t, c, sub)?
+            results.push(one)
+        }
+        return results
+    }
+    let eff = cfg.clone()
+    if eff.out_dir.is_empty() {
+        eff.out_dir = std.path.join("dist", platform)
+    }
+    [pack_single(platform, c, eff)?]
+}
+
+priv fn pack_single(platform: str, c: Contract, cfg: PackConfig)
+    -> PackResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    if platform == "apple" { return pack_apple(c, cfg)? }
+    if platform == "web" { return pack_web(c, cfg)? }
+    if platform == "android" { return pack_android(c, cfg)? }
+    if platform == "kmp" { return pack_kmp(c, cfg)? }
+    if platform == "python" { return pack_python(c, cfg)? }
+    if platform == "rust" { return pack_rust(c, cfg)? }
+    if platform == "go" { return pack_go(c, cfg)? }
+    if platform == "csharp" { return pack_csharp(c, cfg)? }
+    if platform == "cpp" { return pack_cpp(c, cfg)? }
+    fail PackError {
+        step: "router"
+        message: "unsupported pack platform '${platform}' (expected: apple, web, android, kmp, python, rust, go, csharp, cpp, all)"
+    }
+}
+
+// ============================================================================
+// 1. Apple (`plasma pack apple`) — Multi-slice XCFramework + SwiftPM Package
+// ============================================================================
+
+pub fn pack_apple(c: Contract, cfg: PackConfig)
+    -> PackResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    let pfx = to_snake(c.module_name)
+    let mod_pascal = to_pascal(c.module_name)
+    let out_dir = cfg.out_dir.clone()
+    let rt_pfx = if cfg.apple.rt_prefix.is_empty() { pfx.clone() } else { cfg.apple.rt_prefix.clone() }
+    let xcfw_name = if cfg.apple.xcframework_name.is_empty() { "${mod_pascal}Plasma" } else { cfg.apple.xcframework_name.clone() }
+    let slices: Vec<str> = if cfg.apple.slices.is_empty() {
+        ["macos-arm64", "ios-arm64", "ios-sim-arm64", "visionos-arm64", "visionos-sim-arm64"]
+    } else {
+        cfg.apple.slices.clone()
+    }
+
+    let res = PackResult { platform: "apple", out_dir: out_dir.clone() }
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    // 1. Emit Swift 6 / SwiftUI bindings aligned with `--rt-prefix <rt_pfx>`
+    let sw_dir = std.path.join(out_dir, "Sources/${mod_pascal}Plasma")
+    std.sys.Fs.make_dir_all(sw_dir)?
+    let sw_path = std.path.join(sw_dir, "${mod_pascal}.swift")
+    std.sys.write_text(sw_path, gen_swift_with_rt_prefix(c, rt_pfx))?
+    res.artifacts.push(sw_path)
+
+    // 2. Stage public C header & Clang modulemap for XCFramework slices
+    let staging = std.path.join(out_dir, "_staging")
+    let hdr_dir = std.path.join(staging, "headers")
+    std.sys.Fs.make_dir_all(hdr_dir)?
+    let h_path = std.path.join(hdr_dir, "${pfx}.h")
+    std.sys.write_text(h_path, gen_c_header_with_rt_prefix(c, rt_pfx))?
+    let mm_path = std.path.join(hdr_dir, "module.modulemap")
+    std.sys.write_text(mm_path, gen_c_modulemap(c))?
+
+    // 3. Cross-compile each requested Apple staticlib slice via `blood build`
+    let blood_bin = find_blood_bin(cfg)
+    let macos_arm64_lib = ""
+    let macos_x64_lib = ""
+    let xcfw_libs: Vec<str> = []
+    for sl in slices {
+        let sl_dir = std.path.join(staging, "slices/${sl}")
+        std.sys.Fs.make_dir_all(sl_dir)?
+        let lib_path = std.path.join(sl_dir, "lib${pfx}_plasma.a")
+        if !cfg.skip_build {
+            let b_args = blood_build_args(cfg, "staticlib", sl, rt_pfx, lib_path)
+            let _ = run_tool(blood_bin, b_args, "", [], cfg.dry_run, mut res.commands)?
+            if cfg.strip {
+                let _ = run_tool("strip", ["-S", "-x", lib_path.clone()], "", [], cfg.dry_run, mut res.commands)?
+            }
+        }
+        if sl == "macos-arm64" { macos_arm64_lib = lib_path.clone() }
+        else if sl == "macos-x64" { macos_x64_lib = lib_path.clone() }
+        else { xcfw_libs.push(lib_path) }
+    }
+
+    // Merge macos-arm64 + macos-x64 into universal fat staticlib via `lipo` when both are requested
+    if !macos_arm64_lib.is_empty() && !macos_x64_lib.is_empty() {
+        let uni_dir = std.path.join(staging, "slices/macos-universal")
+        std.sys.Fs.make_dir_all(uni_dir)?
+        let uni_lib = std.path.join(uni_dir, "lib${pfx}_plasma.a")
+        let _ = run_tool("lipo", ["-create", macos_arm64_lib, macos_x64_lib, "-output", uni_lib.clone()], "", [], cfg.dry_run, mut res.commands)?
+        xcfw_libs.push(uni_lib)
+    } else if !macos_arm64_lib.is_empty() {
+        xcfw_libs.push(macos_arm64_lib)
+    } else if !macos_x64_lib.is_empty() {
+        xcfw_libs.push(macos_x64_lib)
+    }
+
+    // 4. Assemble `.xcframework` with `xcodebuild -create-xcframework`
+    let xcfw_path = std.path.join(out_dir, "${xcfw_name}.xcframework")
+    if !cfg.dry_run && fs_exists_ok(xcfw_path) {
+        let _ = try std.sys.Fs.remove_tree(xcfw_path)
+    }
+    let xb_args: Vec<str> = ["-create-xcframework"]
+    for lib in xcfw_libs {
+        xb_args.push("-library")
+        xb_args.push(lib.clone())
+        xb_args.push("-headers")
+        xb_args.push(hdr_dir.clone())
+    }
+    xb_args.push("-output")
+    xb_args.push(xcfw_path.clone())
+    let _ = run_tool("xcodebuild", xb_args, "", [], cfg.dry_run, mut res.commands)?
+    res.artifacts.push(xcfw_path.clone())
+
+    // 5. Optional code signing
+    if !cfg.apple.sign_identity.is_empty() {
+        let _ = run_tool("codesign", ["--timestamp", "-v", "--sign", cfg.apple.sign_identity.clone(), xcfw_path.clone()], "", [], cfg.dry_run, mut res.commands)?
+    }
+
+    // 6. Optional zip + SHA-256 checksum for remote SwiftPM distribution
+    let checksum = ""
+    if cfg.apple.zip_xcframework || !cfg.apple.remote_url.is_empty() {
+        let zip_name = "${xcfw_name}.xcframework.zip"
+        let zip_path = std.path.join(out_dir, zip_name)
+        if !cfg.dry_run && fs_exists_ok(zip_path) {
+            let _ = try std.sys.Fs.remove(zip_path)
+        }
+        let _ = run_tool("zip", ["-r", "-q", "-y", zip_name.clone(), "${xcfw_name}.xcframework"], out_dir, [], cfg.dry_run, mut res.commands)?
+        res.artifacts.push(zip_path.clone())
+        if !cfg.dry_run && fs_exists_ok(zip_path) {
+            checksum = sha256_file_hex(zip_path)?
+            let sha_path = std.path.join(out_dir, "${xcfw_name}.xcframework.sha256")
+            std.sys.write_text(sha_path, "${checksum}  ${zip_name}\n")?
+            res.artifacts.push(sha_path)
+        }
+    }
+
+    // 7. Emit ready-to-drop-in binary-target `Package.swift`
+    let pkg_path = std.path.join(out_dir, "Package.swift")
+    std.sys.write_text(
+        pkg_path,
+        gen_swift_xcframework_package(
+            c,
+            xcfw_name,
+            cfg.apple.remote_url,
+            checksum,
+            cfg.apple.min_macos,
+            cfg.apple.min_ios,
+            cfg.apple.min_visionos,
+        ),
+    )?
+    res.artifacts.push(pkg_path)
+
+    // Clean temporary build staging directory when not dry-run
+    if !cfg.dry_run {
+        let _ = try std.sys.Fs.remove_tree(staging)
+    }
+    res
+}
+
+// ============================================================================
+// 2. Web (`plasma pack web`) — WASM32 + wasm-ld discovery + wasm-opt + npm
+// ============================================================================
+
+pub fn pack_web(c: Contract, cfg: PackConfig)
+    -> PackResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    let pfx = to_snake(c.module_name)
+    let mod_kebab = to_kebab(c.module_name)
+    let out_dir = cfg.out_dir.clone()
+    let res = PackResult { platform: "web", out_dir: out_dir.clone() }
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    // 1. Auto-discover wasm-ld (env -> PATH -> Homebrew LLVM -> rustup sysroot)
+    let wasm_path = std.path.join(out_dir, "${pfx}_plasma.wasm")
+    let blood_bin = find_blood_bin(cfg)
+    if !cfg.skip_build {
+        let (linker_env, tmp_wrapper) = prepare_wasm_linker(out_dir, cfg, mut res.commands, mut res.warnings)?
+        let b_args = blood_build_args(cfg, "cdylib", "wasm32-unknown-unknown", "", wasm_path)
+        let build_res = try run_tool(blood_bin, b_args, "", linker_env, cfg.dry_run, mut res.commands)
+        if !tmp_wrapper.is_empty() && !cfg.dry_run {
+            let _ = try std.sys.Fs.remove(tmp_wrapper)
+        }
+        match build_res {
+            .Ok(_) => {}
+            .Err(e) => fail e
+        }
+    }
+    res.artifacts.push(wasm_path.clone())
+
+    // 2. Optional `wasm-opt -Oz` size optimization
+    if cfg.web.wasm_opt {
+        match std.sys.which("wasm-opt", .BinaryOnly) {
+            .Some(wopt_bin) => {
+                let lvl = if cfg.web.wasm_opt_level.is_empty() { "-Oz" } else { cfg.web.wasm_opt_level.clone() }
+                let wopt_args: Vec<str> = [
+                    lvl,
+                    "--enable-simd",
+                    "--enable-bulk-memory",
+                    "--enable-sign-ext",
+                    "--enable-nontrapping-float-to-int",
+                    "--enable-mutable-globals",
+                    "--enable-multivalue",
+                    wasm_path.clone(),
+                    "-o",
+                    wasm_path.clone(),
+                ]
+                let _ = run_tool(wopt_bin, wopt_args, "", [], cfg.dry_run, mut res.commands)?
+            }
+            .None => {
+                res.warnings.push("wasm-opt not found on PATH; skipping size optimization (install binaryen for smaller .wasm)")
+            }
+        }
+    }
+
+    // 3. Emit WIT interface file
+    let wit_dir = std.path.join(out_dir, "wit")
+    std.sys.Fs.make_dir_all(wit_dir)?
+    let wit_path = std.path.join(wit_dir, "${mod_kebab}.wit")
+    std.sys.write_text(wit_path, emit_wit(c))?
+    res.artifacts.push(wit_path)
+
+    // 4. Optional Component Model assembly via `wasm-tools`
+    let has_component = false
+    if cfg.web.component {
+        match std.sys.which("wasm-tools", .BinaryOnly) {
+            .Some(wt_bin) => {
+                let emb_path = std.path.join(out_dir, ".${pfx}_embed.wasm")
+                let comp_path = std.path.join(out_dir, "${pfx}_plasma.component.wasm")
+                let emb_ok = try run_tool(wt_bin, ["component", "embed", wit_dir.clone(), wasm_path.clone(), "-o", emb_path.clone()], "", [], cfg.dry_run, mut res.commands)
+                match emb_ok {
+                    .Ok(_) => {
+                        let new_ok = try run_tool(wt_bin, ["component", "new", emb_path.clone(), "-o", comp_path.clone()], "", [], cfg.dry_run, mut res.commands)
+                        if !cfg.dry_run { let _ = try std.sys.Fs.remove(emb_path) }
+                        match new_ok {
+                            .Ok(_) => {
+                                has_component = true
+                                res.artifacts.push(comp_path)
+                            }
+                            .Err(e) => res.warnings.push("wasm-tools component new skipped: ${e.message}")
+                        }
+                    }
+                    .Err(e) => {
+                        if !cfg.dry_run { let _ = try std.sys.Fs.remove(emb_path) }
+                        res.warnings.push("wasm-tools component embed skipped: ${e.message}")
+                    }
+                }
+            }
+            .None => {
+                res.warnings.push("wasm-tools not found on PATH; skipping Component Model (.component.wasm) assembly")
+            }
+        }
+    }
+
+    // 5. Emit zero-bundler ESM `.mjs`, erasable `.ts`, declarations `.d.ts`, `package.json`, `README.md`
+    let mjs_path = std.path.join(out_dir, "${pfx}.mjs")
+    std.sys.write_text(mjs_path, gen_js_esm(c))?
+    res.artifacts.push(mjs_path)
+
+    let ts_path = std.path.join(out_dir, "${pfx}.ts")
+    std.sys.write_text(ts_path, gen_ts(c))?
+    res.artifacts.push(ts_path)
+
+    let dts_path = std.path.join(out_dir, "${pfx}.d.ts")
+    std.sys.write_text(dts_path, gen_ts_dts(c))?
+    res.artifacts.push(dts_path)
+
+    let pkg_path = std.path.join(out_dir, "package.json")
+    std.sys.write_text(pkg_path, gen_web_package_json(c, cfg.web.npm_name, cfg.version, has_component))?
+    res.artifacts.push(pkg_path)
+
+    let readme_path = std.path.join(out_dir, "README.md")
+    std.sys.write_text(readme_path, gen_web_readme(c, cfg.web.npm_name, cfg.version))?
+    res.artifacts.push(readme_path)
+
+    res
+}
+
+// ============================================================================
+// 3. Android (`plasma pack android`) — jniLibs + AAR + Maven + Panama FFM
+// ============================================================================
+
+pub fn pack_android(c: Contract, cfg: PackConfig)
+    -> PackResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    let pfx = to_snake(c.module_name)
+    let mod_pascal = to_pascal(c.module_name)
+    let mod_kebab = to_kebab(c.module_name)
+    let out_dir = cfg.out_dir.clone()
+    let abis: Vec<str> = if cfg.android.abis.is_empty() { ["arm64-v8a"] } else { cfg.android.abis.clone() }
+    let group = if cfg.android.maven_group.is_empty() { "blood.${pfx}" } else { cfg.android.maven_group.clone() }
+    let artifact = if cfg.android.maven_artifact.is_empty() { "${mod_kebab}-plasma" } else { cfg.android.maven_artifact.clone() }
+    let ns = if cfg.android.android_namespace.is_empty() { "blood.${pfx}" } else { cfg.android.android_namespace.clone() }
+    let ver = cfg.version.clone()
+
+    let res = PackResult { platform: "android", out_dir: out_dir.clone() }
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    // 1. Emit Kotlin bindings, JNI C bridge, AndroidManifest, ProGuard, Gradle
+    let kt_dir = std.path.join(out_dir, "src/main/kotlin/blood/${pfx}")
+    let jni_dir = std.path.join(out_dir, "src/main/jni")
+    let jni_libs_dir = std.path.join(out_dir, "src/main/jniLibs")
+    std.sys.Fs.make_dir_all(kt_dir)?
+    std.sys.Fs.make_dir_all(jni_dir)?
+    std.sys.Fs.make_dir_all(jni_libs_dir)?
+
+    let kt_path = std.path.join(kt_dir, "${mod_pascal}.kt")
+    std.sys.write_text(kt_path, gen_kotlin(c))?
+    res.artifacts.push(kt_path)
+
+    let h_path = std.path.join(jni_dir, "${pfx}.h")
+    std.sys.write_text(h_path, gen_c_header(c))?
+    res.artifacts.push(h_path)
+
+    let jni_c_path = std.path.join(jni_dir, "${pfx}_jni.c")
+    std.sys.write_text(jni_c_path, gen_kotlin_jni_c(c))?
+    res.artifacts.push(jni_c_path.clone())
+
+    let manifest_path = std.path.join(out_dir, "src/main/AndroidManifest.xml")
+    std.sys.write_text(manifest_path, gen_android_manifest(ns, cfg.android.min_sdk))?
+    res.artifacts.push(manifest_path.clone())
+
+    let proguard_path = std.path.join(out_dir, "proguard.txt")
+    std.sys.write_text(proguard_path, gen_android_proguard(c))?
+    res.artifacts.push(proguard_path.clone())
+
+    let gradle_path = std.path.join(out_dir, "build.gradle.kts")
+    std.sys.write_text(gradle_path, gen_android_gradle(c, cfg.android, ver))?
+    res.artifacts.push(gradle_path)
+
+    // 2. Optional JDK 22+ Panama FFM zero-C-glue JVM backend alongside JNI
+    if cfg.android.include_panama {
+        let panama_java_dir = std.path.join(out_dir, "panama/src/main/java/blood/${pfx}/panama")
+        let panama_kt_dir = std.path.join(out_dir, "panama/src/main/kotlin/blood/${pfx}/panama")
+        std.sys.Fs.make_dir_all(panama_java_dir)?
+        std.sys.Fs.make_dir_all(panama_kt_dir)?
+        let p_java = std.path.join(panama_java_dir, "${mod_pascal}Panama.java")
+        std.sys.write_text(p_java, gen_java_panama(c))?
+        res.artifacts.push(p_java)
+        let p_kt = std.path.join(panama_kt_dir, "${mod_pascal}PanamaJvm.kt")
+        std.sys.write_text(p_kt, gen_kotlin_panama_jvm(c))?
+        res.artifacts.push(p_kt)
+    }
+
+    // 3. Cross-compile native Android `.so` slices & JNI C bridge via Android NDK
+    let blood_bin = find_blood_bin(cfg)
+    let ndk_opt = find_android_ndk(cfg.android.ndk_path)
+    let built_abis: Vec<str> = []
+
+    if !cfg.skip_build {
+        for abi in abis {
+            let blood_target = android_abi_to_blood_target(abi)
+            let abi_dir = std.path.join(jni_libs_dir, abi)
+            std.sys.Fs.make_dir_all(abi_dir)?
+            let core_so = std.path.join(abi_dir, "lib${pfx}_plasma.so")
+            let b_args = blood_build_args(cfg, "cdylib", blood_target, "", core_so)
+            match try run_tool(blood_bin, b_args, "", [], cfg.dry_run, mut res.commands) {
+                .Ok(_) => {
+                    res.artifacts.push(core_so.clone())
+                    built_abis.push(abi.clone())
+                    match ndk_opt {
+                        .Some(ndk_dir) => {
+                            match find_ndk_clang(ndk_dir, abi, cfg.android.min_sdk) {
+                                .Some(ndk_clang) => {
+                                    let jni_so = std.path.join(abi_dir, "lib${pfx}_jni.so")
+                                    let c_args: Vec<str> = [
+                                        "-shared", "-fPIC", "-O2",
+                                        "-I${jni_dir}",
+                                        jni_c_path.clone(),
+                                        "-L${abi_dir}",
+                                        "-l${pfx}_plasma",
+                                        "-Wl,-rpath,$$ORIGIN",
+                                        "-o", jni_so.clone(),
+                                    ]
+                                    let _ = run_tool(ndk_clang, c_args, "", [], cfg.dry_run, mut res.commands)?
+                                    res.artifacts.push(jni_so)
+                                }
+                                .None => res.warnings.push("Android NDK clang not found for ABI '${abi}' under ${ndk_dir}; skipping lib${pfx}_jni.so")
+                            }
+                        }
+                        .None => res.warnings.push("Android NDK not found (set ANDROID_NDK_HOME or ANDROID_HOME); built lib${pfx}_plasma.so only")
+                    }
+                }
+                .Err(e) => {
+                    if abi == "arm64-v8a" {
+                        fail e
+                    }
+                    res.warnings.push("ABI '${abi}' (${blood_target}) skipped: ${e.message}")
+                }
+            }
+        }
+    }
+
+    // 4. Optional host desktop JVM native build (for local desktop JVM JNI / Panama FFM)
+    if cfg.android.include_jvm_host && !cfg.skip_build {
+        let jvm_dir = std.path.join(out_dir, "jvm/native")
+        std.sys.Fs.make_dir_all(jvm_dir)?
+        let host_core = std.path.join(jvm_dir, host_cdylib_filename(pfx))
+        let b_args = blood_build_args(cfg, "cdylib", "", "", host_core)
+        let _ = run_tool(blood_bin, b_args, "", [], cfg.dry_run, mut res.commands)?
+        res.artifacts.push(host_core)
+    }
+
+    // 5. Assemble publish-ready Android `.aar` + Maven metadata (`.pom`, `maven-metadata.xml`, `.sha256`)
+    let aar_stage = std.path.join(out_dir, "_aar_stage")
+    std.sys.Fs.make_dir_all(aar_stage)?
+    std.sys.write_text(std.path.join(aar_stage, "AndroidManifest.xml"), gen_android_manifest(ns, cfg.android.min_sdk))?
+    std.sys.write_text(std.path.join(aar_stage, "proguard.txt"), gen_android_proguard(c))?
+    std.sys.write_text(std.path.join(aar_stage, "R.txt"), "")?
+
+    // Minimal valid `classes.jar` inside AAR
+    let jar_stage = std.path.join(aar_stage, "_jar")
+    let mf_dir = std.path.join(jar_stage, "META-INF")
+    std.sys.Fs.make_dir_all(mf_dir)?
+    std.sys.write_text(std.path.join(mf_dir, "MANIFEST.MF"), "Manifest-Version: 1.0\nCreated-By: Blood Plasma v0.1.0\n")?
+    let _ = run_tool("zip", ["-r", "-q", "../classes.jar", "META-INF"], jar_stage, [], cfg.dry_run, mut res.commands)?
+    if !cfg.dry_run { let _ = try std.sys.Fs.remove_tree(jar_stage) }
+
+    // Copy compiled ABI `.so` files into `jni/<abi>/` inside AAR staging
+    for abi in built_abis {
+        let src_abi = std.path.join(jni_libs_dir, abi)
+        let dst_abi = std.path.join(aar_stage, "jni/${abi}")
+        std.sys.Fs.make_dir_all(dst_abi)?
+        if !cfg.dry_run {
+            copy_if_exists(std.path.join(src_abi, "lib${pfx}_plasma.so"), std.path.join(dst_abi, "lib${pfx}_plasma.so"))?
+            copy_if_exists(std.path.join(src_abi, "lib${pfx}_jni.so"), std.path.join(dst_abi, "lib${pfx}_jni.so"))?
+        }
+    }
+
+    let maven_dir = std.path.join(out_dir, "maven")
+    std.sys.Fs.make_dir_all(maven_dir)?
+    let aar_name = "${artifact}-${ver}.aar"
+    let aar_path = std.path.join(maven_dir, aar_name)
+    if !cfg.dry_run && fs_exists_ok(aar_path) {
+        let _ = try std.sys.Fs.remove(aar_path)
+    }
+    let _ = run_tool("zip", ["-r", "-q", "../maven/${aar_name}", "."], aar_stage, [], cfg.dry_run, mut res.commands)?
+    res.artifacts.push(aar_path.clone())
+
+    let pom_path = std.path.join(maven_dir, "${artifact}-${ver}.pom")
+    std.sys.write_text(pom_path, gen_maven_pom(c, group, artifact, ver, "aar"))?
+    res.artifacts.push(pom_path.clone())
+
+    let meta_path = std.path.join(maven_dir, "maven-metadata.xml")
+    std.sys.write_text(meta_path, gen_maven_metadata(group, artifact, ver))?
+    res.artifacts.push(meta_path)
+
+    if !cfg.dry_run {
+        if fs_exists_ok(aar_path) {
+            let aar_sha = std.path.join(maven_dir, "${aar_name}.sha256")
+            std.sys.write_text(aar_sha, "${sha256_file_hex(aar_path)?}\n")?
+            res.artifacts.push(aar_sha)
+        }
+        let pom_sha = std.path.join(maven_dir, "${artifact}-${ver}.pom.sha256")
+        std.sys.write_text(pom_sha, "${sha256_file_hex(pom_path)?}\n")?
+        res.artifacts.push(pom_sha)
+        let _ = try std.sys.Fs.remove_tree(aar_stage)
+    }
+
+    res
+}
+
+// ============================================================================
+// 4. KMP (`plasma pack kmp`) — commonMain + androidMain + jvmMain + iosMain
+// ============================================================================
+
+pub fn pack_kmp(c: Contract, cfg: PackConfig)
+    -> PackResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    let pfx = to_snake(c.module_name)
+    let mod_pascal = to_pascal(c.module_name)
+    let mod_kebab = to_kebab(c.module_name)
+    let out_dir = cfg.out_dir.clone()
+    let artifact = if cfg.kmp.maven_artifact.is_empty() { "${mod_kebab}-plasma-kmp" } else { cfg.kmp.maven_artifact.clone() }
+    let android_abis: Vec<str> = if cfg.kmp.android_abis.is_empty() { ["arm64-v8a"] } else { cfg.kmp.android_abis.clone() }
+    let ios_slices: Vec<str> = if cfg.kmp.ios_slices.is_empty() { ["ios-arm64", "ios-sim-arm64"] } else { cfg.kmp.ios_slices.clone() }
+    let blood_bin = find_blood_bin(cfg)
+
+    let res = PackResult { platform: "kmp", out_dir: out_dir.clone() }
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    // Gradle project files
+    let settings_p = std.path.join(out_dir, "settings.gradle.kts")
+    std.sys.write_text(settings_p, gen_kmp_settings_gradle(artifact))?
+    res.artifacts.push(settings_p)
+    let gradle_p = std.path.join(out_dir, "build.gradle.kts")
+    std.sys.write_text(gradle_p, gen_kmp_build_gradle(c, cfg.kmp, cfg.version))?
+    res.artifacts.push(gradle_p)
+
+    // commonMain
+    let common_dir = std.path.join(out_dir, "src/commonMain/kotlin/blood/${pfx}/kmp")
+    std.sys.Fs.make_dir_all(common_dir)?
+    let common_p = std.path.join(common_dir, "${mod_pascal}Platform.kt")
+    std.sys.write_text(common_p, gen_kmp_common_main(c))?
+    res.artifacts.push(common_p)
+
+    // androidMain (Kotlin + JNI C + Android .so slices)
+    let and_kt_dir = std.path.join(out_dir, "src/androidMain/kotlin/blood/${pfx}")
+    let and_kmp_dir = std.path.join(out_dir, "src/androidMain/kotlin/blood/${pfx}/kmp")
+    let and_jni_dir = std.path.join(out_dir, "src/androidMain/jni")
+    let and_libs_dir = std.path.join(out_dir, "src/androidMain/jniLibs")
+    std.sys.Fs.make_dir_all(and_kt_dir)?
+    std.sys.Fs.make_dir_all(and_kmp_dir)?
+    std.sys.Fs.make_dir_all(and_jni_dir)?
+    std.sys.Fs.make_dir_all(and_libs_dir)?
+    let and_kt = std.path.join(and_kt_dir, "${mod_pascal}.kt")
+    std.sys.write_text(and_kt, gen_kotlin(c))?
+    res.artifacts.push(and_kt)
+    let and_plat = std.path.join(and_kmp_dir, "${mod_pascal}Platform.kt")
+    std.sys.write_text(and_plat, gen_kmp_android_main(c))?
+    res.artifacts.push(and_plat)
+    let and_h = std.path.join(and_jni_dir, "${pfx}.h")
+    std.sys.write_text(and_h, gen_c_header(c))?
+    res.artifacts.push(and_h)
+    let and_jni_c = std.path.join(and_jni_dir, "${pfx}_jni.c")
+    std.sys.write_text(and_jni_c, gen_kotlin_jni_c(c))?
+    res.artifacts.push(and_jni_c.clone())
+
+    // jvmMain (Kotlin + JNI + JDK 22+ Panama FFM + desktop native lib)
+    let jvm_kt_dir = std.path.join(out_dir, "src/jvmMain/kotlin/blood/${pfx}")
+    let jvm_kmp_dir = std.path.join(out_dir, "src/jvmMain/kotlin/blood/${pfx}/kmp")
+    let jvm_nat_dir = std.path.join(out_dir, "src/jvmMain/resources/native/${detect_host_rid()}")
+    std.sys.Fs.make_dir_all(jvm_kt_dir)?
+    std.sys.Fs.make_dir_all(jvm_kmp_dir)?
+    std.sys.Fs.make_dir_all(jvm_nat_dir)?
+    let jvm_kt = std.path.join(jvm_kt_dir, "${mod_pascal}.kt")
+    std.sys.write_text(jvm_kt, gen_kotlin(c))?
+    res.artifacts.push(jvm_kt)
+    let jvm_plat = std.path.join(jvm_kmp_dir, "${mod_pascal}Platform.kt")
+    std.sys.write_text(jvm_plat, gen_kmp_jvm_main(c, cfg.kmp.include_panama))?
+    res.artifacts.push(jvm_plat)
+    if cfg.kmp.include_panama {
+        let pj_dir = std.path.join(out_dir, "src/jvmMain/java/blood/${pfx}/panama")
+        let pk_dir = std.path.join(out_dir, "src/jvmMain/kotlin/blood/${pfx}/panama")
+        std.sys.Fs.make_dir_all(pj_dir)?
+        std.sys.Fs.make_dir_all(pk_dir)?
+        let pj = std.path.join(pj_dir, "${mod_pascal}Panama.java")
+        std.sys.write_text(pj, gen_java_panama(c))?
+        res.artifacts.push(pj)
+        let pk = std.path.join(pk_dir, "${mod_pascal}PanamaJvm.kt")
+        std.sys.write_text(pk, gen_kotlin_panama_jvm(c))?
+        res.artifacts.push(pk)
+    }
+
+    // iosMain (cinterop directly over <pfx>.h + staticlibs)
+    let ios_kmp_dir = std.path.join(out_dir, "src/iosMain/kotlin/blood/${pfx}/kmp")
+    let cinterop_dir = std.path.join(out_dir, "src/nativeInterop/cinterop")
+    let cinterop_inc = std.path.join(cinterop_dir, "include")
+    std.sys.Fs.make_dir_all(ios_kmp_dir)?
+    std.sys.Fs.make_dir_all(cinterop_inc)?
+    let ios_plat = std.path.join(ios_kmp_dir, "${mod_pascal}Platform.kt")
+    std.sys.write_text(ios_plat, gen_kmp_ios_main(c))?
+    res.artifacts.push(ios_plat)
+    let def_path = std.path.join(cinterop_dir, "${pfx}.def")
+    std.sys.write_text(def_path, gen_kmp_cinterop_def(c))?
+    res.artifacts.push(def_path)
+    let ios_h = std.path.join(cinterop_inc, "${pfx}.h")
+    std.sys.write_text(ios_h, gen_c_header_with_rt_prefix(c, pfx))?
+    res.artifacts.push(ios_h)
+
+    if !cfg.skip_build {
+        // Build Android native slices
+        let ndk_opt = find_android_ndk(cfg.android.ndk_path)
+        for abi in android_abis {
+            let abi_dir = std.path.join(and_libs_dir, abi)
+            std.sys.Fs.make_dir_all(abi_dir)?
+            let core_so = std.path.join(abi_dir, "lib${pfx}_plasma.so")
+            let target = android_abi_to_blood_target(abi)
+            let b_args = blood_build_args(cfg, "cdylib", target, "", core_so)
+            match try run_tool(blood_bin, b_args, "", [], cfg.dry_run, mut res.commands) {
+                .Ok(_) => {
+                    res.artifacts.push(core_so)
+                    if ndk_opt is .Some(ndk_dir) {
+                        if find_ndk_clang(ndk_dir, abi, cfg.android.min_sdk) is .Some(ndk_clang) {
+                            let jni_so = std.path.join(abi_dir, "lib${pfx}_jni.so")
+                            let c_args: Vec<str> = [
+                                "-shared", "-fPIC", "-O2",
+                                "-I${and_jni_dir}",
+                                and_jni_c.clone(),
+                                "-L${abi_dir}",
+                                "-l${pfx}_plasma",
+                                "-Wl,-rpath,$$ORIGIN",
+                                "-o", jni_so.clone(),
+                            ]
+                            let _ = run_tool(ndk_clang, c_args, "", [], cfg.dry_run, mut res.commands)?
+                            res.artifacts.push(jni_so)
+                        }
+                    }
+                }
+                .Err(e) => res.warnings.push("KMP Android ABI '${abi}' skipped: ${e.message}")
+            }
+        }
+
+        // Build host JVM native cdylib
+        let host_lib = std.path.join(jvm_nat_dir, host_cdylib_filename(pfx))
+        let _ = run_tool(blood_bin, blood_build_args(cfg, "cdylib", "", "", host_lib), "", [], cfg.dry_run, mut res.commands)?
+        res.artifacts.push(host_lib)
+
+        // Build iOS staticlibs for Kotlin/Native cinterop
+        for sl in ios_slices {
+            let sl_dir = std.path.join(out_dir, "native/ios/${sl}")
+            std.sys.Fs.make_dir_all(sl_dir)?
+            let a_path = std.path.join(sl_dir, "lib${pfx}_plasma.a")
+            match try run_tool(blood_bin, blood_build_args(cfg, "staticlib", sl, pfx, a_path), "", [], cfg.dry_run, mut res.commands) {
+                .Ok(_) => res.artifacts.push(a_path)
+                .Err(e) => res.warnings.push("KMP iOS slice '${sl}' skipped: ${e.message}")
+            }
+        }
+    }
+
+    res
+}
+
+// ============================================================================
+// 5. Python (`plasma pack python`) — CPython abi3 C-extension + .pyi + .whl
+// ============================================================================
+
+pub fn pack_python(c: Contract, cfg: PackConfig)
+    -> PackResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    let pfx = to_snake(c.module_name)
+    let mod_kebab = to_kebab(c.module_name)
+    let out_dir = cfg.out_dir.clone()
+    let dist_name = if cfg.python.dist_name.is_empty() { "${mod_kebab}-plasma" } else { cfg.python.dist_name.clone() }
+    let dist_norm = dist_name.replace("-", "_")
+    let use_abi3 = cfg.python.backend != "ctypes"
+    let ver = cfg.version.clone()
+
+    let res = PackResult { platform: "python", out_dir: out_dir.clone() }
+    let pkg_dir = std.path.join(out_dir, pfx)
+    let csrc_dir = std.path.join(out_dir, "csrc")
+    let dist_dir = std.path.join(out_dir, "dist")
+    std.sys.Fs.make_dir_all(pkg_dir)?
+    std.sys.Fs.make_dir_all(csrc_dir)?
+    std.sys.Fs.make_dir_all(dist_dir)?
+
+    // 1. Emit Python package sources, PEP 561 `.pyi` stubs, `py.typed`, `pyproject.toml`, `setup.py`, and abi3 C source
+    let ctypes_py = std.path.join(pkg_dir, "_${pfx}_ctypes.py")
+    std.sys.write_text(ctypes_py, gen_python(c))?
+    res.artifacts.push(ctypes_py.clone())
+
+    let init_py = std.path.join(pkg_dir, "__init__.py")
+    std.sys.write_text(init_py, gen_python_abi3_init(c))?
+    res.artifacts.push(init_py.clone())
+
+    let pyi_path = std.path.join(pkg_dir, "__init__.pyi")
+    std.sys.write_text(pyi_path, gen_python_pyi(c))?
+    res.artifacts.push(pyi_path.clone())
+
+    let py_typed = std.path.join(pkg_dir, "py.typed")
+    std.sys.write_text(py_typed, "")?
+    res.artifacts.push(py_typed.clone())
+
+    let hdr_path = std.path.join(csrc_dir, "${pfx}.h")
+    std.sys.write_text(hdr_path, gen_c_header(c))?
+    res.artifacts.push(hdr_path)
+
+    let abi3_c = std.path.join(csrc_dir, "_${pfx}_native.c")
+    std.sys.write_text(abi3_c, gen_python_abi3_c(c))?
+    res.artifacts.push(abi3_c.clone())
+
+    let pyproject_p = std.path.join(out_dir, "pyproject.toml")
+    std.sys.write_text(pyproject_p, gen_python_pyproject(c, dist_name, ver, cfg.python.python_min))?
+    res.artifacts.push(pyproject_p)
+
+    let setup_p = std.path.join(out_dir, "setup.py")
+    std.sys.write_text(setup_p, gen_python_setup_py(c, use_abi3))?
+    res.artifacts.push(setup_p)
+
+    // 2. Build native Blood cdylib into package directory
+    let blood_bin = find_blood_bin(cfg)
+    let lib_file = host_cdylib_filename(pfx)
+    let lib_path = std.path.join(pkg_dir, lib_file)
+    if !cfg.skip_build {
+        let _ = run_tool(blood_bin, blood_build_args(cfg, "cdylib", "", "", lib_path), "", [], cfg.dry_run, mut res.commands)?
+    }
+    res.artifacts.push(lib_path.clone())
+
+    // 3. Compile CPython `abi3` native C-extension (`_<pfx>_native.abi3.so`)
+    let ext_built = false
+    let ext_name = "_${pfx}_native.abi3.so"
+    let ext_path = std.path.join(pkg_dir, ext_name)
+    if use_abi3 && !cfg.skip_build {
+        let py_inc_opt = discover_python_include(cfg.dry_run, mut res.commands)
+        let eff_inc = match py_inc_opt {
+            .Some(v) => v
+            .None => if cfg.dry_run { "/usr/include/python3.11" } else { "" }
+        }
+        if !eff_inc.is_empty() {
+            let cc = find_c_compiler()
+            let cc_args: Vec<str> = [
+                "-shared", "-fPIC", "-O2",
+                "-Wall", "-Wextra",
+                "-DPy_LIMITED_API=0x030B0000",
+                "-I${eff_inc}",
+                "-I${csrc_dir}",
+                abi3_c.clone(),
+                "-L${pkg_dir}",
+                "-l${pfx}_plasma",
+            ]
+            if std.os.target() == .MacOs {
+                cc_args.push("-undefined")
+                cc_args.push("dynamic_lookup")
+                cc_args.push("-Wl,-rpath,@loader_path")
+            } else {
+                cc_args.push("-Wl,-rpath,$$ORIGIN")
+            }
+            cc_args.push("-o")
+            cc_args.push(ext_path.clone())
+            let _ = run_tool(cc, cc_args, "", [], cfg.dry_run, mut res.commands)?
+            ext_built = true
+            res.artifacts.push(ext_path.clone())
+        } else {
+            res.warnings.push("Python development headers not found; skipping _${pfx}_native.abi3.so compilation (ctypes fallback still works)")
+        }
+    }
+
+    // 4. Assemble standards-compliant PEP 427 `.whl` wheel archive
+    if cfg.python.build_wheel {
+        let plat_tag = detect_python_platform_tag()
+        let wheel_tag = if ext_built || (use_abi3 && cfg.dry_run) {
+            "cp311-abi3-${plat_tag}"
+        } else {
+            "py3-none-${plat_tag}"
+        }
+        let whl_name = "${dist_norm}-${ver}-${wheel_tag}.whl"
+        let whl_path = std.path.join(dist_dir, whl_name)
+        let whl_stage = std.path.join(out_dir, "_whl_stage")
+        let whl_pkg = std.path.join(whl_stage, pfx)
+        let dist_info_name = "${dist_norm}-${ver}.dist-info"
+        let dist_info = std.path.join(whl_stage, dist_info_name)
+        std.sys.Fs.make_dir_all(whl_pkg)?
+        std.sys.Fs.make_dir_all(dist_info)?
+
+        let rel_files: Vec<str> = [
+            "${pfx}/__init__.py",
+            "${pfx}/_${pfx}_ctypes.py",
+            "${pfx}/__init__.pyi",
+            "${pfx}/py.typed",
+        ]
+        if !cfg.dry_run {
+            copy_if_exists(init_py, std.path.join(whl_pkg, "__init__.py"))?
+            copy_if_exists(ctypes_py, std.path.join(whl_pkg, "_${pfx}_ctypes.py"))?
+            copy_if_exists(pyi_path, std.path.join(whl_pkg, "__init__.pyi"))?
+            copy_if_exists(py_typed, std.path.join(whl_pkg, "py.typed"))?
+            if copy_if_exists(lib_path, std.path.join(whl_pkg, lib_file))? {
+                rel_files.push("${pfx}/${lib_file}")
+            }
+            if ext_built && copy_if_exists(ext_path, std.path.join(whl_pkg, ext_name))? {
+                rel_files.push("${pfx}/${ext_name}")
+            }
+        }
+
+        let meta_txt = "Metadata-Version: 2.1\nName: ${dist_name}\nVersion: ${ver}\nSummary: Blood Plasma Python bindings for ${c.module_name}\nRequires-Python: ${cfg.python.python_min}\n"
+        std.sys.write_text(std.path.join(dist_info, "METADATA"), meta_txt)?
+        rel_files.push("${dist_info_name}/METADATA")
+
+        let wheel_txt = "Wheel-Version: 1.0\nGenerator: blood-plasma 0.1.0\nRoot-Is-Purelib: false\nTag: ${wheel_tag}\n"
+        std.sys.write_text(std.path.join(dist_info, "WHEEL"), wheel_txt)?
+        rel_files.push("${dist_info_name}/WHEEL")
+
+        let rec = std.text.Builder.new()
+        for rf in rel_files {
+            if !cfg.dry_run {
+                let full_p = std.path.join(whl_stage, rf)
+                let data = std.sys.Fs.read(full_p)?
+                let digest = std.crypto.sha256(data.view_of())
+                let b64 = base64url_nopad(digest)
+                rec.push_line("${rf},sha256=${b64},${data.len()}")
+            } else {
+                rec.push_line("${rf},,")
+            }
+        }
+        rec.push_line("${dist_info_name}/RECORD,,")
+        std.sys.write_text(std.path.join(dist_info, "RECORD"), rec.finish())?
+
+        if !cfg.dry_run && fs_exists_ok(whl_path) {
+            let _ = try std.sys.Fs.remove(whl_path)
+        }
+        let _ = run_tool("zip", ["-r", "-q", "../dist/${whl_name}", "."], whl_stage, [], cfg.dry_run, mut res.commands)?
+        res.artifacts.push(whl_path)
+        if !cfg.dry_run {
+            let _ = try std.sys.Fs.remove_tree(whl_stage)
+        }
+    }
+
+    res
+}
+
+// ============================================================================
+// 6. Rust (`plasma pack rust`) — Complete Cargo crate + build.rs
+// ============================================================================
+
+pub fn pack_rust(c: Contract, cfg: PackConfig)
+    -> PackResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    let pfx = to_snake(c.module_name)
+    let out_dir = cfg.out_dir.clone()
+    let is_static = cfg.rust.link_kind == "static"
+    let rt_pfx = if is_static { pfx.clone() } else { "blood" }
+
+    let res = PackResult { platform: "rust", out_dir: out_dir.clone() }
+    let src_dir = std.path.join(out_dir, "src")
+    let nat_dir = std.path.join(out_dir, "native")
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.Fs.make_dir_all(nat_dir)?
+
+    let cargo_p = std.path.join(out_dir, "Cargo.toml")
+    std.sys.write_text(cargo_p, gen_rust_cargo_toml(c, cfg.rust.crate_name, cfg.version, cfg.rust.edition))?
+    res.artifacts.push(cargo_p)
+
+    let build_p = std.path.join(out_dir, "build.rs")
+    std.sys.write_text(build_p, gen_rust_build_rs(c, cfg.rust.link_kind))?
+    res.artifacts.push(build_p)
+
+    let lib_rs = std.path.join(src_dir, "lib.rs")
+    std.sys.write_text(lib_rs, gen_rust_with_rt_prefix(c, rt_pfx))?
+    res.artifacts.push(lib_rs)
+
+    let lib_file = if is_static { "lib${pfx}_plasma.a" } else { host_cdylib_filename(pfx) }
+    let lib_path = std.path.join(nat_dir, lib_file)
+    if !cfg.skip_build {
+        let blood_bin = find_blood_bin(cfg)
+        let emit_kind = if is_static { "staticlib" } else { "cdylib" }
+        let b_rt = if is_static { pfx.clone() } else { "" }
+        let _ = run_tool(blood_bin, blood_build_args(cfg, emit_kind, "", b_rt, lib_path), "", [], cfg.dry_run, mut res.commands)?
+    }
+    res.artifacts.push(lib_path)
+    res
+}
+
+// ============================================================================
+// 7. Go (`plasma pack go`) — go.mod + cgo OR cgo-free purego backend
+// ============================================================================
+
+pub fn pack_go(c: Contract, cfg: PackConfig)
+    -> PackResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    let pfx = to_snake(c.module_name)
+    let out_dir = cfg.out_dir.clone()
+    let mod_path = if cfg.go.module_path.is_empty() { "blood.local/${pfx}" } else { cfg.go.module_path.clone() }
+
+    let res = PackResult { platform: "go", out_dir: out_dir.clone() }
+    let nat_dir = std.path.join(out_dir, "native")
+    std.sys.Fs.make_dir_all(nat_dir)?
+
+    let gomod_p = std.path.join(out_dir, "go.mod")
+    std.sys.write_text(gomod_p, gen_go_mod(mod_path, cfg.go.purego, cfg.go.purego_version))?
+    res.artifacts.push(gomod_p)
+
+    let go_p = std.path.join(out_dir, "${pfx}.go")
+    if cfg.go.purego {
+        std.sys.write_text(go_p, gen_go_purego(c))?
+        res.artifacts.push(go_p)
+    } else {
+        let h_p = std.path.join(out_dir, "${pfx}.h")
+        std.sys.write_text(h_p, gen_c_header(c))?
+        res.artifacts.push(h_p)
+        let cgo_flags = "#cgo darwin LDFLAGS: -L$${SRCDIR}/native -l${pfx}_plasma -Wl,-rpath,$${SRCDIR}/native\n#cgo linux LDFLAGS: -L$${SRCDIR}/native -l${pfx}_plasma -Wl,-rpath,$${SRCDIR}/native\n#cgo windows LDFLAGS: -L$${SRCDIR}/native -l${pfx}_plasma"
+        std.sys.write_text(go_p, gen_go_with_cgo(c, cgo_flags))?
+        res.artifacts.push(go_p)
+    }
+
+    let lib_path = std.path.join(nat_dir, host_cdylib_filename(pfx))
+    if !cfg.skip_build {
+        let blood_bin = find_blood_bin(cfg)
+        let _ = run_tool(blood_bin, blood_build_args(cfg, "cdylib", "", "", lib_path), "", [], cfg.dry_run, mut res.commands)?
+    }
+    res.artifacts.push(lib_path)
+    res
+}
+
+// ============================================================================
+// 8. C# (`plasma pack csharp`) — .csproj + NuGet .nupkg + runtimes/<rid>/native
+// ============================================================================
+
+pub fn pack_csharp(c: Contract, cfg: PackConfig)
+    -> PackResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    let pfx = to_snake(c.module_name)
+    let mod_pascal = to_pascal(c.module_name)
+    let out_dir = cfg.out_dir.clone()
+    let pkg_id = if cfg.csharp.package_id.is_empty() { "Blood.${mod_pascal}Plasma" } else { cfg.csharp.package_id.clone() }
+    let tfm = if cfg.csharp.target_framework.is_empty() { "net9.0" } else { cfg.csharp.target_framework.clone() }
+    let rid = if cfg.csharp.rid.is_empty() { detect_host_rid() } else { cfg.csharp.rid.clone() }
+
+    let res = PackResult { platform: "csharp", out_dir: out_dir.clone() }
+    let rt_dir = std.path.join(out_dir, "runtimes/${rid}/native")
+    let bt_dir = std.path.join(out_dir, "buildTransitive")
+    std.sys.Fs.make_dir_all(rt_dir)?
+    std.sys.Fs.make_dir_all(bt_dir)?
+
+    let csproj_p = std.path.join(out_dir, "${pkg_id}.csproj")
+    std.sys.write_text(csproj_p, gen_csharp_csproj(c, pkg_id, cfg.version, tfm))?
+    res.artifacts.push(csproj_p)
+
+    let cs_p = std.path.join(out_dir, "${mod_pascal}.cs")
+    std.sys.write_text(cs_p, gen_csharp(c))?
+    res.artifacts.push(cs_p.clone())
+
+    let targets_p = std.path.join(bt_dir, "${pkg_id}.targets")
+    std.sys.write_text(targets_p, gen_csharp_nuget_targets())?
+    res.artifacts.push(targets_p.clone())
+
+    let lib_file = host_cdylib_filename(pfx)
+    let lib_path = std.path.join(rt_dir, lib_file)
+    if !cfg.skip_build {
+        let blood_bin = find_blood_bin(cfg)
+        let _ = run_tool(blood_bin, blood_build_args(cfg, "cdylib", "", "", lib_path), "", [], cfg.dry_run, mut res.commands)?
+    }
+    res.artifacts.push(lib_path.clone())
+
+    // Assemble standard NuGet `.nupkg` archive
+    if cfg.csharp.pack_nupkg {
+        let nupkg_stage = std.path.join(out_dir, "_nupkg_stage")
+        let rels_dir = std.path.join(nupkg_stage, "_rels")
+        let st_rt = std.path.join(nupkg_stage, "runtimes/${rid}/native")
+        let st_bt = std.path.join(nupkg_stage, "buildTransitive")
+        let st_cs = std.path.join(nupkg_stage, "contentFiles/cs/${tfm}")
+        std.sys.Fs.make_dir_all(rels_dir)?
+        std.sys.Fs.make_dir_all(st_rt)?
+        std.sys.Fs.make_dir_all(st_bt)?
+        std.sys.Fs.make_dir_all(st_cs)?
+
+        std.sys.write_text(std.path.join(nupkg_stage, "[Content_Types].xml"), gen_csharp_nuget_content_types())?
+        std.sys.write_text(std.path.join(rels_dir, ".rels"), gen_csharp_nuget_rels(pkg_id))?
+        std.sys.write_text(std.path.join(nupkg_stage, "${pkg_id}.nuspec"), gen_csharp_nuspec(c, pkg_id, cfg.version, tfm))?
+        std.sys.write_text(std.path.join(st_bt, "${pkg_id}.targets"), gen_csharp_nuget_targets())?
+        std.sys.write_text(std.path.join(st_cs, "${mod_pascal}.cs"), gen_csharp(c))?
+        if !cfg.dry_run {
+            let _ = copy_if_exists(lib_path, std.path.join(st_rt, lib_file))?
+        }
+
+        let nupkg_name = "${pkg_id}.${cfg.version}.nupkg"
+        let nupkg_path = std.path.join(out_dir, nupkg_name)
+        if !cfg.dry_run && fs_exists_ok(nupkg_path) {
+            let _ = try std.sys.Fs.remove(nupkg_path)
+        }
+        let _ = run_tool("zip", ["-r", "-q", "../${nupkg_name}", "."], nupkg_stage, [], cfg.dry_run, mut res.commands)?
+        res.artifacts.push(nupkg_path)
+        if !cfg.dry_run { let _ = try std.sys.Fs.remove_tree(nupkg_stage) }
+    }
+
+    res
+}
+
+// ============================================================================
+// 9. C++ (`plasma pack cpp`) — CMakeLists.txt + find_package(<Mod>Plasma)
+// ============================================================================
+
+pub fn pack_cpp(c: Contract, cfg: PackConfig)
+    -> PackResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    let pfx = to_snake(c.module_name)
+    let mod_pascal = to_pascal(c.module_name)
+    let out_dir = cfg.out_dir.clone()
+    let cmake_pkg = if cfg.cpp.cmake_package.is_empty() { "${mod_pascal}Plasma" } else { cfg.cpp.cmake_package.clone() }
+    let is_static = cfg.cpp.link_kind == "static"
+    let rt_pfx = if is_static { pfx.clone() } else { "blood" }
+
+    let res = PackResult { platform: "cpp", out_dir: out_dir.clone() }
+    let inc_dir = std.path.join(out_dir, "include/${pfx}")
+    let lib_dir = std.path.join(out_dir, "lib")
+    let cmake_dir = std.path.join(out_dir, "cmake")
+    std.sys.Fs.make_dir_all(inc_dir)?
+    std.sys.Fs.make_dir_all(lib_dir)?
+    std.sys.Fs.make_dir_all(cmake_dir)?
+
+    let h_p = std.path.join(inc_dir, "${pfx}.h")
+    std.sys.write_text(h_p, gen_c_header_with_rt_prefix(c, rt_pfx))?
+    res.artifacts.push(h_p)
+
+    let hpp_p = std.path.join(inc_dir, "${pfx}.hpp")
+    std.sys.write_text(hpp_p, gen_cpp_with_rt_prefix(c, rt_pfx))?
+    res.artifacts.push(hpp_p)
+
+    let cm_p = std.path.join(out_dir, "CMakeLists.txt")
+    std.sys.write_text(cm_p, gen_cpp_cmakelists(c, cmake_pkg, cfg.version, cfg.cpp.cxx_standard, cfg.cpp.link_kind))?
+    res.artifacts.push(cm_p)
+
+    let cfg_p = std.path.join(cmake_dir, "${cmake_pkg}Config.cmake")
+    std.sys.write_text(cfg_p, gen_cpp_cmake_config(c, cmake_pkg, cfg.cpp.cxx_standard, cfg.cpp.link_kind))?
+    res.artifacts.push(cfg_p)
+
+    let ver_p = std.path.join(cmake_dir, "${cmake_pkg}ConfigVersion.cmake")
+    std.sys.write_text(ver_p, gen_cpp_cmake_version(cfg.version))?
+    res.artifacts.push(ver_p)
+
+    let lib_file = if is_static { "lib${pfx}_plasma.a" } else { host_cdylib_filename(pfx) }
+    let lib_path = std.path.join(lib_dir, lib_file)
+    if !cfg.skip_build {
+        let blood_bin = find_blood_bin(cfg)
+        let emit_kind = if is_static { "staticlib" } else { "cdylib" }
+        let b_rt = if is_static { pfx.clone() } else { "" }
+        let _ = run_tool(blood_bin, blood_build_args(cfg, emit_kind, "", b_rt, lib_path), "", [], cfg.dry_run, mut res.commands)?
+    }
+    res.artifacts.push(lib_path)
+    res
+}
+
+// ============================================================================
+// Toolchain Discovery, Process Execution, Hashing & Platform Helpers
+// ============================================================================
+
+/// Builds `blood build ...` CLI arguments for a given emit kind, target, and rt_prefix.
+pub fn blood_build_args(cfg: PackConfig, emit_kind: str, target: str, rt_prefix: str, out_path: str) -> Vec<str> {
+    let args: Vec<str> = ["build", cfg.blood_package.clone(), "--emit", emit_kind.clone()]
+    if cfg.release { args.push("--release") } else { args.push("--dev") }
+    if !cfg.opt_level.is_empty() {
+        args.push("--opt")
+        args.push(cfg.opt_level.clone())
+    }
+    if !target.is_empty() {
+        args.push("--target")
+        args.push(target.clone())
+    }
+    if !rt_prefix.is_empty() {
+        args.push("--rt-prefix")
+        args.push(rt_prefix.clone())
+    }
+    args.push("-o")
+    args.push(out_path.clone())
+    args
+}
+
+/// Discovers the `blood` compiler binary (config -> `BLOOD_BIN` -> PATH -> `~/.blood/bin/blood`).
+pub fn find_blood_bin(cfg: PackConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !cfg.blood_bin.is_empty() { return cfg.blood_bin.clone() }
+    if std.sys.Env.var("BLOOD_BIN") is .Some(v) && !v.is_empty() { return v }
+    if std.sys.which("blood", .BinaryOnly) is .Some(p) { return p }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        let cand = std.path.join(home, ".blood/bin/blood")
+        if fs_exists_ok(cand) { return cand }
+    }
+    "blood"
+}
+
+/// Discovers `wasm-ld` or `rust-lld` across `BLOOD_WASM_LD`, `PATH`, Homebrew LLVM, and Rustup toolchains.
+/// Returns `.Some((path, is_rust_lld))` when found.
+pub fn discover_wasm_ld(explicit: str) -> Option<(str, bool)> needs { std.sys.Env, std.sys.Fs } {
+    if !explicit.is_empty() {
+        let is_rl = explicit.ends_with("rust-lld")
+        return .Some((explicit.clone(), is_rl))
+    }
+    if std.sys.Env.var("BLOOD_WASM_LD") is .Some(v) && !v.is_empty() {
+        return .Some((v, v.ends_with("rust-lld")))
+    }
+    if std.sys.which("wasm-ld", .BinaryOnly) is .Some(p) {
+        return .Some((p, false))
+    }
+    let brew_cands: Vec<str> = [
+        "/opt/homebrew/opt/llvm/bin/wasm-ld",
+        "/usr/local/opt/llvm/bin/wasm-ld",
+        "/usr/bin/wasm-ld",
+    ]
+    for cand in brew_cands {
+        if fs_exists_ok(cand) { return .Some((cand.clone(), false)) }
+    }
+    // Probe rustup toolchains for `gcc-ld/wasm-ld` (preferred) or `rust-lld`
+    let rustup_home = match std.sys.Env.var("RUSTUP_HOME") {
+        .Some(v) => v
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => std.path.join(h, ".rustup")
+            .None => ""
+        }
+    }
+    if !rustup_home.is_empty() {
+        let tc_root = std.path.join(rustup_home, "toolchains")
+        let entries = fs_list_ok(tc_root)
+        // Check `stable*` toolchains first before versioned/nightly ones for maximum stability
+        let ordered: Vec<str> = []
+        for tc in entries {
+            if tc.kind == .Dir && tc.name.starts_with("stable") { ordered.push(tc.name.clone()) }
+        }
+        for tc in entries {
+            if tc.kind == .Dir && !tc.name.starts_with("stable") { ordered.push(tc.name.clone()) }
+        }
+        let rust_lld_fallback = ""
+        for tc_name in ordered {
+            let rl_dir = std.path.join(tc_root, "${tc_name}/lib/rustlib")
+            let hosts = fs_list_ok(rl_dir)
+            for host in hosts {
+                if host.kind != .Dir { continue }
+                let wld = std.path.join(rl_dir, "${host.name}/bin/gcc-ld/wasm-ld")
+                if fs_exists_ok(wld) { return .Some((wld, false)) }
+                if rust_lld_fallback.is_empty() {
+                    let rl = std.path.join(rl_dir, "${host.name}/bin/rust-lld")
+                    if fs_exists_ok(rl) { rust_lld_fallback = rl }
+                }
+            }
+        }
+        if !rust_lld_fallback.is_empty() {
+            return .Some((rust_lld_fallback, true))
+        }
+    }
+    .None
+}
+
+priv fn prepare_wasm_linker(out_dir: str, cfg: PackConfig, mut log_cmds: Vec<str>, mut warnings: Vec<str>)
+    -> (Vec<(str, str)>, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { PackError, std.sys.IoError }
+{
+    match discover_wasm_ld(cfg.web.wasm_ld) {
+        .Some((ld_path, is_rust_lld)) => {
+            // If user already gave a custom `.sh` wrapper via BLOOD_WASM_LD, reuse it directly
+            if ld_path.ends_with(".sh") {
+                return ([("BLOOD_WASM_LD", ld_path)], "")
+            }
+            let wrapper = std.path.join(out_dir, ".plasma_wasm_ld.sh")
+            let quoted = std.os.shell_quote(ld_path)
+            let lib_export = rustup_lib_export_lines(ld_path)
+            let exec_line = if is_rust_lld {
+                "exec ${quoted} -flavor wasm --allow-undefined \"$@\"\n"
+            } else {
+                "exec ${quoted} --allow-undefined \"$@\"\n"
+            }
+            let script = "#!/bin/sh\nset -eu\n${lib_export}${exec_line}"
+            std.sys.write_text(wrapper, script)?
+            let _ = run_tool("chmod", ["+x", wrapper.clone()], "", [], cfg.dry_run, mut log_cmds)?
+            let abs_wrap = if !cfg.dry_run {
+                std.sys.Fs.resolve(wrapper) catch { std.sys.IoError { .. } => wrapper.clone() }
+            } else {
+                wrapper.clone()
+            }
+            ([("BLOOD_WASM_LD", abs_wrap)], wrapper)
+        }
+        .None => {
+            warnings.push("wasm-ld not auto-discovered (checked PATH, Homebrew LLVM, rustup); relying on blood default linker")
+            ([], "")
+        }
+    }
+}
+
+/// If `ld_path` lives inside a rustup toolchain (`.../toolchains/<tc>/lib/rustlib/...`),
+/// emits `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` pointing at `<tc>/lib` so `rust-lld` finds `libLLVM`.
+priv fn rustup_lib_export_lines(ld_path: str) -> str {
+    let marker = "/lib/rustlib/"
+    let idx = find_substr(ld_path, marker)
+    if idx < 0 { return "" }
+    let tc_lib = "${ld_path[0..idx.to_u64()]}/lib"
+    let qlib = std.os.shell_quote(tc_lib)
+    "export DYLD_LIBRARY_PATH=${qlib}:$${DYLD_LIBRARY_PATH:-}\nexport LD_LIBRARY_PATH=${qlib}:$${LD_LIBRARY_PATH:-}\n"
+}
+
+priv fn find_substr(haystack: str, needle: str) -> i64 {
+    if needle.is_empty() || needle.len() > haystack.len() { return -1 }
+    let limit = haystack.len() - needle.len()
+    for i in 0..(limit + 1) {
+        if haystack[i..i + needle.len()] == needle { return i.to_i64() }
+    }
+    -1
+}
+
+/// Discovers the Android NDK root directory from config or standard SDK environment variables.
+pub fn find_android_ndk(explicit: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !explicit.is_empty() { return .Some(explicit.clone()) }
+    if std.sys.Env.var("ANDROID_NDK_HOME") is .Some(v) && !v.is_empty() { return .Some(v) }
+    if std.sys.Env.var("ANDROID_NDK_ROOT") is .Some(v) && !v.is_empty() { return .Some(v) }
+
+    let sdk_roots: Vec<str> = []
+    if std.sys.Env.var("ANDROID_HOME") is .Some(v) && !v.is_empty() { sdk_roots.push(v) }
+    if std.sys.Env.var("ANDROID_SDK_ROOT") is .Some(v) && !v.is_empty() { sdk_roots.push(v) }
+    if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() {
+        sdk_roots.push(std.path.join(h, "Library/Android/sdk"))
+        sdk_roots.push(std.path.join(h, "Android/Sdk"))
+    }
+    for root in sdk_roots {
+        let ndk_parent = std.path.join(root, "ndk")
+        let entries = fs_list_ok(ndk_parent)
+        let best = ""
+        for e in entries {
+            if e.kind == .Dir && e.name > best {
+                best = e.name.clone()
+            }
+        }
+        if !best.is_empty() {
+            return .Some(std.path.join(ndk_parent, best))
+        }
+    }
+    .None
+}
+
+/// Locates the Android NDK clang wrapper for `abi` and `min_sdk`.
+pub fn find_ndk_clang(ndk_dir: str, abi: str, min_sdk: u32) -> Option<str> needs { std.sys.Fs } {
+    let triple_pfx = if abi == "arm64-v8a" {
+        "aarch64-linux-android"
+    } else if abi == "x86_64" {
+        "x86_64-linux-android"
+    } else if abi == "armeabi-v7a" {
+        "armv7a-linux-androideabi"
+    } else {
+        return .None
+    }
+    let hosts: Vec<str> = ["darwin-arm64", "darwin-x86_64", "linux-x86_64"]
+    for h in hosts {
+        let bin_dir = std.path.join(ndk_dir, "toolchains/llvm/prebuilt/${h}/bin")
+        let exact = std.path.join(bin_dir, "${triple_pfx}${min_sdk}-clang")
+        if fs_exists_ok(exact) { return .Some(exact) }
+        let fallbacks: Vec<u32> = [24, 26, 28, 29, 30, 31, 33, 34, 35, 21]
+        for api in fallbacks {
+            let cand = std.path.join(bin_dir, "${triple_pfx}${api}-clang")
+            if fs_exists_ok(cand) { return .Some(cand) }
+        }
+    }
+    .None
+}
+
+priv fn android_abi_to_blood_target(abi: str) -> str {
+    if abi == "arm64-v8a" { return "android-arm64" }
+    if abi == "x86_64" { return "x86_64-linux-android" }
+    abi.clone()
+}
+
+priv fn find_c_compiler() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("CC") is .Some(v) && !v.is_empty() { return v }
+    if std.sys.which("clang", .BinaryOnly) is .Some(p) { return p }
+    if std.sys.which("cc", .BinaryOnly) is .Some(p) { return p }
+    "clang"
+}
+
+priv fn discover_python_include(dry_run: bool, mut log_cmds: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if dry_run { return .None }
+    if std.sys.which("python3", .BinaryOnly) is .Some(py) {
+        let res = try run_tool(py, ["-c", "import sysconfig; print(sysconfig.get_path('include') or '')"], "", [], false, mut log_cmds)
+        match res {
+            .Ok(out) => {
+                let inc = out.trim().clone()
+                if !inc.is_empty() { return .Some(inc) }
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+/// Returns the platform-native shared library filename for `pfx` (`lib<pfx>_plasma.dylib` / `.so` / `.dll`).
+pub fn host_cdylib_filename(pfx: str) -> str {
+    match std.os.target() {
+        .MacOs => "lib${pfx}_plasma.dylib"
+        .Windows => "${pfx}_plasma.dll"
+        _ => "lib${pfx}_plasma.so"
+    }
+}
+
+/// Detects the .NET Runtime Identifier (RID) for the host machine (e.g. `osx-arm64`, `linux-x64`).
+pub fn detect_host_rid() -> str needs { std.sys.Env } {
+    let os_tag = match std.os.target() {
+        .MacOs => "osx"
+        .Windows => "win"
+        _ => "linux"
+    }
+    let arch_tag = detect_host_arch_str()
+    "${os_tag}-${arch_tag}"
+}
+
+priv fn detect_host_arch_str() -> str needs { std.sys.Env } {
+    match std.os.host_arch() {
+        .Some(.Aarch64) => "arm64"
+        .Some(.X86_64) => "x64"
+        .None => "arm64"
+    }
+}
+
+/// Detects a PEP 425 platform tag for the host machine (e.g. `macosx_14_0_arm64`, `manylinux_2_17_x86_64`).
+pub fn detect_python_platform_tag() -> str needs { std.sys.Env } {
+    let arch = detect_host_arch_str()
+    match std.os.target() {
+        .MacOs => if arch == "arm64" { "macosx_14_0_arm64" } else { "macosx_13_0_x86_64" }
+        .Windows => if arch == "arm64" { "win_arm64" } else { "win_amd64" }
+        _ => if arch == "arm64" { "manylinux_2_17_aarch64" } else { "manylinux_2_17_x86_64" }
+    }
+}
+
+priv fn fs_exists_ok(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fs_list_ok(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    std.sys.Fs.list(path) catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn copy_if_exists(src: str, dst: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !fs_exists_ok(src) { return false }
+    let data = std.sys.Fs.read(src)?
+    std.sys.Fs.write(dst, data)?
+    true
+}
+
+/// Computes lowercase hex SHA-256 digest of a file using Blood's built-in `std.crypto.sha256`.
+pub fn sha256_file_hex(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    sha256_bytes_hex(data.view_of())
+}
+
+/// Computes lowercase hex SHA-256 digest of raw bytes.
+pub fn sha256_bytes_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let hex_digits = "0123456789abcdef"
+    let b = std.text.Builder.new()
+    for i in 0..32 {
+        let v = digest[i]
+        let hi = (v >> 4).to_u64()
+        let lo = (v & 0x0Fu8).to_u64()
+        b.push_byte(hex_digits.byte(hi))
+        b.push_byte(hex_digits.byte(lo))
+    }
+    b.finish()
+}
+
+/// Encodes bytes as unpadded URL-safe Base64 (RFC 4648 §5, used for Python PEP 427 wheel RECORD hashes).
+pub fn base64url_nopad(data: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    let n = data.len
+    while i < n {
+        let b0 = data[i].to_u64()
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { data[i + 1].to_u64() } else { 0u64 }
+        let b2 = if has2 { data[i + 2].to_u64() } else { 0u64 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(alpha.byte((triple >> 18) & 63))
+        out.push_byte(alpha.byte((triple >> 12) & 63))
+        if has1 { out.push_byte(alpha.byte((triple >> 6) & 63)) }
+        if has2 { out.push_byte(alpha.byte(triple & 63)) }
+        i += 3
+    }
+    out.finish()
+}
+
+priv fn build_merged_env(overrides: Vec<(str, str)>) -> Option<Vec<str>> needs { std.sys.Env } {
+    if overrides.is_empty() { return .None }
+    let out: Vec<str> = []
+    let raw_vars = std.sys.Env.vars_bytes()
+    for entry in raw_vars {
+        let k = entry.key.to_str() catch { std.Malformed { .. } => continue }
+        let v = entry.value.to_str() catch { std.Malformed { .. } => continue }
+        let replaced = false
+        for ov in overrides {
+            if ov.0 == k { replaced = true }
+        }
+        if !replaced {
+            out.push("${k}=${v}")
+        }
+    }
+    for ov in overrides {
+        out.push("${ov.0}=${ov.1}")
+    }
+    .Some(out)
+}
+
+priv fn format_cmd_line(prog: str, args: Vec<str>, cwd: str, env_overrides: Vec<(str, str)>) -> str {
+    let b = std.text.Builder.new()
+    if !cwd.is_empty() { b.push_str("(cd ${cwd}) ") }
+    for ov in env_overrides { b.push_str("${ov.0}=${ov.1} ") }
+    b.push_str(prog)
+    for a in args {
+        b.push_str(" ")
+        b.push_str(a)
+    }
+    b.finish()
+}
+
+priv fn run_tool(
+    prog: str,
+    args: Vec<str>,
+    cwd: str,
+    env_overrides: Vec<(str, str)>,
+    dry_run: bool,
+    mut log_cmds: Vec<str>,
+) -> str
+    needs { std.sys.Env, std.sys.Process }
+    fails { PackError }
+{
+    let display = format_cmd_line(prog, args, cwd, env_overrides)
+    log_cmds.push(display.clone())
+    if dry_run { return "" }
+
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    if !env_overrides.is_empty() {
+        cmd.env = build_merged_env(env_overrides)
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail PackError { step: prog.clone(), message: "failed to spawn '${prog}': ${std.text.show(e)}" }
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                let err_detail = if !out.stderr.trim().is_empty() { out.stderr.trim().clone() } else { out.stdout.trim().clone() }
+                fail PackError { step: prog.clone(), message: "command exited with code ${code}: ${display}\n${err_detail}" }
+            }
+            out.stdout
+        }
+        .Signal { number } => {
+            fail PackError { step: prog.clone(), message: "command killed by signal ${number}: ${display}" }
+        }
+        .Unknown => {
+            fail PackError { step: prog.clone(), message: "command exited with unknown status: ${display}" }
+        }
+    }
+}

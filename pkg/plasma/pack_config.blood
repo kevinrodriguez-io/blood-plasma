@@ -1,0 +1,619 @@
+namespace plasma
+
+/// Error returned when `plasma.toml` contains malformed syntax or invalid configuration values.
+@derive(Eq, Show)
+pub struct PackConfigError {
+    pub path: str
+    pub line: u64
+    pub message: str
+}
+
+/// Basic metadata extracted from a Blood `package.blood` manifest.
+@derive(Eq, Show)
+pub struct PackageBloodMeta {
+    pub name: str = ""
+    pub version: str = ""
+}
+
+/// Configuration for `plasma pack apple` (XCFramework + SwiftPM binary target).
+@derive(Eq, Show, std.Json)
+pub struct ApplePackConfig {
+    pub slices: Vec<str> = []
+    pub rt_prefix: str = ""
+    pub xcframework_name: str = ""
+    pub sign_identity: str = ""
+    pub zip_xcframework: bool = false
+    pub remote_url: str = ""
+    pub min_macos: str = ".v15"
+    pub min_ios: str = ".v17"
+    pub min_visionos: str = ".v1"
+}
+
+/// Configuration for `plasma pack web` (WASM32 + npm package + optional Component Model).
+@derive(Eq, Show, std.Json)
+pub struct WebPackConfig {
+    pub npm_name: str = ""
+    pub wasm_opt: bool = true
+    pub wasm_opt_level: str = "-Oz"
+    pub component: bool = false
+    pub wasm_ld: str = ""
+}
+
+/// Configuration for `plasma pack android` (jniLibs + AAR + Maven metadata + Panama FFM).
+@derive(Eq, Show, std.Json)
+pub struct AndroidPackConfig {
+    pub abis: Vec<str> = []
+    pub min_sdk: u32 = 24
+    pub compile_sdk: u32 = 35
+    pub maven_group: str = ""
+    pub maven_artifact: str = ""
+    pub android_namespace: str = ""
+    pub ndk_path: str = ""
+    pub java_home: str = ""
+    pub include_panama: bool = true
+    pub include_jvm_host: bool = false
+}
+
+/// Configuration for `plasma pack kmp` (commonMain + androidMain + jvmMain + iosMain cinterop).
+@derive(Eq, Show, std.Json)
+pub struct KmpPackConfig {
+    pub maven_group: str = ""
+    pub maven_artifact: str = ""
+    pub android_abis: Vec<str> = []
+    pub ios_slices: Vec<str> = []
+    pub include_panama: bool = true
+}
+
+/// Configuration for `plasma pack python` (CPython abi3 C-extension + .pyi + wheel).
+@derive(Eq, Show, std.Json)
+pub struct PythonPackConfig {
+    pub dist_name: str = ""
+    pub backend: str = "abi3"
+    pub python_min: str = ">=3.11"
+    pub build_wheel: bool = true
+}
+
+/// Configuration for `plasma pack rust` (Cargo crate + build.rs).
+@derive(Eq, Show, std.Json)
+pub struct RustPackConfig {
+    pub crate_name: str = ""
+    pub edition: str = "2021"
+    pub link_kind: str = "dylib"
+}
+
+/// Configuration for `plasma pack go` (go.mod + cgo or cgo-free purego backend).
+@derive(Eq, Show, std.Json)
+pub struct GoPackConfig {
+    pub module_path: str = ""
+    pub purego: bool = false
+    pub purego_version: str = "v0.8.4"
+}
+
+/// Configuration for `plasma pack csharp` (.csproj + NuGet .nupkg + runtimes/<rid>/native).
+@derive(Eq, Show, std.Json)
+pub struct CSharpPackConfig {
+    pub package_id: str = ""
+    pub target_framework: str = "net9.0"
+    pub rid: str = ""
+    pub pack_nupkg: bool = true
+}
+
+/// Configuration for `plasma pack cpp` (CMakeLists.txt + find_package config).
+@derive(Eq, Show, std.Json)
+pub struct CppPackConfig {
+    pub cmake_package: str = ""
+    pub cxx_standard: str = "20"
+    pub link_kind: str = "shared"
+}
+
+/// Unified packaging configuration merged from defaults -> `package.blood` -> `plasma.toml` -> CLI flags.
+@derive(Eq, Show, std.Json)
+pub struct PackConfig {
+    pub blood_package: str = ""
+    pub version: str = "0.1.0"
+    pub source_path: str = ""
+    pub out_dir: str = ""
+    pub release: bool = true
+    pub opt_level: str = ""
+    pub strip: bool = false
+    pub dry_run: bool = false
+    pub skip_build: bool = false
+    pub blood_bin: str = ""
+    pub apple: ApplePackConfig
+    pub web: WebPackConfig
+    pub android: AndroidPackConfig
+    pub kmp: KmpPackConfig
+    pub python: PythonPackConfig
+    pub rust: RustPackConfig
+    pub go: GoPackConfig
+    pub csharp: CSharpPackConfig
+    pub cpp: CppPackConfig
+}
+
+/// Constructs a `PackConfig` populated with sensible defaults for `c`.
+pub fn PackConfig.defaults_for(c: Contract) -> PackConfig {
+    let pfx = to_snake(c.module_name)
+    let mod_pascal = to_pascal(c.module_name)
+    let mod_kebab = to_kebab(c.module_name)
+    let ver = if c.version.is_empty() { "0.1.0" } else { c.version.clone() }
+    PackConfig {
+        blood_package: pfx.clone()
+        version: ver
+        apple: ApplePackConfig {
+            slices: ["macos-arm64", "ios-arm64", "ios-sim-arm64", "visionos-arm64", "visionos-sim-arm64"]
+            rt_prefix: pfx.clone()
+            xcframework_name: "${mod_pascal}Plasma"
+        }
+        web: WebPackConfig {
+            npm_name: "@blood/${mod_kebab}-plasma"
+        }
+        android: AndroidPackConfig {
+            abis: ["arm64-v8a"]
+            maven_group: "blood.${pfx}"
+            maven_artifact: "${mod_kebab}-plasma"
+            android_namespace: "blood.${pfx}"
+        }
+        kmp: KmpPackConfig {
+            maven_group: "blood.${pfx}"
+            maven_artifact: "${mod_kebab}-plasma-kmp"
+            android_abis: ["arm64-v8a"]
+            ios_slices: ["ios-arm64", "ios-sim-arm64"]
+        }
+        python: PythonPackConfig {
+            dist_name: "${mod_kebab}-plasma"
+        }
+        rust: RustPackConfig {
+            crate_name: "${mod_kebab}-plasma"
+        }
+        go: GoPackConfig {
+            module_path: "blood.local/${pfx}"
+        }
+        csharp: CSharpPackConfig {
+            package_id: "Blood.${mod_pascal}Plasma"
+        }
+        cpp: CppPackConfig {
+            cmake_package: "${mod_pascal}Plasma"
+        }
+    }
+}
+
+/// Extracts `name` and `version` string fields from a Blood `package.blood` manifest.
+pub fn parse_package_blood_meta(text: str) -> PackageBloodMeta {
+    let meta = PackageBloodMeta {}
+    let lines = text.split("\n")
+    let in_package = false
+    let brace_depth: i64 = 0
+    for raw_ln in lines {
+        let ln = strip_blood_line_comment(raw_ln).trim().clone()
+        if ln.is_empty() { continue }
+        if !in_package && ln.starts_with("Package") {
+            in_package = true
+        }
+        if in_package {
+            // Only read top-level fields of Package { ... } (depth == 1), not nested Dep { name: ... }
+            if brace_depth == 1 {
+                if ln.starts_with("name:") {
+                    let v = unquote_manifest_str(ln[5..ln.len()].trim())
+                    if !v.is_empty() { meta.name = v }
+                } else if ln.starts_with("version:") {
+                    let v = unquote_manifest_str(ln[8..ln.len()].trim())
+                    if !v.is_empty() { meta.version = v }
+                }
+            }
+            let in_str = false
+            let esc = false
+            for i in 0..ln.len() {
+                let b = ln.byte(i)
+                if in_str {
+                    if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_str = false }
+                } else if b == '"' {
+                    in_str = true
+                } else if b == '{' {
+                    brace_depth += 1
+                } else if b == '}' {
+                    brace_depth -= 1
+                }
+            }
+        }
+    }
+    meta
+}
+
+priv fn strip_blood_line_comment(s: str) -> str {
+    let in_str = false
+    let esc = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_str {
+            if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_str = false }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '/' && i + 1 < s.len() && s.byte(i + 1) == '/' {
+            return s[0..i].clone()
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+priv fn unquote_manifest_str(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.ends_with(",") && s.len() > 1 {
+        s = s[0..s.len() - 1].trim().clone()
+    }
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        return s[1..s.len() - 1].clone()
+    }
+    ""
+}
+
+/// Parses a `plasma.toml` configuration file and overlays its settings onto `cfg`.
+/// Supports `[package]`, `[pack]`, and per-platform `[pack.<target>]` tables,
+/// `#` comments, strings, booleans, integers, and single/multi-line string arrays.
+pub fn parse_plasma_toml(text: str, path: str, mut cfg: PackConfig) fails { PackConfigError } {
+    let lines = text.split("\n")
+    let section = ""
+    let line_idx: u64 = 0
+    while line_idx < lines.len() {
+        let line_no = line_idx + 1
+        let raw = strip_toml_comment(lines[line_idx]).trim().clone()
+        line_idx += 1
+        if raw.is_empty() { continue }
+
+        if raw.starts_with("[") {
+            if !raw.ends_with("]") {
+                fail PackConfigError { path: path.clone(), line: line_no, message: "unterminated TOML table header" }
+            }
+            section = raw[1..raw.len() - 1].trim().clone()
+            continue
+        }
+
+        let eq_pos = find_byte_unquoted(raw, '=')
+        if eq_pos < 0 {
+            fail PackConfigError { path: path.clone(), line: line_no, message: "expected 'key = value' entry" }
+        }
+        let eq_u = eq_pos.to_u64()
+        let key = raw[0..eq_u].trim().clone()
+        let val = raw[eq_u + 1..raw.len()].trim().clone()
+
+        // Support multi-line arrays `[ ... ]`
+        if val.starts_with("[") && !val.ends_with("]") {
+            let acc = std.text.Builder.new()
+            acc.push_str(val)
+            let closed = false
+            while line_idx < lines.len() {
+                let next_part = strip_toml_comment(lines[line_idx]).trim().clone()
+                line_idx += 1
+                if next_part.is_empty() { continue }
+                acc.push_str(" ")
+                acc.push_str(next_part)
+                if next_part.ends_with("]") {
+                    closed = true
+                    break
+                }
+            }
+            if !closed {
+                fail PackConfigError { path: path.clone(), line: line_no, message: "unterminated TOML array for '${key}'" }
+            }
+            val = acc.finish()
+        }
+
+        apply_toml_kv(section, key, val, path, line_no, mut cfg)?
+    }
+}
+
+priv fn apply_toml_kv(section: str, key: str, val: str, path: str, line_no: u64, mut cfg: PackConfig) fails { PackConfigError } {
+    if section == "" || section == "package" || section == "pack" {
+        if key == "package" || key == "blood_package" || key == "name" {
+            cfg.blood_package = parse_toml_str(val, path, line_no)?
+            return
+        }
+        if key == "version" {
+            cfg.version = parse_toml_str(val, path, line_no)?
+            return
+        }
+        if key == "source" || key == "source_path" {
+            cfg.source_path = parse_toml_str(val, path, line_no)?
+            return
+        }
+        if key == "out_dir" || key == "out" {
+            cfg.out_dir = parse_toml_str(val, path, line_no)?
+            return
+        }
+        if key == "release" {
+            cfg.release = parse_toml_bool(val, path, line_no)?
+            return
+        }
+        if key == "profile" {
+            let p = parse_toml_str(val, path, line_no)?
+            cfg.release = p != "dev" && p != "debug"
+            return
+        }
+        if key == "opt_level" || key == "opt" {
+            cfg.opt_level = parse_toml_str(val, path, line_no)?
+            return
+        }
+        if key == "strip" {
+            cfg.strip = parse_toml_bool(val, path, line_no)?
+            return
+        }
+        if key == "blood_bin" {
+            cfg.blood_bin = parse_toml_str(val, path, line_no)?
+            return
+        }
+        return
+    }
+
+    if section == "pack.apple" || section == "apple" {
+        if key == "slices" || key == "targets" { cfg.apple.slices = parse_toml_str_array(val, path, line_no)?; return }
+        if key == "rt_prefix" { cfg.apple.rt_prefix = parse_toml_str(val, path, line_no)?; return }
+        if key == "xcframework_name" || key == "name" { cfg.apple.xcframework_name = parse_toml_str(val, path, line_no)?; return }
+        if key == "sign_identity" || key == "sign" { cfg.apple.sign_identity = parse_toml_str(val, path, line_no)?; return }
+        if key == "zip" || key == "zip_xcframework" { cfg.apple.zip_xcframework = parse_toml_bool(val, path, line_no)?; return }
+        if key == "remote_url" { cfg.apple.remote_url = parse_toml_str(val, path, line_no)?; return }
+        if key == "min_macos" { cfg.apple.min_macos = parse_toml_str(val, path, line_no)?; return }
+        if key == "min_ios" { cfg.apple.min_ios = parse_toml_str(val, path, line_no)?; return }
+        if key == "min_visionos" { cfg.apple.min_visionos = parse_toml_str(val, path, line_no)?; return }
+        return
+    }
+
+    if section == "pack.web" || section == "web" {
+        if key == "npm_name" || key == "name" { cfg.web.npm_name = parse_toml_str(val, path, line_no)?; return }
+        if key == "wasm_opt" { cfg.web.wasm_opt = parse_toml_bool(val, path, line_no)?; return }
+        if key == "wasm_opt_level" { cfg.web.wasm_opt_level = parse_toml_str(val, path, line_no)?; return }
+        if key == "component" { cfg.web.component = parse_toml_bool(val, path, line_no)?; return }
+        if key == "wasm_ld" { cfg.web.wasm_ld = parse_toml_str(val, path, line_no)?; return }
+        return
+    }
+
+    if section == "pack.android" || section == "android" {
+        if key == "abis" { cfg.android.abis = parse_toml_str_array(val, path, line_no)?; return }
+        if key == "min_sdk" { cfg.android.min_sdk = parse_toml_u32(val, path, line_no)?; return }
+        if key == "compile_sdk" { cfg.android.compile_sdk = parse_toml_u32(val, path, line_no)?; return }
+        if key == "maven_group" || key == "group" { cfg.android.maven_group = parse_toml_str(val, path, line_no)?; return }
+        if key == "maven_artifact" || key == "artifact" { cfg.android.maven_artifact = parse_toml_str(val, path, line_no)?; return }
+        if key == "namespace" || key == "android_namespace" { cfg.android.android_namespace = parse_toml_str(val, path, line_no)?; return }
+        if key == "ndk_path" { cfg.android.ndk_path = parse_toml_str(val, path, line_no)?; return }
+        if key == "java_home" { cfg.android.java_home = parse_toml_str(val, path, line_no)?; return }
+        if key == "include_panama" || key == "panama" { cfg.android.include_panama = parse_toml_bool(val, path, line_no)?; return }
+        if key == "include_jvm_host" { cfg.android.include_jvm_host = parse_toml_bool(val, path, line_no)?; return }
+        return
+    }
+
+    if section == "pack.kmp" || section == "kmp" {
+        if key == "maven_group" || key == "group" { cfg.kmp.maven_group = parse_toml_str(val, path, line_no)?; return }
+        if key == "maven_artifact" || key == "artifact" { cfg.kmp.maven_artifact = parse_toml_str(val, path, line_no)?; return }
+        if key == "android_abis" || key == "abis" { cfg.kmp.android_abis = parse_toml_str_array(val, path, line_no)?; return }
+        if key == "ios_slices" { cfg.kmp.ios_slices = parse_toml_str_array(val, path, line_no)?; return }
+        if key == "include_panama" || key == "panama" { cfg.kmp.include_panama = parse_toml_bool(val, path, line_no)?; return }
+        return
+    }
+
+    if section == "pack.python" || section == "python" {
+        if key == "dist_name" || key == "name" { cfg.python.dist_name = parse_toml_str(val, path, line_no)?; return }
+        if key == "backend" { cfg.python.backend = parse_toml_str(val, path, line_no)?; return }
+        if key == "python_min" || key == "requires_python" { cfg.python.python_min = parse_toml_str(val, path, line_no)?; return }
+        if key == "build_wheel" || key == "wheel" { cfg.python.build_wheel = parse_toml_bool(val, path, line_no)?; return }
+        return
+    }
+
+    if section == "pack.rust" || section == "rust" {
+        if key == "crate_name" || key == "name" { cfg.rust.crate_name = parse_toml_str(val, path, line_no)?; return }
+        if key == "edition" { cfg.rust.edition = parse_toml_str(val, path, line_no)?; return }
+        if key == "link_kind" || key == "link" { cfg.rust.link_kind = parse_toml_str(val, path, line_no)?; return }
+        return
+    }
+
+    if section == "pack.go" || section == "go" {
+        if key == "module_path" || key == "module" { cfg.go.module_path = parse_toml_str(val, path, line_no)?; return }
+        if key == "purego" { cfg.go.purego = parse_toml_bool(val, path, line_no)?; return }
+        if key == "purego_version" { cfg.go.purego_version = parse_toml_str(val, path, line_no)?; return }
+        return
+    }
+
+    if section == "pack.csharp" || section == "csharp" {
+        if key == "package_id" || key == "name" { cfg.csharp.package_id = parse_toml_str(val, path, line_no)?; return }
+        if key == "target_framework" || key == "tfm" { cfg.csharp.target_framework = parse_toml_str(val, path, line_no)?; return }
+        if key == "rid" { cfg.csharp.rid = parse_toml_str(val, path, line_no)?; return }
+        if key == "pack_nupkg" || key == "nupkg" { cfg.csharp.pack_nupkg = parse_toml_bool(val, path, line_no)?; return }
+        return
+    }
+
+    if section == "pack.cpp" || section == "cpp" {
+        if key == "cmake_package" || key == "name" { cfg.cpp.cmake_package = parse_toml_str(val, path, line_no)?; return }
+        if key == "cxx_standard" || key == "standard" { cfg.cpp.cxx_standard = parse_toml_str(val, path, line_no)?; return }
+        if key == "link_kind" || key == "link" { cfg.cpp.link_kind = parse_toml_str(val, path, line_no)?; return }
+        return
+    }
+}
+
+priv fn strip_toml_comment(s: str) -> str {
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if in_dq {
+            if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_dq = false }
+        } else if in_sq {
+            if b == '\'' { in_sq = false }
+        } else if b == '"' {
+            in_dq = true
+        } else if b == '\'' {
+            in_sq = true
+        } else if b == '#' {
+            return s[0..i].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn find_byte_unquoted(s: str, target: u8) -> i64 {
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if in_dq {
+            if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_dq = false }
+        } else if in_sq {
+            if b == '\'' { in_sq = false }
+        } else if b == '"' {
+            in_dq = true
+        } else if b == '\'' {
+            in_sq = true
+        } else if b == target {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn parse_toml_str(val: str, path: str, line_no: u64) -> str fails { PackConfigError } {
+    let s = val.trim().clone()
+    if s.len() >= 2 && s.byte(0) == '\'' && s.byte(s.len() - 1) == '\'' {
+        return s[1..s.len() - 1].clone()
+    }
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        let out = std.text.Builder.new()
+        let i: u64 = 1
+        let end = s.len() - 1
+        while i < end {
+            let b = s.byte(i)
+            if b == '\\' && i + 1 < end {
+                let n = s.byte(i + 1)
+                if n == 'n' { out.push_byte('\n') }
+                else if n == 't' { out.push_byte('\t') }
+                else if n == 'r' { out.push_byte('\r') }
+                else if n == '"' { out.push_byte('"') }
+                else if n == '\\' { out.push_byte('\\') }
+                else { out.push_byte(n) }
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        return out.finish()
+    }
+    fail PackConfigError { path: path.clone(), line: line_no, message: "expected quoted string, got '${s}'" }
+}
+
+priv fn parse_toml_bool(val: str, path: str, line_no: u64) -> bool fails { PackConfigError } {
+    let s = val.trim().clone()
+    if s == "true" { return true }
+    if s == "false" { return false }
+    fail PackConfigError { path: path.clone(), line: line_no, message: "expected boolean true/false, got '${s}'" }
+}
+
+priv fn parse_toml_u32(val: str, path: str, line_no: u64) -> u32 fails { PackConfigError } {
+    let s = val.trim().clone()
+    if s.is_empty() {
+        fail PackConfigError { path: path.clone(), line: line_no, message: "expected integer, got empty value" }
+    }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '_' { continue }
+        if b < '0' || b > '9' {
+            fail PackConfigError { path: path.clone(), line: line_no, message: "invalid integer '${s}'" }
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc > 4294967295 {
+            fail PackConfigError { path: path.clone(), line: line_no, message: "integer out of u32 range '${s}'" }
+        }
+    }
+    acc.to_u32()
+}
+
+priv fn parse_toml_str_array(val: str, path: str, line_no: u64) -> Vec<str> fails { PackConfigError } {
+    let s = val.trim().clone()
+    if s.len() < 2 || !s.starts_with("[") || !s.ends_with("]") {
+        fail PackConfigError { path: path.clone(), line: line_no, message: "expected TOML array [...]" }
+    }
+    let inner = s[1..s.len() - 1].trim().clone()
+    let out: Vec<str> = []
+    if inner.is_empty() { return out }
+    let start: u64 = 0
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if in_dq {
+            if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_dq = false }
+        } else if in_sq {
+            if b == '\'' { in_sq = false }
+        } else if b == '"' {
+            in_dq = true
+        } else if b == '\'' {
+            in_sq = true
+        } else if b == ',' {
+            let item = inner[start..i].trim().clone()
+            if !item.is_empty() {
+                out.push(parse_toml_str(item, path, line_no)?)
+            }
+            start = i + 1
+        }
+    }
+    let tail = inner[start..inner.len()].trim().clone()
+    if !tail.is_empty() {
+        out.push(parse_toml_str(tail, path, line_no)?)
+    }
+    out
+}
+
+/// Discovers and merges `package.blood` metadata and optional `plasma.toml` config for `source_path`.
+pub fn load_pack_config(source_path: str, explicit_config: str, c: Contract)
+    -> PackConfig
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, PackConfigError }
+{
+    let cfg = PackConfig.defaults_for(c)
+    cfg.source_path = source_path.clone()
+
+    let base_dir = source_dir_of(source_path)
+    // 1. Auto-read `package.blood` beside source_path for canonical Blood package name & version
+    let pkg_manifest = std.path.join(base_dir, "package.blood")
+    let pkg_exists = std.sys.Fs.exists(pkg_manifest) catch { std.sys.IoError { .. } => false }
+    if pkg_exists {
+        let txt = std.sys.Fs.read_text(pkg_manifest)?
+        let meta = parse_package_blood_meta(txt)
+        if !meta.name.is_empty() { cfg.blood_package = meta.name }
+        if !meta.version.is_empty() { cfg.version = meta.version }
+    }
+
+    // 2. Load explicit `--config` or auto-discovered `<pkg_dir>/plasma.toml` / `./plasma.toml`
+    let toml_path = ""
+    if !explicit_config.is_empty() {
+        toml_path = explicit_config.clone()
+    } else {
+        let local_toml = std.path.join(base_dir, "plasma.toml")
+        let local_ok = std.sys.Fs.exists(local_toml) catch { std.sys.IoError { .. } => false }
+        if local_ok {
+            toml_path = local_toml
+        } else {
+            let root_ok = std.sys.Fs.exists("plasma.toml") catch { std.sys.IoError { .. } => false }
+            if root_ok { toml_path = "plasma.toml" }
+        }
+    }
+
+    if !toml_path.is_empty() {
+        let toml_txt = std.sys.Fs.read_text(toml_path)?
+        parse_plasma_toml(toml_txt, toml_path, mut cfg)?
+    }
+
+    cfg
+}
+
+priv fn source_dir_of(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "." }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => {
+            return std.path.parent(path) catch { std.NotFound { .. } => "." }
+        }
+    }
+    if st.kind == .Dir { return path.clone() }
+    std.path.parent(path) catch { std.NotFound { .. } => "." }
+}

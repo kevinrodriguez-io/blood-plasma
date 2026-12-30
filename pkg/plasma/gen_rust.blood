@@ -80,7 +80,7 @@ fn call_wire<F>(f: F) -> Vec<u8> where F: FnOnce(*mut u8, usize, *mut u64, *mut 
         if spill != 0 { unsafe { ffi::{{pfx}}_buf_free(spill); } }
         panic!("plasma FFI status error: {}", st);
     }
-    let trap = unsafe { ffi::blood_last_trap_code() };
+    let trap = unsafe { ffi::{{rt_prefix}}_last_trap_code() };
     if trap != 0 {
         if spill != 0 { unsafe { ffi::{{pfx}}_buf_free(spill); } }
         panic!("plasma Blood trap (code {})", trap);
@@ -391,8 +391,15 @@ impl Drop for {{obj}} {
 /// Generates safe, idiomatic Rust bindings (`lib.rs`) with `#[repr(C)]` zero-copy POD structs,
 /// `&[T]` slice fast paths, RAII `Drop` handles, and `Result<T, E>` from Blood `fails { E }`.
 pub fn gen_rust(c: Contract) -> str {
+    gen_rust_with_rt_prefix(c, "blood")
+}
+
+/// Generates safe Rust bindings targeting a custom Blood `--rt-prefix` (for staticlib crates).
+pub fn gen_rust_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     let m = lower_contract(c)
     let vars = m.base_vars()
+    let eff_rt = if rt_prefix.is_empty() { "blood" } else { rt_prefix }
+    vars.insert("rt_prefix", eff_rt.clone())
     let w = CodeWriter.new("    ")
 
     w.emit_template(RUST_PREAMBLE_TMPL, vars)
@@ -456,7 +463,7 @@ pub fn gen_rust(c: Contract) -> str {
         w.close("};")
     }
     w.open("extern \"C\" {")
-    w.line("pub fn blood_last_trap_code() -> i32;")
+    w.line("pub fn ${eff_rt}_last_trap_code() -> i32;")
     w.line("pub fn ${m.sym_abi_hash}() -> u64;")
     w.line("pub fn ${m.sym_wire_version}() -> u32;")
     w.line("pub fn ${m.sym_buf_drain}(handle: u64, dst_ptr: *mut u8, dst_len: usize) -> u64;")

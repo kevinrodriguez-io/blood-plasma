@@ -42,7 +42,7 @@ pub fn summarize_samples(samples: [MetricSample]) -> f64 { /* ... */ }
 
 - [workspace.blood](workspace.blood) — Blood workspace root
 - [pkg/plasma_rt/](pkg/plasma_rt/) — Zero-`std.Unsafe` Blood FFI runtime (`WireWriter`, zero-copy `WireCursor`, dual-path `finish_out`/`drain_spill`, `std.hot` handles, `EventStream`, 64-bit FNV-1a `AbiHasher`, native `@deriver` traits)
-- [pkg/plasma/](pkg/plasma/) — Self-hosted Pure Blood compiler & CLI (`inspect`, `generate`, `check-abi`), IR (`@derive(std.Json)`), Blood parser, WIT emitter, Blood scaffolding generator, and all 9 target backends
+- [pkg/plasma/](pkg/plasma/) — Self-hosted Pure Blood compiler & CLI (`inspect`, `generate`, `pack`, `check-abi`), IR (`@derive(std.Json)`), Blood parser, WIT emitter, Blood scaffolding generator, all 9 target backends (+ JDK 22+ Panama FFM, CPython `abi3`, and cgo-free Go `purego`), and native ecosystem packagers (`plasma pack`)
 - [examples/ledger/](examples/ledger/) — Showcase Blood library verified live across C11, C++23, Rust, Swift 6/SwiftUI, Python 3, Go, JVM/Kotlin JNI, and Node TypeScript ([scripts/verify_all.sh](scripts/verify_all.sh))
 - [apps/pulse/](apps/pulse/) — **5-Runtime Proof of Fire**: one shared Blood core (`apps/pulse/core`) compiled to native arm64 `.dylib` + `101 KB` zero-import `wasm32` `.wasm`, powering a **Node.js WASM server**, **Browser WASM Web app**, **Swift 6 / SwiftUI client**, **Kotlin / Compose + JNI client**, and **Rust native worker** ([apps/pulse/run_proof_of_fire.sh](apps/pulse/run_proof_of_fire.sh))
 
@@ -79,4 +79,16 @@ sh scripts/verify_all.sh
 blood build pulse_core --emit cdylib -o target/libpulse_plasma.dylib
 blood build pulse_core --target wasm32-unknown-unknown --emit cdylib -o target/pulse_plasma.wasm
 sh apps/pulse/run_proof_of_fire.sh
+
+# 5. One-command native ecosystem packaging (`plasma pack`)
+./target/plasma pack apple examples/ledger --out dist/apple --zip
+./target/plasma pack web examples/ledger --out dist/web
+./target/plasma pack android examples/ledger --out dist/android
+./target/plasma pack kmp examples/ledger --out dist/kmp
+./target/plasma pack python examples/ledger --out dist/python
+./target/plasma pack rust examples/ledger --out dist/rust
+./target/plasma pack go examples/ledger --out dist/go          # or add --purego for CGO_ENABLED=0
+./target/plasma pack csharp examples/ledger --out dist/csharp
+./target/plasma pack cpp examples/ledger --out dist/cpp
+sh scripts/verify_pack.sh
 ```

@@ -178,6 +178,12 @@ return C.PLASMA_STATUS_OK
 /// - Compact `encoding/binary.LittleEndian` PWF v1 codec + `[4096]byte` stack scratch
 /// - Idiomatic `(T, error)` returns mapped from Blood `fails { E }` + `io.Closer` handles
 pub fn gen_go(c: Contract) -> str {
+    gen_go_with_cgo(c, "")
+}
+
+/// Generates idiomatic Go bindings (`<module>.go`) with optional extra `#cgo` directives
+/// (e.g. `#cgo LDFLAGS: -L${SRCDIR}/native -l<pfx>_plasma` for `plasma pack go`).
+pub fn gen_go_with_cgo(c: Contract, cgo_directives: str) -> str {
     let m = lower_contract(c)
     let vars = m.base_vars()
     let w = CodeWriter.new("\t")
@@ -187,6 +193,9 @@ pub fn gen_go(c: Contract) -> str {
     w.line("package ${m.pfx}")
     w.blank()
     w.line("/*")
+    if !cgo_directives.is_empty() {
+        w.emit_lines(cgo_directives)
+    }
     w.line("#include \"${m.pfx}.h\"")
     if m.has_services {
         w.line("#include <string.h>")

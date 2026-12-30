@@ -74,9 +74,9 @@ inline std::vector<uint8_t> call_wire(Call &&fn) {
         if (spill != 0) {{pfx}}_buf_free(spill);
         throw std::runtime_error("plasma FFI call failed with status " + std::to_string(st));
     }
-    if (::blood_last_trap_code() != 0) {
+    if (::{{rt_prefix}}_last_trap_code() != 0) {
         if (spill != 0) {{pfx}}_buf_free(spill);
-        const char *msg = ::blood_last_trap_msg();
+        const char *msg = ::{{rt_prefix}}_last_trap_msg();
         throw std::runtime_error(std::string("plasma Blood trap: ") + (msg ? msg : "unknown"));
     }
     if (spill == 0) {
@@ -275,8 +275,15 @@ public:
 /// over `<module>.h` with RAII move-only handles, `std::span`, `std::string_view`,
 /// `std::variant`, `std::expected` (when C++23 is enabled), and zero-copy Tier 1 structs.
 pub fn gen_cpp(c: Contract) -> str {
+    gen_cpp_with_rt_prefix(c, "blood")
+}
+
+/// Generates a C++20/23 header-only wrapper targeting a custom Blood `--rt-prefix`.
+pub fn gen_cpp_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     let m = lower_contract(c)
     let vars = m.base_vars()
+    let eff_rt = if rt_prefix.is_empty() { "blood" } else { rt_prefix }
+    vars.insert("rt_prefix", eff_rt.clone())
     let w = CodeWriter.new("    ")
 
     w.emit_template(CPP_PREAMBLE_AND_RUNTIME, vars)
