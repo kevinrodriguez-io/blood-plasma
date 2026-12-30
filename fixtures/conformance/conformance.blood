@@ -1,0 +1,271 @@
+namespace conformance
+
+/// C-style `@repr(u32)` enum passed directly in registers & Blittable structs.
+@repr(u32) @derive(Copy, Eq, Show, plasma_rt.Data)
+pub enum Priority {
+    Low
+    Normal
+    High
+    Critical
+}
+
+/// All numeric primitives + C-style enum in a Tier-1 `@repr(C)` Blittable struct
+/// (exercises every integer width, signed/unsigned extremes, IEEE-754 floats, and C11 padding).
+@repr(C) @derive(Copy, Eq, Show, plasma_rt.Data)
+pub struct NumericExtremes {
+    pub v_i8: i8
+    pub v_u8: u8
+    pub v_i16: i16
+    pub v_u16: u16
+    pub v_i32: i32
+    pub v_u32: u32
+    pub v_i64: i64
+    pub v_u64: u64
+    pub v_f32: f32
+    pub v_f64: f64
+    pub priority: Priority
+}
+
+/// Overaligned `@repr(C) @align(16)` struct verifying cross-language alignment proofs.
+@repr(C) @align(16) @derive(Copy, Eq, Show, plasma_rt.Data)
+pub struct Aligned16 {
+    pub id: u64
+    pub weight: f64
+}
+
+/// Nested `@repr(C)` struct containing an overaligned `@align(16)` inner struct
+/// (32 bytes, align 16, inner at offset 16).
+@repr(C) @derive(Copy, Eq, Show, plasma_rt.Data)
+pub struct OuterPadded {
+    pub tag: u8
+    pub inner: Aligned16
+}
+
+/// Rich Tier-2 Wire leaf record containing Unicode strings, f64, and NUL-bearing byte slices.
+@derive(Eq, Show, plasma_rt.Data)
+pub struct InnerLeaf {
+    pub label: str
+    pub weight: f64
+    pub raw: Vec<u8>
+}
+
+/// Tagged payload enum with unit, numeric, IEEE-754 float, Unicode/bytes, and nested record variants.
+@derive(Eq, Show, plasma_rt.Data)
+pub enum PayloadEnum {
+    Empty
+    IntPair { lo: i64, hi: u64 }
+    FloatSpecial { f32v: f32, f64v: f64 }
+    TextBlob { text: str, bytes: Vec<u8> }
+    Nested { leaf: InnerLeaf, priority: Priority }
+}
+
+/// Deeply nested Wire structure exercising `Option<Vec<Map<str, PayloadEnum>>>`.
+@derive(Eq, Show, plasma_rt.Data)
+pub struct NestedEnvelope {
+    pub data: Option<Vec<Map<str, PayloadEnum>>>
+    pub memo: Option<str>
+    pub flag: bool
+}
+
+/// Typed Blood error enum with both unit and payload variants.
+@derive(Eq, Show, plasma_rt.Error)
+pub enum ConformanceError {
+    NegativeInput { value: i64 }
+    EmptyKey
+    Overflow { detail: str }
+}
+
+/// Stateful cross-thread Blood object for double-close, use-after-close,
+/// concurrent multi-threaded access, and leak-check conformance tests.
+@derive(plasma_rt.Object)
+pub struct StressCounter {
+    priv name: str
+    priv count: i64
+    priv notes: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// 1. Tier 0 Numeric Extremes & Direct Scalars
+// ---------------------------------------------------------------------------
+
+@derive(plasma_rt.Export)
+pub fn echo_bool(v: bool) -> bool { v }
+
+@derive(plasma_rt.Export)
+pub fn echo_i8(v: i8) -> i8 { v }
+
+@derive(plasma_rt.Export)
+pub fn echo_u8(v: u8) -> u8 { v }
+
+@derive(plasma_rt.Export)
+pub fn echo_i16(v: i16) -> i16 { v }
+
+@derive(plasma_rt.Export)
+pub fn echo_u16(v: u16) -> u16 { v }
+
+@derive(plasma_rt.Export)
+pub fn echo_i32(v: i32) -> i32 { v }
+
+@derive(plasma_rt.Export)
+pub fn echo_u32(v: u32) -> u32 { v }
+
+@derive(plasma_rt.Export)
+pub fn echo_i64(v: i64) -> i64 { v }
+
+@derive(plasma_rt.Export)
+pub fn echo_u64(v: u64) -> u64 { v }
+
+@derive(plasma_rt.Export)
+pub fn echo_f32(v: f32) -> f32 { v }
+
+@derive(plasma_rt.Export)
+pub fn echo_f64(v: f64) -> f64 { v }
+
+@derive(plasma_rt.Export)
+pub fn echo_priority(p: Priority) -> Priority { p }
+
+/// Exposes exact IEEE-754 bit pattern of an `f32` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals).
+@derive(plasma_rt.Export)
+pub fn f32_bits(v: f32) -> u32 { std.f32.to_bits(v) }
+
+/// Exposes exact IEEE-754 bit pattern of an `f64` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals).
+@derive(plasma_rt.Export)
+pub fn f64_bits(v: f64) -> u64 { std.f64.to_bits(v) }
+
+// ---------------------------------------------------------------------------
+// 2. Tier 1 Blittable POD Structs, Overalignment, & Multi-Slice Zero-Copy
+// ---------------------------------------------------------------------------
+
+@derive(plasma_rt.Export)
+pub fn echo_extremes(x: NumericExtremes) -> NumericExtremes { x }
+
+@derive(plasma_rt.Export)
+pub fn sum_outer_padded(xs: [OuterPadded]) -> f64 {
+    let acc: f64 = 0.0
+    for item in xs {
+        acc = acc + item.inner.weight + item.tag.to_f64()
+    }
+    acc
+}
+
+@derive(plasma_rt.Export)
+pub fn dot_f64_slices(a: [f64], b: [f64]) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc: f64 = 0.0
+    for i in 0..n {
+        acc = acc + (a[i] * b[i])
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 3. Tier 2 Unicode, NUL-Adjacent Bytes, and 64 KiB+ Spill Stress
+// ---------------------------------------------------------------------------
+
+@derive(plasma_rt.Export)
+pub fn echo_str(s: str) -> str { s.clone() }
+
+@derive(plasma_rt.Export)
+pub fn str_byte_len(s: str) -> u64 { s.len() }
+
+@derive(plasma_rt.Export)
+pub fn echo_bytes(data: Vec<u8>) -> Vec<u8> { data.clone() }
+
+/// Generates a large ASCII payload (`>= 65536` bytes) exercising the `std.hot` spill path.
+@derive(plasma_rt.Export)
+pub fn make_spill_str(byte_len: u32, fill_ascii: u8) -> str {
+    let ch: u8 = if fill_ascii >= 32 && fill_ascii <= 126 { fill_ascii } else { 88u8 }
+    let n = byte_len.to_u64()
+    let raw: Vec<u8> = Vec.filled(n, ch)
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Deeply Nested `Option<Vec<Map<str, PayloadEnum>>>` & Typed Errors
+// ---------------------------------------------------------------------------
+
+@derive(plasma_rt.Export)
+pub fn echo_envelope(env: NestedEnvelope) -> NestedEnvelope { env.clone() }
+
+@derive(plasma_rt.Export)
+pub fn validate_key(key: str, value: i64) -> str fails { ConformanceError } {
+    if key.is_empty() { fail .EmptyKey }
+    if value < 0 { fail .NegativeInput { value } }
+    if value > 1000000 { fail .Overflow { detail: "limit:${key}:${value}" } }
+    "${key}=${value}"
+}
+
+// ---------------------------------------------------------------------------
+// 5. Blood Trap Firewall Propagation (Direct & Wire)
+// ---------------------------------------------------------------------------
+
+/// `kind == 0` succeeds returning 42; `kind == 1` triggers `assert false`;
+/// `kind == 2` triggers checked signed integer overflow.
+@derive(plasma_rt.Export)
+pub fn trigger_trap_direct(kind: u32) -> i64 {
+    if kind == 1 {
+        assert false
+    }
+    if kind == 2 {
+        let big: i64 = 9223372036854775807i64
+        return big + 1i64
+    }
+    42
+}
+
+/// Wire-mode trap probe: `kind == 0` succeeds returning `"ok:<tag>"`; `kind != 0` traps.
+@derive(plasma_rt.Export)
+pub fn trigger_trap_wire(kind: u32, tag: str) -> str {
+    if kind != 0 {
+        assert false
+    }
+    "ok:${tag}"
+}
+
+// ---------------------------------------------------------------------------
+// 6. Object Lifecycle (Double-Close, Use-After-Close, Cross-Thread, Leaks)
+// ---------------------------------------------------------------------------
+
+@derive(plasma_rt.Export)
+pub fn StressCounter.new(name: str, initial: i64) -> StressCounter fails { ConformanceError } {
+    if name.is_empty() { fail .EmptyKey }
+    if initial < 0 { fail .NegativeInput { value: initial } }
+    StressCounter { name: name.clone(), count: initial, notes: [] }
+}
+
+@derive(plasma_rt.Export)
+pub fn StressCounter.value(c: StressCounter) -> i64 { c.count }
+
+@derive(plasma_rt.Export)
+pub fn StressCounter.add(mut c: StressCounter, delta: i64) -> i64 {
+    c.count += delta
+    c.count
+}
+
+@derive(plasma_rt.Export)
+pub fn StressCounter.checked_add(mut c: StressCounter, delta: i64) -> i64 fails { ConformanceError } {
+    if delta < 0 { fail .NegativeInput { value: delta } }
+    c.count += delta
+    c.count
+}
+
+@derive(plasma_rt.Export)
+pub fn StressCounter.label(c: StressCounter) -> str {
+    "${c.name}:${c.count}"
+}
+
+@derive(plasma_rt.Export)
+pub fn StressCounter.append_note(mut c: StressCounter, note: str) -> u64 {
+    c.notes.push(note.clone())
+    c.notes.len()
+}
+
+@derive(plasma_rt.Export)
+pub fn StressCounter.notes(c: StressCounter) -> Vec<str> {
+    c.notes.clone()
+}

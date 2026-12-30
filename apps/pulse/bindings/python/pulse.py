@@ -145,6 +145,21 @@ class PlasmaWireReader:
     def read_bytes(self) -> bytes:
         n = self.read_u32(); b = self.data[self.pos:self.pos + n]; self.pos += n; return b
 
+def _aligned_array(c_type: Any, items: Sequence[Any], align: int) -> tuple[Any, Any]:
+    n = len(items)
+    if n == 0:
+        return None, None
+    if align <= 8:
+        arr = (c_type * n)(*items)
+        return arr, arr
+    sz = ctypes.sizeof(c_type)
+    raw = (ctypes.c_uint8 * (n * sz + align))()
+    pad = (-ctypes.addressof(raw)) % align
+    arr = (c_type * n).from_buffer(raw, pad)
+    for i, item in enumerate(items):
+        arr[i] = item
+    return raw, ctypes.byref(arr)
+
 class TaskStatus(IntEnum):
     """Lifecycle state of a Pulse task."""
     TODO = 0
@@ -164,7 +179,9 @@ class MetricSample:
     ts_ms: int
     latency_us: float
     load: float
-    def _to_c(self) -> _C_MetricSample: return _C_MetricSample(self.ts_ms, self.latency_us, self.load)
+    def _to_c(self) -> _C_MetricSample: return _C_MetricSample(ts_ms=self.ts_ms, latency_us=self.latency_us, load=self.load)
+    @classmethod
+    def _from_c(cls, raw: _C_MetricSample) -> MetricSample: return cls(ts_ms=raw.ts_ms, latency_us=raw.latency_us, load=raw.load)
 
 @dataclass(frozen=True, slots=True)
 class TaskItem:

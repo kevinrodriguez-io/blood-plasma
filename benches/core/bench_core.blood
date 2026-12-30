@@ -1,0 +1,106 @@
+namespace plasma_bench
+
+/// Blittable OHLC candle with `@derive(std.SoA)` for side-by-side AoS vs SoA benchmarking.
+@repr(C) @derive(Copy, Eq, Show, std.SoA, plasma_rt.Data)
+pub struct BenchCandle {
+    pub ts: i64
+    pub open: f64
+    pub close: f64
+}
+
+/// Medium Tier-2 Wire snapshot record (~250 bytes serialized).
+@derive(Eq, Show, plasma_rt.Data)
+pub struct BenchSnapshot {
+    pub id: u64
+    pub owner: str
+    pub balance_cents: i64
+    pub tags: Vec<str>
+    pub last_note: Option<str>
+}
+
+/// Columnar `std.SoA`-backed candle book for Tier-1 SoA column-access benchmarks.
+@derive(plasma_rt.Object)
+pub struct SoaCandleBook {
+    priv rows: BenchCandle.SoA
+}
+
+/// Tier 0 direct register call (target: < 2 ns in C/Rust/Swift).
+@derive(plasma_rt.Export)
+pub fn add_cents(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+/// Tier 1 zero-copy AoS `@repr(C)` slice summation (1,000 & 10,000 structs).
+@derive(plasma_rt.Export)
+pub fn sum_candles(candles: [BenchCandle]) -> f64 {
+    let total: f64 = 0.0
+    for c in candles {
+        total = total + (c.close - c.open)
+    }
+    total
+}
+
+/// Tier 1 zero-copy SoA columnar slice summation (only touches `open` & `close` columns, skipping `ts`).
+@derive(plasma_rt.Export)
+pub fn sum_soa_columns(open: [f64], close: [f64]) -> f64 {
+    let n = if open.len() < close.len() { open.len() } else { close.len() }
+    let total: f64 = 0.0
+    for i in 0..n {
+        total = total + (close[i] - open[i])
+    }
+    total
+}
+
+/// Builds a `std.SoA` columnar book of `count` candles inside Blood.
+@derive(plasma_rt.Export)
+pub fn SoaCandleBook.new(count: u32) -> SoaCandleBook {
+    let n = count.to_u64()
+    let rows = BenchCandle.SoA.with_capacity(n)
+    for i in 0..n {
+        let f = i.to_f64()
+        rows.push(BenchCandle { ts: i.to_i64(), open: 100.0 + f * 0.25, close: 100.5 + f * 0.25 })
+    }
+    SoaCandleBook { rows }
+}
+
+/// Sums `(close - open)` directly over Blood's `@derive(std.SoA)` columnar storage.
+@derive(plasma_rt.Export)
+pub fn SoaCandleBook.sum_spread(book: SoaCandleBook) -> f64 {
+    let v = book.rows.view_of()
+    let n = v.open.len()
+    let total: f64 = 0.0
+    for i in 0..n {
+        total = total + (v.close[i] - v.open[i])
+    }
+    total
+}
+
+/// Tier 2 small string roundtrip (42 ns class via 4 KiB inline scratch fast path).
+@derive(plasma_rt.Export)
+pub fn echo_small_str(s: str) -> str {
+    s.clone()
+}
+
+/// Tier 2 medium structured snapshot via inline 4 KiB scratch fast path.
+@derive(plasma_rt.Export)
+pub fn build_snapshot(id: u64) -> BenchSnapshot {
+    BenchSnapshot {
+        id
+        owner: "alice@blood-plasma.dev"
+        balance_cents: 123456789i64
+        tags: ["tier2", "pwf-v1", "zero-unsafe", "apple-silicon", "swift6", "kotlin", "wasm32", "rust"]
+        last_note: .Some("settled-batch-ok")
+    }
+}
+
+/// Tier 2 64 KiB spill payload exercising `finish_out` -> `std.hot` spill -> `drain_spill`.
+@derive(plasma_rt.Export)
+pub fn build_spill_payload(byte_len: u32) -> str {
+    let raw: Vec<u8> = Vec.filled(byte_len.to_u64(), 65u8)
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "@blood/conformance-plasma",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./conformance.mjs",
+  "types": "./conformance.ts"
+}

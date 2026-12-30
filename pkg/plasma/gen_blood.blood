@@ -885,7 +885,7 @@ priv fn emit_blood_c_enum_helpers(mut w: CodeWriter, e: EnumDef) {
     w.open("priv fn _plasma_enum_from_u32_${sn}(tag: u32) -> ${e.name} {")
     w.open("match tag {")
     for v in e.variants { w.line("${v.tag} => .${v.name}") }
-    w.line("_ => .${e.variants[0].name}")
+    w.line("_ => { assert false; .${e.variants[0].name} }")
     w.close("}")
     w.close("}")
     w.blank()
@@ -1067,7 +1067,9 @@ priv fn emit_blood_read_binding(mut w: CodeWriter, c: Contract, var: str, t: Typ
                 w.line("let cap_${depth} = if n_${depth} < cur.remaining(data) { if n_${depth} < 4096 { n_${depth} } else { 4096 } } else { if cur.remaining(data) < 4096 { cur.remaining(data) } else { 4096 } }")
                 w.line("let ${var}: Vec<${blood_owned_type_str(t.args[0])}> = Vec.with_capacity(cap_${depth})")
                 w.open("for _i_${depth} in 0..n_${depth} {")
+                w.line("let _bpos_${depth} = cur.pos")
                 emit_blood_read_binding(mut w, c, "el_${depth}", t.args[0], depth + 1)
+                w.line("if cur.pos == _bpos_${depth} && n_${depth} > 1 { fail .Truncated }")
                 w.line("${var}.push(move el_${depth})")
                 w.close("}")
             }
@@ -1112,8 +1114,10 @@ priv fn emit_blood_read_binding(mut w: CodeWriter, c: Contract, var: str, t: Typ
                 w.line("let mn_${depth} = cur.read_len(data)?")
                 w.line("let ${var}: Map<${blood_owned_type_str(t.args[0])}, ${blood_owned_type_str(t.args[1])}> = Map.new()")
                 w.open("for _mi_${depth} in 0..mn_${depth} {")
+                w.line("let _mpos_${depth} = cur.pos")
                 emit_blood_read_binding(mut w, c, "mk_${depth}", t.args[0], depth + 1)
                 emit_blood_read_binding(mut w, c, "mv_${depth}", t.args[1], depth + 1)
+                w.line("if cur.pos == _mpos_${depth} && mn_${depth} > 1 { fail .Truncated }")
                 w.line("${var}.insert(move mk_${depth}, move mv_${depth})")
                 w.close("}")
             }

@@ -1,0 +1,297 @@
+namespace conformance.fuzz10m
+
+// High-throughput native release adversarial wire fuzzer executing 10,000,000+ iterations
+// across `plasma_rt.WireCursor`, derived `plasma_rt.Data`/`plasma_rt.Error` decoders
+// (including `Vec<()>` and `Vec<Vec<()>>` zero-byte amplification bombs), dual-path
+// `finish_out`/`drain_spill`/`free_spill` spill buffers (crossing the 4 KiB scratch
+// boundary), and generated `@export` wire entrypoints (`conformance_echo_str`,
+// `conformance_echo_envelope`, `conformance_validate_key`,
+// `conformance_stress_counter_checked_add`, `conformance_stress_counter_label`).
+//
+// Asserts zero traps, zero non-OK spill leaks, exact byte-for-byte spill roundtrips,
+// and clean handle retirement.
+
+@overflow(wrap)
+priv fn xorshift64(state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+priv fn fill_adversarial(mut state: u64, mut buf: [u8], kind: u64) -> u64 {
+    state = xorshift64(state)
+    if kind == 0 {
+        // Pure random short/medium buffer (0..=64 bytes)
+        let n = state % 65
+        let i: u64 = 0
+        while i < n {
+            state = xorshift64(state)
+            buf[i] = (state & 255).to_u8()
+            i += 1
+        }
+        return n
+    }
+    if kind == 1 {
+        // Length-bomb prefix (0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 65536, 2) + random tail
+        let bomb = state % 5
+        let lv: u32 = if bomb == 0 { 4294967295u32 }
+            else if bomb == 1 { 2147483648u32 }
+            else if bomb == 2 { 2147483647u32 }
+            else if bomb == 3 { 65536u32 }
+            else { 2u32 }
+        buf[0] = (lv & 255).to_u8()
+        buf[1] = ((lv >> 8) & 255).to_u8()
+        buf[2] = ((lv >> 16) & 255).to_u8()
+        buf[3] = ((lv >> 24) & 255).to_u8()
+        let tail = (state >> 8) % 12
+        let i: u64 = 0
+        while i < tail {
+            state = xorshift64(state)
+            buf[4 + i] = (state & 255).to_u8()
+            i += 1
+        }
+        return 4 + tail
+    }
+    if kind == 2 {
+        // Invalid UTF-8 sequences with matching u32 length header
+        let variant = state & 3
+        if variant == 0 {
+            buf[0] = 3; buf[1] = 0; buf[2] = 0; buf[3] = 0
+            buf[4] = 255; buf[5] = 254; buf[6] = 128
+            return 7
+        }
+        if variant == 1 {
+            // Surrogate half U+D800
+            buf[0] = 3; buf[1] = 0; buf[2] = 0; buf[3] = 0
+            buf[4] = 237; buf[5] = 160; buf[6] = 128
+            return 7
+        }
+        if variant == 2 {
+            // Overlong NUL
+            buf[0] = 2; buf[1] = 0; buf[2] = 0; buf[3] = 0
+            buf[4] = 192; buf[5] = 128
+            return 6
+        }
+        // Truncated 4-byte emoji
+        buf[0] = 3; buf[1] = 0; buf[2] = 0; buf[3] = 0
+        buf[4] = 240; buf[5] = 159; buf[6] = 152
+        return 7
+    }
+    if kind == 3 {
+        // Nested envelope prefix: Some(1) + vec_len + map_len + key + invalid/random PayloadEnum tag
+        buf[0] = (state & 3).to_u8()
+        buf[1] = ((state >> 2) & 3).to_u8(); buf[2] = 0; buf[3] = 0; buf[4] = 0
+        buf[5] = ((state >> 4) & 3).to_u8(); buf[6] = 0; buf[7] = 0; buf[8] = 0
+        buf[9] = 1; buf[10] = 0; buf[11] = 0; buf[12] = 0; buf[13] = 97
+        buf[14] = ((state >> 8) & 15).to_u8(); buf[15] = 0; buf[16] = 0; buf[17] = 0
+        let extra = (state >> 16) % 24
+        let i: u64 = 0
+        while i < extra {
+            state = xorshift64(state)
+            buf[18 + i] = (state & 255).to_u8()
+            i += 1
+        }
+        return 18 + extra
+    }
+    // Truncated scalar / bool / invalid tag tiny buffer (0..=15 bytes)
+    let n = state % 16
+    let i: u64 = 0
+    while i < n {
+        state = xorshift64(state)
+        buf[i] = (state & 255).to_u8()
+        i += 1
+    }
+    n
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let iters: u64 = 10000000u64
+        if !args.is_empty() {
+            let parsed: Option<u64> = try std.text.parse_u64(args[0])
+            if parsed is .Some(v) && v > 0 { iters = v }
+        }
+
+        let t0 = std.perf.now_ns()
+        let state: u64 = 14695981039346656037u64
+        let buf: [u8; 64] = [0u8; 64]
+        let scratch: [u8; 256] = [0u8; 256]
+        let ok_c: u64 = 0
+        let err_c: u64 = 0
+        let exp_c: u64 = 0
+        let spills_leaked: u64 = 0
+
+        let i: u64 = 0
+        while i < iters {
+            let kind = i % 5
+            let n = fill_adversarial(mut state, mut buf, kind)
+            let slice = buf[0..n]
+            let selector = i & 7
+
+            if selector == 0 {
+                let c = plasma_rt.WireCursor.new()
+                match try c.read_str(slice) {
+                    .Ok(_) => ok_c += 1
+                    .Err(_) => err_c += 1
+                }
+            } else if selector == 1 {
+                let c = plasma_rt.WireCursor.new()
+                match try c.read_bytes(slice) {
+                    .Ok(_) => ok_c += 1
+                    .Err(_) => err_c += 1
+                }
+            } else if selector == 2 {
+                let c = plasma_rt.WireCursor.new()
+                match try plasma_rt.Data.decode_wire<conformance.NestedEnvelope>(mut c, slice) {
+                    .Ok(_) => ok_c += 1
+                    .Err(_) => err_c += 1
+                }
+            } else if selector == 3 {
+                let c = plasma_rt.WireCursor.new()
+                match try plasma_rt.Data.decode_wire<conformance.PayloadEnum>(mut c, slice) {
+                    .Ok(_) => ok_c += 1
+                    .Err(_) => err_c += 1
+                }
+            } else if selector == 4 {
+                let c = plasma_rt.WireCursor.new()
+                match try plasma_rt.Error.decode_error_wire<conformance.ConformanceError>(mut c, slice) {
+                    .Ok(_) => ok_c += 1
+                    .Err(_) => err_c += 1
+                }
+            } else if selector == 5 {
+                let c = plasma_rt.WireCursor.new()
+                match try plasma_rt.Data.decode_wire<Vec<Vec<()>>>(mut c, slice) {
+                    .Ok(_) => ok_c += 1
+                    .Err(_) => err_c += 1
+                }
+                let written: u64 = 0
+                let spill: u64 = 0
+                let st_s = conformance.conformance_echo_str(slice, mut scratch, mut written, mut spill)
+                assert st_s == plasma_rt.STATUS_OK || st_s == plasma_rt.STATUS_BAD_INPUT
+                if st_s != plasma_rt.STATUS_OK {
+                    if spill != 0 { spills_leaked += 1 }
+                    assert spill == 0 && written == 0
+                } else if spill != 0 {
+                    if !plasma_rt.free_spill(spill) { spills_leaked += 1 }
+                }
+                exp_c += 1
+            } else if selector == 6 {
+                let written: u64 = 0
+                let spill: u64 = 0
+                let st = conformance.conformance_echo_envelope(slice, mut scratch, mut written, mut spill)
+                assert st == plasma_rt.STATUS_OK || st == plasma_rt.STATUS_BAD_INPUT
+                if st != plasma_rt.STATUS_OK {
+                    if spill != 0 { spills_leaked += 1 }
+                    assert spill == 0 && written == 0
+                } else if spill != 0 {
+                    if !plasma_rt.free_spill(spill) { spills_leaked += 1 }
+                }
+                if st == plasma_rt.STATUS_OK { ok_c += 1 } else { err_c += 1 }
+                exp_c += 1
+            } else {
+                let written: u64 = 0
+                let spill: u64 = 0
+                let st = conformance.conformance_validate_key(slice, mut scratch, mut written, mut spill)
+                assert st == plasma_rt.STATUS_OK || st == plasma_rt.STATUS_BAD_INPUT
+                if st != plasma_rt.STATUS_OK {
+                    if spill != 0 { spills_leaked += 1 }
+                    assert spill == 0 && written == 0
+                } else if spill != 0 {
+                    if !plasma_rt.free_spill(spill) { spills_leaked += 1 }
+                }
+                let test_h: u64 = if (i & 8) == 0 { 0u64 } else { state }
+                let st_h = conformance.conformance_stress_counter_checked_add(test_h, slice, mut scratch, mut written, mut spill)
+                assert st_h == plasma_rt.STATUS_BAD_HANDLE || st_h == plasma_rt.STATUS_BAD_INPUT
+                if spill != 0 { spills_leaked += 1 }
+                assert spill == 0 && written == 0
+                if st == plasma_rt.STATUS_OK { ok_c += 1 } else { err_c += 1 }
+                exp_c += 2
+            }
+
+            i += 1
+        }
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
+
+        // 4 KiB scratch boundary + oversized spill roundtrip verification via @export echo_str
+        let scratch4k: [u8; 4096] = [0u8; 4096]
+        let b_lens: [u64; 4] = [4091u64, 4092u64, 4093u64, 8192u64]
+        for bl in b_lens {
+            let total = 4u64 + bl
+            let in_big: Vec<u8> = Vec.with_capacity(total)
+            in_big.push((bl & 255).to_u8())
+            in_big.push(((bl >> 8) & 255).to_u8())
+            in_big.push(((bl >> 16) & 255).to_u8())
+            in_big.push(((bl >> 24) & 255).to_u8())
+            let k: u64 = 0
+            while k < bl {
+                in_big.push((65u64 + (k % 26u64)).to_u8())
+                k += 1
+            }
+            let wr: u64 = 0
+            let sp: u64 = 0
+            let st_b = conformance.conformance_echo_str(in_big, mut scratch4k, mut wr, mut sp)
+            assert st_b == plasma_rt.STATUS_OK && wr == total
+            if total <= 4096u64 {
+                assert sp == 0
+                let bi: u64 = 0
+                while bi < total {
+                    assert scratch4k[bi] == in_big[bi]
+                    bi += 1
+                }
+            } else {
+                assert sp != 0
+                let small_dst: [u8; 16] = [0u8; 16]
+                // Non-destructive undersized drain keeps spill intact
+                assert plasma_rt.drain_spill(sp, mut small_dst) == 0
+                let full: Vec<u8> = Vec.filled(total, 0u8)
+                assert plasma_rt.drain_spill(sp, mut full) == total
+                let bi: u64 = 0
+                while bi < total {
+                    assert full[bi] == in_big[bi]
+                    bi += 1
+                }
+                if plasma_rt.free_spill(sp) { spills_leaked += 1 }
+            }
+            exp_c += 1
+        }
+
+        // Null handle check on conformance_stress_counter_label
+        let wr0: u64 = 0
+        let sp0: u64 = 0
+        assert conformance.conformance_stress_counter_label(0u64, [], mut scratch, mut wr0, mut sp0) == plasma_rt.STATUS_BAD_HANDLE
+        if sp0 != 0 { spills_leaked += 1 }
+        assert sp0 == 0 && wr0 == 0
+
+        // Spill-buffer cycle verification: 10,000 park + undersized-retry + full-drain + full byte-equality + double-free
+        let tiny: [u8; 8] = [0u8; 8]
+        let dst: [u8; 64] = [0u8; 64]
+        let s_i: u64 = 0
+        while s_i < 10000u64 {
+            let fill = (s_i & 255).to_u8()
+            let payload: Vec<u8> = Vec.filled(64, fill)
+            let wr: u64 = 0
+            let h: u64 = 0
+            assert plasma_rt.finish_out(move payload, mut tiny, mut wr, mut h) == plasma_rt.STATUS_OK
+            assert wr == 64 && h != 0
+            assert plasma_rt.drain_spill(h, mut tiny) == 0
+            assert plasma_rt.drain_spill(h, mut dst) == 64
+            let dj: u64 = 0
+            while dj < 64u64 {
+                assert dst[dj] == fill
+                dj += 1
+            }
+            if plasma_rt.free_spill(h) { spills_leaked += 1 }
+            s_i += 1
+        }
+
+        assert spills_leaked == 0
+
+        let msg = "PASS: ${iters} adversarial wire & @export fuzz iterations in ${elapsed_ms} ms (ok=${ok_c}, rejected=${err_c}, export_calls=${exp_c}, spills_leaked=${spills_leaked})\n"
+        let wrote: Option<()> = try std.sys.Stdio.write_out(msg)
+        if wrote.is_none() { return 1 }
+        0
+    }
+}

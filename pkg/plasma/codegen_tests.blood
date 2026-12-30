@@ -248,7 +248,7 @@ test "codegen handles nested @repr(C) structs, @align(4)/@align(16), Map<K,V>, b
         // TS/WASM: exact C11 padded DataView packing for OuterPair (24 bytes, inner.price at offset 8+8)
         let ts = std.sys.Fs.read_text("/cx/ts/complex.ts")?
         assert ts.contains("new Uint8Array(xs.length * 24)")
-        assert ts.contains("dv.setBigInt64(((_bi * 24) + 8) + 8")
+        assert ts.contains("dv_0.setBigInt64(((_bi * 24) + 8) + 8")
     }
 }
 

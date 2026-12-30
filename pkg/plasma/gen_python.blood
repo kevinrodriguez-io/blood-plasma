@@ -185,6 +185,21 @@ class PlasmaWireReader:
     def read_uuid(self) -> uuid.UUID:
         b = self.data[self.pos:self.pos + 16]; self.pos += 16; return uuid.UUID(bytes=b)
 {{/if}}
+
+def _aligned_array(c_type: Any, items: Sequence[Any], align: int) -> tuple[Any, Any]:
+    n = len(items)
+    if n == 0:
+        return None, None
+    if align <= 8:
+        arr = (c_type * n)(*items)
+        return arr, arr
+    sz = ctypes.sizeof(c_type)
+    raw = (ctypes.c_uint8 * (n * sz + align))()
+    pad = (-ctypes.addressof(raw)) % align
+    arr = (c_type * n).from_buffer(raw, pad)
+    for i, item in enumerate(items):
+        arr[i] = item
+    return raw, ctypes.byref(arr)
 {{#if has_zero_copy}}
 
 class _PlasmaViewLease:
@@ -617,13 +632,35 @@ pub fn gen_python(c: Contract) -> str {
         }
     }
 
-    // Records (+ ctypes.Structure for blittable PODs)
+    // Records (+ ctypes.Structure for blittable PODs with exact C11 padding/overalignment)
     for lr in m.records {
         let r = lr.def
         if r.blittable {
             w.open("class _C_${r.name}(ctypes.Structure):")
+            if r.repr_packed { w.line("_pack_ = 1") }
             w.open("_fields_ = [")
-            for f in r.fields { w.line("(\"${f.name}\", ${py_ctype(f.ty)}),") }
+            let cur_off: u64 = 0
+            for idx in 0..r.fields.len() {
+                let f = r.fields[idx]
+                let (fsz, fal) = m.c.c_type_layout(f.ty)
+                // If field offset exceeds natural ctypes alignment offset, insert explicit padding bytes
+                let nat_al = if fal > 8 { 8u64 } else if fal == 0 { 1u64 } else { fal }
+                let rem = cur_off % nat_al
+                let nat_off = if rem == 0 { cur_off } else { cur_off + (nat_al - rem) }
+                if f.offset > nat_off {
+                    let gap = f.offset - cur_off
+                    w.line("(\"_pad_${idx}\", ctypes.c_uint8 * ${gap}),")
+                    cur_off = f.offset
+                } else {
+                    cur_off = f.offset
+                }
+                w.line("(\"${f.name}\", ${py_ctype(f.ty)}),")
+                cur_off += fsz
+            }
+            if r.c_size > cur_off {
+                let tail = r.c_size - cur_off
+                w.line("(\"_pad_end\", ctypes.c_uint8 * ${tail}),")
+            }
             w.close("]")
             w.dedent()
             w.blank()
@@ -658,18 +695,24 @@ pub fn gen_python(c: Contract) -> str {
         }
         if r.blittable {
             let args = std.text.Builder.new()
+            let from_args = std.text.Builder.new()
             for i in 0..r.fields.len() {
-                if i > 0 { args.push_str(", ") }
+                if i > 0 { args.push_str(", "); from_args.push_str(", ") }
                 let fld = r.fields[i]
                 if fld.ty.kind == .Record {
-                    args.push_str("self.${fld.name}._to_c()")
+                    args.push_str("${fld.name}=self.${fld.name}._to_c()")
+                    from_args.push_str("${fld.name}=${fld.ty.name}._from_c(raw.${fld.name})")
                 } else if fld.ty.kind == .Enum {
-                    args.push_str("int(self.${fld.name})")
+                    args.push_str("${fld.name}=int(self.${fld.name})")
+                    from_args.push_str("${fld.name}=${fld.ty.name}(raw.${fld.name})")
                 } else {
-                    args.push_str("self.${fld.name}")
+                    args.push_str("${fld.name}=self.${fld.name}")
+                    from_args.push_str("${fld.name}=raw.${fld.name}")
                 }
             }
             w.line("def _to_c(self) -> _C_${r.name}: return _C_${r.name}(${args.finish()})")
+            w.line("@classmethod")
+            w.line("def _from_c(cls, raw: _C_${r.name}) -> ${r.name}: return cls(${from_args.finish()})")
         }
         w.dedent()
         w.blank()
@@ -820,10 +863,7 @@ pub fn gen_python(c: Contract) -> str {
             emit_py_soa_view_checks(mut w, m.c, md.params)
             emit_py_svc_setup(mut w, "self._lib", lm.svcs)
             if md.pass_mode != .Wire {
-                w.line("self._ensure_thread()")
-                w.line("h = int(self._lib.${md.c_symbol}(${py_direct_args_with_svcs(m.c, md.params, lm.svcs)}))")
-                w.line("self._check_trap()")
-                w.line("return ${lo.name}(self, h)")
+                emit_py_direct_ctor_call(mut w, m.c, "self._lib.${md.c_symbol}", md.params, lm.svcs, lo.name)
             } else {
                 w.line("w = PlasmaWireWriter()")
                 for p in md.params { emit_py_write(mut w, m, p.name, p.ty, 0) }
@@ -913,17 +953,7 @@ pub fn gen_python(c: Contract) -> str {
             emit_py_soa_view_checks(mut w, m.c, md.params)
             emit_py_svc_setup(mut w, "self._lib._lib", lm.svcs)
             if md.pass_mode != .Wire {
-                let args = py_direct_args_with_svcs(m.c, md.params, lm.svcs)
-                let sep = if args.is_empty() { "" } else { ", " }
-                w.line("self._lib._ensure_thread()")
-                if lm.is_void {
-                    w.line("self._lib._lib.${md.c_symbol}(self._handle${sep}${args})")
-                    w.line("self._lib._check_trap()")
-                } else {
-                    w.line("_res = self._lib._lib.${md.c_symbol}(self._handle${sep}${args})")
-                    w.line("self._lib._check_trap()")
-                    w.line("return _res")
-                }
+                emit_py_direct_call(mut w, m.c, "self._lib._lib.${md.c_symbol}", md.params, lm.svcs, md.ret, "self._handle", lm.is_void, "self._lib")
             } else {
                 w.line("w = PlasmaWireWriter()")
                 for p in md.params { emit_py_write(mut w, m, p.name, p.ty, 0) }
@@ -1438,6 +1468,121 @@ priv fn py_direct_args(c: Contract, params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
+priv fn emit_py_direct_args_setup(
+    mut w: CodeWriter,
+    c: Contract,
+    params: Vec<ParamDef>,
+    svcs: Vec<str>,
+    handle_arg: str,
+) -> str {
+    let args = std.text.Builder.new()
+    let cnt: u64 = 0
+    if !handle_arg.is_empty() {
+        args.push_str(handle_arg)
+        cnt += 1
+    }
+    for s in svcs {
+        if cnt > 0 { args.push_str(", ") }
+        args.push_str("ctypes.byref(_vt_${to_snake(s)})")
+        cnt += 1
+    }
+    for idx in 0..params.len() {
+        if cnt > 0 { args.push_str(", ") }
+        let p = params[idx]
+        if p.ty.kind == .Record {
+            // Note: by-value ctypes.Structure copies are ABI-marshaled by libffi;
+            // pointer/slice arguments with c_align > 8 use _aligned_array below.
+            args.push_str("${p.name}._to_c()")
+        } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+            let elem = p.ty.args[0]
+            let (_, eal) = c.c_type_layout(elem)
+            if elem.kind == .Record {
+                if eal > 8 {
+                    w.line("_keep_${idx}, _ptr_${idx} = _aligned_array(_C_${elem.name}, [x._to_c() for x in ${p.name}], ${eal})")
+                    args.push_str("_ptr_${idx}, len(${p.name})")
+                } else {
+                    args.push_str("(_C_${elem.name} * len(${p.name}))(*[x._to_c() for x in ${p.name}]), len(${p.name})")
+                }
+            } else {
+                args.push_str("(${py_ctype(elem)} * len(${p.name}))(*${p.name}), len(${p.name})")
+            }
+        } else if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) {
+                let first = true
+                for f in r.fields {
+                    if !first { args.push_str(", ") }
+                    first = false
+                    let fexpr = "${p.name}.${f.name}"
+                    if f.ty.kind == .Record {
+                        let (_, fal) = c.c_type_layout(f.ty)
+                        if fal > 8 {
+                            w.line("_keep_${idx}_${f.name}, _ptr_${idx}_${f.name} = _aligned_array(_C_${f.ty.name}, [x._to_c() for x in ${fexpr}], ${fal})")
+                            args.push_str("_ptr_${idx}_${f.name}, len(${fexpr})")
+                        } else {
+                            args.push_str("(_C_${f.ty.name} * len(${fexpr}))(*[x._to_c() for x in ${fexpr}]), len(${fexpr})")
+                        }
+                    } else if f.ty.kind == .Enum {
+                        args.push_str("(ctypes.c_uint32 * len(${fexpr}))(*[int(x) for x in ${fexpr}]), len(${fexpr})")
+                    } else {
+                        args.push_str("(${py_ctype(f.ty)} * len(${fexpr}))(*${fexpr}), len(${fexpr})")
+                    }
+                }
+            } else {
+                args.push_str(p.name)
+            }
+        } else {
+            args.push_str(p.name)
+        }
+        cnt += 1
+    }
+    args.finish()
+}
+
+priv fn emit_py_direct_ctor_call(
+    mut w: CodeWriter,
+    c: Contract,
+    fn_expr: str,
+    params: Vec<ParamDef>,
+    svcs: Vec<str>,
+    obj_name: str,
+) {
+    let args = emit_py_direct_args_setup(mut w, c, params, svcs, "")
+    w.line("self._ensure_thread()")
+    w.line("h = int(${fn_expr}(${args}))")
+    w.line("self._check_trap()")
+    w.line("return ${obj_name}(self, h)")
+}
+
+priv fn emit_py_direct_call(
+    mut w: CodeWriter,
+    c: Contract,
+    fn_expr: str,
+    params: Vec<ParamDef>,
+    svcs: Vec<str>,
+    ret: TypeRef,
+    handle_arg: str,
+    is_void: bool,
+    owner_expr: str,
+) {
+    let args = emit_py_direct_args_setup(mut w, c, params, svcs, handle_arg)
+    let raw_call = "${fn_expr}(${args})"
+    w.line("${owner_expr}._ensure_thread()")
+    if is_void {
+        w.line(raw_call)
+        w.line("${owner_expr}._check_trap()")
+    } else {
+        w.line("_res = ${raw_call}")
+        w.line("${owner_expr}._check_trap()")
+        if ret.kind == .Record {
+            w.line("return ${ret.name}._from_c(_res)")
+        } else if ret.kind == .Enum {
+            w.line("return ${ret.name}(_res)")
+        } else {
+            w.line("return _res")
+        }
+    }
+}
+
 priv fn emit_py_soa_view_checks(mut w: CodeWriter, c: Contract, params: Vec<ParamDef>) {
     for p in params {
         if p.ty.kind == .SoAView {
@@ -1504,16 +1649,7 @@ priv fn emit_py_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     emit_py_soa_view_checks(mut w, m.c, f.params)
     emit_py_svc_setup(mut w, "self._lib", lf.svcs)
     if f.pass_mode != .Wire {
-        let args = py_direct_args_with_svcs(m.c, f.params, lf.svcs)
-        w.line("self._ensure_thread()")
-        if lf.is_void {
-            w.line("self._lib.${f.c_symbol}(${args})")
-            w.line("self._check_trap()")
-        } else {
-            w.line("_res = self._lib.${f.c_symbol}(${args})")
-            w.line("self._check_trap()")
-            w.line("return _res")
-        }
+        emit_py_direct_call(mut w, m.c, "self._lib.${f.c_symbol}", f.params, lf.svcs, f.ret, "", lf.is_void, "self")
     } else {
         w.line("w = PlasmaWireWriter()")
         for p in f.params { emit_py_write(mut w, m, p.name, p.ty, 0) }

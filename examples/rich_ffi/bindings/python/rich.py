@@ -162,6 +162,21 @@ class PlasmaWireReader:
     def read_uuid(self) -> uuid.UUID:
         b = self.data[self.pos:self.pos + 16]; self.pos += 16; return uuid.UUID(bytes=b)
 
+def _aligned_array(c_type: Any, items: Sequence[Any], align: int) -> tuple[Any, Any]:
+    n = len(items)
+    if n == 0:
+        return None, None
+    if align <= 8:
+        arr = (c_type * n)(*items)
+        return arr, arr
+    sz = ctypes.sizeof(c_type)
+    raw = (ctypes.c_uint8 * (n * sz + align))()
+    pad = (-ctypes.addressof(raw)) % align
+    arr = (c_type * n).from_buffer(raw, pad)
+    for i, item in enumerate(items):
+        arr[i] = item
+    return raw, ctypes.byref(arr)
+
 class _PlasmaViewLease:
     __slots__ = ("_owner",)
     def __init__(self, owner: Any) -> None: self._owner = owner
@@ -255,6 +270,7 @@ class _C_Particle(ctypes.Structure):
         ("x", ctypes.c_double),
         ("y", ctypes.c_double),
         ("mass", ctypes.c_float),
+        ("_pad_end", ctypes.c_uint8 * 4),
     ]
 
 @dataclass(frozen=True, slots=True)
@@ -266,7 +282,9 @@ class Particle:
     y: float
     # Particle mass in kilograms.
     mass: float
-    def _to_c(self) -> _C_Particle: return _C_Particle(self.x, self.y, self.mass)
+    def _to_c(self) -> _C_Particle: return _C_Particle(x=self.x, y=self.y, mass=self.mass)
+    @classmethod
+    def _from_c(cls, raw: _C_Particle) -> Particle: return cls(x=raw.x, y=raw.y, mass=raw.mass)
 
 class _C_Vec2(ctypes.Structure):
     _fields_ = [
@@ -281,7 +299,9 @@ class Vec2:
     x: float
     # Y component.
     y: float
-    def _to_c(self) -> _C_Vec2: return _C_Vec2(self.x, self.y)
+    def _to_c(self) -> _C_Vec2: return _C_Vec2(x=self.x, y=self.y)
+    @classmethod
+    def _from_c(cls, raw: _C_Vec2) -> Vec2: return cls(x=raw.x, y=raw.y)
 
 class _C_Entity(ctypes.Structure):
     _fields_ = [
@@ -299,7 +319,9 @@ class Entity:
     severity: Severity
     # Entity numeric identifier.
     id: int
-    def _to_c(self) -> _C_Entity: return _C_Entity(self.pos._to_c(), int(self.severity), self.id)
+    def _to_c(self) -> _C_Entity: return _C_Entity(pos=self.pos._to_c(), severity=int(self.severity), id=self.id)
+    @classmethod
+    def _from_c(cls, raw: _C_Entity) -> Entity: return cls(pos=Vec2._from_c(raw.pos), severity=Severity(raw.severity), id=raw.id)
 
 @dataclass(frozen=True, slots=True)
 class EventRecord:
@@ -968,7 +990,7 @@ class RichLibrary:
         if len(entities.severity) != len(entities.pos) or len(entities.id) != len(entities.pos):
             raise ValueError("EntitySoAView column length mismatch")
         self._ensure_thread()
-        _res = self._lib.rich_sum_active_entity_x((_C_Vec2 * len(entities.pos))(*[x._to_c() for x in entities.pos]), len(entities.pos), (ctypes.c_uint32 * len(entities.severity))(*entities.severity), len(entities.severity), (ctypes.c_uint32 * len(entities.id))(*entities.id), len(entities.id))
+        _res = self._lib.rich_sum_active_entity_x((_C_Vec2 * len(entities.pos))(*[x._to_c() for x in entities.pos]), len(entities.pos), (ctypes.c_uint32 * len(entities.severity))(*[int(x) for x in entities.severity]), len(entities.severity), (ctypes.c_uint32 * len(entities.id))(*entities.id), len(entities.id))
         self._check_trap()
         return _res
 

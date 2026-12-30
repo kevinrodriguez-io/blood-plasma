@@ -147,8 +147,8 @@ internal class PlasmaWireReader(data: ByteArray) {
     fun readI64BE(): Long { val v = bb.order(ByteOrder.BIG_ENDIAN).long; bb.order(ByteOrder.LITTLE_ENDIAN); return v }
     fun readF32(): Float = java.lang.Float.intBitsToFloat(bb.int)
     fun readF64(): Double = java.lang.Double.longBitsToDouble(bb.long)
-    fun readStr(): String { val n = bb.int; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
-    fun readBytes(): ByteArray { val n = bb.int; val b = ByteArray(n); bb.get(b); return b }
+    fun readStr(): String { val n = bb.int; require(n >= 0 && n <= bb.remaining()) { "plasma wire truncated" }; val b = ByteArray(n); bb.get(b); return String(b, StandardCharsets.UTF_8) }
+    fun readBytes(): ByteArray { val n = bb.int; require(n >= 0 && n <= bb.remaining()) { "plasma wire truncated" }; val b = ByteArray(n); bb.get(b); return b }
 }
 
 /** Zero-copy direct ByteBuffer view over Blood memory (`plasma_rt.OwnedSlice<T>`). */
@@ -517,6 +517,17 @@ internal fun dec_particle(r: PlasmaWireReader): Particle = Particle(
     mass = r.readF32()
 )
 
+internal fun pack_c_particle(bb: ByteBuffer, base: Int, v: Particle) {
+    bb.putLong(base + 0, java.lang.Double.doubleToRawLongBits(v.x))
+    bb.putLong(base + 8, java.lang.Double.doubleToRawLongBits(v.y))
+    bb.putInt(base + 16, java.lang.Float.floatToRawIntBits(v.mass))
+}
+internal fun unpack_c_particle(bb: ByteBuffer, base: Int): Particle = Particle(
+    x = java.lang.Double.longBitsToDouble(bb.getLong(base + 0)),
+    y = java.lang.Double.longBitsToDouble(bb.getLong(base + 8)),
+    mass = java.lang.Float.intBitsToFloat(bb.getInt(base + 16))
+)
+
 internal fun enc_vec2(w: PlasmaWireWriter, v: Vec2) {
     w.writeF64(v.x)
     w.writeF64(v.y)
@@ -524,6 +535,15 @@ internal fun enc_vec2(w: PlasmaWireWriter, v: Vec2) {
 internal fun dec_vec2(r: PlasmaWireReader): Vec2 = Vec2(
     x = r.readF64(),
     y = r.readF64()
+)
+
+internal fun pack_c_vec2(bb: ByteBuffer, base: Int, v: Vec2) {
+    bb.putLong(base + 0, java.lang.Double.doubleToRawLongBits(v.x))
+    bb.putLong(base + 8, java.lang.Double.doubleToRawLongBits(v.y))
+}
+internal fun unpack_c_vec2(bb: ByteBuffer, base: Int): Vec2 = Vec2(
+    x = java.lang.Double.longBitsToDouble(bb.getLong(base + 0)),
+    y = java.lang.Double.longBitsToDouble(bb.getLong(base + 8))
 )
 
 internal fun enc_entity(w: PlasmaWireWriter, v: Entity) {
@@ -535,6 +555,17 @@ internal fun dec_entity(r: PlasmaWireReader): Entity = Entity(
     pos = dec_vec2(r),
     severity = dec_severity(r),
     id = r.readI32().toUInt()
+)
+
+internal fun pack_c_entity(bb: ByteBuffer, base: Int, v: Entity) {
+    pack_c_vec2(bb, base + 0, v.pos)
+    bb.putInt(base + 16, v.severity.tag)
+    bb.putInt(base + 20, v.id.toInt())
+}
+internal fun unpack_c_entity(bb: ByteBuffer, base: Int): Entity = Entity(
+    pos = unpack_c_vec2(bb, base + 0),
+    severity = Severity.fromTag(bb.getInt(base + 16)),
+    id = bb.getInt(base + 20).toUInt()
 )
 
 internal fun enc_event_record(w: PlasmaWireWriter, v: EventRecord) {
@@ -551,9 +582,11 @@ internal fun enc_event_record(w: PlasmaWireWriter, v: EventRecord) {
         w.writeStr(k_0)
         w.writeI32(v_0.size)
         for (it_1 in v_0) {
-            if (it_1 != null) { w.writeU8(1)
-                w.writeI64(it_1)
-            } else { w.writeU8(0) }
+            (it_1).let { ov_2 ->
+                if (ov_2 != null) { w.writeU8(1)
+                    w.writeI64(ov_2)
+                } else { w.writeU8(0) }
+            }
         }
     }
     w.writeI32(v.tags.size)
@@ -563,9 +596,11 @@ internal fun enc_event_record(w: PlasmaWireWriter, v: EventRecord) {
     enc_port(w, v.port)
     enc_ratio(w, v.ratio)
     enc_severity(w, v.severity)
-    if (v.note != null) { w.writeU8(1)
-        w.writeStr(v.note)
-    } else { w.writeU8(0) }
+    (v.note).let { ov_0 ->
+        if (ov_0 != null) { w.writeU8(1)
+            w.writeStr(ov_0)
+        } else { w.writeU8(0) }
+    }
     w.writeBool(v.enabled)
 }
 internal fun dec_event_record(r: PlasmaWireReader): EventRecord = EventRecord(
@@ -776,6 +811,6 @@ fun sumActiveEntityX(entities: EntitySoAView): Double {
 
 /** Multi-parameter blittable export combining a `@repr(C)` `Vec2` record and an `[f64]` slice. */
 fun scaleVec2AndSum(origin: Vec2, xs: List<Double>): Double {
-    return RichNative.rich_scale_vec2_and_sum(PlasmaWireWriter().apply { enc_vec2(this, origin) }.toByteArray(), PlasmaWireWriter().apply { for (it in xs) writeF64(it) }.toByteArray())
+    return RichNative.rich_scale_vec2_and_sum(ByteArray(16).also { _pb -> pack_c_vec2(ByteBuffer.wrap(_pb).order(ByteOrder.LITTLE_ENDIAN), 0, origin) }, ByteArray(xs.size * 8).also { _pb -> val _pbb = ByteBuffer.wrap(_pb).order(ByteOrder.LITTLE_ENDIAN); for (_pi in xs.indices) { val _pv = xs[_pi]; _pbb.putLong(_pi * 8, java.lang.Double.doubleToRawLongBits(_pv)) } })
 }
 

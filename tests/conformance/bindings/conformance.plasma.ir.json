@@ -1,0 +1,1959 @@
+{
+  "schema_version": 1,
+  "module_name": "conformance",
+  "blood_namespace": "conformance",
+  "version": "0.1.0",
+  "rt_prefix": "blood",
+  "abi_hash": 2144705276805984639,
+  "abi_hash_hex": "1dc386160bed317f",
+  "aliases": [],
+  "refined_types": [],
+  "records": [
+    {
+      "name": "NumericExtremes",
+      "fields": [
+        {
+          "name": "v_i8",
+          "ty": {
+            "kind": "I8",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "v_u8",
+          "ty": {
+            "kind": "U8",
+            "name": "",
+            "args": []
+          },
+          "offset": 1,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "v_i16",
+          "ty": {
+            "kind": "I16",
+            "name": "",
+            "args": []
+          },
+          "offset": 2,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "v_u16",
+          "ty": {
+            "kind": "U16",
+            "name": "",
+            "args": []
+          },
+          "offset": 4,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "v_i32",
+          "ty": {
+            "kind": "I32",
+            "name": "",
+            "args": []
+          },
+          "offset": 8,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "v_u32",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "offset": 12,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "v_i64",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "offset": 16,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "v_u64",
+          "ty": {
+            "kind": "U64",
+            "name": "",
+            "args": []
+          },
+          "offset": 24,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "v_f32",
+          "ty": {
+            "kind": "F32",
+            "name": "",
+            "args": []
+          },
+          "offset": 32,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "v_f64",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "offset": 40,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "priority",
+          "ty": {
+            "kind": "Enum",
+            "name": "Priority",
+            "args": []
+          },
+          "offset": 48,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": true,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
+      "blittable": true,
+      "c_size": 56,
+      "c_align": 8,
+      "doc": "All numeric primitives + C-style enum in a Tier-1 `@repr(C)` Blittable struct\n(exercises every integer width, signed/unsigned extremes, IEEE-754 floats, and C11 padding)."
+    },
+    {
+      "name": "Aligned16",
+      "fields": [
+        {
+          "name": "id",
+          "ty": {
+            "kind": "U64",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "weight",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "offset": 8,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": true,
+      "repr_packed": false,
+      "repr_align": 16,
+      "has_soa": false,
+      "is_recursive": false,
+      "blittable": true,
+      "c_size": 16,
+      "c_align": 16,
+      "doc": "Overaligned `@repr(C) @align(16)` struct verifying cross-language alignment proofs."
+    },
+    {
+      "name": "OuterPadded",
+      "fields": [
+        {
+          "name": "tag",
+          "ty": {
+            "kind": "U8",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "inner",
+          "ty": {
+            "kind": "Record",
+            "name": "Aligned16",
+            "args": []
+          },
+          "offset": 16,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": true,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
+      "blittable": true,
+      "c_size": 32,
+      "c_align": 16,
+      "doc": "Nested `@repr(C)` struct containing an overaligned `@align(16)` inner struct\n(32 bytes, align 16, inner at offset 16)."
+    },
+    {
+      "name": "InnerLeaf",
+      "fields": [
+        {
+          "name": "label",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "weight",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "raw",
+          "ty": {
+            "kind": "Bytes",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": false,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
+      "blittable": false,
+      "c_size": 0,
+      "c_align": 0,
+      "doc": "Rich Tier-2 Wire leaf record containing Unicode strings, f64, and NUL-bearing byte slices."
+    },
+    {
+      "name": "NestedEnvelope",
+      "fields": [
+        {
+          "name": "data",
+          "ty": {
+            "kind": "Opt",
+            "name": "",
+            "args": [
+              {
+                "kind": "VecOf",
+                "name": "",
+                "args": [
+                  {
+                    "kind": "MapOf",
+                    "name": "",
+                    "args": [
+                      {
+                        "kind": "Str",
+                        "name": "",
+                        "args": []
+                      },
+                      {
+                        "kind": "Enum",
+                        "name": "PayloadEnum",
+                        "args": []
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "memo",
+          "ty": {
+            "kind": "Opt",
+            "name": "",
+            "args": [
+              {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "flag",
+          "ty": {
+            "kind": "Bool",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": false,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
+      "blittable": false,
+      "c_size": 0,
+      "c_align": 0,
+      "doc": "Deeply nested Wire structure exercising `Option<Vec<Map<str, PayloadEnum>>>`."
+    }
+  ],
+  "enums": [
+    {
+      "name": "Priority",
+      "variants": [
+        {
+          "name": "Low",
+          "tag": 0,
+          "fields": [],
+          "is_tuple": false,
+          "doc": ""
+        },
+        {
+          "name": "Normal",
+          "tag": 1,
+          "fields": [],
+          "is_tuple": false,
+          "doc": ""
+        },
+        {
+          "name": "High",
+          "tag": 2,
+          "fields": [],
+          "is_tuple": false,
+          "doc": ""
+        },
+        {
+          "name": "Critical",
+          "tag": 3,
+          "fields": [],
+          "is_tuple": false,
+          "doc": ""
+        }
+      ],
+      "is_c_style": true,
+      "repr_u32": true,
+      "is_error": false,
+      "is_recursive": false,
+      "is_synthetic_union": false,
+      "union_members": [],
+      "doc": "C-style `@repr(u32)` enum passed directly in registers & Blittable structs."
+    },
+    {
+      "name": "PayloadEnum",
+      "variants": [
+        {
+          "name": "Empty",
+          "tag": 0,
+          "fields": [],
+          "is_tuple": false,
+          "doc": ""
+        },
+        {
+          "name": "IntPair",
+          "tag": 1,
+          "fields": [
+            {
+              "name": "lo",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            },
+            {
+              "name": "hi",
+              "ty": {
+                "kind": "U64",
+                "name": "",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            }
+          ],
+          "is_tuple": false,
+          "doc": ""
+        },
+        {
+          "name": "FloatSpecial",
+          "tag": 2,
+          "fields": [
+            {
+              "name": "f32v",
+              "ty": {
+                "kind": "F32",
+                "name": "",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            },
+            {
+              "name": "f64v",
+              "ty": {
+                "kind": "F64",
+                "name": "",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            }
+          ],
+          "is_tuple": false,
+          "doc": ""
+        },
+        {
+          "name": "TextBlob",
+          "tag": 3,
+          "fields": [
+            {
+              "name": "text",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            },
+            {
+              "name": "bytes",
+              "ty": {
+                "kind": "Bytes",
+                "name": "",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            }
+          ],
+          "is_tuple": false,
+          "doc": ""
+        },
+        {
+          "name": "Nested",
+          "tag": 4,
+          "fields": [
+            {
+              "name": "leaf",
+              "ty": {
+                "kind": "Record",
+                "name": "InnerLeaf",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            },
+            {
+              "name": "priority",
+              "ty": {
+                "kind": "Enum",
+                "name": "Priority",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            }
+          ],
+          "is_tuple": false,
+          "doc": ""
+        }
+      ],
+      "is_c_style": false,
+      "repr_u32": false,
+      "is_error": false,
+      "is_recursive": false,
+      "is_synthetic_union": false,
+      "union_members": [],
+      "doc": "Tagged payload enum with unit, numeric, IEEE-754 float, Unicode/bytes, and nested record variants."
+    }
+  ],
+  "errors": [
+    {
+      "name": "ConformanceError",
+      "variants": [
+        {
+          "name": "NegativeInput",
+          "tag": 0,
+          "fields": [
+            {
+              "name": "value",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            }
+          ],
+          "is_tuple": false,
+          "doc": ""
+        },
+        {
+          "name": "EmptyKey",
+          "tag": 1,
+          "fields": [],
+          "is_tuple": false,
+          "doc": ""
+        },
+        {
+          "name": "Overflow",
+          "tag": 2,
+          "fields": [
+            {
+              "name": "detail",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "offset": 0,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              },
+              "doc": ""
+            }
+          ],
+          "is_tuple": false,
+          "doc": ""
+        }
+      ],
+      "is_c_style": false,
+      "repr_u32": false,
+      "is_error": true,
+      "is_recursive": false,
+      "is_synthetic_union": false,
+      "union_members": [],
+      "doc": "Typed Blood error enum with both unit and payload variants."
+    }
+  ],
+  "objects": [
+    {
+      "name": "StressCounter",
+      "observable": false,
+      "methods": [
+        {
+          "name": "new",
+          "c_symbol": "conformance_stress_counter_new",
+          "kind": "Constructor",
+          "params": [
+            {
+              "name": "name",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false,
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
+            },
+            {
+              "name": "initial",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false,
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
+            }
+          ],
+          "ret": {
+            "kind": "Object",
+            "name": "StressCounter",
+            "args": []
+          },
+          "error_type": "ConformanceError",
+          "error_types": [
+            "ConformanceError"
+          ],
+          "needs_services": [],
+          "is_async": false,
+          "uses_stream_sink": false,
+          "sink_param_pos": -1,
+          "sink_is_move": false,
+          "needs_tasks": false,
+          "fails_cancelled": false,
+          "bare_cancelled_fail": false,
+          "pass_mode": "Wire",
+          "doc": ""
+        },
+        {
+          "name": "value",
+          "c_symbol": "conformance_stress_counter_value",
+          "kind": "Method",
+          "params": [],
+          "ret": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "error_types": [],
+          "needs_services": [],
+          "is_async": false,
+          "uses_stream_sink": false,
+          "sink_param_pos": -1,
+          "sink_is_move": false,
+          "needs_tasks": false,
+          "fails_cancelled": false,
+          "bare_cancelled_fail": false,
+          "pass_mode": "Direct",
+          "doc": ""
+        },
+        {
+          "name": "add",
+          "c_symbol": "conformance_stress_counter_add",
+          "kind": "MutMethod",
+          "params": [
+            {
+              "name": "delta",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false,
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
+            }
+          ],
+          "ret": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "error_types": [],
+          "needs_services": [],
+          "is_async": false,
+          "uses_stream_sink": false,
+          "sink_param_pos": -1,
+          "sink_is_move": false,
+          "needs_tasks": false,
+          "fails_cancelled": false,
+          "bare_cancelled_fail": false,
+          "pass_mode": "Direct",
+          "doc": ""
+        },
+        {
+          "name": "checked_add",
+          "c_symbol": "conformance_stress_counter_checked_add",
+          "kind": "MutMethod",
+          "params": [
+            {
+              "name": "delta",
+              "ty": {
+                "kind": "I64",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false,
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
+            }
+          ],
+          "ret": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "error_type": "ConformanceError",
+          "error_types": [
+            "ConformanceError"
+          ],
+          "needs_services": [],
+          "is_async": false,
+          "uses_stream_sink": false,
+          "sink_param_pos": -1,
+          "sink_is_move": false,
+          "needs_tasks": false,
+          "fails_cancelled": false,
+          "bare_cancelled_fail": false,
+          "pass_mode": "Wire",
+          "doc": ""
+        },
+        {
+          "name": "label",
+          "c_symbol": "conformance_stress_counter_label",
+          "kind": "Method",
+          "params": [],
+          "ret": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "error_types": [],
+          "needs_services": [],
+          "is_async": false,
+          "uses_stream_sink": false,
+          "sink_param_pos": -1,
+          "sink_is_move": false,
+          "needs_tasks": false,
+          "fails_cancelled": false,
+          "bare_cancelled_fail": false,
+          "pass_mode": "Wire",
+          "doc": ""
+        },
+        {
+          "name": "append_note",
+          "c_symbol": "conformance_stress_counter_append_note",
+          "kind": "MutMethod",
+          "params": [
+            {
+              "name": "note",
+              "ty": {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false,
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
+            }
+          ],
+          "ret": {
+            "kind": "U64",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "error_types": [],
+          "needs_services": [],
+          "is_async": false,
+          "uses_stream_sink": false,
+          "sink_param_pos": -1,
+          "sink_is_move": false,
+          "needs_tasks": false,
+          "fails_cancelled": false,
+          "bare_cancelled_fail": false,
+          "pass_mode": "Wire",
+          "doc": ""
+        },
+        {
+          "name": "notes",
+          "c_symbol": "conformance_stress_counter_notes",
+          "kind": "Method",
+          "params": [],
+          "ret": {
+            "kind": "VecOf",
+            "name": "",
+            "args": [
+              {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "error_type": "",
+          "error_types": [],
+          "needs_services": [],
+          "is_async": false,
+          "uses_stream_sink": false,
+          "sink_param_pos": -1,
+          "sink_is_move": false,
+          "needs_tasks": false,
+          "fails_cancelled": false,
+          "bare_cancelled_fail": false,
+          "pass_mode": "Wire",
+          "doc": ""
+        }
+      ],
+      "doc": "Stateful cross-thread Blood object for double-close, use-after-close,\nconcurrent multi-threaded access, and leak-check conformance tests."
+    }
+  ],
+  "services": [],
+  "functions": [
+    {
+      "name": "echo_bool",
+      "c_symbol": "conformance_echo_bool",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "Bool",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Bool",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "echo_i8",
+      "c_symbol": "conformance_echo_i8",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "I8",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "I8",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "echo_u8",
+      "c_symbol": "conformance_echo_u8",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "U8",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "U8",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "echo_i16",
+      "c_symbol": "conformance_echo_i16",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "I16",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "I16",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "echo_u16",
+      "c_symbol": "conformance_echo_u16",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "U16",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "U16",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "echo_i32",
+      "c_symbol": "conformance_echo_i32",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "I32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "I32",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "echo_u32",
+      "c_symbol": "conformance_echo_u32",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "U32",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "echo_i64",
+      "c_symbol": "conformance_echo_i64",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "I64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "echo_u64",
+      "c_symbol": "conformance_echo_u64",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "U64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "U64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "echo_f32",
+      "c_symbol": "conformance_echo_f32",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "F32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "F32",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "echo_f64",
+      "c_symbol": "conformance_echo_f64",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "echo_priority",
+      "c_symbol": "conformance_echo_priority",
+      "params": [
+        {
+          "name": "p",
+          "ty": {
+            "kind": "Enum",
+            "name": "Priority",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Enum",
+        "name": "Priority",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": ""
+    },
+    {
+      "name": "f32_bits",
+      "c_symbol": "conformance_f32_bits",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "F32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "U32",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": "Exposes exact IEEE-754 bit pattern of an `f32` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals)."
+    },
+    {
+      "name": "f64_bits",
+      "c_symbol": "conformance_f64_bits",
+      "params": [
+        {
+          "name": "v",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "U64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": "Exposes exact IEEE-754 bit pattern of an `f64` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals)."
+    },
+    {
+      "name": "echo_extremes",
+      "c_symbol": "conformance_echo_extremes",
+      "params": [
+        {
+          "name": "x",
+          "ty": {
+            "kind": "Record",
+            "name": "NumericExtremes",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Record",
+        "name": "NumericExtremes",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Blittable",
+      "doc": ""
+    },
+    {
+      "name": "sum_outer_padded",
+      "c_symbol": "conformance_sum_outer_padded",
+      "params": [
+        {
+          "name": "xs",
+          "ty": {
+            "kind": "Slice",
+            "name": "",
+            "args": [
+              {
+                "kind": "Record",
+                "name": "OuterPadded",
+                "args": []
+              }
+            ]
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Blittable",
+      "doc": ""
+    },
+    {
+      "name": "dot_f64_slices",
+      "c_symbol": "conformance_dot_f64_slices",
+      "params": [
+        {
+          "name": "a",
+          "ty": {
+            "kind": "Slice",
+            "name": "",
+            "args": [
+              {
+                "kind": "F64",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        },
+        {
+          "name": "b",
+          "ty": {
+            "kind": "Slice",
+            "name": "",
+            "args": [
+              {
+                "kind": "F64",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Blittable",
+      "doc": ""
+    },
+    {
+      "name": "echo_str",
+      "c_symbol": "conformance_echo_str",
+      "params": [
+        {
+          "name": "s",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Str",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": ""
+    },
+    {
+      "name": "str_byte_len",
+      "c_symbol": "conformance_str_byte_len",
+      "params": [
+        {
+          "name": "s",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "U64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": ""
+    },
+    {
+      "name": "echo_bytes",
+      "c_symbol": "conformance_echo_bytes",
+      "params": [
+        {
+          "name": "data",
+          "ty": {
+            "kind": "Bytes",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Bytes",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": ""
+    },
+    {
+      "name": "make_spill_str",
+      "c_symbol": "conformance_make_spill_str",
+      "params": [
+        {
+          "name": "byte_len",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        },
+        {
+          "name": "fill_ascii",
+          "ty": {
+            "kind": "U8",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Str",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Generates a large ASCII payload (`>= 65536` bytes) exercising the `std.hot` spill path."
+    },
+    {
+      "name": "echo_envelope",
+      "c_symbol": "conformance_echo_envelope",
+      "params": [
+        {
+          "name": "env",
+          "ty": {
+            "kind": "Record",
+            "name": "NestedEnvelope",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Record",
+        "name": "NestedEnvelope",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": ""
+    },
+    {
+      "name": "validate_key",
+      "c_symbol": "conformance_validate_key",
+      "params": [
+        {
+          "name": "key",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        },
+        {
+          "name": "value",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Str",
+        "name": "",
+        "args": []
+      },
+      "error_type": "ConformanceError",
+      "error_types": [
+        "ConformanceError"
+      ],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": ""
+    },
+    {
+      "name": "trigger_trap_direct",
+      "c_symbol": "conformance_trigger_trap_direct",
+      "params": [
+        {
+          "name": "kind",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "I64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": "`kind == 0` succeeds returning 42; `kind == 1` triggers `assert false`;\n`kind == 2` triggers checked signed integer overflow."
+    },
+    {
+      "name": "trigger_trap_wire",
+      "c_symbol": "conformance_trigger_trap_wire",
+      "params": [
+        {
+          "name": "kind",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        },
+        {
+          "name": "tag",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Str",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Wire-mode trap probe: `kind == 0` succeeds returning `\"ok:<tag>\"`; `kind != 0` traps."
+    }
+  ]
+}

@@ -9,5 +9,9 @@ target/
 *.rlib
 *.wasm
 *.class
+*.jar
+bin/
+obj/
+node_modules/
 __pycache__/
 .DS_Store

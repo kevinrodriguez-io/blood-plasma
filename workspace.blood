@@ -5,5 +5,7 @@ Workspace {
         "examples/ledger"
         "examples/rich_ffi"
         "apps/pulse/core"
+        "fixtures/conformance"
+        "benches/core"
     ]
 }

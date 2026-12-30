@@ -805,7 +805,7 @@ func enc_event_record(w *wireWriter, v EventRecord) {
 		w.writeU32(uint32(len(v_0)))
 		for _, it_1 := range v_0 {
 			if it_1 != nil { w.writeU8(1)
-				w.writeI64(*it_1)
+				w.writeI64((*it_1))
 			} else { w.writeU8(0) }
 		}
 	}
@@ -817,7 +817,7 @@ func enc_event_record(w *wireWriter, v EventRecord) {
 	enc_ratio(w, v.Ratio)
 	enc_severity(w, v.Severity)
 	if v.Note != nil { w.writeU8(1)
-		w.writeStr(*v.Note)
+		w.writeStr((*v.Note))
 	} else { w.writeU8(0) }
 	w.writeBool(v.Enabled)
 }

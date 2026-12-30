@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 import time
 from pathlib import Path
@@ -42,7 +43,8 @@ class TestAuditSink:
         return f"py:{owner}:{delta_cents}"
 
 
-lib = LedgerLibrary(ROOT / "target/libledger_plasma.dylib")
+_lib_ext = "dylib" if sys.platform == "darwin" else "so"
+lib = LedgerLibrary(Path(os.environ.get("LEDGER_LIB", ROOT / f"target/libledger_plasma.{_lib_ext}")))
 
 assert lib.add_cents(150, 275) == 425
 assert lib.fee_bps(10_000, 25) == 25

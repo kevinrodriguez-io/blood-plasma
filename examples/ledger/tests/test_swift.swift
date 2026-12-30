@@ -110,6 +110,7 @@ struct SwiftLiveTest {
         sink.failNext = false
 
         // 8. SwiftUI @Observable @MainActor LedgerStore + zero-polling push notifications
+        #if canImport(Observation)
         if #available(macOS 14.0, *) {
             let store = await MainActor.run {
                 let s = LedgerStore(core: ledger)
@@ -142,6 +143,9 @@ struct SwiftLiveTest {
                 store.stopObserving()
             }
         }
+        #else
+        _ = try ledger.deposit(amount: 1050, memo: "no-obs-sync")
+        #endif
 
         // 9. Zero-polling Swift async/await, typed async errors, and Task cancellation (10s -> < 2s)
         let quote = try await fetchQuoteAsync(symbol: "BTC", delayMs: 5)

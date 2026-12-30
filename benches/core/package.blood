@@ -1,0 +1,10 @@
+Package {
+    name: "plasma_bench"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "plasma_rt" }
+    ]
+    ffi: Ffi {
+        symbols: ["plasma_bench_*", "plasma_*"]
+    }
+}

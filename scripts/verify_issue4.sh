@@ -70,6 +70,9 @@ if [ "$SKIP_BLOOD_BUILD" -eq 0 ]; then
   rm -rf "$WS"
   mkdir -p "$WS/ledger_pkg" "$WS/pulse_pkg"
   cp -R "$ROOT/pkg/plasma_rt" "$WS/plasma_rt"
+  if [ -f "$ROOT/package.lock" ]; then
+    cp "$ROOT/package.lock" "$WS/package.lock"
+  fi
   cat > "$WS/workspace.blood" << 'EOF'
 Workspace {
     members: [

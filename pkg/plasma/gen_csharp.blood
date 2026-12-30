@@ -1749,9 +1749,9 @@ priv fn emit_cs_write(mut w: CodeWriter, m: LoweredModule, expr: str, t: TypeRef
         }
         .Opt => {
             if t.args.len() > 0 {
-                w.open("if (${expr} is { } opt_${d}) { w.WriteU8(1);")
+                w.open("{ if (${expr} is { } opt_${d}) { w.WriteU8(1);")
                 emit_cs_write(mut w, m, "opt_${d}", t.args[0], d + 1)
-                w.close("} else { w.WriteU8(0); }")
+                w.close("} else { w.WriteU8(0); } }")
             }
         }
         .MapOf => {

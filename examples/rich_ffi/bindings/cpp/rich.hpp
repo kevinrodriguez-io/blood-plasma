@@ -613,7 +613,7 @@ inline void encode_event_record(WireWriter &w, const EventRecord &v) {
         w.write_le<uint32_t>(static_cast<uint32_t>(v_0.size()));
         for (const auto &it_1 : v_0) {
             if (it_1.has_value()) { w.write_u8(1);
-                w.write_le<int64_t>(*it_1);
+                w.write_le<int64_t>((*it_1));
             } else { w.write_u8(0); }
         }
     }
@@ -625,7 +625,7 @@ inline void encode_event_record(WireWriter &w, const EventRecord &v) {
     detail::encode_ratio(w, v.ratio);
     detail::encode_severity(w, v.severity);
     if (v.note.has_value()) { w.write_u8(1);
-        w.write_str(*v.note);
+        w.write_str((*v.note));
     } else { w.write_u8(0); }
     w.write_bool(v.enabled);
 }

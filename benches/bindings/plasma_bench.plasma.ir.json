@@ -1,0 +1,514 @@
+{
+  "schema_version": 1,
+  "module_name": "plasma_bench",
+  "blood_namespace": "plasma_bench",
+  "version": "0.1.0",
+  "rt_prefix": "blood",
+  "abi_hash": 7338428195466473694,
+  "abi_hash_hex": "65d75590287d70de",
+  "aliases": [],
+  "refined_types": [],
+  "records": [
+    {
+      "name": "BenchCandle",
+      "fields": [
+        {
+          "name": "ts",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "open",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "offset": 8,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "close",
+          "ty": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "offset": 16,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": true,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": true,
+      "is_recursive": false,
+      "blittable": true,
+      "c_size": 24,
+      "c_align": 8,
+      "doc": "Blittable OHLC candle with `@derive(std.SoA)` for side-by-side AoS vs SoA benchmarking."
+    },
+    {
+      "name": "BenchSnapshot",
+      "fields": [
+        {
+          "name": "id",
+          "ty": {
+            "kind": "U64",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "owner",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "balance_cents",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "tags",
+          "ty": {
+            "kind": "VecOf",
+            "name": "",
+            "args": [
+              {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        },
+        {
+          "name": "last_note",
+          "ty": {
+            "kind": "Opt",
+            "name": "",
+            "args": [
+              {
+                "kind": "Str",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "offset": 0,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          },
+          "doc": ""
+        }
+      ],
+      "repr_c": false,
+      "repr_packed": false,
+      "repr_align": 0,
+      "has_soa": false,
+      "is_recursive": false,
+      "blittable": false,
+      "c_size": 0,
+      "c_align": 0,
+      "doc": "Medium Tier-2 Wire snapshot record (~250 bytes serialized)."
+    }
+  ],
+  "enums": [],
+  "errors": [],
+  "objects": [
+    {
+      "name": "SoaCandleBook",
+      "observable": false,
+      "methods": [
+        {
+          "name": "new",
+          "c_symbol": "plasma_bench_soa_candle_book_new",
+          "kind": "Constructor",
+          "params": [
+            {
+              "name": "count",
+              "ty": {
+                "kind": "U32",
+                "name": "",
+                "args": []
+              },
+              "is_mut": false,
+              "is_byte_slice": false,
+              "default_val": {
+                "kind": "None",
+                "raw": ""
+              }
+            }
+          ],
+          "ret": {
+            "kind": "Object",
+            "name": "SoaCandleBook",
+            "args": []
+          },
+          "error_type": "",
+          "error_types": [],
+          "needs_services": [],
+          "is_async": false,
+          "uses_stream_sink": false,
+          "sink_param_pos": -1,
+          "sink_is_move": false,
+          "needs_tasks": false,
+          "fails_cancelled": false,
+          "bare_cancelled_fail": false,
+          "pass_mode": "Direct",
+          "doc": "Builds a `std.SoA` columnar book of `count` candles inside Blood."
+        },
+        {
+          "name": "sum_spread",
+          "c_symbol": "plasma_bench_soa_candle_book_sum_spread",
+          "kind": "Method",
+          "params": [],
+          "ret": {
+            "kind": "F64",
+            "name": "",
+            "args": []
+          },
+          "error_type": "",
+          "error_types": [],
+          "needs_services": [],
+          "is_async": false,
+          "uses_stream_sink": false,
+          "sink_param_pos": -1,
+          "sink_is_move": false,
+          "needs_tasks": false,
+          "fails_cancelled": false,
+          "bare_cancelled_fail": false,
+          "pass_mode": "Direct",
+          "doc": "Sums `(close - open)` directly over Blood's `@derive(std.SoA)` columnar storage."
+        }
+      ],
+      "doc": "Columnar `std.SoA`-backed candle book for Tier-1 SoA column-access benchmarks."
+    }
+  ],
+  "services": [],
+  "functions": [
+    {
+      "name": "add_cents",
+      "c_symbol": "plasma_bench_add_cents",
+      "params": [
+        {
+          "name": "a",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        },
+        {
+          "name": "b",
+          "ty": {
+            "kind": "I64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "I64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Direct",
+      "doc": "Tier 0 direct register call (target: < 2 ns in C/Rust/Swift)."
+    },
+    {
+      "name": "sum_candles",
+      "c_symbol": "plasma_bench_sum_candles",
+      "params": [
+        {
+          "name": "candles",
+          "ty": {
+            "kind": "Slice",
+            "name": "",
+            "args": [
+              {
+                "kind": "Record",
+                "name": "BenchCandle",
+                "args": []
+              }
+            ]
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Blittable",
+      "doc": "Tier 1 zero-copy AoS `@repr(C)` slice summation (1,000 & 10,000 structs)."
+    },
+    {
+      "name": "sum_soa_columns",
+      "c_symbol": "plasma_bench_sum_soa_columns",
+      "params": [
+        {
+          "name": "open",
+          "ty": {
+            "kind": "Slice",
+            "name": "",
+            "args": [
+              {
+                "kind": "F64",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        },
+        {
+          "name": "close",
+          "ty": {
+            "kind": "Slice",
+            "name": "",
+            "args": [
+              {
+                "kind": "F64",
+                "name": "",
+                "args": []
+              }
+            ]
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "F64",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Blittable",
+      "doc": "Tier 1 zero-copy SoA columnar slice summation (only touches `open` & `close` columns, skipping `ts`)."
+    },
+    {
+      "name": "echo_small_str",
+      "c_symbol": "plasma_bench_echo_small_str",
+      "params": [
+        {
+          "name": "s",
+          "ty": {
+            "kind": "Str",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Str",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Tier 2 small string roundtrip (42 ns class via 4 KiB inline scratch fast path)."
+    },
+    {
+      "name": "build_snapshot",
+      "c_symbol": "plasma_bench_build_snapshot",
+      "params": [
+        {
+          "name": "id",
+          "ty": {
+            "kind": "U64",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Record",
+        "name": "BenchSnapshot",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Tier 2 medium structured snapshot via inline 4 KiB scratch fast path."
+    },
+    {
+      "name": "build_spill_payload",
+      "c_symbol": "plasma_bench_build_spill_payload",
+      "params": [
+        {
+          "name": "byte_len",
+          "ty": {
+            "kind": "U32",
+            "name": "",
+            "args": []
+          },
+          "is_mut": false,
+          "is_byte_slice": false,
+          "default_val": {
+            "kind": "None",
+            "raw": ""
+          }
+        }
+      ],
+      "ret": {
+        "kind": "Str",
+        "name": "",
+        "args": []
+      },
+      "error_type": "",
+      "error_types": [],
+      "needs_services": [],
+      "is_async": false,
+      "is_stream": false,
+      "uses_stream_sink": false,
+      "sink_param_pos": -1,
+      "sink_is_move": false,
+      "needs_tasks": false,
+      "fails_cancelled": false,
+      "bare_cancelled_fail": false,
+      "pass_mode": "Wire",
+      "doc": "Tier 2 64 KiB spill payload exercising `finish_out` -> `std.hot` spill -> `drain_spill`."
+    }
+  ]
+}

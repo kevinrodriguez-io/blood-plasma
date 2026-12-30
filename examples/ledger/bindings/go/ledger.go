@@ -452,7 +452,7 @@ func enc_account_snapshot(w *wireWriter, v AccountSnapshot) {
 		w.writeStr(it_0)
 	}
 	if v.LastMemo != nil { w.writeU8(1)
-		w.writeStr(*v.LastMemo)
+		w.writeStr((*v.LastMemo))
 	} else { w.writeU8(0) }
 }
 func dec_account_snapshot(r *wireReader) AccountSnapshot {

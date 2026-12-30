@@ -1,0 +1,9 @@
+{
+  "name": "blood-plasma-browser-conformance",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "playwright": "1.66.1",
+    "typescript": "5.8.3"
+  }
+}

@@ -882,9 +882,9 @@ internal static class PlasmaCodecs
             w.WriteStr(kv_0.Key);
             w.WriteU32((uint)kv_0.Value.Count);
             foreach (var it_1 in kv_0.Value) {
-                if (it_1 is { } opt_2) { w.WriteU8(1);
+                { if (it_1 is { } opt_2) { w.WriteU8(1);
                     w.WriteI64(opt_2);
-                } else { w.WriteU8(0); }
+                } else { w.WriteU8(0); } }
             }
         }
         w.WriteU32((uint)v.Tags.Count);
@@ -894,9 +894,9 @@ internal static class PlasmaCodecs
         PlasmaCodecs.Enc_port(w, v.Port);
         PlasmaCodecs.Enc_ratio(w, v.Ratio);
         PlasmaCodecs.Enc_severity(w, v.Severity);
-        if (v.Note is { } opt_0) { w.WriteU8(1);
+        { if (v.Note is { } opt_0) { w.WriteU8(1);
             w.WriteStr(opt_0);
-        } else { w.WriteU8(0); }
+        } else { w.WriteU8(0); } }
         w.WriteBool(v.Enabled);
     }
     public static EventRecord Dec_event_record(ref PlasmaWireReader r) => new EventRecord(

@@ -446,7 +446,7 @@ inline void encode_account_snapshot(WireWriter &w, const AccountSnapshot &v) {
         w.write_str(it_0);
     }
     if (v.last_memo.has_value()) { w.write_u8(1);
-        w.write_str(*v.last_memo);
+        w.write_str((*v.last_memo));
     } else { w.write_u8(0); }
 }
 inline AccountSnapshot decode_account_snapshot(WireReader &r) {
