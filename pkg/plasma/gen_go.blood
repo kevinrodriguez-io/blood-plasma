@@ -1,23 +1,127 @@
 namespace plasma
 
+const GO_IMPORTS_AND_RUNTIME_TMPL: str = r#"
+import "C"
+import (
+	"encoding/binary"
+	{{#if has_service_errors}}
+	"errors"
+	{{/if}}
+	"fmt"
+	"math"
+	{{#if has_services}}
+	"runtime/cgo"
+	{{/if}}
+	"unsafe"
+)
+{{#if has_services}}
+var _ cgo.Handle
+{{/if}}
+
+const (
+	PlasmaABIHash     uint64 = 0x{{abi_hash_hex}}
+	PlasmaWireVersion uint32 = 1
+)
+
+func VerifyABI() error {
+	got := uint64(C.{{pfx}}_abi_hash())
+	if got != PlasmaABIHash {
+		return fmt.Errorf("blood plasma ABI mismatch: expected 0x%016x, got 0x%016x", PlasmaABIHash, got)
+	}
+	return nil
+}
+
+type wireWriter struct { buf []byte }
+func (w *wireWriter) writeU8(v uint8) { w.buf = append(w.buf, v) }
+func (w *wireWriter) writeI8(v int8) { w.buf = append(w.buf, byte(v)) }
+func (w *wireWriter) writeBool(v bool) { if v { w.buf = append(w.buf, 1) } else { w.buf = append(w.buf, 0) } }
+func (w *wireWriter) writeU16(v uint16) { var b [2]byte; binary.LittleEndian.PutUint16(b[:], v); w.buf = append(w.buf, b[:]...) }
+func (w *wireWriter) writeI16(v int16) { w.writeU16(uint16(v)) }
+func (w *wireWriter) writeU32(v uint32) { var b [4]byte; binary.LittleEndian.PutUint32(b[:], v); w.buf = append(w.buf, b[:]...) }
+func (w *wireWriter) writeI32(v int32) { w.writeU32(uint32(v)) }
+func (w *wireWriter) writeU64(v uint64) { var b [8]byte; binary.LittleEndian.PutUint64(b[:], v); w.buf = append(w.buf, b[:]...) }
+func (w *wireWriter) writeI64(v int64) { w.writeU64(uint64(v)) }
+func (w *wireWriter) writeF32(v float32) { w.writeU32(math.Float32bits(v)) }
+func (w *wireWriter) writeF64(v float64) { w.writeU64(math.Float64bits(v)) }
+func (w *wireWriter) writeStr(s string) { w.writeU32(uint32(len(s))); w.buf = append(w.buf, s...) }
+func (w *wireWriter) writeBytes(b []byte) { w.writeU32(uint32(len(b))); w.buf = append(w.buf, b...) }
+
+type wireReader struct { data []byte; pos int }
+func (r *wireReader) readU8() uint8 { v := r.data[r.pos]; r.pos++; return v }
+func (r *wireReader) readI8() int8 { return int8(r.readU8()) }
+func (r *wireReader) readBool() bool { return r.readU8() != 0 }
+func (r *wireReader) readU16() uint16 { v := binary.LittleEndian.Uint16(r.data[r.pos:]); r.pos += 2; return v }
+func (r *wireReader) readI16() int16 { return int16(r.readU16()) }
+func (r *wireReader) readU32() uint32 { v := binary.LittleEndian.Uint32(r.data[r.pos:]); r.pos += 4; return v }
+func (r *wireReader) readI32() int32 { return int32(r.readU32()) }
+func (r *wireReader) readU64() uint64 { v := binary.LittleEndian.Uint64(r.data[r.pos:]); r.pos += 8; return v }
+func (r *wireReader) readI64() int64 { return int64(r.readU64()) }
+func (r *wireReader) readF32() float32 { return math.Float32frombits(r.readU32()) }
+func (r *wireReader) readF64() float64 { return math.Float64frombits(r.readU64()) }
+func (r *wireReader) readStr() string { n := int(r.readU32()); s := string(r.data[r.pos : r.pos+n]); r.pos += n; return s }
+func (r *wireReader) readBytes() []byte { n := int(r.readU32()); b := append([]byte(nil), r.data[r.pos:r.pos+n]...); r.pos += n; return b }
+
+func callWire(fn func(outPtr *C.uint8_t, outCap C.size_t, written *C.uint64_t, spill *C.uint64_t) C.uint32_t) ([]byte, error) {
+	var scratch [4096]byte
+	var written, spill C.uint64_t
+	st := fn((*C.uint8_t)(unsafe.Pointer(&scratch[0])), C.size_t(len(scratch)), &written, &spill)
+	if st != 0 {
+		if spill != 0 { C.{{pfx}}_buf_free(spill) }
+		return nil, fmt.Errorf("plasma FFI failed with status %d", uint32(st))
+	}
+	if C.blood_last_trap_code() != 0 {
+		if spill != 0 { C.{{pfx}}_buf_free(spill) }
+		return nil, fmt.Errorf("plasma Blood trap: %s", C.GoString(C.blood_last_trap_msg()))
+	}
+	if spill == 0 { return append([]byte(nil), scratch[:int(written)]...), nil }
+	out := make([]byte, int(written))
+	C.{{pfx}}_buf_drain(spill, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
+	return out, nil
+}
+
+func bytesPtr(b []byte) (*C.uint8_t, C.size_t) {
+	if len(b) == 0 { return nil, 0 }
+	return (*C.uint8_t)(unsafe.Pointer(&b[0])), C.size_t(len(b))
+}
+"#
+
+const GO_CB_FINISH_TMPL: str = r#"
+if C.size_t(len(w.buf)) <= outCap {
+	if len(w.buf) > 0 {
+		if outPtr == nil { return C.PLASMA_STATUS_CALLBACK_FAILED }
+		C.memcpy(unsafe.Pointer(outPtr), unsafe.Pointer(&w.buf[0]), C.size_t(len(w.buf)))
+	}
+	*outWritten = C.uint64_t(len(w.buf))
+	*outHandle = 0
+} else {
+	h := C.{{pfx}}_buf_create((*C.uint8_t)(unsafe.Pointer(&w.buf[0])), C.size_t(len(w.buf)))
+	if h == 0 { return C.PLASMA_STATUS_ALLOC_FAILED }
+	*outWritten = C.uint64_t(len(w.buf))
+	*outHandle = h
+}
+return C.PLASMA_STATUS_OK
+"#
+
 /// Generates idiomatic Go bindings (`<module>.go`) using thin cgo over `<module>.h`:
 /// - Direct Tier 0 scalar calls and Tier 1 zero-copy C struct/slice pointers
 /// - Compact `encoding/binary.LittleEndian` PWF v1 codec + `[4096]byte` stack scratch
 /// - Idiomatic `(T, error)` returns mapped from Blood `fails { E }` + `io.Closer` handles
 pub fn gen_go(c: Contract) -> str {
-    let out = std.text.Builder.new()
-    let pfx = to_snake(c.module_name)
+    let m = lower_contract(c)
+    let vars = m.base_vars()
+    let w = CodeWriter.new("\t")
 
-    out.push_line("// Generated by Blood Plasma v0.1.0 — DO NOT EDIT")
-    out.push_line("// Go Idiomatic Bindings | ABI Hash: 0x${c.abi_hash_hex}")
-    out.push_line("package ${pfx}")
-    out.push_line("")
-    out.push_line("/*")
-    out.push_line("#include \"${pfx}.h\"")
-    if !c.services.is_empty() {
-        out.push_line("#include <string.h>")
-        for s in c.services {
-            let sn = to_snake(s.name)
+    w.line("// Generated by Blood Plasma v0.1.0 — DO NOT EDIT")
+    w.line("// Go Idiomatic Bindings | ABI Hash: 0x${m.abi_hash_hex}")
+    w.line("package ${m.pfx}")
+    w.blank()
+    w.line("/*")
+    w.line("#include \"${m.pfx}.h\"")
+    if m.has_services {
+        w.line("#include <string.h>")
+        for ls in m.services {
+            let s = ls.def
+            let sn = ls.snake
             for op in s.ops {
                 if op.pass_mode == .Direct {
                     let ps = std.text.Builder.new()
@@ -25,221 +129,119 @@ pub fn gen_go(c: Contract) -> str {
                     ps.push_str("uint64_t ctx")
                     args.push_str("ctx")
                     for p in op.params {
-                        ps.push_str(", ${c_scalar_type(pfx, p.ty)} p_${p.name}")
+                        ps.push_str(", ${c_scalar_type(m.pfx, p.ty)} p_${p.name}")
                         args.push_str(", p_${p.name}")
                     }
-                    let crt = c_scalar_type(pfx, op.ret)
+                    let crt = c_scalar_type(m.pfx, op.ret)
                     let ps_str = ps.finish()
                     let args_str = args.finish()
-                    out.push_line("extern ${crt} plasma_go_cb_${pfx}_${sn}_${op.name}(${ps_str});")
-                    out.push_line("static inline ${crt} plasma_go_wrap_${pfx}_${sn}_${op.name}(${ps_str}) {")
-                    if op.ret.kind == .Unit {
-                        out.push_line("    plasma_go_cb_${pfx}_${sn}_${op.name}(${args_str});")
-                    } else {
-                        out.push_line("    return plasma_go_cb_${pfx}_${sn}_${op.name}(${args_str});")
-                    }
-                    out.push_line("}")
+                    w.line("extern ${crt} plasma_go_cb_${m.pfx}_${sn}_${op.name}(${ps_str});")
+                    w.line("static inline ${crt} plasma_go_wrap_${m.pfx}_${sn}_${op.name}(${ps_str}) {")
+                    w.line("    ${if op.ret.kind == .Unit { "" } else { "return " }}plasma_go_cb_${m.pfx}_${sn}_${op.name}(${args_str});")
+                    w.line("}")
                 } else {
-                    out.push_line("extern uint32_t plasma_go_cb_${pfx}_${sn}_${op.name}(uint64_t ctx, uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);")
-                    out.push_line("static inline uint32_t plasma_go_wrap_${pfx}_${sn}_${op.name}(uint64_t ctx, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle) {")
-                    out.push_line("    return plasma_go_cb_${pfx}_${sn}_${op.name}(ctx, (uint8_t *)in_ptr, in_len, out_ptr, out_cap, out_written, out_handle);")
-                    out.push_line("}")
+                    w.line("extern uint32_t plasma_go_cb_${m.pfx}_${sn}_${op.name}(uint64_t ctx, uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle);")
+                    w.line("static inline uint32_t plasma_go_wrap_${m.pfx}_${sn}_${op.name}(uint64_t ctx, const uint8_t *in_ptr, size_t in_len, uint8_t *out_ptr, size_t out_cap, uint64_t *out_written, uint64_t *out_handle) {")
+                    w.line("    return plasma_go_cb_${m.pfx}_${sn}_${op.name}(ctx, (uint8_t *)in_ptr, in_len, out_ptr, out_cap, out_written, out_handle);")
+                    w.line("}")
                 }
             }
-            out.push_line("static inline ${pfx}_${s.name}_vtable plasma_go_make_vt_${s.name}(uint64_t ctx) {")
-            out.push_line("    ${pfx}_${s.name}_vtable vt;")
-            out.push_line("    vt.ctx = ctx;")
-            out.push_line("    vt.drop_fn = NULL;")
-            for op in s.ops {
-                out.push_line("    vt.fn_${op.name} = plasma_go_wrap_${pfx}_${sn}_${op.name};")
-            }
-            out.push_line("    return vt;")
-            out.push_line("}")
+            w.line("static inline ${ls.c_vtable} plasma_go_make_vt_${s.name}(uint64_t ctx) {")
+            w.line("    ${ls.c_vtable} vt;")
+            w.line("    vt.ctx = ctx;")
+            w.line("    vt.drop_fn = NULL;")
+            for op in s.ops { w.line("    vt.fn_${op.name} = plasma_go_wrap_${m.pfx}_${sn}_${op.name};") }
+            w.line("    return vt;")
+            w.line("}")
         }
     }
-    out.push_line("*/")
-    let need_errors_pkg = false
-    for s in c.services {
-        for op in s.ops {
-            if !op.error_type.is_empty() { need_errors_pkg = true }
-        }
-    }
-    out.push_line("import \"C\"")
-    out.push_line("import (")
-    out.push_line("\t\"encoding/binary\"")
-    if need_errors_pkg {
-        out.push_line("\t\"errors\"")
-    }
-    out.push_line("\t\"fmt\"")
-    out.push_line("\t\"math\"")
-    if !c.services.is_empty() {
-        out.push_line("\t\"runtime/cgo\"")
-    }
-    out.push_line("\t\"unsafe\"")
-    out.push_line(")")
-    if !c.services.is_empty() {
-        out.push_line("var _ cgo.Handle")
-    }
-    out.push_line("")
-    out.push_line("const (")
-    out.push_line("\tPlasmaABIHash     uint64 = 0x${c.abi_hash_hex}")
-    out.push_line("\tPlasmaWireVersion uint32 = 1")
-    out.push_line(")")
-    out.push_line("")
-    out.push_line("func VerifyABI() error {")
-    out.push_line("\tgot := uint64(C.${pfx}_abi_hash())")
-    out.push_line("\tif got != PlasmaABIHash {")
-    out.push_line("\t\treturn fmt.Errorf(\"blood plasma ABI mismatch: expected 0x%016x, got 0x%016x\", PlasmaABIHash, got)")
-    out.push_line("\t}")
-    out.push_line("\treturn nil")
-    out.push_line("}")
-    out.push_line("")
-
-    emit_go_wire_runtime(mut out, pfx)
+    w.line("*/")
+    w.emit_template(GO_IMPORTS_AND_RUNTIME_TMPL, vars)
+    w.blank()
 
     // Records (+ compile-time layout proofs for Tier-1 blittable structs)
-    for r in c.records {
-        out.push_line("type ${r.name} struct {")
-        for f in r.fields {
-            out.push_line("\t${to_pascal(f.name)} ${go_type(f.ty)}")
-        }
-        out.push_line("}")
+    for lr in m.records {
+        let r = lr.def
+        w.open("type ${r.name} struct {")
+        for f in r.fields { w.line("${to_pascal(f.name)} ${go_type(f.ty)}") }
+        w.close("}")
         if r.blittable && r.c_size > 0 {
-            if go_record_is_overaligned(c, r) {
-                out.push_line("var (")
-                out.push_line("\t_ [0]struct{} = [unsafe.Sizeof(C.${pfx}_${r.name}{}) - ${r.c_size}]struct{}{}")
-                out.push_line("\t_ [0]struct{} = [${r.c_size} - unsafe.Sizeof(C.${pfx}_${r.name}{})]struct{}{}")
-                out.push_line(")")
-                out.push_line("func toC_${to_snake(r.name)}(v ${r.name}) C.${pfx}_${r.name} {")
-                out.push_line("\treturn C.${pfx}_${r.name}{")
+            if lr.is_overaligned {
+                w.open("var (")
+                w.line("_ [0]struct{} = [unsafe.Sizeof(C.${lr.c_name}{}) - ${r.c_size}]struct{}{}")
+                w.line("_ [0]struct{} = [${r.c_size} - unsafe.Sizeof(C.${lr.c_name}{})]struct{}{}")
+                w.close(")")
+                w.open("func toC_${lr.snake}(v ${r.name}) C.${lr.c_name} {")
+                w.open("return C.${lr.c_name}{")
                 for f in r.fields {
                     let gf = to_pascal(f.name)
                     if f.ty.kind == .Record {
-                        out.push_line("\t\t${f.name}: toC_${to_snake(f.ty.name)}(v.${gf}),")
+                        if go_is_overaligned(m, f.ty.name) {
+                            w.line("${f.name}: toC_${to_snake(f.ty.name)}(v.${gf}),")
+                        } else {
+                            w.line("${f.name}: *(*C.${m.pfx}_${f.ty.name})(unsafe.Pointer(&v.${gf})),")
+                        }
                     } else {
-                        out.push_line("\t\t${f.name}: ${go_cgo_type(f.ty)}(v.${gf}),")
+                        w.line("${f.name}: ${go_cgo_type(f.ty)}(v.${gf}),")
                     }
                 }
-                out.push_line("\t}")
-                out.push_line("}")
+                w.close("}")
+                w.close("}")
             } else {
-                out.push_line("var (")
-                out.push_line("\t_ [0]struct{} = [unsafe.Sizeof(${r.name}{}) - ${r.c_size}]struct{}{}")
-                out.push_line("\t_ [0]struct{} = [${r.c_size} - unsafe.Sizeof(${r.name}{})]struct{}{}")
-                out.push_line("\t_ [0]struct{} = [unsafe.Alignof(${r.name}{}) - ${r.c_align}]struct{}{}")
-                out.push_line("\t_ [0]struct{} = [${r.c_align} - unsafe.Alignof(${r.name}{})]struct{}{}")
+                w.open("var (")
+                w.line("_ [0]struct{} = [unsafe.Sizeof(${r.name}{}) - ${r.c_size}]struct{}{}")
+                w.line("_ [0]struct{} = [${r.c_size} - unsafe.Sizeof(${r.name}{})]struct{}{}")
+                w.line("_ [0]struct{} = [unsafe.Alignof(${r.name}{}) - ${r.c_align}]struct{}{}")
+                w.line("_ [0]struct{} = [${r.c_align} - unsafe.Alignof(${r.name}{})]struct{}{}")
                 for f in r.fields {
                     let gf = to_pascal(f.name)
-                    out.push_line("\t_ [0]struct{} = [unsafe.Offsetof(${r.name}{}.${gf}) - ${f.offset}]struct{}{}")
-                    out.push_line("\t_ [0]struct{} = [${f.offset} - unsafe.Offsetof(${r.name}{}.${gf})]struct{}{}")
+                    w.line("_ [0]struct{} = [unsafe.Offsetof(${r.name}{}.${gf}) - ${f.offset}]struct{}{}")
+                    w.line("_ [0]struct{} = [${f.offset} - unsafe.Offsetof(${r.name}{}.${gf})]struct{}{}")
                 }
-                out.push_line(")")
+                w.close(")")
             }
         }
-        out.push_line("")
+        w.blank()
     }
 
     // Enums & Error structs
-    for e in c.enums {
+    for e in m.c.enums {
         if e.is_c_style {
-            out.push_line("type ${e.name} uint32")
-            out.push_line("const (")
-            for v in e.variants { out.push_line("\t${e.name}${v.name} ${e.name} = ${v.tag}") }
-            out.push_line(")")
+            w.line("type ${e.name} uint32")
+            w.open("const (")
+            for v in e.variants { w.line("${e.name}${v.name} ${e.name} = ${v.tag}") }
+            w.close(")")
         } else {
-            out.push_line("type ${e.name} struct {")
-            out.push_line("\tTag uint32")
+            w.open("type ${e.name} struct {")
+            w.line("Tag uint32")
             for v in e.variants {
-                for f in v.fields { out.push_line("\t${v.name}${to_pascal(f.name)} ${go_type(f.ty)}") }
+                for f in v.fields { w.line("${v.name}${to_pascal(f.name)} ${go_type(f.ty)}") }
             }
-            out.push_line("}")
+            w.close("}")
         }
-        out.push_line("")
+        w.blank()
     }
 
-    for e in c.errors {
-        out.push_line("type ${e.name} struct {")
-        out.push_line("\tTag uint32")
-        out.push_line("\tKind string")
+    for e in m.c.errors {
+        w.open("type ${e.name} struct {")
+        w.line("Tag uint32")
+        w.line("Kind string")
         for v in e.variants {
-            for f in v.fields { out.push_line("\t${v.name}${to_pascal(f.name)} ${go_type(f.ty)}") }
+            for f in v.fields { w.line("${v.name}${to_pascal(f.name)} ${go_type(f.ty)}") }
         }
-        out.push_line("}")
-        out.push_line("func (e *${e.name}) Error() string { return fmt.Sprintf(\"${e.name}.%s\", e.Kind) }")
-        out.push_line("")
+        w.close("}")
+        w.line("func (e *${e.name}) Error() string { return fmt.Sprintf(\"${e.name}.%s\", e.Kind) }")
+        w.blank()
     }
 
-    // Codecs
-    for r in c.records { emit_go_record_codec(mut out, r) }
-    for e in c.enums { emit_go_enum_codec(mut out, e) }
-    for e in c.errors { emit_go_error_codec(mut out, e) }
+    for lr in m.records { emit_go_record_codec(mut w, lr.def) }
+    for e in m.c.enums { emit_go_enum_codec(mut w, e) }
+    for e in m.c.errors { emit_go_error_codec(mut w, e) }
+    for ls in m.services { emit_go_service(mut w, m.pfx, ls) }
+    for lf in m.functions { emit_go_fn(mut w, m, lf) }
+    for lo in m.objects { emit_go_object(mut w, m, lo) }
 
-    // Foreign services (Go interfaces + cgo.Handle //export trampolines)
-    for s in c.services { emit_go_service(mut out, pfx, s) }
-
-    // Standalone Functions
-    for f in c.functions { emit_go_fn(mut out, c, pfx, f) }
-
-    // Objects
-    for o in c.objects { emit_go_object(mut out, c, pfx, o) }
-
-    out.finish()
-}
-
-priv fn emit_go_wire_runtime(mut out: std.text.Builder, pfx: str) {
-    out.push_line("type wireWriter struct { buf []byte }")
-    out.push_line("func (w *wireWriter) writeU8(v uint8) { w.buf = append(w.buf, v) }")
-    out.push_line("func (w *wireWriter) writeI8(v int8) { w.buf = append(w.buf, byte(v)) }")
-    out.push_line("func (w *wireWriter) writeBool(v bool) { if v { w.buf = append(w.buf, 1) } else { w.buf = append(w.buf, 0) } }")
-    out.push_line("func (w *wireWriter) writeU16(v uint16) { var b [2]byte; binary.LittleEndian.PutUint16(b[:], v); w.buf = append(w.buf, b[:]...) }")
-    out.push_line("func (w *wireWriter) writeI16(v int16) { w.writeU16(uint16(v)) }")
-    out.push_line("func (w *wireWriter) writeU32(v uint32) { var b [4]byte; binary.LittleEndian.PutUint32(b[:], v); w.buf = append(w.buf, b[:]...) }")
-    out.push_line("func (w *wireWriter) writeI32(v int32) { w.writeU32(uint32(v)) }")
-    out.push_line("func (w *wireWriter) writeU64(v uint64) { var b [8]byte; binary.LittleEndian.PutUint64(b[:], v); w.buf = append(w.buf, b[:]...) }")
-    out.push_line("func (w *wireWriter) writeI64(v int64) { w.writeU64(uint64(v)) }")
-    out.push_line("func (w *wireWriter) writeF32(v float32) { w.writeU32(math.Float32bits(v)) }")
-    out.push_line("func (w *wireWriter) writeF64(v float64) { w.writeU64(math.Float64bits(v)) }")
-    out.push_line("func (w *wireWriter) writeStr(s string) { w.writeU32(uint32(len(s))); w.buf = append(w.buf, s...) }")
-    out.push_line("func (w *wireWriter) writeBytes(b []byte) { w.writeU32(uint32(len(b))); w.buf = append(w.buf, b...) }")
-    out.push_line("")
-    out.push_line("type wireReader struct { data []byte; pos int }")
-    out.push_line("func (r *wireReader) readU8() uint8 { v := r.data[r.pos]; r.pos++; return v }")
-    out.push_line("func (r *wireReader) readI8() int8 { return int8(r.readU8()) }")
-    out.push_line("func (r *wireReader) readBool() bool { return r.readU8() != 0 }")
-    out.push_line("func (r *wireReader) readU16() uint16 { v := binary.LittleEndian.Uint16(r.data[r.pos:]); r.pos += 2; return v }")
-    out.push_line("func (r *wireReader) readI16() int16 { return int16(r.readU16()) }")
-    out.push_line("func (r *wireReader) readU32() uint32 { v := binary.LittleEndian.Uint32(r.data[r.pos:]); r.pos += 4; return v }")
-    out.push_line("func (r *wireReader) readI32() int32 { return int32(r.readU32()) }")
-    out.push_line("func (r *wireReader) readU64() uint64 { v := binary.LittleEndian.Uint64(r.data[r.pos:]); r.pos += 8; return v }")
-    out.push_line("func (r *wireReader) readI64() int64 { return int64(r.readU64()) }")
-    out.push_line("func (r *wireReader) readF32() float32 { return math.Float32frombits(r.readU32()) }")
-    out.push_line("func (r *wireReader) readF64() float64 { return math.Float64frombits(r.readU64()) }")
-    out.push_line("func (r *wireReader) readStr() string { n := int(r.readU32()); s := string(r.data[r.pos : r.pos+n]); r.pos += n; return s }")
-    out.push_line("func (r *wireReader) readBytes() []byte { n := int(r.readU32()); b := append([]byte(nil), r.data[r.pos:r.pos+n]...); r.pos += n; return b }")
-    out.push_line("")
-    out.push_line("func callWire(fn func(outPtr *C.uint8_t, outCap C.size_t, written *C.uint64_t, spill *C.uint64_t) C.uint32_t) ([]byte, error) {")
-    out.push_line("\tvar scratch [4096]byte")
-    out.push_line("\tvar written, spill C.uint64_t")
-    out.push_line("\tst := fn((*C.uint8_t)(unsafe.Pointer(&scratch[0])), C.size_t(len(scratch)), &written, &spill)")
-    out.push_line("\tif st != 0 {")
-    out.push_line("\t\tif spill != 0 { C.${pfx}_buf_free(spill) }")
-    out.push_line("\t\treturn nil, fmt.Errorf(\"plasma FFI failed with status %d\", uint32(st))")
-    out.push_line("\t}")
-    out.push_line("\tif C.blood_last_trap_code() != 0 {")
-    out.push_line("\t\tif spill != 0 { C.${pfx}_buf_free(spill) }")
-    out.push_line("\t\treturn nil, fmt.Errorf(\"plasma Blood trap: %s\", C.GoString(C.blood_last_trap_msg()))")
-    out.push_line("\t}")
-    out.push_line("\tif spill == 0 { return append([]byte(nil), scratch[:int(written)]...), nil }")
-    out.push_line("\tout := make([]byte, int(written))")
-    out.push_line("\tC.${pfx}_buf_drain(spill, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))")
-    out.push_line("\treturn out, nil")
-    out.push_line("}")
-    out.push_line("")
-    out.push_line("func bytesPtr(b []byte) (*C.uint8_t, C.size_t) {")
-    out.push_line("\tif len(b) == 0 { return nil, 0 }")
-    out.push_line("\treturn (*C.uint8_t)(unsafe.Pointer(&b[0])), C.size_t(len(b))")
-    out.push_line("}")
-    out.push_line("")
+    w.finish()
 }
 
 priv fn go_type(t: TypeRef) -> str {
@@ -258,14 +260,11 @@ priv fn go_type(t: TypeRef) -> str {
         .F64 => "float64"
         .Str => "string"
         .Bytes => "[]byte"
-        .Slice => if t.args.len() > 0 { "[]${go_type(t.args[0])}" } else { "[]byte" }
-        .VecOf => if t.args.len() > 0 { "[]${go_type(t.args[0])}" } else { "[]byte" }
+        .Slice | .VecOf => if t.args.len() > 0 { "[]${go_type(t.args[0])}" } else { "[]byte" }
         .Opt => if t.args.len() > 0 { "*${go_type(t.args[0])}" } else { "*uint8" }
         .MapOf => if t.args.len() >= 2 { "map[${go_type(t.args[0])}]${go_type(t.args[1])}" } else { "map[string]string" }
-        .Record => t.name.clone()
-        .Enum => t.name.clone()
-        .Object => "*${t.name}"
-        .Error => "*${t.name}"
+        .Record | .Enum => t.name.clone()
+        .Object | .Error => "*${t.name}"
     }
 }
 
@@ -297,83 +296,79 @@ priv fn go_param_sig(params: Vec<ParamDef>) -> str {
     b.finish()
 }
 
-priv fn emit_go_record_codec(mut out: std.text.Builder, r: RecordDef) {
+priv fn emit_go_record_codec(mut w: CodeWriter, r: RecordDef) {
     let sn = to_snake(r.name)
-    out.push_line("func enc_${sn}(w *wireWriter, v ${r.name}) {")
-    for f in r.fields { emit_go_write(mut out, "\t", "v.${to_pascal(f.name)}", f.ty, 0) }
-    out.push_line("}")
-    out.push_line("func dec_${sn}(r *wireReader) ${r.name} {")
-    out.push_line("\tvar out ${r.name}")
-    for f in r.fields { emit_go_read_assign(mut out, "\t", "out.${to_pascal(f.name)}", f.ty, 0) }
-    out.push_line("\treturn out")
-    out.push_line("}")
-    out.push_line("")
+    w.open("func enc_${sn}(w *wireWriter, v ${r.name}) {")
+    for f in r.fields { emit_go_write(mut w, "v.${to_pascal(f.name)}", f.ty, 0) }
+    w.close("}")
+    w.open("func dec_${sn}(r *wireReader) ${r.name} {")
+    w.line("var out ${r.name}")
+    for f in r.fields { emit_go_read_assign(mut w, "out.${to_pascal(f.name)}", f.ty, 0) }
+    w.line("return out")
+    w.close("}")
+    w.blank()
 }
 
-priv fn emit_go_enum_codec(mut out: std.text.Builder, e: EnumDef) {
+priv fn emit_go_enum_codec(mut w: CodeWriter, e: EnumDef) {
     let sn = to_snake(e.name)
     if e.is_c_style {
-        out.push_line("func enc_${sn}(w *wireWriter, v ${e.name}) { w.writeU32(uint32(v)) }")
-        out.push_line("func dec_${sn}(r *wireReader) ${e.name} { return ${e.name}(r.readU32()) }")
+        w.line("func enc_${sn}(w *wireWriter, v ${e.name}) { w.writeU32(uint32(v)) }")
+        w.line("func dec_${sn}(r *wireReader) ${e.name} { return ${e.name}(r.readU32()) }")
         return
     }
-    out.push_line("func enc_${sn}(w *wireWriter, v ${e.name}) {")
-    out.push_line("\tw.writeU32(v.Tag)")
-    out.push_line("\tswitch v.Tag {")
+    w.open("func enc_${sn}(w *wireWriter, v ${e.name}) {")
+    w.line("w.writeU32(v.Tag)")
+    w.line("switch v.Tag {")
     for v in e.variants {
-        out.push_line("\tcase ${v.tag}:")
-        for f in v.fields { emit_go_write(mut out, "\t\t", "v.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        w.open("case ${v.tag}:")
+        for f in v.fields { emit_go_write(mut w, "v.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        w.dedent()
     }
-    out.push_line("\t}")
-    out.push_line("}")
-    out.push_line("func dec_${sn}(r *wireReader) ${e.name} {")
-    out.push_line("\tvar out ${e.name}")
-    out.push_line("\tout.Tag = r.readU32()")
-    out.push_line("\tswitch out.Tag {")
+    w.line("}")
+    w.close("}")
+    w.open("func dec_${sn}(r *wireReader) ${e.name} {")
+    w.line("var out ${e.name}")
+    w.line("out.Tag = r.readU32()")
+    w.line("switch out.Tag {")
     for v in e.variants {
-        out.push_line("\tcase ${v.tag}:")
-        for f in v.fields { emit_go_read_assign(mut out, "\t\t", "out.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        w.open("case ${v.tag}:")
+        for f in v.fields { emit_go_read_assign(mut w, "out.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        w.dedent()
     }
-    out.push_line("\t}")
-    out.push_line("\treturn out")
-    out.push_line("}")
-    out.push_line("")
+    w.line("}")
+    w.line("return out")
+    w.close("}")
+    w.blank()
 }
 
-priv fn emit_go_error_codec(mut out: std.text.Builder, e: EnumDef) {
+priv fn emit_go_error_codec(mut w: CodeWriter, e: EnumDef) {
     let sn = to_snake(e.name)
-    out.push_line("func dec_${sn}(r *wireReader) *${e.name} {")
-    out.push_line("\tout := &${e.name}{Tag: r.readU32()}")
-    out.push_line("\tswitch out.Tag {")
+    w.open("func dec_${sn}(r *wireReader) *${e.name} {")
+    w.line("out := &${e.name}{Tag: r.readU32()}")
+    w.line("switch out.Tag {")
     for v in e.variants {
-        out.push_line("\tcase ${v.tag}:")
-        out.push_line("\t\tout.Kind = \"${v.name}\"")
-        for f in v.fields { emit_go_read_assign(mut out, "\t\t", "out.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        w.open("case ${v.tag}:")
+        w.line("out.Kind = \"${v.name}\"")
+        for f in v.fields { emit_go_read_assign(mut w, "out.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        w.dedent()
     }
-    out.push_line("\tdefault:")
-    out.push_line("\t\tout.Kind = \"Unknown\"")
-    out.push_line("\t}")
-    out.push_line("\treturn out")
-    out.push_line("}")
-    out.push_line("func enc_${sn}(w *wireWriter, e *${e.name}) {")
-    out.push_line("\tw.writeU32(e.Tag)")
-    out.push_line("\tswitch e.Tag {")
+    w.open("default:")
+    w.line("out.Kind = \"Unknown\"")
+    w.dedent()
+    w.line("}")
+    w.line("return out")
+    w.close("}")
+    w.open("func enc_${sn}(w *wireWriter, e *${e.name}) {")
+    w.line("w.writeU32(e.Tag)")
+    w.line("switch e.Tag {")
     for v in e.variants {
-        out.push_line("\tcase ${v.tag}:")
-        for f in v.fields { emit_go_write(mut out, "\t\t", "e.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        w.open("case ${v.tag}:")
+        for f in v.fields { emit_go_write(mut w, "e.${v.name}${to_pascal(f.name)}", f.ty, 0) }
+        w.dedent()
     }
-    out.push_line("\t}")
-    out.push_line("}")
-    out.push_line("")
-}
-
-priv fn go_resolve_services(c: Contract, needs_list: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    for s in needs_list {
-        let leaf = leaf_name(s)
-        if c.find_service(leaf).is_some() { out.push(leaf) }
-    }
-    out
+    w.line("}")
+    w.close("}")
+    w.blank()
 }
 
 priv fn go_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
@@ -392,12 +387,12 @@ priv fn go_param_sig_with_svcs(params: Vec<ParamDef>, svcs: Vec<str>) -> str {
     b.finish()
 }
 
-priv fn emit_go_svc_setup(mut out: std.text.Builder, svcs: Vec<str>) {
+priv fn emit_go_svc_setup(mut w: CodeWriter, svcs: Vec<str>) {
     for s in svcs {
         let cn = to_camel(s)
-        out.push_line("\th_${cn} := cgo.NewHandle(${cn})")
-        out.push_line("\tdefer h_${cn}.Delete()")
-        out.push_line("\tvt_${cn} := C.plasma_go_make_vt_${s}(C.uint64_t(h_${cn}))")
+        w.line("h_${cn} := cgo.NewHandle(${cn})")
+        w.line("defer h_${cn}.Delete()")
+        w.line("vt_${cn} := C.plasma_go_make_vt_${s}(C.uint64_t(h_${cn}))")
     }
 }
 
@@ -408,24 +403,19 @@ priv fn go_vt_prefix(svcs: Vec<str>, handle_expr: str) -> str {
     b.finish()
 }
 
-priv fn emit_go_service(mut out: std.text.Builder, pfx: str, s: ServiceDef) {
-    let sn = to_snake(s.name)
-    out.push_line("type ${s.name} interface {")
+priv fn emit_go_service(mut w: CodeWriter, pfx: str, ls: LoweredService) {
+    let s = ls.def
+    let sn = ls.snake
+    w.open("type ${s.name} interface {")
     for op in s.ops {
-        let mname = to_pascal(op.name)
-        let ps = go_param_sig(op.params)
         let rt = go_type(op.ret)
         let ret_s = if !op.error_type.is_empty() {
             if rt.is_empty() { " error" } else { " (${rt}, error)" }
-        } else if rt.is_empty() {
-            ""
-        } else {
-            " ${rt}"
-        }
-        out.push_line("\t${mname}(${ps})${ret_s}")
+        } else if rt.is_empty() { "" } else { " ${rt}" }
+        w.line("${to_pascal(op.name)}(${go_param_sig(op.params)})${ret_s}")
     }
-    out.push_line("}")
-    out.push_line("")
+    w.close("}")
+    w.blank()
     for op in s.ops {
         let mname = to_pascal(op.name)
         if op.pass_mode == .Direct {
@@ -440,43 +430,43 @@ priv fn emit_go_service(mut out: std.text.Builder, pfx: str, s: ServiceDef) {
                 args.push_str("${go_type(p.ty)}(${pn})")
             }
             let crt = if op.ret.kind == .Unit { "" } else { " (res ${go_cgo_type(op.ret)})" }
-            out.push_line("//export plasma_go_cb_${pfx}_${sn}_${op.name}")
-            out.push_line("func plasma_go_cb_${pfx}_${sn}_${op.name}(${ps.finish()})${crt} {")
-            out.push_line("\tdefer func() { _ = recover() }()")
-            out.push_line("\tif ctx == 0 { return }")
-            out.push_line("\tsvc, ok := cgo.Handle(uintptr(ctx)).Value().(${s.name})")
-            out.push_line("\tif !ok || svc == nil { return }")
+            w.raw_line("//export plasma_go_cb_${pfx}_${sn}_${op.name}")
+            w.open("func plasma_go_cb_${pfx}_${sn}_${op.name}(${ps.finish()})${crt} {")
+            w.line("defer func() { _ = recover() }()")
+            w.line("if ctx == 0 { return }")
+            w.line("svc, ok := cgo.Handle(uintptr(ctx)).Value().(${s.name})")
+            w.line("if !ok || svc == nil { return }")
             if op.ret.kind == .Unit {
-                out.push_line("\tsvc.${mname}(${args.finish()})")
+                w.line("svc.${mname}(${args.finish()})")
             } else {
-                out.push_line("\treturn ${go_cgo_type(op.ret)}(svc.${mname}(${args.finish()}))")
+                w.line("return ${go_cgo_type(op.ret)}(svc.${mname}(${args.finish()}))")
             }
-            out.push_line("}")
-            out.push_line("")
+            w.close("}")
+            w.blank()
         } else {
-            out.push_line("//export plasma_go_cb_${pfx}_${sn}_${op.name}")
-            out.push_line("func plasma_go_cb_${pfx}_${sn}_${op.name}(ctx C.uint64_t, inPtr *C.uint8_t, inLen C.size_t, outPtr *C.uint8_t, outCap C.size_t, outWritten *C.uint64_t, outHandle *C.uint64_t) (st C.uint32_t) {")
-            out.push_line("\tdefer func() {")
-            out.push_line("\t\tif recover() != nil {")
-            out.push_line("\t\t\tif outWritten != nil { *outWritten = 0 }")
-            out.push_line("\t\t\tif outHandle != nil { *outHandle = 0 }")
-            out.push_line("\t\t\tst = C.PLASMA_STATUS_CALLBACK_FAILED")
-            out.push_line("\t\t}")
-            out.push_line("\t}()")
-            out.push_line("\tif outWritten != nil { *outWritten = 0 }")
-            out.push_line("\tif outHandle != nil { *outHandle = 0 }")
-            out.push_line("\tif ctx == 0 || outWritten == nil || outHandle == nil { return C.PLASMA_STATUS_CALLBACK_FAILED }")
-            out.push_line("\tsvc, ok := cgo.Handle(uintptr(ctx)).Value().(${s.name})")
-            out.push_line("\tif !ok || svc == nil { return C.PLASMA_STATUS_CALLBACK_FAILED }")
+            w.raw_line("//export plasma_go_cb_${pfx}_${sn}_${op.name}")
+            w.open("func plasma_go_cb_${pfx}_${sn}_${op.name}(ctx C.uint64_t, inPtr *C.uint8_t, inLen C.size_t, outPtr *C.uint8_t, outCap C.size_t, outWritten *C.uint64_t, outHandle *C.uint64_t) (st C.uint32_t) {")
+            w.open("defer func() {")
+            w.open("if recover() != nil {")
+            w.line("if outWritten != nil { *outWritten = 0 }")
+            w.line("if outHandle != nil { *outHandle = 0 }")
+            w.line("st = C.PLASMA_STATUS_CALLBACK_FAILED")
+            w.close("}")
+            w.close("}()")
+            w.line("if outWritten != nil { *outWritten = 0 }")
+            w.line("if outHandle != nil { *outHandle = 0 }")
+            w.line("if ctx == 0 || outWritten == nil || outHandle == nil { return C.PLASMA_STATUS_CALLBACK_FAILED }")
+            w.line("svc, ok := cgo.Handle(uintptr(ctx)).Value().(${s.name})")
+            w.line("if !ok || svc == nil { return C.PLASMA_STATUS_CALLBACK_FAILED }")
             if !op.params.is_empty() {
-                out.push_line("\tif inLen > C.size_t(math.MaxInt32) || (inLen > 0 && inPtr == nil) { return C.PLASMA_STATUS_BAD_INPUT }")
-                out.push_line("\tvar inBytes []byte")
-                out.push_line("\tif inLen > 0 { inBytes = C.GoBytes(unsafe.Pointer(inPtr), C.int(inLen)) }")
-                out.push_line("\tr := &wireReader{data: inBytes}")
+                w.line("if inLen > C.size_t(math.MaxInt32) || (inLen > 0 && inPtr == nil) { return C.PLASMA_STATUS_BAD_INPUT }")
+                w.line("var inBytes []byte")
+                w.line("if inLen > 0 { inBytes = C.GoBytes(unsafe.Pointer(inPtr), C.int(inLen)) }")
+                w.line("r := &wireReader{data: inBytes}")
                 for p in op.params {
                     let pn = to_camel(p.name)
-                    out.push_line("\tvar p_${pn} ${go_type(p.ty)}")
-                    emit_go_read_assign(mut out, "\t", "p_${pn}", p.ty, 0)
+                    w.line("var p_${pn} ${go_type(p.ty)}")
+                    emit_go_read_assign(mut w, "p_${pn}", p.ty, 0)
                 }
             }
             let args = std.text.Builder.new()
@@ -484,295 +474,148 @@ priv fn emit_go_service(mut out: std.text.Builder, pfx: str, s: ServiceDef) {
                 if i > 0 { args.push_str(", ") }
                 args.push_str("p_${to_camel(op.params[i].name)}")
             }
-            out.push_line("\tvar w wireWriter")
+            w.line("w := &wireWriter{}")
             if !op.error_type.is_empty() {
-                if op.ret.kind == .Unit {
-                    out.push_line("\terr := svc.${mname}(${args.finish()})")
-                    out.push_line("\tif err != nil {")
-                    out.push_line("\t\tvar typedErr *${op.error_type}")
-                    out.push_line("\t\tif errors.As(err, &typedErr) {")
-                    out.push_line("\t\t\tw.writeU8(1)")
-                    out.push_line("\t\t\tenc_${to_snake(op.error_type)}(&w, typedErr)")
-                    out.push_line("\t\t} else {")
-                    out.push_line("\t\t\treturn C.PLASMA_STATUS_CALLBACK_FAILED")
-                    out.push_line("\t\t}")
-                    out.push_line("\t} else { w.writeU8(0) }")
-                } else {
-                    out.push_line("\tval, err := svc.${mname}(${args.finish()})")
-                    out.push_line("\tif err != nil {")
-                    out.push_line("\t\tvar typedErr *${op.error_type}")
-                    out.push_line("\t\tif errors.As(err, &typedErr) {")
-                    out.push_line("\t\t\tw.writeU8(1)")
-                    out.push_line("\t\t\tenc_${to_snake(op.error_type)}(&w, typedErr)")
-                    out.push_line("\t\t} else {")
-                    out.push_line("\t\t\treturn C.PLASMA_STATUS_CALLBACK_FAILED")
-                    out.push_line("\t\t}")
-                    out.push_line("\t} else {")
-                    out.push_line("\t\tw.writeU8(0)")
-                    emit_go_write(mut out, "\t\t", "val", op.ret, 0)
-                    out.push_line("\t}")
-                }
+                let lhs = if op.ret.kind == .Unit { "err" } else { "val, err" }
+                w.line("${lhs} := svc.${mname}(${args.finish()})")
+                w.open("if err != nil {")
+                w.line("var typedErr *${op.error_type}")
+                w.open("if errors.As(err, &typedErr) {")
+                w.line("w.writeU8(1)")
+                w.line("enc_${to_snake(op.error_type)}(w, typedErr)")
+                w.dedent()
+                w.open("} else {")
+                w.line("return C.PLASMA_STATUS_CALLBACK_FAILED")
+                w.close("}")
+                w.dedent()
+                w.open("} else {")
+                w.line("w.writeU8(0)")
+                if op.ret.kind != .Unit { emit_go_write(mut w, "val", op.ret, 0) }
+                w.close("}")
             } else if op.ret.kind == .Unit {
-                out.push_line("\tsvc.${mname}(${args.finish()})")
+                w.line("svc.${mname}(${args.finish()})")
             } else {
-                out.push_line("\tval := svc.${mname}(${args.finish()})")
-                emit_go_write(mut out, "\t", "val", op.ret, 0)
+                w.line("val := svc.${mname}(${args.finish()})")
+                emit_go_write(mut w, "val", op.ret, 0)
             }
-            out.push_line("\tif C.size_t(len(w.buf)) <= outCap {")
-            out.push_line("\t\tif len(w.buf) > 0 {")
-            out.push_line("\t\t\tif outPtr == nil { return C.PLASMA_STATUS_CALLBACK_FAILED }")
-            out.push_line("\t\t\tC.memcpy(unsafe.Pointer(outPtr), unsafe.Pointer(&w.buf[0]), C.size_t(len(w.buf)))")
-            out.push_line("\t\t}")
-            out.push_line("\t\t*outWritten = C.uint64_t(len(w.buf))")
-            out.push_line("\t\t*outHandle = 0")
-            out.push_line("\t} else {")
-            out.push_line("\t\th := C.${pfx}_buf_create((*C.uint8_t)(unsafe.Pointer(&w.buf[0])), C.size_t(len(w.buf)))")
-            out.push_line("\t\tif h == 0 { return C.PLASMA_STATUS_ALLOC_FAILED }")
-            out.push_line("\t\t*outWritten = C.uint64_t(len(w.buf))")
-            out.push_line("\t\t*outHandle = h")
-            out.push_line("\t}")
-            out.push_line("\treturn C.PLASMA_STATUS_OK")
-            out.push_line("}")
-            out.push_line("")
+            w.emit_template(GO_CB_FINISH_TMPL, tmpl_vars([tmpl_kv("pfx", pfx)]))
+            w.close("}")
+            w.blank()
         }
     }
 }
 
-priv fn emit_go_write(mut out: std.text.Builder, ind: str, expr: str, t: TypeRef, d: u64) {
+priv fn emit_go_write(mut w: CodeWriter, expr: str, t: TypeRef, d: u64) {
     match t.kind {
         .Unit => {}
-        .Bool => out.push_line("${ind}w.writeBool(${expr})")
-        .I8 => out.push_line("${ind}w.writeI8(${expr})")
-        .U8 => out.push_line("${ind}w.writeU8(${expr})")
-        .I16 => out.push_line("${ind}w.writeI16(${expr})")
-        .U16 => out.push_line("${ind}w.writeU16(${expr})")
-        .I32 => out.push_line("${ind}w.writeI32(${expr})")
-        .U32 => out.push_line("${ind}w.writeU32(${expr})")
-        .I64 => out.push_line("${ind}w.writeI64(${expr})")
-        .U64 => out.push_line("${ind}w.writeU64(${expr})")
-        .F32 => out.push_line("${ind}w.writeF32(${expr})")
-        .F64 => out.push_line("${ind}w.writeF64(${expr})")
-        .Str => out.push_line("${ind}w.writeStr(${expr})")
-        .Bytes => out.push_line("${ind}w.writeBytes(${expr})")
-        .Record => out.push_line("${ind}enc_${to_snake(t.name)}(w, ${expr})")
-        .Enum => out.push_line("${ind}enc_${to_snake(t.name)}(w, ${expr})")
+        .Bool => w.line("w.writeBool(${expr})")
+        .I8 => w.line("w.writeI8(${expr})")
+        .U8 => w.line("w.writeU8(${expr})")
+        .I16 => w.line("w.writeI16(${expr})")
+        .U16 => w.line("w.writeU16(${expr})")
+        .I32 => w.line("w.writeI32(${expr})")
+        .U32 => w.line("w.writeU32(${expr})")
+        .I64 => w.line("w.writeI64(${expr})")
+        .U64 => w.line("w.writeU64(${expr})")
+        .F32 => w.line("w.writeF32(${expr})")
+        .F64 => w.line("w.writeF64(${expr})")
+        .Str => w.line("w.writeStr(${expr})")
+        .Bytes => w.line("w.writeBytes(${expr})")
+        .Record | .Enum => w.line("enc_${to_snake(t.name)}(w, ${expr})")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
-                out.push_line("${ind}w.writeU32(uint32(len(${expr})))")
-                out.push_line("${ind}for _, it_${d} := range ${expr} {")
-                emit_go_write(mut out, "${ind}\t", "it_${d}", t.args[0], d + 1)
-                out.push_line("${ind}}")
+                w.line("w.writeU32(uint32(len(${expr})))")
+                w.open("for _, it_${d} := range ${expr} {")
+                emit_go_write(mut w, "it_${d}", t.args[0], d + 1)
+                w.close("}")
             }
         }
         .Opt => {
             if t.args.len() > 0 {
-                out.push_line("${ind}if ${expr} != nil { w.writeU8(1)")
-                emit_go_write(mut out, "${ind}\t", "*${expr}", t.args[0], d + 1)
-                out.push_line("${ind}} else { w.writeU8(0) }")
+                w.open("if ${expr} != nil { w.writeU8(1)")
+                emit_go_write(mut w, "*${expr}", t.args[0], d + 1)
+                w.close("} else { w.writeU8(0) }")
             }
         }
         .MapOf => {
             if t.args.len() >= 2 {
-                out.push_line("${ind}w.writeU32(uint32(len(${expr})))")
-                out.push_line("${ind}for k_${d}, v_${d} := range ${expr} {")
-                emit_go_write(mut out, "${ind}\t", "k_${d}", t.args[0], d + 1)
-                emit_go_write(mut out, "${ind}\t", "v_${d}", t.args[1], d + 1)
-                out.push_line("${ind}}")
+                w.line("w.writeU32(uint32(len(${expr})))")
+                w.open("for k_${d}, v_${d} := range ${expr} {")
+                emit_go_write(mut w, "k_${d}", t.args[0], d + 1)
+                emit_go_write(mut w, "v_${d}", t.args[1], d + 1)
+                w.close("}")
             }
         }
-        .Object => out.push_line("${ind}w.writeU64(${expr}.handle)")
+        .Object => w.line("w.writeU64(${expr}.handle)")
         _ => {}
     }
 }
 
-priv fn emit_go_read_assign(mut out: std.text.Builder, ind: str, target: str, t: TypeRef, d: u64) {
+priv fn emit_go_read_assign(mut w: CodeWriter, target: str, t: TypeRef, d: u64) {
     match t.kind {
         .Unit => {}
-        .Bool => out.push_line("${ind}${target} = r.readBool()")
-        .I8 => out.push_line("${ind}${target} = r.readI8()")
-        .U8 => out.push_line("${ind}${target} = r.readU8()")
-        .I16 => out.push_line("${ind}${target} = r.readI16()")
-        .U16 => out.push_line("${ind}${target} = r.readU16()")
-        .I32 => out.push_line("${ind}${target} = r.readI32()")
-        .U32 => out.push_line("${ind}${target} = r.readU32()")
-        .I64 => out.push_line("${ind}${target} = r.readI64()")
-        .U64 => out.push_line("${ind}${target} = r.readU64()")
-        .F32 => out.push_line("${ind}${target} = r.readF32()")
-        .F64 => out.push_line("${ind}${target} = r.readF64()")
-        .Str => out.push_line("${ind}${target} = r.readStr()")
-        .Bytes => out.push_line("${ind}${target} = r.readBytes()")
-        .Record => out.push_line("${ind}${target} = dec_${to_snake(t.name)}(r)")
-        .Enum => out.push_line("${ind}${target} = dec_${to_snake(t.name)}(r)")
+        .Bool => w.line("${target} = r.readBool()")
+        .I8 => w.line("${target} = r.readI8()")
+        .U8 => w.line("${target} = r.readU8()")
+        .I16 => w.line("${target} = r.readI16()")
+        .U16 => w.line("${target} = r.readU16()")
+        .I32 => w.line("${target} = r.readI32()")
+        .U32 => w.line("${target} = r.readU32()")
+        .I64 => w.line("${target} = r.readI64()")
+        .U64 => w.line("${target} = r.readU64()")
+        .F32 => w.line("${target} = r.readF32()")
+        .F64 => w.line("${target} = r.readF64()")
+        .Str => w.line("${target} = r.readStr()")
+        .Bytes => w.line("${target} = r.readBytes()")
+        .Record | .Enum => w.line("${target} = dec_${to_snake(t.name)}(r)")
         .VecOf | .Slice => {
             if t.args.len() > 0 {
-                out.push_line("${ind}{ n_${d} := int(r.readU32()); s_${d} := make([]${go_type(t.args[0])}, n_${d})")
-                out.push_line("${ind}  for i_${d} := 0; i_${d} < n_${d}; i_${d}++ {")
-                emit_go_read_assign(mut out, "${ind}\t", "s_${d}[i_${d}]", t.args[0], d + 1)
-                out.push_line("${ind}  }; ${target} = s_${d} }")
+                w.open("{")
+                w.line("n_${d} := int(r.readU32()); s_${d} := make([]${go_type(t.args[0])}, n_${d})")
+                w.open("for i_${d} := 0; i_${d} < n_${d}; i_${d}++ {")
+                emit_go_read_assign(mut w, "s_${d}[i_${d}]", t.args[0], d + 1)
+                w.close("}")
+                w.line("${target} = s_${d}")
+                w.close("}")
             }
         }
-        .Object => out.push_line("${ind}${target} = &${t.name}{handle: r.readU64()}")
+        .Object => w.line("${target} = &${t.name}{handle: r.readU64()}")
         .Opt => {
             if t.args.len() > 0 {
-                out.push_line("${ind}if r.readU8() != 0 { var ov_${d} ${go_type(t.args[0])}")
-                emit_go_read_assign(mut out, "${ind}\t", "ov_${d}", t.args[0], d + 1)
-                out.push_line("${ind}\t${target} = &ov_${d} }")
+                w.open("if r.readU8() != 0 { var ov_${d} ${go_type(t.args[0])}")
+                emit_go_read_assign(mut w, "ov_${d}", t.args[0], d + 1)
+                w.line("${target} = &ov_${d}")
+                w.close("}")
             }
         }
         .MapOf => {
             if t.args.len() >= 2 {
-                out.push_line("${ind}{ n_${d} := int(r.readU32()); m_${d} := make(map[${go_type(t.args[0])}]${go_type(t.args[1])}, n_${d})")
-                out.push_line("${ind}  for i_${d} := 0; i_${d} < n_${d}; i_${d}++ { var mk_${d} ${go_type(t.args[0])}; var mv_${d} ${go_type(t.args[1])}")
-                emit_go_read_assign(mut out, "${ind}\t", "mk_${d}", t.args[0], d + 1)
-                emit_go_read_assign(mut out, "${ind}\t", "mv_${d}", t.args[1], d + 1)
-                out.push_line("${ind}\tm_${d}[mk_${d}] = mv_${d} }; ${target} = m_${d} }")
+                w.open("{")
+                w.line("n_${d} := int(r.readU32()); m_${d} := make(map[${go_type(t.args[0])}]${go_type(t.args[1])}, n_${d})")
+                w.open("for i_${d} := 0; i_${d} < n_${d}; i_${d}++ { var mk_${d} ${go_type(t.args[0])}; var mv_${d} ${go_type(t.args[1])}")
+                emit_go_read_assign(mut w, "mk_${d}", t.args[0], d + 1)
+                emit_go_read_assign(mut w, "mv_${d}", t.args[1], d + 1)
+                w.line("m_${d}[mk_${d}] = mv_${d}")
+                w.close("}")
+                w.line("${target} = m_${d}")
+                w.close("}")
             }
         }
         _ => {}
     }
 }
 
-priv fn go_record_is_overaligned(c: Contract, r: RecordDef) -> bool {
-    let nat_align: u64 = 1
-    for f in r.fields {
-        let (_, fal) = c.c_type_layout(f.ty)
-        if fal > nat_align { nat_align = fal }
-        if f.ty.kind == .Record {
-            if c.find_record(f.ty.name) is .Some(sub) && go_record_is_overaligned(c, sub) {
-                return true
-            }
-        }
+priv fn go_is_overaligned(m: LoweredModule, rec_name: str) -> bool {
+    match m.find_record(rec_name) {
+        .Some(lr) => lr.is_overaligned
+        .None => false
     }
-    r.repr_align > nat_align
 }
 
-priv fn emit_go_fn(mut out: std.text.Builder, c: Contract, pfx: str, f: FnDef) {
-    let svcs = go_resolve_services(c, f.needs_services)
-    let fname = to_pascal(f.name)
-    let ps = go_param_sig_with_svcs(f.params, svcs)
-    if f.pass_mode == .Direct {
-        let rt = go_type(f.ret)
-        out.push_line("func ${fname}(${ps}) ${rt} {")
-        emit_go_svc_setup(mut out, svcs)
-        let args = std.text.Builder.new()
-        let cnt: u64 = 0
-        for s in svcs {
-            if cnt > 0 { args.push_str(", ") }
-            args.push_str("&vt_${to_camel(s)}")
-            cnt += 1
-        }
-        for i in 0..f.params.len() {
-            if cnt > 0 { args.push_str(", ") }
-            args.push_str("${go_cgo_type(f.params[i].ty)}(${to_camel(f.params[i].name)})")
-            cnt += 1
-        }
-        if f.ret.kind == .Unit {
-            out.push_line("\tC.${f.c_symbol}(${args.finish()})")
-        } else {
-            out.push_line("\treturn ${rt}(C.${f.c_symbol}(${args.finish()}))")
-        }
-        out.push_line("}")
-        out.push_line("")
-        return
-    }
-    if f.pass_mode == .Blittable {
-        let rt = go_type(f.ret)
-        out.push_line("func ${fname}(${ps}) ${rt} {")
-        emit_go_svc_setup(mut out, svcs)
-        let args = std.text.Builder.new()
-        let cnt: u64 = 0
-        for s in svcs {
-            if cnt > 0 { args.push_str(", ") }
-            args.push_str("&vt_${to_camel(s)}")
-            cnt += 1
-        }
-        for i in 0..f.params.len() {
-            if cnt > 0 { args.push_str(", ") }
-            let p = f.params[i]
-            let pn = to_camel(p.name)
-            if p.ty.kind == .Slice && p.ty.args.len() > 0 && p.ty.args[0].kind == .Record {
-                let rec = p.ty.args[0].name
-                let over = c.find_record(rec) is .Some(rd) && go_record_is_overaligned(c, rd)
-                if over {
-                    out.push_line("\tcarr_${pn} := make([]C.${pfx}_${rec}, len(${pn}))")
-                    out.push_line("\tfor i := range ${pn} { carr_${pn}[i] = toC_${to_snake(rec)}(${pn}[i]) }")
-                    out.push_line("\tvar p_${pn} *C.${pfx}_${rec}")
-                    out.push_line("\tif len(carr_${pn}) > 0 { p_${pn} = &carr_${pn}[0] }")
-                    args.push_str("p_${pn}, C.size_t(len(carr_${pn}))")
-                } else {
-                    out.push_line("\tvar p_${pn} *C.${pfx}_${rec}")
-                    out.push_line("\tif len(${pn}) > 0 { p_${pn} = (*C.${pfx}_${rec})(unsafe.Pointer(&${pn}[0])) }")
-                    args.push_str("p_${pn}, C.size_t(len(${pn}))")
-                }
-            } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
-                let ct = go_cgo_type(p.ty.args[0])
-                out.push_line("\tvar p_${pn} *${ct}")
-                out.push_line("\tif len(${pn}) > 0 { p_${pn} = (*${ct})(unsafe.Pointer(&${pn}[0])) }")
-                args.push_str("p_${pn}, C.size_t(len(${pn}))")
-            } else if p.ty.kind == .Record {
-                let over = c.find_record(p.ty.name) is .Some(rd) && go_record_is_overaligned(c, rd)
-                if over {
-                    out.push_line("\tc_${pn} := toC_${to_snake(p.ty.name)}(${pn})")
-                } else {
-                    out.push_line("\tc_${pn} := *(*C.${pfx}_${p.ty.name})(unsafe.Pointer(&${pn}))")
-                }
-                args.push_str("c_${pn}")
-            } else {
-                args.push_str("${go_cgo_type(p.ty)}(${pn})")
-            }
-            cnt += 1
-        }
-        if f.ret.kind == .Unit {
-            out.push_line("\tC.${f.c_symbol}(${args.finish()})")
-        } else {
-            out.push_line("\treturn ${rt}(C.${f.c_symbol}(${args.finish()}))")
-        }
-        out.push_line("}")
-        out.push_line("")
-        return
-    }
-    let rt = go_type(f.ret)
-    let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
-    out.push_line("func ${fname}(${ps}) ${ret_sig} {")
-    emit_go_svc_setup(mut out, svcs)
-    out.push_line("\tvar w wireWriter")
-    for p in f.params { emit_go_write(mut out, "\t", to_camel(p.name), p.ty, 0) }
-    out.push_line("\tinPtr, inLen := bytesPtr(w.buf)")
-    out.push_line("\tbytes, err := callWire(func(o *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {")
-    out.push_line("\t\treturn C.${f.c_symbol}(${go_vt_prefix(svcs, "")}inPtr, inLen, o, cap, wr, sp)")
-    out.push_line("\t})")
-    if rt.is_empty() {
-        out.push_line("\tif err != nil { return err }")
-    } else {
-        out.push_line("\tvar zero ${rt}")
-        out.push_line("\tif err != nil { return zero, err }")
-    }
-    out.push_line("\tr := &wireReader{data: bytes}")
-    if !f.error_type.is_empty() {
-        if rt.is_empty() {
-            out.push_line("\tif r.readU8() != 0 { return dec_${to_snake(f.error_type)}(r) }")
-        } else {
-            out.push_line("\tif r.readU8() != 0 { return zero, dec_${to_snake(f.error_type)}(r) }")
-        }
-    }
-    if rt.is_empty() {
-        out.push_line("\treturn nil")
-    } else {
-        out.push_line("\tvar res ${rt}")
-        emit_go_read_assign(mut out, "\t", "res", f.ret, 0)
-        out.push_line("\treturn res, nil")
-    }
-    out.push_line("}")
-    out.push_line("")
-}
-
-priv fn go_blittable_marshal_args(mut out: std.text.Builder, c: Contract, pfx: str, params: Vec<ParamDef>, svcs: Vec<str>, prefix_handle: str) -> str {
+priv fn go_marshal_args(mut w: CodeWriter, m: LoweredModule, params: Vec<ParamDef>, svcs: Vec<str>, prefix_handle: str) -> str {
     let args = std.text.Builder.new()
     let cnt: u64 = 0
-    if !prefix_handle.is_empty() {
-        args.push_str(prefix_handle)
-        cnt += 1
-    }
+    if !prefix_handle.is_empty() { args.push_str(prefix_handle); cnt += 1 }
     for s in svcs {
         if cnt > 0 { args.push_str(", ") }
         args.push_str("&vt_${to_camel(s)}")
@@ -783,29 +626,27 @@ priv fn go_blittable_marshal_args(mut out: std.text.Builder, c: Contract, pfx: s
         let pn = to_camel(p.name)
         if p.ty.kind == .Slice && p.ty.args.len() > 0 && p.ty.args[0].kind == .Record {
             let rec = p.ty.args[0].name
-            let over = c.find_record(rec) is .Some(rd) && go_record_is_overaligned(c, rd)
-            if over {
-                out.push_line("\tcarr_${pn} := make([]C.${pfx}_${rec}, len(${pn}))")
-                out.push_line("\tfor i := range ${pn} { carr_${pn}[i] = toC_${to_snake(rec)}(${pn}[i]) }")
-                out.push_line("\tvar p_${pn} *C.${pfx}_${rec}")
-                out.push_line("\tif len(carr_${pn}) > 0 { p_${pn} = &carr_${pn}[0] }")
+            if go_is_overaligned(m, rec) {
+                w.line("carr_${pn} := make([]C.${m.pfx}_${rec}, len(${pn}))")
+                w.line("for i := range ${pn} { carr_${pn}[i] = toC_${to_snake(rec)}(${pn}[i]) }")
+                w.line("var p_${pn} *C.${m.pfx}_${rec}")
+                w.line("if len(carr_${pn}) > 0 { p_${pn} = &carr_${pn}[0] }")
                 args.push_str("p_${pn}, C.size_t(len(carr_${pn}))")
             } else {
-                out.push_line("\tvar p_${pn} *C.${pfx}_${rec}")
-                out.push_line("\tif len(${pn}) > 0 { p_${pn} = (*C.${pfx}_${rec})(unsafe.Pointer(&${pn}[0])) }")
+                w.line("var p_${pn} *C.${m.pfx}_${rec}")
+                w.line("if len(${pn}) > 0 { p_${pn} = (*C.${m.pfx}_${rec})(unsafe.Pointer(&${pn}[0])) }")
                 args.push_str("p_${pn}, C.size_t(len(${pn}))")
             }
         } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
             let ct = go_cgo_type(p.ty.args[0])
-            out.push_line("\tvar p_${pn} *${ct}")
-            out.push_line("\tif len(${pn}) > 0 { p_${pn} = (*${ct})(unsafe.Pointer(&${pn}[0])) }")
+            w.line("var p_${pn} *${ct}")
+            w.line("if len(${pn}) > 0 { p_${pn} = (*${ct})(unsafe.Pointer(&${pn}[0])) }")
             args.push_str("p_${pn}, C.size_t(len(${pn}))")
         } else if p.ty.kind == .Record {
-            let over = c.find_record(p.ty.name) is .Some(rd) && go_record_is_overaligned(c, rd)
-            if over {
-                out.push_line("\tc_${pn} := toC_${to_snake(p.ty.name)}(${pn})")
+            if go_is_overaligned(m, p.ty.name) {
+                w.line("c_${pn} := toC_${to_snake(p.ty.name)}(${pn})")
             } else {
-                out.push_line("\tc_${pn} := *(*C.${pfx}_${p.ty.name})(unsafe.Pointer(&${pn}))")
+                w.line("c_${pn} := *(*C.${m.pfx}_${p.ty.name})(unsafe.Pointer(&${pn}))")
             }
             args.push_str("c_${pn}")
         } else {
@@ -816,90 +657,117 @@ priv fn go_blittable_marshal_args(mut out: std.text.Builder, c: Contract, pfx: s
     args.finish()
 }
 
-priv fn emit_go_object(mut out: std.text.Builder, c: Contract, pfx: str, o: ObjectDef) {
-    let obj_sn = to_snake(o.name)
-    out.push_line("type ${o.name} struct { handle uint64 }")
-    out.push_line("func (o *${o.name}) Close() error {")
-    out.push_line("\tif o.handle != 0 { C.${pfx}_${obj_sn}_drop(C.uint64_t(o.handle)); o.handle = 0 }")
-    out.push_line("\treturn nil")
-    out.push_line("}")
-    out.push_line("")
-    for m in o.methods {
-        let svcs = go_resolve_services(c, m.needs_services)
-        let ps = go_param_sig_with_svcs(m.params, svcs)
-        if m.kind == .Constructor {
-            let cname = "New${o.name}"
-            if m.pass_mode != .Wire {
-                out.push_line("func ${cname}(${ps}) *${o.name} {")
-                emit_go_svc_setup(mut out, svcs)
-                let call_args = go_blittable_marshal_args(mut out, c, pfx, m.params, svcs, "")
-                out.push_line("\treturn &${o.name}{handle: uint64(C.${m.c_symbol}(${call_args}))}")
-                out.push_line("}")
-            } else {
-                out.push_line("func ${cname}(${ps}) (*${o.name}, error) {")
-                emit_go_svc_setup(mut out, svcs)
-                out.push_line("\tvar w wireWriter")
-                for p in m.params { emit_go_write(mut out, "\t", to_camel(p.name), p.ty, 0) }
-                out.push_line("\tinPtr, inLen := bytesPtr(w.buf)")
-                out.push_line("\tbytes, err := callWire(func(o *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {")
-                out.push_line("\t\treturn C.${m.c_symbol}(${go_vt_prefix(svcs, "")}inPtr, inLen, o, cap, wr, sp)")
-                out.push_line("\t})")
-                out.push_line("\tif err != nil { return nil, err }")
-                out.push_line("\tr := &wireReader{data: bytes}")
-                if !m.error_type.is_empty() {
-                    out.push_line("\tif r.readU8() != 0 { return nil, dec_${to_snake(m.error_type)}(r) }")
-                }
-                out.push_line("\treturn &${o.name}{handle: r.readU64()}, nil")
-                out.push_line("}")
-            }
-            out.push_line("")
+priv fn emit_go_wire_body(mut w: CodeWriter, c_sym: str, params: Vec<ParamDef>, svcs: Vec<str>, handle_expr: str, error_type: str, ret: TypeRef, ctor_cls: str) {
+    w.line("w := &wireWriter{}")
+    for p in params { emit_go_write(mut w, to_camel(p.name), p.ty, 0) }
+    w.line("inPtr, inLen := bytesPtr(w.buf)")
+    let rt = go_type(ret)
+    let needs_reader = !ctor_cls.is_empty() || !error_type.is_empty() || !rt.is_empty()
+    let bytes_lhs = if needs_reader { "bytes" } else { "_" }
+    w.open("${bytes_lhs}, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {")
+    w.line("return C.${c_sym}(${go_vt_prefix(svcs, handle_expr)}inPtr, inLen, outP, cap, wr, sp)")
+    w.close("})")
+    if !ctor_cls.is_empty() {
+        w.line("if err != nil { return nil, err }")
+        w.line("r := &wireReader{data: bytes}")
+        if !error_type.is_empty() { w.line("if r.readU8() != 0 { return nil, dec_${to_snake(error_type)}(r) }") }
+        w.line("return &${ctor_cls}{handle: r.readU64()}, nil")
+        return
+    }
+    if rt.is_empty() {
+        w.line("if err != nil { return err }")
+    } else {
+        w.line("var zero ${rt}")
+        w.line("if err != nil { return zero, err }")
+    }
+    if !needs_reader {
+        w.line("return nil")
+        return
+    }
+    w.line("r := &wireReader{data: bytes}")
+    if !error_type.is_empty() {
+        let err_ret = if rt.is_empty() { "dec_${to_snake(error_type)}(r)" } else { "zero, dec_${to_snake(error_type)}(r)" }
+        w.line("if r.readU8() != 0 { return ${err_ret} }")
+    }
+    if rt.is_empty() {
+        w.line("return nil")
+    } else {
+        w.line("var res ${rt}")
+        emit_go_read_assign(mut w, "res", ret, 0)
+        w.line("return res, nil")
+    }
+}
+
+priv fn emit_go_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
+    let f = lf.def
+    let fname = to_pascal(f.name)
+    let ps = go_param_sig_with_svcs(f.params, lf.svcs)
+    let rt = go_type(f.ret)
+    if f.pass_mode != .Wire {
+        w.open("func ${fname}(${ps}) ${rt} {")
+        emit_go_svc_setup(mut w, lf.svcs)
+        let call_args = go_marshal_args(mut w, m, f.params, lf.svcs, "")
+        if rt.is_empty() {
+            w.line("C.${f.c_symbol}(${call_args})")
         } else {
-            let mname = to_pascal(m.name)
-            let rt = go_type(m.ret)
-            if m.pass_mode != .Wire {
-                out.push_line("func (o *${o.name}) ${mname}(${ps}) ${rt} {")
-                emit_go_svc_setup(mut out, svcs)
-                let call_args = go_blittable_marshal_args(mut out, c, pfx, m.params, svcs, "C.uint64_t(o.handle)")
+            w.line("return ${rt}(C.${f.c_symbol}(${call_args}))")
+        }
+        w.close("}")
+        w.blank()
+        return
+    }
+    let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
+    w.open("func ${fname}(${ps}) ${ret_sig} {")
+    emit_go_svc_setup(mut w, lf.svcs)
+    emit_go_wire_body(mut w, f.c_symbol, f.params, lf.svcs, "", f.error_type, f.ret, "")
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_go_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObject) {
+    w.line("type ${lo.name} struct { handle uint64 }")
+    w.open("func (o *${lo.name}) Close() error {")
+    w.line("if o.handle != 0 { C.${lo.drop_sym}(C.uint64_t(o.handle)); o.handle = 0 }")
+    w.line("return nil")
+    w.close("}")
+    w.blank()
+    for lm in lo.methods {
+        let md = lm.def
+        let ps = go_param_sig_with_svcs(md.params, lm.svcs)
+        if md.kind == .Constructor {
+            if md.pass_mode != .Wire {
+                w.open("func New${lo.name}(${ps}) *${lo.name} {")
+                emit_go_svc_setup(mut w, lm.svcs)
+                let call_args = go_marshal_args(mut w, m, md.params, lm.svcs, "")
+                w.line("return &${lo.name}{handle: uint64(C.${md.c_symbol}(${call_args}))}")
+                w.close("}")
+            } else {
+                w.open("func New${lo.name}(${ps}) (*${lo.name}, error) {")
+                emit_go_svc_setup(mut w, lm.svcs)
+                emit_go_wire_body(mut w, md.c_symbol, md.params, lm.svcs, "", md.error_type, md.ret, lo.name)
+                w.close("}")
+            }
+            w.blank()
+        } else {
+            let rt = go_type(md.ret)
+            if md.pass_mode != .Wire {
+                w.open("func (o *${lo.name}) ${to_pascal(md.name)}(${ps}) ${rt} {")
+                emit_go_svc_setup(mut w, lm.svcs)
+                let call_args = go_marshal_args(mut w, m, md.params, lm.svcs, "C.uint64_t(o.handle)")
                 if rt.is_empty() {
-                    out.push_line("\tC.${m.c_symbol}(${call_args})")
+                    w.line("C.${md.c_symbol}(${call_args})")
                 } else {
-                    out.push_line("\treturn ${rt}(C.${m.c_symbol}(${call_args}))")
+                    w.line("return ${rt}(C.${md.c_symbol}(${call_args}))")
                 }
-                out.push_line("}")
+                w.close("}")
             } else {
                 let ret_sig = if rt.is_empty() { "error" } else { "(${rt}, error)" }
-                out.push_line("func (o *${o.name}) ${mname}(${ps}) ${ret_sig} {")
-                emit_go_svc_setup(mut out, svcs)
-                out.push_line("\tvar w wireWriter")
-                for p in m.params { emit_go_write(mut out, "\t", to_camel(p.name), p.ty, 0) }
-                out.push_line("\tinPtr, inLen := bytesPtr(w.buf)")
-                out.push_line("\tbytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {")
-                out.push_line("\t\treturn C.${m.c_symbol}(${go_vt_prefix(svcs, "C.uint64_t(o.handle)")}inPtr, inLen, outP, cap, wr, sp)")
-                out.push_line("\t})")
-                if rt.is_empty() {
-                    out.push_line("\tif err != nil { return err }")
-                } else {
-                    out.push_line("\tvar zero ${rt}")
-                    out.push_line("\tif err != nil { return zero, err }")
-                }
-                out.push_line("\tr := &wireReader{data: bytes}")
-                if !m.error_type.is_empty() {
-                    if rt.is_empty() {
-                        out.push_line("\tif r.readU8() != 0 { return dec_${to_snake(m.error_type)}(r) }")
-                    } else {
-                        out.push_line("\tif r.readU8() != 0 { return zero, dec_${to_snake(m.error_type)}(r) }")
-                    }
-                }
-                if rt.is_empty() {
-                    out.push_line("\treturn nil")
-                } else {
-                    out.push_line("\tvar res ${rt}")
-                    emit_go_read_assign(mut out, "\t", "res", m.ret, 0)
-                    out.push_line("\treturn res, nil")
-                }
-                out.push_line("}")
+                w.open("func (o *${lo.name}) ${to_pascal(md.name)}(${ps}) ${ret_sig} {")
+                emit_go_svc_setup(mut w, lm.svcs)
+                emit_go_wire_body(mut w, md.c_symbol, md.params, lm.svcs, "C.uint64_t(o.handle)", md.error_type, md.ret, "")
+                w.close("}")
             }
-            out.push_line("")
+            w.blank()
         }
     }
 }

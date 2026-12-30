@@ -284,7 +284,8 @@ pub fn sum_candles(candles: &[Candle]) -> f64 {
 }
 
 pub fn greet_owner(name: &str) -> String {
-    let mut w = WireWriter::new();
+    let mut w_buf = WireWriter::new();
+    let w = &mut w_buf;
     w.write_str(&name);
     let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_greet_owner(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
     let mut r = WireReader::new(&bytes);
@@ -295,7 +296,8 @@ pub fn greet_owner(name: &str) -> String {
 pub fn audited_transfer(owner: &str, amount: i64, audit_sink: &dyn AuditSink) -> Result<String, LedgerError> {
     let svc_ref_audit_sink: &dyn AuditSink = audit_sink;
     let vt_audit_sink = make_vt_audit_sink(std::ptr::addr_of!(svc_ref_audit_sink));
-    let mut w = WireWriter::new();
+    let mut w_buf = WireWriter::new();
+    let w = &mut w_buf;
     w.write_str(&owner);
     w.write_i64(amount);
     let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_audited_transfer(&vt_audit_sink, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
@@ -315,7 +317,8 @@ impl Drop for Ledger {
 }
 impl Ledger {
     pub fn new(owner: &str, initial_cents: i64) -> Result<Self, LedgerError> {
-        let mut w = WireWriter::new();
+        let mut w_buf = WireWriter::new();
+        let w = &mut w_buf;
         w.write_str(&owner);
         w.write_i64(initial_cents);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_new(w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
@@ -327,7 +330,8 @@ impl Ledger {
         unsafe { ffi::ledger_ledger_balance(self.handle) }
     }
     pub fn deposit(&mut self, amount: i64, memo: &str) -> Result<i64, LedgerError> {
-        let mut w = WireWriter::new();
+        let mut w_buf = WireWriter::new();
+        let w = &mut w_buf;
         w.write_i64(amount);
         w.write_str(&memo);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_deposit(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
@@ -337,7 +341,8 @@ impl Ledger {
         Ok(r.read_i64())
     }
     pub fn withdraw(&mut self, amount: i64, memo: &str) -> Result<i64, LedgerError> {
-        let mut w = WireWriter::new();
+        let mut w_buf = WireWriter::new();
+        let w = &mut w_buf;
         w.write_i64(amount);
         w.write_str(&memo);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_withdraw(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
@@ -354,7 +359,8 @@ impl Ledger {
         dec_account_snapshot(r)
     }
     pub fn large_report(&self, repeats: u32) -> String {
-        let mut w = WireWriter::new();
+        let mut w_buf = WireWriter::new();
+        let w = &mut w_buf;
         w.write_u32(repeats);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_large_report(self.handle, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });
         let mut r = WireReader::new(&bytes);
@@ -364,7 +370,8 @@ impl Ledger {
     pub fn deposit_audited(&mut self, amount: i64, memo: &str, audit_sink: &dyn AuditSink) -> Result<String, LedgerError> {
         let svc_ref_audit_sink: &dyn AuditSink = audit_sink;
         let vt_audit_sink = make_vt_audit_sink(std::ptr::addr_of!(svc_ref_audit_sink));
-        let mut w = WireWriter::new();
+        let mut w_buf = WireWriter::new();
+        let w = &mut w_buf;
         w.write_i64(amount);
         w.write_str(&memo);
         let bytes = call_wire(|o, cap, wr, sp| unsafe { ffi::ledger_ledger_deposit_audited(self.handle, &vt_audit_sink, w.buf.as_ptr(), w.buf.len(), o, cap, wr, sp) });

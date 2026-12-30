@@ -1,0 +1,88 @@
+namespace plasma
+
+/// Indentation-aware structured code emitter shared across all Blood Plasma backends.
+/// Eliminates manual `${ind}` string plumbing and brace-matching errors while supporting
+/// 4-space, 2-space (TS/ESM/WIT), and tab (Go) indentation styles.
+pub struct CodeWriter {
+    priv buf: std.text.Builder
+    priv level: u64
+    priv indent_unit: str
+}
+
+pub fn CodeWriter.new(indent_unit: str = "    ") -> CodeWriter {
+    CodeWriter {
+        buf: std.text.Builder.new()
+        level: 0
+        indent_unit: indent_unit.clone()
+    }
+}
+
+pub fn CodeWriter.indent(mut w: CodeWriter) {
+    w.level += 1
+}
+
+pub fn CodeWriter.dedent(mut w: CodeWriter) {
+    assert w.level > 0
+    w.level -= 1
+}
+
+pub fn CodeWriter.blank(mut w: CodeWriter) {
+    w.buf.push_str("\n")
+}
+
+/// Writes a line verbatim without current indentation (useful for C preprocessor directives).
+pub fn CodeWriter.raw_line(mut w: CodeWriter, text: str) {
+    w.buf.push_line(text)
+}
+
+/// Writes a line at the current indentation level (empty text emits a bare newline).
+pub fn CodeWriter.line(mut w: CodeWriter, text: str) {
+    if text.is_empty() {
+        w.buf.push_str("\n")
+        return
+    }
+    for _i in 0..w.level {
+        w.buf.push_str(w.indent_unit)
+    }
+    w.buf.push_line(text)
+}
+
+/// Emits `header` at the current indentation level and increments indentation by 1.
+pub fn CodeWriter.open(mut w: CodeWriter, header: str) {
+    w.line(header)
+    w.level += 1
+}
+
+/// Decrements indentation by 1 and emits `closer` (if non-empty).
+pub fn CodeWriter.close(mut w: CodeWriter, closer: str = "}") {
+    assert w.level > 0
+    w.level -= 1
+    if !closer.is_empty() {
+        w.line(closer)
+    }
+}
+
+/// Splits multi-line text on `'\n'` and emits every line at the current indentation level
+/// (keeping blank lines free of trailing whitespace).
+pub fn CodeWriter.emit_lines(mut w: CodeWriter, text: str) {
+    if text.is_empty() { return }
+    let lines = text.split("\n")
+    for ln in lines {
+        w.line(ln)
+    }
+}
+
+/// Dedents a multi-line raw string block and emits it at the current indentation level.
+pub fn CodeWriter.emit_block(mut w: CodeWriter, raw_block: str) {
+    w.emit_lines(dedent_template(raw_block))
+}
+
+/// Renders a runtime template with `vars` and emits every line at the current indentation level.
+pub fn CodeWriter.emit_template(mut w: CodeWriter, tmpl: str, vars: Map<str, str>) {
+    w.emit_lines(render_template(tmpl, vars))
+}
+
+pub fn CodeWriter.finish(move w: CodeWriter) -> str {
+    assert w.level == 0
+    w.buf.finish()
+}

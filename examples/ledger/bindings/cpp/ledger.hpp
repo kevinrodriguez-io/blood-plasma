@@ -90,13 +90,6 @@ inline std::vector<uint8_t> call_wire(Call &&fn) {
 
 using Candle = ::ledger_Candle;
 
-struct AccountSnapshot {
-    std::string owner;
-    int64_t balance_cents;
-    std::vector<std::string> notes;
-    std::optional<std::string> last_memo;
-};
-
 struct LedgerError : public std::runtime_error {
     enum class Tag : uint32_t {
         InsufficientFunds = 0u,
@@ -105,7 +98,15 @@ struct LedgerError : public std::runtime_error {
     Tag tag;
     int64_t insufficient_funds_available{};
     int64_t insufficient_funds_requested{};
+    LedgerError() : std::runtime_error(""), tag(static_cast<Tag>(0)) {}
     explicit LedgerError(Tag t, const std::string &msg) : std::runtime_error(msg), tag(t) {}
+};
+
+struct AccountSnapshot {
+    std::string owner;
+    int64_t balance_cents;
+    std::vector<std::string> notes;
+    std::optional<std::string> last_memo;
 };
 
 class Ledger;
@@ -118,6 +119,12 @@ public:
 };
 
 namespace detail {
+inline void encode_candle(WireWriter &w, const Candle &v);
+inline Candle decode_candle(WireReader &r);
+inline void encode_account_snapshot(WireWriter &w, const AccountSnapshot &v);
+inline AccountSnapshot decode_account_snapshot(WireReader &r);
+inline void encode_ledger_error(WireWriter &w, const LedgerError &err);
+inline LedgerError decode_ledger_error(WireReader &r);
 inline void encode_candle(WireWriter &w, const Candle &v) {
     w.write_le<int64_t>(v.ts);
     w.write_le<double>(v.open);
@@ -145,13 +152,19 @@ inline AccountSnapshot decode_account_snapshot(WireReader &r) {
     AccountSnapshot out{};
     out.owner = r.read_str();
     out.balance_cents = r.read_le<int64_t>();
-    { uint32_t n_0 = r.read_le<uint32_t>(); out.notes.reserve(n_0);
-      for (uint32_t i_0 = 0; i_0 < n_0; ++i_0) { std::string el_0{};
-        el_0 = r.read_str();
-        out.notes.push_back(std::move(el_0)); } }
-    if (r.read_u8() != 0) { std::string ov_0{};
+    {
+        uint32_t n_0 = r.read_le<uint32_t>(); out.notes.reserve(n_0);
+        for (uint32_t i_0 = 0; i_0 < n_0; ++i_0) {
+            std::string el_0{};
+            el_0 = r.read_str();
+            out.notes.push_back(std::move(el_0));
+        }
+    }
+    if (r.read_u8() != 0) {
+        std::string ov_0{};
         ov_0 = r.read_str();
-        out.last_memo = std::move(ov_0); } else { out.last_memo = std::nullopt; }
+        out.last_memo = std::move(ov_0);
+    } else { out.last_memo = std::nullopt; }
     return out;
 }
 inline LedgerError decode_ledger_error(WireReader &r) {
@@ -345,7 +358,7 @@ public:
         });
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         AccountSnapshot res{};
-        res = decode_account_snapshot(r);
+        res = detail::decode_account_snapshot(r);
         return res;
     }
     std::string large_report(uint32_t repeats) const {

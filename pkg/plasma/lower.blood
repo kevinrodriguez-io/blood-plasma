@@ -1,0 +1,317 @@
+namespace plasma
+
+// Shared lowered FFI plan derived once from a finalized `Contract`.
+// Consolidates service resolution, vtable sizing, canonical symbol naming,
+// blittable layout proof metadata, and per-callable transport flags across
+// all Blood Plasma backends.
+
+pub struct LoweredRecord {
+    pub def: RecordDef
+    pub snake: str
+    pub c_name: str
+    pub needs_alignas: bool
+    pub is_overaligned: bool
+}
+
+pub struct LoweredService {
+    pub def: ServiceDef
+    pub name: str
+    pub snake: str
+    pub camel: str
+    pub vt_size: u64
+    pub vt_align: u64
+    pub c_vtable: str
+    pub has_wire_ops: bool
+    pub has_error_ops: bool
+}
+
+pub struct LoweredFn {
+    pub def: FnDef
+    pub svcs: Vec<str>
+    pub has_services: bool
+    pub has_error: bool
+    pub is_void: bool
+    pub has_blittable_params: bool
+    pub slice_indices: Vec<u64>
+}
+
+pub struct LoweredMethod {
+    pub def: MethodDef
+    pub svcs: Vec<str>
+    pub has_services: bool
+    pub has_error: bool
+    pub is_void: bool
+    pub has_blittable_params: bool
+    pub slice_indices: Vec<u64>
+}
+
+pub struct LoweredObject {
+    pub def: ObjectDef
+    pub name: str
+    pub snake: str
+    pub drop_sym: str
+    pub methods: Vec<LoweredMethod>
+    pub has_snapshot: bool
+    pub snapshot_name: str
+    pub snapshot_ret: TypeRef
+}
+
+pub struct LoweredModule {
+    pub c: Contract
+    pub pfx: str
+    pub mod_pascal: str
+    pub mod_screaming: str
+    pub mod_kebab: str
+    pub c_mod: str
+    pub abi_hash_hex: str
+    pub sym_abi_hash: str
+    pub sym_wire_version: str
+    pub sym_buf_drain: str
+    pub sym_buf_free: str
+    pub sym_buf_create: str
+    pub records: Vec<LoweredRecord>
+    pub services: Vec<LoweredService>
+    pub functions: Vec<LoweredFn>
+    pub objects: Vec<LoweredObject>
+    pub has_services: bool
+    pub has_service_errors: bool
+}
+
+/// Filters and deduplicates a `needs { ... }` list down to `@derive(plasma_rt.Service)`
+/// capabilities declared in `c` (rejecting external capabilities like `std.sys.Clock`
+/// even when their leaf name matches a local service name).
+pub fn resolve_contract_services(c: Contract, needs_list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in needs_list {
+        let matched = ""
+        if !raw.contains(".") {
+            if c.find_service(raw).is_some() {
+                matched = raw.clone()
+            }
+        } else {
+            let leaf = leaf_name(raw)
+            let expected = "${c.blood_namespace}.${leaf}"
+            if raw == expected && c.find_service(leaf).is_some() {
+                matched = leaf
+            }
+        }
+        if !matched.is_empty() {
+            let dup = false
+            for existing in out {
+                if existing == matched { dup = true }
+            }
+            if !dup { out.push(matched) }
+        }
+    }
+    out
+}
+
+priv fn record_overaligned_check(c: Contract, r: RecordDef, depth: u64) -> bool {
+    if depth > 16 { return false }
+    if r.repr_align > 0 {
+        let max_natural: u64 = 1
+        for f in r.fields {
+            let (_, fal) = c.c_type_layout(f.ty)
+            if fal > max_natural { max_natural = fal }
+        }
+        if r.repr_align > max_natural { return true }
+    }
+    for f in r.fields {
+        if f.ty.kind == .Record {
+            if c.find_record(f.ty.name) is .Some(sub) {
+                if record_overaligned_check(c, sub, depth + 1) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn params_blittable_info(pass_mode: PassMode, params: Vec<ParamDef>) -> (bool, Vec<u64>) {
+    let has_blit = false
+    let slice_indices: Vec<u64> = []
+    if pass_mode == .Wire {
+        return (false, slice_indices)
+    }
+    for i in 0..params.len() {
+        let k = params[i].ty.kind
+        if k == .Slice {
+            has_blit = true
+            slice_indices.push(i)
+        } else if k == .Record {
+            has_blit = true
+        }
+    }
+    (has_blit, slice_indices)
+}
+
+/// Lowers a finalized `Contract` into a backend-ready `LoweredModule`.
+pub fn lower_contract(c: Contract) -> LoweredModule {
+    let pfx = to_snake(c.module_name)
+    let mod_pascal = to_pascal(c.module_name)
+    let mod_screaming = to_screaming(c.module_name)
+    let mod_kebab = to_kebab(c.module_name)
+    let c_mod = "C${mod_pascal}Plasma"
+
+    let records: Vec<LoweredRecord> = []
+    for r in c.records {
+        let (_, first_al) = if !r.fields.is_empty() { c.c_type_layout(r.fields[0].ty) } else { (0u64, 0u64) }
+        let needs_alignas = r.blittable && r.repr_align > 0 && r.c_align > first_al
+        let is_overaligned = r.blittable && record_overaligned_check(c, r, 0)
+        records.push(LoweredRecord {
+            def: r.clone()
+            snake: to_snake(r.name)
+            c_name: "${pfx}_${r.name}"
+            needs_alignas
+            is_overaligned
+        })
+    }
+
+    let services: Vec<LoweredService> = []
+    let has_service_errors = false
+    for s in c.services {
+        let has_wire = false
+        let has_err = false
+        for op in s.ops {
+            if op.pass_mode == .Wire { has_wire = true }
+            if !op.error_type.is_empty() {
+                has_err = true
+                has_service_errors = true
+            }
+        }
+        services.push(LoweredService {
+            def: s.clone()
+            name: s.name.clone()
+            snake: to_snake(s.name)
+            camel: to_camel(s.name)
+            vt_size: (2 + s.ops.len()) * 8
+            vt_align: 8
+            c_vtable: "${pfx}_${s.name}_vtable"
+            has_wire_ops: has_wire
+            has_error_ops: has_err
+        })
+    }
+
+    let functions: Vec<LoweredFn> = []
+    for f in c.functions {
+        let svcs = resolve_contract_services(c, f.needs_services)
+        let (has_blit, slice_indices) = params_blittable_info(f.pass_mode, f.params)
+        functions.push(LoweredFn {
+            def: f.clone()
+            has_services: !svcs.is_empty()
+            svcs
+            has_error: !f.error_type.is_empty()
+            is_void: f.ret.kind == .Unit
+            has_blittable_params: has_blit
+            slice_indices
+        })
+    }
+
+    let objects: Vec<LoweredObject> = []
+    for o in c.objects {
+        let obj_sn = to_snake(o.name)
+        let methods: Vec<LoweredMethod> = []
+        let has_snap = false
+        let snap_name = ""
+        let snap_ret = TypeRef.prim(.Unit)
+        for m in o.methods {
+            let svcs = resolve_contract_services(c, m.needs_services)
+            let (has_blit, slice_indices) = params_blittable_info(m.pass_mode, m.params)
+            if m.kind == .Method && !m.is_async && m.name == "snapshot" && m.params.is_empty() && m.error_type.is_empty() && svcs.is_empty() && m.ret.kind != .Unit {
+                has_snap = true
+                snap_name = m.name.clone()
+                snap_ret = m.ret.clone()
+            }
+            methods.push(LoweredMethod {
+                def: m.clone()
+                has_services: !svcs.is_empty()
+                svcs
+                has_error: !m.error_type.is_empty()
+                is_void: m.ret.kind == .Unit
+                has_blittable_params: has_blit
+                slice_indices
+            })
+        }
+        objects.push(LoweredObject {
+            def: o.clone()
+            name: o.name.clone()
+            snake: obj_sn.clone()
+            drop_sym: "${pfx}_${obj_sn}_drop"
+            methods
+            has_snapshot: has_snap
+            snapshot_name: snap_name
+            snapshot_ret: snap_ret
+        })
+    }
+
+    let has_services = !services.is_empty()
+    LoweredModule {
+        abi_hash_hex: c.abi_hash_hex.clone()
+        c: c.clone()
+        sym_abi_hash: "${pfx}_abi_hash"
+        sym_wire_version: "${pfx}_wire_version"
+        sym_buf_drain: "${pfx}_buf_drain"
+        sym_buf_free: "${pfx}_buf_free"
+        sym_buf_create: "${pfx}_buf_create"
+        pfx
+        mod_pascal
+        mod_screaming
+        mod_kebab
+        c_mod
+        records
+        services
+        functions
+        objects
+        has_services
+        has_service_errors
+    }
+}
+
+/// Standard module-level template variables available to every backend template.
+pub fn LoweredModule.base_vars(m: LoweredModule) -> Map<str, str> {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("module_name", m.c.module_name.clone())
+    vars.insert("namespace", m.c.blood_namespace.clone())
+    vars.insert("version", m.c.version.clone())
+    vars.insert("pfx", m.pfx.clone())
+    vars.insert("mod_pascal", m.mod_pascal.clone())
+    vars.insert("mod_screaming", m.mod_screaming.clone())
+    vars.insert("mod_kebab", m.mod_kebab.clone())
+    vars.insert("c_mod", m.c_mod.clone())
+    vars.insert("abi_hash", std.text.show(m.c.abi_hash))
+    vars.insert("abi_hash_hex", m.abi_hash_hex.clone())
+    vars.insert("has_services", if m.has_services { "true" } else { "" })
+    vars.insert("has_service_errors", if m.has_service_errors { "true" } else { "" })
+    vars.insert("has_objects", if !m.objects.is_empty() { "true" } else { "" })
+    vars
+}
+
+/// Looks up a lowered record by its Blood type name.
+pub fn LoweredModule.find_record(m: LoweredModule, name: str) -> Option<LoweredRecord> {
+    for lr in m.records {
+        if lr.def.name == name { return .Some(lr.clone()) }
+    }
+    .None
+}
+
+/// Reports whether a C-style enum appears in any Direct/Blittable export signature.
+pub fn LoweredModule.enum_used_in_direct(m: LoweredModule, enum_name: str) -> bool {
+    for lf in m.functions {
+        if lf.def.pass_mode != .Wire {
+            if lf.def.ret.kind == .Enum && lf.def.ret.name == enum_name { return true }
+            for p in lf.def.params {
+                if p.ty.kind == .Enum && p.ty.name == enum_name { return true }
+            }
+        }
+    }
+    for lo in m.objects {
+        for lm in lo.methods {
+            if lm.def.pass_mode != .Wire {
+                if lm.def.ret.kind == .Enum && lm.def.ret.name == enum_name { return true }
+                for p in lm.def.params {
+                    if p.ty.kind == .Enum && p.ty.name == enum_name { return true }
+                }
+            }
+        }
+    }
+    false
+}

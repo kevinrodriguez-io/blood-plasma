@@ -200,16 +200,14 @@ public sealed class InsufficientFundsException : LedgerErrorException
 {
     public long Available { get; }
     public long Requested { get; }
-    public InsufficientFundsException(long available, long requested) : base(0u, "LedgerError.InsufficientFunds")
-    {
+    public InsufficientFundsException(long available, long requested) : base(0u, "LedgerError.InsufficientFunds") {
         Available = available;
         Requested = requested;
     }
 }
 public sealed class InvalidAmountException : LedgerErrorException
 {
-    public InvalidAmountException() : base(1u, "LedgerError.InvalidAmount")
-    {
+    public InvalidAmountException() : base(1u, "LedgerError.InvalidAmount") {
     }
 }
 
@@ -330,9 +328,11 @@ internal static class PlasmaCodecs
         if (err is InsufficientFundsException x_0) { w.WriteU32(0u);
             w.WriteI64(x_0.Available);
             w.WriteI64(x_0.Requested);
-            return; }
+            return;
+        }
         if (err is InvalidAmountException x_1) { w.WriteU32(1u);
-            return; }
+            return;
+        }
         throw new ArgumentException("Cannot wire-encode base LedgerErrorException directly");
     }
 }

@@ -88,7 +88,27 @@ inline std::vector<uint8_t> call_wire(Call &&fn) {
 }
 } // namespace detail
 
+enum class TaskStatus : uint32_t {
+    Todo = 0u,
+    Running = 1u,
+    Done = 2u,
+};
+
 using MetricSample = ::pulse_MetricSample;
+
+struct PulseError : public std::runtime_error {
+    enum class Tag : uint32_t {
+        EmptyTitle = 0u,
+        TaskNotFound = 1u,
+        InvalidPriority = 2u,
+    };
+    Tag tag;
+    uint64_t task_not_found_id{};
+    uint32_t invalid_priority_urgency{};
+    uint32_t invalid_priority_impact{};
+    PulseError() : std::runtime_error(""), tag(static_cast<Tag>(0)) {}
+    explicit PulseError(Tag t, const std::string &msg) : std::runtime_error(msg), tag(t) {}
+};
 
 struct TaskItem {
     uint64_t id;
@@ -106,28 +126,19 @@ struct BoardSnapshot {
     double avg_latency_us;
 };
 
-enum class TaskStatus : uint32_t {
-    Todo = 0u,
-    Running = 1u,
-    Done = 2u,
-};
-
-struct PulseError : public std::runtime_error {
-    enum class Tag : uint32_t {
-        EmptyTitle = 0u,
-        TaskNotFound = 1u,
-        InvalidPriority = 2u,
-    };
-    Tag tag;
-    uint64_t task_not_found_id{};
-    uint32_t invalid_priority_urgency{};
-    uint32_t invalid_priority_impact{};
-    explicit PulseError(Tag t, const std::string &msg) : std::runtime_error(msg), tag(t) {}
-};
-
 class PulseBoard;
 
 namespace detail {
+inline void encode_metric_sample(WireWriter &w, const MetricSample &v);
+inline MetricSample decode_metric_sample(WireReader &r);
+inline void encode_task_item(WireWriter &w, const TaskItem &v);
+inline TaskItem decode_task_item(WireReader &r);
+inline void encode_board_snapshot(WireWriter &w, const BoardSnapshot &v);
+inline BoardSnapshot decode_board_snapshot(WireReader &r);
+inline void encode_task_status(WireWriter &w, TaskStatus v);
+inline TaskStatus decode_task_status(WireReader &r);
+inline void encode_pulse_error(WireWriter &w, const PulseError &err);
+inline PulseError decode_pulse_error(WireReader &r);
 inline void encode_metric_sample(WireWriter &w, const MetricSample &v) {
     w.write_le<int64_t>(v.ts_ms);
     w.write_le<double>(v.latency_us);
@@ -143,7 +154,7 @@ inline MetricSample decode_metric_sample(WireReader &r) {
 inline void encode_task_item(WireWriter &w, const TaskItem &v) {
     w.write_le<uint64_t>(v.id);
     w.write_str(v.title);
-    encode_task_status(w, v.status);
+    detail::encode_task_status(w, v.status);
     w.write_le<uint32_t>(v.priority);
     if (v.assignee.has_value()) { w.write_u8(1);
         w.write_str(*v.assignee);
@@ -154,11 +165,13 @@ inline TaskItem decode_task_item(WireReader &r) {
     TaskItem out{};
     out.id = r.read_le<uint64_t>();
     out.title = r.read_str();
-    out.status = decode_task_status(r);
+    out.status = detail::decode_task_status(r);
     out.priority = r.read_le<uint32_t>();
-    if (r.read_u8() != 0) { std::string ov_0{};
+    if (r.read_u8() != 0) {
+        std::string ov_0{};
         ov_0 = r.read_str();
-        out.assignee = std::move(ov_0); } else { out.assignee = std::nullopt; }
+        out.assignee = std::move(ov_0);
+    } else { out.assignee = std::nullopt; }
     out.latency_us = r.read_le<double>();
     return out;
 }
@@ -167,7 +180,7 @@ inline void encode_board_snapshot(WireWriter &w, const BoardSnapshot &v) {
     w.write_le<uint64_t>(v.revision);
     w.write_le<uint32_t>(static_cast<uint32_t>(v.tasks.size()));
     for (const auto &it_0 : v.tasks) {
-        encode_task_item(w, it_0);
+        detail::encode_task_item(w, it_0);
     }
     w.write_le<double>(v.avg_latency_us);
 }
@@ -175,10 +188,14 @@ inline BoardSnapshot decode_board_snapshot(WireReader &r) {
     BoardSnapshot out{};
     out.board_name = r.read_str();
     out.revision = r.read_le<uint64_t>();
-    { uint32_t n_0 = r.read_le<uint32_t>(); out.tasks.reserve(n_0);
-      for (uint32_t i_0 = 0; i_0 < n_0; ++i_0) { TaskItem el_0{};
-        el_0 = decode_task_item(r);
-        out.tasks.push_back(std::move(el_0)); } }
+    {
+        uint32_t n_0 = r.read_le<uint32_t>(); out.tasks.reserve(n_0);
+        for (uint32_t i_0 = 0; i_0 < n_0; ++i_0) {
+            TaskItem el_0{};
+            el_0 = detail::decode_task_item(r);
+            out.tasks.push_back(std::move(el_0));
+        }
+    }
     out.avg_latency_us = r.read_le<double>();
     return out;
 }
@@ -289,7 +306,7 @@ public:
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         if (r.read_u8() != 0) throw detail::decode_pulse_error(r);
         TaskItem res{};
-        res = decode_task_item(r);
+        res = detail::decode_task_item(r);
         return res;
     }
     std::optional<TaskItem> claim_next(std::string_view worker_name) {
@@ -300,9 +317,11 @@ public:
         });
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         std::optional<TaskItem> res{};
-        if (r.read_u8() != 0) { TaskItem ov_0{};
-            ov_0 = decode_task_item(r);
-            res = std::move(ov_0); } else { res = std::nullopt; }
+        if (r.read_u8() != 0) {
+            TaskItem ov_0{};
+            ov_0 = detail::decode_task_item(r);
+            res = std::move(ov_0);
+        } else { res = std::nullopt; }
         return res;
     }
     TaskItem complete_task(uint64_t id, double latency_us) {
@@ -315,7 +334,7 @@ public:
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         if (r.read_u8() != 0) throw detail::decode_pulse_error(r);
         TaskItem res{};
-        res = decode_task_item(r);
+        res = detail::decode_task_item(r);
         return res;
     }
     BoardSnapshot snapshot() const {
@@ -325,7 +344,7 @@ public:
         });
         detail::WireReader r{bytes.data(), bytes.size(), 0};
         BoardSnapshot res{};
-        res = decode_board_snapshot(r);
+        res = detail::decode_board_snapshot(r);
         return res;
     }
     std::string snapshot_json() const {

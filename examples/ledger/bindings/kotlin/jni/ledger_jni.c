@@ -227,8 +227,8 @@ JNIEXPORT jbyteArray JNICALL Java_blood_ledger_LedgerNative_ledger_1audited_1tra
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
-    if (g_audit_sink) (*env)->DeleteGlobalRef(env, g_audit_sink);
-    if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);
+        if (g_audit_sink) (*env)->DeleteGlobalRef(env, g_audit_sink);
+        if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);
         return NULL;
     }
     uint8_t scratch[4096];
@@ -349,8 +349,8 @@ JNIEXPORT jbyteArray JNICALL Java_blood_ledger_LedgerNative_ledger_1ledger_1depo
     jsize in_len = input ? (*env)->GetArrayLength(env, input) : 0;
     jbyte *in_ptr = (input && in_len > 0) ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (in_len > 0 && !in_ptr) {
-    if (g_audit_sink) (*env)->DeleteGlobalRef(env, g_audit_sink);
-    if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);
+        if (g_audit_sink) (*env)->DeleteGlobalRef(env, g_audit_sink);
+        if (g_cls) (*env)->DeleteGlobalRef(env, g_cls);
         return NULL;
     }
     uint8_t scratch[4096];

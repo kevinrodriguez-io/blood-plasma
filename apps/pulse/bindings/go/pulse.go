@@ -160,7 +160,8 @@ func dec_task_item(r *wireReader) TaskItem {
 	out.Priority = r.readU32()
 	if r.readU8() != 0 { var ov_0 string
 		ov_0 = r.readStr()
-		out.Assignee = &ov_0 }
+		out.Assignee = &ov_0
+	}
 	out.LatencyUs = r.readF64()
 	return out
 }
@@ -178,10 +179,13 @@ func dec_board_snapshot(r *wireReader) BoardSnapshot {
 	var out BoardSnapshot
 	out.BoardName = r.readStr()
 	out.Revision = r.readU64()
-	{ n_0 := int(r.readU32()); s_0 := make([]TaskItem, n_0)
-	  for i_0 := 0; i_0 < n_0; i_0++ {
-		s_0[i_0] = dec_task_item(r)
-	  }; out.Tasks = s_0 }
+	{
+		n_0 := int(r.readU32()); s_0 := make([]TaskItem, n_0)
+		for i_0 := 0; i_0 < n_0; i_0++ {
+			s_0[i_0] = dec_task_item(r)
+		}
+		out.Tasks = s_0
+	}
 	out.AvgLatencyUs = r.readF64()
 	return out
 }
@@ -228,13 +232,13 @@ func SummarizeSamples(samples []MetricSample) float64 {
 }
 
 func FormatBadge(title string, urgency uint32, impact uint32) (string, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeStr(title)
 	w.writeU32(urgency)
 	w.writeU32(impact)
 	inPtr, inLen := bytesPtr(w.buf)
-	bytes, err := callWire(func(o *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
-		return C.pulse_format_badge(inPtr, inLen, o, cap, wr, sp)
+	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
+		return C.pulse_format_badge(inPtr, inLen, outP, cap, wr, sp)
 	})
 	var zero string
 	if err != nil { return zero, err }
@@ -252,11 +256,11 @@ func (o *PulseBoard) Close() error {
 }
 
 func NewPulseBoard(name string) (*PulseBoard, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeStr(name)
 	inPtr, inLen := bytesPtr(w.buf)
-	bytes, err := callWire(func(o *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
-		return C.pulse_pulse_board_new(inPtr, inLen, o, cap, wr, sp)
+	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
+		return C.pulse_pulse_board_new(inPtr, inLen, outP, cap, wr, sp)
 	})
 	if err != nil { return nil, err }
 	r := &wireReader{data: bytes}
@@ -272,7 +276,7 @@ func (o *PulseBoard) TaskCount() uint64 {
 }
 
 func (o *PulseBoard) AddTask(title string, urgency uint32, impact uint32) (TaskItem, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeStr(title)
 	w.writeU32(urgency)
 	w.writeU32(impact)
@@ -290,7 +294,7 @@ func (o *PulseBoard) AddTask(title string, urgency uint32, impact uint32) (TaskI
 }
 
 func (o *PulseBoard) ClaimNext(workerName string) (*TaskItem, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeStr(workerName)
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
@@ -302,12 +306,13 @@ func (o *PulseBoard) ClaimNext(workerName string) (*TaskItem, error) {
 	var res *TaskItem
 	if r.readU8() != 0 { var ov_0 TaskItem
 		ov_0 = dec_task_item(r)
-		res = &ov_0 }
+		res = &ov_0
+	}
 	return res, nil
 }
 
 func (o *PulseBoard) CompleteTask(id uint64, latencyUs float64) (TaskItem, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	w.writeU64(id)
 	w.writeF64(latencyUs)
 	inPtr, inLen := bytesPtr(w.buf)
@@ -324,7 +329,7 @@ func (o *PulseBoard) CompleteTask(id uint64, latencyUs float64) (TaskItem, error
 }
 
 func (o *PulseBoard) Snapshot() (BoardSnapshot, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.pulse_pulse_board_snapshot(C.uint64_t(o.handle), inPtr, inLen, outP, cap, wr, sp)
@@ -338,7 +343,7 @@ func (o *PulseBoard) Snapshot() (BoardSnapshot, error) {
 }
 
 func (o *PulseBoard) SnapshotJson() (string, error) {
-	var w wireWriter
+	w := &wireWriter{}
 	inPtr, inLen := bytesPtr(w.buf)
 	bytes, err := callWire(func(outP *C.uint8_t, cap C.size_t, wr *C.uint64_t, sp *C.uint64_t) C.uint32_t {
 		return C.pulse_pulse_board_snapshot_json(C.uint64_t(o.handle), inPtr, inLen, outP, cap, wr, sp)

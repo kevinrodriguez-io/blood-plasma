@@ -243,6 +243,10 @@ export class LedgerModule {
     holder.mod = mod;
     return mod;
   }
+  static async loadUrl(url: string | URL, services: LedgerServices = {}, imports: WebAssembly.Imports = {}): Promise<LedgerModule> {
+    const resp = await fetch(url);
+    return LedgerModule.load(await resp.arrayBuffer(), services, imports);
+  }
 
   _withSvc_audit_sink<R>(svc: AuditSink | undefined, body: (vtPtr: number) => R): R {
     const impl = svc ?? this.defaults.auditSink;
@@ -306,7 +310,6 @@ export class LedgerModule {
   }
 
   candleMid(c: Candle): number {
-    // Tier 1 Blittable WASM linear-memory call (exact C11 padded layout)
     const raw = new Uint8Array(24);
     const dv = new DataView(raw.buffer);
     dv.setBigInt64(0, c.ts, true);
@@ -320,7 +323,6 @@ export class LedgerModule {
   }
 
   sumCandles(candles: readonly Candle[]): number {
-    // Tier 1 Blittable WASM linear-memory call (exact C11 padded layout)
     const raw = new Uint8Array(candles.length * 24);
     const dv = new DataView(raw.buffer);
     for (let _bi = 0; _bi < candles.length; _bi++) {
