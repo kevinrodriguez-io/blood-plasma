@@ -173,6 +173,7 @@ impl PlasmaThreadSlot {
         }
     }
 
+    #[inline(always)]
     fn ensure_entered(&self) {
         if !self.registered.get() {
             unsafe { ffi::blood_thread_enter(); }

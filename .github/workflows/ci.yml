@@ -104,7 +104,7 @@ jobs:
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
-          java-version: "22"
+          java-version: "22.0.2"
 
       - name: Install Kotlin compiler ${{ env.KOTLIN_VERSION }} (SHA-256 verified)
         shell: bash
@@ -237,7 +237,7 @@ jobs:
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
-          java-version: "22"
+          java-version: "22.0.2"
 
       - name: Install Kotlin compiler ${{ env.KOTLIN_VERSION }} (SHA-256 verified)
         shell: bash
@@ -271,12 +271,17 @@ jobs:
           blood pkg fetch
           mkdir -p target
           blood bench benches/core/bench_native.blood --samples 5 --warmup-ms 20 --min-ms 20 | tee target/blood_bench.log
+          CROSS_CPU_ARGS=()
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            CROSS_CPU_ARGS+=(--cross-cpu-max-ratio 4.0 --cross-cpu-spill-ratio 8.0)
+          fi
           bash benches/run_benchmarks.sh \
             --check-regression \
             --check-invariants \
             --baseline "benches/baselines/ci-${{ matrix.os }}.json" \
             --max-ratio 2.5 \
             --strict \
+            "${CROSS_CPU_ARGS[@]}" \
             --blood-bench-log target/blood_bench.log
           cat target/bench_results_ci.md >> "$GITHUB_STEP_SUMMARY"
 
@@ -325,7 +330,7 @@ jobs:
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
-          java-version: "22"
+          java-version: "22.0.2"
 
       - name: Install Kotlin compiler ${{ env.KOTLIN_VERSION }} (SHA-256 verified)
         shell: bash
@@ -379,7 +384,10 @@ jobs:
           python3 -m pip install --quiet auditwheel
           mkdir -p target/pack_auditwheel
           target/plasma pack python examples/ledger --out target/pack_auditwheel
-          auditwheel show target/pack_auditwheel/dist/*.whl
+          AUDIT_OUT="$(auditwheel show target/pack_auditwheel/dist/*.whl)"
+          printf '%s\n' "$AUDIT_OUT"
+          printf '%s\n' "$AUDIT_OUT" | grep -q "is consistent"
+          printf '%s\n' "$AUDIT_OUT" | grep -q 'platform tag: "manylinux_'
           rm -rf target/pack_auditwheel
 
       - name: Typecheck generated Python bindings with mypy

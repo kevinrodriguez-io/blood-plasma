@@ -31,15 +31,22 @@ public enum ConformancePlasma {
         PlasmaThreadLifecycle.shared.unregisterExplicit()
     }
 
-    public static func lastTrap() -> PlasmaTrapError? {
-        let code = blood_last_trap_code()
-        guard code != 0 else { return nil }
+    @inline(never) internal static func readTrapSlow(code: Int32) -> PlasmaTrapError {
         let msg = blood_last_trap_msg().map { String(cString: $0) } ?? "unknown Blood trap"
         return PlasmaTrapError(code: code, message: msg)
     }
 
+    @inline(__always)
+    public static func lastTrap() -> PlasmaTrapError? {
+        let code = blood_last_trap_code()
+        if code == 0 { return nil }
+        return readTrapSlow(code: code)
+    }
+
+    @inline(__always)
     public static func checkTrap() throws(PlasmaTrapError) {
-        if let trap = lastTrap() { throw trap }
+        let code = blood_last_trap_code()
+        if code != 0 { throw readTrapSlow(code: code) }
     }
 
     public static func verifyABI() throws {
@@ -219,9 +226,7 @@ public final class PlasmaThreadGuard {
 
 @inline(__always)
 private func plasmaCheckTrap() throws(PlasmaTrapError) {
-    if let trap = ConformancePlasma.lastTrap() {
-        throw trap
-    }
+    try ConformancePlasma.checkTrap()
 }
 
 public enum PlasmaRuntimeError: Error, Sendable, Equatable, LocalizedError {

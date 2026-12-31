@@ -179,9 +179,7 @@ public final class PlasmaThreadGuard {
 
 @inline(__always)
 private func plasmaCheckTrap() throws(PlasmaTrapError) {
-    if let trap = {{mod_pascal}}Plasma.lastTrap() {
-        throw trap
-    }
+    try {{mod_pascal}}Plasma.checkTrap()
 }
 
 public enum PlasmaRuntimeError: Error, Sendable, Equatable, LocalizedError {
@@ -709,15 +707,22 @@ pub fn gen_swift_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     w.line("PlasmaThreadLifecycle.shared.unregisterExplicit()")
     w.close("}")
     w.blank()
-    w.open("public static func lastTrap() -> PlasmaTrapError? {")
-    w.line("let code = ${m.sym_rt_last_trap_code}()")
-    w.line("guard code != 0 else { return nil }")
+    w.open("@inline(never) internal static func readTrapSlow(code: Int32) -> PlasmaTrapError {")
     w.line("let msg = ${m.sym_rt_last_trap_msg}().map { String(cString: $0) } ?? \"unknown Blood trap\"")
     w.line("return PlasmaTrapError(code: code, message: msg)")
     w.close("}")
     w.blank()
+    w.line("@inline(__always)")
+    w.open("public static func lastTrap() -> PlasmaTrapError? {")
+    w.line("let code = ${m.sym_rt_last_trap_code}()")
+    w.line("if code == 0 { return nil }")
+    w.line("return readTrapSlow(code: code)")
+    w.close("}")
+    w.blank()
+    w.line("@inline(__always)")
     w.open("public static func checkTrap() throws(PlasmaTrapError) {")
-    w.line("if let trap = lastTrap() { throw trap }")
+    w.line("let code = ${m.sym_rt_last_trap_code}()")
+    w.line("if code != 0 { throw readTrapSlow(code: code) }")
     w.close("}")
     w.blank()
     w.open("public static func verifyABI() throws {")
