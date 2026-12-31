@@ -8,7 +8,7 @@ import threading
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, AsyncIterator, Protocol, Sequence
+from typing import Any, AsyncGenerator, AsyncIterator, Protocol, Sequence
 
 PLASMA_ABI_HASH: int = 0x1dc386160bed317f
 PLASMA_WIRE_VERSION: int = 1

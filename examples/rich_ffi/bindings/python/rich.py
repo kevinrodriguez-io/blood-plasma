@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, AsyncIterator, Protocol, Sequence
+from typing import Any, AsyncGenerator, AsyncIterator, Protocol, Sequence
 
 PLASMA_ABI_HASH: int = 0xa463b0c257ba430b
 PLASMA_WIRE_VERSION: int = 1
@@ -206,7 +206,7 @@ class OwnedSlice:
                 return (memoryview(b"").cast(fmt) if fmt else memoryview((self._ctype * 0)())).toreadonly()
             arr = (self._ctype * self._length).from_address(self._ptr)
             self._active_views += 1
-            arr._plasma_lease = _PlasmaViewLease(self)
+            setattr(arr, "_plasma_lease", _PlasmaViewLease(self))
             mv = memoryview(arr)
             return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     def to_list(self) -> list[Any]:
@@ -388,7 +388,7 @@ class ParticleSoA:
                 return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_double * 0)())).toreadonly()
             arr = (ctypes.c_double * self._length).from_address(self._col_x)
             self._active_views += 1
-            arr._plasma_lease = _PlasmaViewLease(self)
+            setattr(arr, "_plasma_lease", _PlasmaViewLease(self))
             mv = memoryview(arr)
             return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     @property
@@ -401,7 +401,7 @@ class ParticleSoA:
                 return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_double * 0)())).toreadonly()
             arr = (ctypes.c_double * self._length).from_address(self._col_y)
             self._active_views += 1
-            arr._plasma_lease = _PlasmaViewLease(self)
+            setattr(arr, "_plasma_lease", _PlasmaViewLease(self))
             mv = memoryview(arr)
             return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     @property
@@ -414,7 +414,7 @@ class ParticleSoA:
                 return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_float * 0)())).toreadonly()
             arr = (ctypes.c_float * self._length).from_address(self._col_mass)
             self._active_views += 1
-            arr._plasma_lease = _PlasmaViewLease(self)
+            setattr(arr, "_plasma_lease", _PlasmaViewLease(self))
             mv = memoryview(arr)
             return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     def _release_lease(self) -> None:
@@ -478,7 +478,7 @@ class EntitySoA:
                 return (memoryview(b"").cast(fmt) if fmt else memoryview((_C_Vec2 * 0)())).toreadonly()
             arr = (_C_Vec2 * self._length).from_address(self._col_pos)
             self._active_views += 1
-            arr._plasma_lease = _PlasmaViewLease(self)
+            setattr(arr, "_plasma_lease", _PlasmaViewLease(self))
             mv = memoryview(arr)
             return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     @property
@@ -491,7 +491,7 @@ class EntitySoA:
                 return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_uint32 * 0)())).toreadonly()
             arr = (ctypes.c_uint32 * self._length).from_address(self._col_severity)
             self._active_views += 1
-            arr._plasma_lease = _PlasmaViewLease(self)
+            setattr(arr, "_plasma_lease", _PlasmaViewLease(self))
             mv = memoryview(arr)
             return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     @property
@@ -504,7 +504,7 @@ class EntitySoA:
                 return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_uint32 * 0)())).toreadonly()
             arr = (ctypes.c_uint32 * self._length).from_address(self._col_id)
             self._active_views += 1
-            arr._plasma_lease = _PlasmaViewLease(self)
+            setattr(arr, "_plasma_lease", _PlasmaViewLease(self))
             mv = memoryview(arr)
             return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     def _release_lease(self) -> None:

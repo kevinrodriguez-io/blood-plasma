@@ -8,7 +8,7 @@ import threading
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, AsyncIterator, Protocol, Sequence
+from typing import Any, AsyncGenerator, AsyncIterator, Protocol, Sequence
 
 PLASMA_ABI_HASH: int = 0x65d75590287d70de
 PLASMA_WIRE_VERSION: int = 1
@@ -226,7 +226,7 @@ class BenchCandleSoA:
                 return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_int64 * 0)())).toreadonly()
             arr = (ctypes.c_int64 * self._length).from_address(self._col_ts)
             self._active_views += 1
-            arr._plasma_lease = _PlasmaViewLease(self)
+            setattr(arr, "_plasma_lease", _PlasmaViewLease(self))
             mv = memoryview(arr)
             return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     @property
@@ -238,7 +238,7 @@ class BenchCandleSoA:
                 return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_double * 0)())).toreadonly()
             arr = (ctypes.c_double * self._length).from_address(self._col_open)
             self._active_views += 1
-            arr._plasma_lease = _PlasmaViewLease(self)
+            setattr(arr, "_plasma_lease", _PlasmaViewLease(self))
             mv = memoryview(arr)
             return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     @property
@@ -250,7 +250,7 @@ class BenchCandleSoA:
                 return (memoryview(b"").cast(fmt) if fmt else memoryview((ctypes.c_double * 0)())).toreadonly()
             arr = (ctypes.c_double * self._length).from_address(self._col_close)
             self._active_views += 1
-            arr._plasma_lease = _PlasmaViewLease(self)
+            setattr(arr, "_plasma_lease", _PlasmaViewLease(self))
             mv = memoryview(arr)
             return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     def _release_lease(self) -> None:

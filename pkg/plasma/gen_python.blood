@@ -24,7 +24,7 @@ import asyncio
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, AsyncIterator, Protocol, Sequence
+from typing import Any, AsyncGenerator, AsyncIterator, Protocol, Sequence
 
 PLASMA_ABI_HASH: int = 0x{{abi_hash_hex}}
 PLASMA_WIRE_VERSION: int = 1
@@ -233,7 +233,7 @@ class OwnedSlice:
                 return (memoryview(b"").cast(fmt) if fmt else memoryview((self._ctype * 0)())).toreadonly()
             arr = (self._ctype * self._length).from_address(self._ptr)
             self._active_views += 1
-            arr._plasma_lease = _PlasmaViewLease(self)
+            setattr(arr, "_plasma_lease", _PlasmaViewLease(self))
             mv = memoryview(arr)
             return (mv.cast("B").cast(fmt) if fmt else mv).toreadonly()
     def to_list(self) -> list[Any]:
@@ -523,7 +523,7 @@ def _stream_next_blocking(self, sub_handle: int) -> bytes | None:
     self._lib.{{pfx}}_buf_drain(spill.value, out_arr, written.value)
     return bytes(out_arr)
 
-async def _iter_stream(self, sub_handle: int, decode_fn: Any) -> AsyncIterator[Any]:
+async def _iter_stream(self, sub_handle: int, decode_fn: Any) -> AsyncGenerator[Any, None]:
     if sub_handle == 0:
         return
     loop: Any = None
@@ -1088,7 +1088,7 @@ priv fn emit_py_soa_types(mut w: CodeWriter, lsoa: LoweredSoA) {
         w.dedent()
         w.line("arr = (${ct} * self._length).from_address(self._col_${f.name})")
         w.line("self._active_views += 1")
-        w.line("arr._plasma_lease = _PlasmaViewLease(self)")
+        w.line("setattr(arr, \"_plasma_lease\", _PlasmaViewLease(self))")
         w.line("mv = memoryview(arr)")
         w.line("return (mv.cast(\"B\").cast(fmt) if fmt else mv).toreadonly()")
         w.dedent()
