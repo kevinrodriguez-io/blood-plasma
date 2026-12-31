@@ -190,6 +190,7 @@ if [ "$UPDATE_README" -eq 1 ]; then
         --jsonl "$JSONL_OUT" \
         --json-out "$ROOT/benches/results.json" \
         --md-out "$ROOT/benches/RESULTS.md" \
+        --chart-out "$ROOT/benches/chart.svg" \
         --blood-version "$BLOOD_VER" \
         --update-readme "$ROOT/README.md" \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

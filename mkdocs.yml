@@ -1,0 +1,50 @@
+site_name: Blood Plasma
+site_description: Zero-Unsafe runtime multi-language FFI generator and native ecosystem packager for Blood
+repo_url: https://github.com/kevinrodriguez-io/blood-plasma
+repo_name: kevinrodriguez-io/blood-plasma
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  features:
+    - navigation.sections
+    - navigation.indexes
+    - search.suggest
+    - content.code.copy
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - First Library Tutorial: getting-started/first-library.md
+  - Guides:
+      - Objects & UI Stores: guides/objects-and-ui-stores.md
+      - Errors & Callbacks: guides/errors-and-callbacks.md
+      - Async & Streams: guides/async-and-streams.md
+      - Packaging & Distribution: guides/packaging-and-distribution.md
+      - Dual Staticlib Isolation: guides/dual-staticlib.md
+      - CI ABI Checks: guides/ci-abi-checks.md
+  - Targets:
+      - Swift 6 & SwiftUI: targets/swift.md
+      - Kotlin / Android / KMP: targets/kotlin.md
+      - TypeScript & WebAssembly: targets/web-wasm.md
+      - Python 3.11+: targets/python.md
+      - Rust: targets/rust.md
+      - C & C++: targets/c-cpp.md
+      - C# (.NET 9+): targets/csharp.md
+      - Go: targets/go.md
+  - Reference:
+      - CLI Reference: reference/cli.md
+      - plasma.toml: reference/plasma-toml.md
+      - Annotations & Derives: reference/annotations.md
+      - Type Mapping: reference/type-mapping.md
+      - Status Codes & Hooks: reference/status-codes.md
+      - Glossary: reference/glossary.md
+  - Internals:
+      - Architecture: internals/architecture.md
+      - PWF v1 Wire Format: internals/pwf-v1.md
+      - Handles & Concurrency: internals/handles-and-concurrency.md
+      - WASM32 Toolchain: internals/wasm32-toolchain.md
+  - RFCs:
+      - RFC 0001 (Upstream Blood Meta & Export): rfcs/0001-upstream-blood-meta-export.md

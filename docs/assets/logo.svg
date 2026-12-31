@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="bp-logo-title">
+  <title id="bp-logo-title">Blood Plasma Logo</title>
+  <defs>
+    <linearGradient id="bp-drop" x1="22%" y1="8%" x2="78%" y2="96%">
+      <stop offset="0%" stop-color="#ff4d5a" />
+      <stop offset="52%" stop-color="#dc2626" />
+      <stop offset="100%" stop-color="#7f1d1d" />
+    </linearGradient>
+    <linearGradient id="bp-arc" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="55%" stop-color="#818cf8" />
+      <stop offset="100%" stop-color="#f43f5e" />
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="#0d1117" />
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="none" stroke="url(#bp-arc)" stroke-width="2.5" stroke-opacity="0.7" />
+  <ellipse cx="64" cy="68" rx="44" ry="18" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-opacity="0.75" transform="rotate(-28 64 68)" />
+  <ellipse cx="64" cy="68" rx="44" ry="18" fill="none" stroke="#a78bfa" stroke-width="2.2" stroke-opacity="0.6" transform="rotate(28 64 68)" />
+  <path d="M64 20 C64 20 38 56 38 75 C38 89.4 49.6 101 64 101 C78.4 101 90 89.4 90 75 C90 56 64 20 64 20 Z" fill="url(#bp-drop)" />
+  <path d="M64 28 C64 28 48 56 48 73 C48 80 51.5 86 56.5 89 C53.5 83.5 53 76 55.5 67 C58 58 64 46 64 46 Z" fill="#ffffff" fill-opacity="0.22" />
+  <circle cx="98" cy="48" r="4" fill="#38bdf8" />
+  <circle cx="30" cy="48" r="3.5" fill="#c084fc" />
+  <circle cx="64" cy="108" r="3" fill="#fb7185" />
+</svg>
