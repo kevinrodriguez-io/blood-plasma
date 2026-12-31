@@ -929,8 +929,8 @@ priv fn emit_purego_read_assign(mut w: CodeWriter, lib_expr: str, target: str, t
         .SetOf => {
             if t.args.len() > 0 {
                 w.open("{")
-                w.line("n_${d} := int(r.readU32()); s_${d} := make(map[${purego_type(t.args[0])}]struct{}, n_${d})")
-                w.open("for i_${d} := 0; i_${d} < n_${d}; i_${d}++ { var sk_${d} ${purego_type(t.args[0])}")
+                w.line("n_${d} := uint64(r.readU32()); cap_${d} := 4096; if n_${d} < 4096 { cap_${d} = int(n_${d}) }; s_${d} := make(map[${purego_type(t.args[0])}]struct{}, cap_${d})")
+                w.open("for i_${d} := uint64(0); i_${d} < n_${d}; i_${d}++ { var sk_${d} ${purego_type(t.args[0])}")
                 emit_purego_read_assign(mut w, lib_expr, "sk_${d}", t.args[0], d + 1)
                 w.line("s_${d}[sk_${d}] = struct{}{}")
                 w.close("}")

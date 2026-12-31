@@ -366,14 +366,15 @@ callWire(sym, input, handle, vtPtrs = []) {
 {{/if}}
   const e = this.exports;
   const outCap = 4096;
+  const inLen = input.length;
   let inPtr = 0, outPtr = 0, metaPtr = 0;
   let spillHandled = false;
   try {
-    if (input.length > 0) {
+    if (inLen > 0) {
       const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;
-      inPtr = e.blood_alloc(inSrc.length, 16) >>> 0;
+      inPtr = e.blood_alloc(inLen, 16) >>> 0;
       if (inPtr === 0) throw new Error("Plasma WASM allocation failed (input)");
-      new Uint8Array(e.memory.buffer, inPtr, inSrc.length).set(inSrc);
+      new Uint8Array(e.memory.buffer, inPtr, inLen).set(inSrc);
     }
     outPtr = e.blood_alloc(outCap, 16) >>> 0;
     metaPtr = e.blood_alloc(16, 8) >>> 0;
@@ -388,8 +389,8 @@ callWire(sym, input, handle, vtPtrs = []) {
     {{/if}}
     const st = this._callWasm(() =>
       handle !== undefined
-        ? fn(handle, ...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
-        : fn(...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
+        ? fn(handle, ...vtPtrs, inPtr, inLen, outPtr, outCap, metaPtr, metaPtr + 8)
+        : fn(...vtPtrs, inPtr, inLen, outPtr, outCap, metaPtr, metaPtr + 8)
     );
     const dv = new DataView(e.memory.buffer);
     const written = Number(dv.getBigUint64(metaPtr, true));
@@ -420,7 +421,7 @@ callWire(sym, input, handle, vtPtrs = []) {
       const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
       if (leakedSpill !== 0n) e.{{pfx}}_buf_free(leakedSpill);
     }
-    if (inPtr !== 0) e.blood_free(inPtr, input.length);
+    if (inPtr !== 0) e.blood_free(inPtr, inLen);
     if (outPtr !== 0) e.blood_free(outPtr, outCap);
     if (metaPtr !== 0) e.blood_free(metaPtr, 16);
   }
@@ -433,12 +434,14 @@ callAsyncStart(sym: string, input: Uint8Array, handle?: bigint, vtPtrs: readonly
 callAsyncStart(sym, input, handle, vtPtrs = []) {
 {{/if}}
   const e = this.exports;
+  const inLen = input.length;
   let inPtr = 0;
   try {
-    if (input.length > 0) {
-      inPtr = e.blood_alloc(input.length, 16) >>> 0;
+    if (inLen > 0) {
+      const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;
+      inPtr = e.blood_alloc(inLen, 16) >>> 0;
       if (inPtr === 0) throw new Error("Plasma WASM allocation failed (async input)");
-      new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+      new Uint8Array(e.memory.buffer, inPtr, inLen).set(inSrc);
     }
     {{#if is_ts}}
     const fn = e[sym] as (...args: unknown[]) => bigint;
@@ -447,12 +450,12 @@ callAsyncStart(sym, input, handle, vtPtrs = []) {
     {{/if}}
     const h = this._callWasm(() =>
       handle !== undefined
-        ? fn(handle, ...vtPtrs, inPtr, input.length)
-        : fn(...vtPtrs, inPtr, input.length)
+        ? fn(handle, ...vtPtrs, inPtr, inLen)
+        : fn(...vtPtrs, inPtr, inLen)
     );
     return BigInt.asUintN(64, h);
   } finally {
-    if (inPtr !== 0) e.blood_free(inPtr, input.length);
+    if (inPtr !== 0) e.blood_free(inPtr, inLen);
   }
 }
 
@@ -523,12 +526,14 @@ callStreamSubscribe(sym: string, input: Uint8Array, capacity: number, handle?: b
 callStreamSubscribe(sym, input, capacity, handle, vtPtrs = []) {
 {{/if}}
   const e = this.exports;
+  const inLen = input.length;
   let inPtr = 0;
   try {
-    if (input.length > 0) {
-      inPtr = e.blood_alloc(input.length, 16) >>> 0;
+    if (inLen > 0) {
+      const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;
+      inPtr = e.blood_alloc(inLen, 16) >>> 0;
       if (inPtr === 0) throw new Error("Plasma WASM allocation failed (stream input)");
-      new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+      new Uint8Array(e.memory.buffer, inPtr, inLen).set(inSrc);
     }
     {{#if is_ts}}
     const fn = e[sym] as (...args: unknown[]) => bigint;
@@ -537,12 +542,12 @@ callStreamSubscribe(sym, input, capacity, handle, vtPtrs = []) {
     {{/if}}
     const h = this._callWasm(() =>
       handle !== undefined
-        ? fn(handle, ...vtPtrs, inPtr, input.length, capacity >>> 0)
-        : fn(...vtPtrs, inPtr, input.length, capacity >>> 0)
+        ? fn(handle, ...vtPtrs, inPtr, inLen, capacity >>> 0)
+        : fn(...vtPtrs, inPtr, inLen, capacity >>> 0)
     );
     return BigInt.asUintN(64, h);
   } finally {
-    if (inPtr !== 0) e.blood_free(inPtr, input.length);
+    if (inPtr !== 0) e.blood_free(inPtr, inLen);
   }
 }
 
@@ -1239,7 +1244,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal }" } else { opt_name.clone() }
             let rt = if is_ts { ": Promise<${ts_type(f.ret)}>" } else { "" }
             w.open("async ${to_camel(f.name)}(${base_ps}${sep}${opt_p})${rt} {")
-            emit_ts_async_body(mut w, m, "this", f.c_symbol, f.params, lf.svcs, f.error_type, f.ret, "", opt_name, is_ts)
+            emit_ts_async_body(mut w, m, "this", f.c_symbol, f.params, lf.svcs, f.error_type, f.ret, "", "", opt_name, is_ts)
             w.close("}")
             w.blank()
             continue
@@ -1251,7 +1256,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal; capacity?: number }" } else { opt_name.clone() }
             let rt = if is_ts { ": AsyncGenerator<${ts_type(f.ret)}, void, void>" } else { "" }
             w.open("async *${to_camel(f.name)}(${base_ps}${sep}${opt_p})${rt} {")
-            emit_ts_sink_stream_body(mut w, m, "this", f.c_symbol, f.params, lf.svcs, f.ret, opt_name, is_ts)
+            emit_ts_sink_stream_body(mut w, m, "this", f.c_symbol, f.params, lf.svcs, f.ret, "", opt_name, is_ts)
             w.close("}")
             w.blank()
             continue
@@ -1290,7 +1295,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
                 let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal }" } else { opt_name.clone() }
                 let rt = if is_ts { ": Promise<${lo.name}>" } else { "" }
                 w.open("async ${ctor_fn}(${base_ps}${sep}${opt_p})${rt} {")
-                emit_ts_async_body(mut w, m, "this", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, lo.name, opt_name, is_ts)
+                emit_ts_async_body(mut w, m, "this", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, lo.name, "", opt_name, is_ts)
                 w.close("}")
                 continue
             }
@@ -1353,7 +1358,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
                 let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal }" } else { opt_name.clone() }
                 let rt = if is_ts { ": Promise<${ts_type(md.ret)}>" } else { "" }
                 w.open("async ${to_camel(md.name)}(${base_ps}${sep}${opt_p})${rt} {")
-                emit_ts_async_body(mut w, m, "this.mod", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, "", opt_name, is_ts)
+                emit_ts_async_body(mut w, m, "this.mod", md.c_symbol, md.params, lm.svcs, md.error_type, md.ret, "", "${lo.drop_sym}_poison", opt_name, is_ts)
                 w.close("}")
                 continue
             }
@@ -1364,7 +1369,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
                 let opt_p = if is_ts { "${opt_name}?: { signal?: AbortSignal; capacity?: number }" } else { opt_name.clone() }
                 let rt = if is_ts { ": AsyncGenerator<${ts_type(md.ret)}, void, void>" } else { "" }
                 w.open("async *${to_camel(md.name)}(${base_ps}${sep}${opt_p})${rt} {")
-                emit_ts_sink_stream_body(mut w, m, "this.mod", md.c_symbol, md.params, lm.svcs, md.ret, opt_name, is_ts)
+                emit_ts_sink_stream_body(mut w, m, "this.mod", md.c_symbol, md.params, lm.svcs, md.ret, "${lo.drop_sym}_poison", opt_name, is_ts)
                 w.close("}")
                 continue
             }
@@ -1391,6 +1396,9 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
                 }
                 w.close("}")
                 w.line("throw err;")
+                w.dedent()
+                w.open("} finally {")
+                w.line("this.mod._directCbThrown = false;")
                 w.close("}")
             }
             w.close("}")
@@ -1415,6 +1423,7 @@ priv fn emit_ts_async_body(
     error_type: str,
     ret: TypeRef,
     ctor_cls: str,
+    poison_sym: str,
     opt_name: str,
     is_ts: bool,
 ) {
@@ -1437,9 +1446,29 @@ priv fn emit_ts_async_body(
     } else {
         w.line("const asyncHandle = (() => {")
         w.indent()
+        w.line("${mod_expr}._directCbThrown = false;")
+        w.open("try {")
         emit_ts_svc_wrap_open(mut w, mod_expr, svcs, true)
         w.line("return ${mod_expr}.callAsyncStart(\"${sym}_start\", w.finish()${start_tail});")
         emit_ts_svc_wrap_close(mut w, svcs)
+        if !poison_sym.is_empty() {
+            w.dedent()
+            w.open("} catch (err) {")
+            w.open("if (${mod_expr}._directCbThrown) {")
+            w.line("${mod_expr}._directCbThrown = false;")
+            w.line("const _pf = ${mod_expr}.exports[\"${poison_sym}\"];")
+            if is_ts {
+                w.line("if (typeof _pf === \"function\") (_pf as (h: bigint) => void)(this.handle);")
+            } else {
+                w.line("if (typeof _pf === \"function\") _pf(this.handle);")
+            }
+            w.close("}")
+            w.line("throw err;")
+        }
+        w.dedent()
+        w.open("} finally {")
+        w.line("${mod_expr}._directCbThrown = false;")
+        w.close("}")
         w.close("})();")
     }
     w.line("const out = await ${mod_expr}.drainAsync(asyncHandle, ${opt_name}?.signal);")
@@ -1464,6 +1493,7 @@ priv fn emit_ts_sink_stream_body(
     params: Vec<ParamDef>,
     svcs: Vec<str>,
     item_ty: TypeRef,
+    poison_sym: str,
     opt_name: str,
     is_ts: bool,
 ) {
@@ -1483,9 +1513,29 @@ priv fn emit_ts_sink_stream_body(
     } else {
         w.line("const sub = (() => {")
         w.indent()
+        w.line("${mod_expr}._directCbThrown = false;")
+        w.open("try {")
         emit_ts_svc_wrap_open(mut w, mod_expr, svcs, true)
         w.line("return ${mod_expr}.callStreamSubscribe(\"${sym}_subscribe\", w.finish(), cap${sub_tail});")
         emit_ts_svc_wrap_close(mut w, svcs)
+        if !poison_sym.is_empty() {
+            w.dedent()
+            w.open("} catch (err) {")
+            w.open("if (${mod_expr}._directCbThrown) {")
+            w.line("${mod_expr}._directCbThrown = false;")
+            w.line("const _pf = ${mod_expr}.exports[\"${poison_sym}\"];")
+            if is_ts {
+                w.line("if (typeof _pf === \"function\") (_pf as (h: bigint) => void)(this.handle);")
+            } else {
+                w.line("if (typeof _pf === \"function\") _pf(this.handle);")
+            }
+            w.close("}")
+            w.line("throw err;")
+        }
+        w.dedent()
+        w.open("} finally {")
+        w.line("${mod_expr}._directCbThrown = false;")
+        w.close("}")
         w.close("})();")
     }
     w.line("if (sub === 0n) return;")
@@ -1719,7 +1769,7 @@ priv fn emit_ts_call_body(
     }
     w.line("const out = ${mod_expr}.callWire(\"${sym}\", w.finish()${wire_tail});")
     w.line("const r = new PlasmaWireReader(out);")
-    if !svcs.is_empty() && !error_type.is_empty() {
+    if !svcs.is_empty() {
         w.line("${mod_expr}._directCbThrown = false;")
     }
     if !error_type.is_empty() { w.line("if (r.readU8() !== 0) throw dec_${to_snake(error_type)}(r);") }
@@ -1754,12 +1804,12 @@ priv fn emit_ts_blittable_multi(
         call_args.push_str(vt_list)
         cnt += 1
     }
+    // Phase 1: Validate and snapshot all inputs BEFORE any `blood_alloc` (which may call `memory.grow()` and detach views).
     for pi in 0..params.len() {
         let p = params[pi]
         let pn = to_camel(p.name)
         if p.ty.kind == .SoAView {
             if c.find_record(p.ty.name) is .Some(r) {
-                // Validate column buffer types & compute normalized element counts first
                 for f in r.fields {
                     let fnm = to_camel(f.name)
                     let (fsz, _) = c.c_type_layout(f.ty)
@@ -1793,27 +1843,21 @@ priv fn emit_ts_blittable_multi(
                     w.line("if (${cond.finish()}) throw new RangeError(\"${r.name}SoAView column length mismatch\");")
                 }
                 for f in r.fields {
-                    if cnt > 0 { call_args.push_str(", ") }
                     let fnm = to_camel(f.name)
                     let (fsz, fal) = c.c_type_layout(f.ty)
-                    let align = if fal > 8 { fal } else { 16 }
                     let ta = ts_typed_array_name(f.ty)
                     let col_v = "${pn}.${fnm}"
                     let tag = "p${pi}_${f.name}"
                     w.line("let _ptr_${tag} = 0;")
+                    w.line(if is_ts { "let _src_${tag}: Uint8Array | null = null;" } else { "let _src_${tag} = null;" })
                     w.open("if (_cnt_${tag} > 0) {")
                     if f.ty.kind == .Record {
-                        // Zero-copy fast path for aligned Uint8Array backed by WASM linear memory (e.g. EntitySoA.pos)!
+                        // Zero-copy fast path for aligned Uint8Array backed by WASM linear memory (captured before any blood_alloc).
                         w.open("if (${col_v} instanceof Uint8Array && ${col_v}.buffer === ${mod_expr}.exports.memory.buffer && (${col_v}.byteOffset % ${fal}) === 0) {")
                         w.line("_ptr_${tag} = ${col_v}.byteOffset >>> 0;")
                         w.close("} else if (${col_v} instanceof Uint8Array) {")
                         w.indent()
-                        w.line("const _blen_${tag} = ${col_v}.byteLength;")
-                        w.line("const _src_${tag} = ${col_v}.buffer === ${mod_expr}.exports.memory.buffer ? ${col_v}.slice() : ${col_v};")
-                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_blen_${tag}, ${align}) >>> 0;")
-                        w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
-                        w.line("_allocs.push([_ptr_${tag}, _blen_${tag}]);")
-                        w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _blen_${tag}).set(_src_${tag});")
+                        w.line("_src_${tag} = ${col_v}.buffer === ${mod_expr}.exports.memory.buffer ? ${col_v}.slice() : ${col_v};")
                         w.close("} else {")
                         w.indent()
                         w.line("const _raw_${tag} = new Uint8Array(_cnt_${tag} * ${fsz});")
@@ -1821,23 +1865,16 @@ priv fn emit_ts_blittable_multi(
                         w.open("for (let _i = 0; _i < _cnt_${tag}; _i++) {")
                         emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "_i * ${fsz}", "${col_v}[_i]", f.ty)
                         w.close("}")
-                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_raw_${tag}.length, ${align}) >>> 0;")
-                        w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
-                        w.line("_allocs.push([_ptr_${tag}, _raw_${tag}.length]);")
-                        w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _raw_${tag}.length).set(_raw_${tag});")
+                        w.line("_src_${tag} = _raw_${tag};")
                         w.close("}")
                     } else {
-                        // Zero-copy fast path when column is the exact matching TypedArray aligned over WASM linear memory!
+                        // Zero-copy fast path when column is the exact matching TypedArray aligned over WASM linear memory.
                         w.open("if (${col_v} instanceof ${ta} && ${col_v}.buffer === ${mod_expr}.exports.memory.buffer && (${col_v}.byteOffset % ${fal}) === 0) {")
                         w.line("_ptr_${tag} = ${col_v}.byteOffset >>> 0;")
                         w.close("} else if (${col_v} instanceof ${ta}) {")
                         w.indent()
-                        w.line("const _blen_${tag} = ${col_v}.byteLength;")
-                        w.line("const _src_${tag} = ${col_v}.buffer === ${mod_expr}.exports.memory.buffer ? new Uint8Array(${col_v}.buffer, ${col_v}.byteOffset, _blen_${tag}).slice() : new Uint8Array(${col_v}.buffer, ${col_v}.byteOffset, _blen_${tag});")
-                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_blen_${tag}, ${align}) >>> 0;")
-                        w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
-                        w.line("_allocs.push([_ptr_${tag}, _blen_${tag}]);")
-                        w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _blen_${tag}).set(_src_${tag});")
+                        w.line("const _b_${tag} = new Uint8Array(${col_v}.buffer, ${col_v}.byteOffset, ${col_v}.byteLength);")
+                        w.line("_src_${tag} = ${col_v}.buffer === ${mod_expr}.exports.memory.buffer ? _b_${tag}.slice() : _b_${tag};")
                         w.close("} else {")
                         w.indent()
                         w.line("const _raw_${tag} = new Uint8Array(_cnt_${tag} * ${fsz});")
@@ -1845,12 +1882,47 @@ priv fn emit_ts_blittable_multi(
                         w.open("for (let _i = 0; _i < _cnt_${tag}; _i++) {")
                         emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "_i * ${fsz}", "${col_v}[_i]", f.ty)
                         w.close("}")
-                        w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_raw_${tag}.length, ${align}) >>> 0;")
-                        w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
-                        w.line("_allocs.push([_ptr_${tag}, _raw_${tag}.length]);")
-                        w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _raw_${tag}.length).set(_raw_${tag});")
+                        w.line("_src_${tag} = _raw_${tag};")
                         w.close("}")
                     }
+                    w.close("}")
+                }
+            }
+        } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
+            let elem = p.ty.args[0]
+            let (esz, _) = c.c_type_layout(elem)
+            let tag = "p${pi}"
+            w.line("const _len_${tag} = ${pn}.length;")
+            w.line("const _raw_${tag} = new Uint8Array(_len_${tag} * ${esz});")
+            w.line("const _dv_${tag} = new DataView(_raw_${tag}.buffer);")
+            w.open("for (let _i = 0; _i < _len_${tag}; _i++) {")
+            emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "_i * ${esz}", "${pn}[_i]", elem)
+            w.close("}")
+        } else if p.ty.kind == .Record {
+            let (rsz, _) = c.c_type_layout(p.ty)
+            let tag = "p${pi}"
+            w.line("const _raw_${tag} = new Uint8Array(${rsz});")
+            w.line("const _dv_${tag} = new DataView(_raw_${tag}.buffer);")
+            emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "0", pn, p.ty)
+        }
+    }
+    // Phase 2: Allocate and copy into WASM memory (never reads caller views after any `blood_alloc`).
+    for pi in 0..params.len() {
+        let p = params[pi]
+        let pn = to_camel(p.name)
+        if p.ty.kind == .SoAView {
+            if c.find_record(p.ty.name) is .Some(r) {
+                for f in r.fields {
+                    if cnt > 0 { call_args.push_str(", ") }
+                    let (_, fal) = c.c_type_layout(f.ty)
+                    let align = if fal > 8 { fal } else { 16 }
+                    let tag = "p${pi}_${f.name}"
+                    w.open("if (_src_${tag} !== null) {")
+                    w.line("const _blen_${tag} = _src_${tag}.byteLength;")
+                    w.line("_ptr_${tag} = ${mod_expr}.exports.blood_alloc(_blen_${tag}, ${align}) >>> 0;")
+                    w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
+                    w.line("_allocs.push([_ptr_${tag}, _blen_${tag}]);")
+                    w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _blen_${tag}).set(_src_${tag});")
                     w.close("}")
                     call_args.push_str("_ptr_${tag}, _cnt_${tag}")
                     cnt += 1
@@ -1858,30 +1930,20 @@ priv fn emit_ts_blittable_multi(
             }
         } else if p.ty.kind == .Slice && p.ty.args.len() > 0 {
             if cnt > 0 { call_args.push_str(", ") }
-            let elem = p.ty.args[0]
-            let (esz, _) = c.c_type_layout(elem)
             let tag = "p${pi}"
-            w.line("const _raw_${tag} = new Uint8Array(${pn}.length * ${esz});")
-            w.line("const _dv_${tag} = new DataView(_raw_${tag}.buffer);")
-            w.open("for (let _i = 0; _i < ${pn}.length; _i++) {")
-            emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "_i * ${esz}", "${pn}[_i]", elem)
-            w.close("}")
             w.line("const _ptr_${tag} = _raw_${tag}.length > 0 ? (${mod_expr}.exports.blood_alloc(_raw_${tag}.length, 16) >>> 0) : 0;")
             w.open("if (_raw_${tag}.length > 0) {")
             w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
             w.line("_allocs.push([_ptr_${tag}, _raw_${tag}.length]);")
             w.line("new Uint8Array(${mod_expr}.exports.memory.buffer, _ptr_${tag}, _raw_${tag}.length).set(_raw_${tag});")
             w.close("}")
-            call_args.push_str("_ptr_${tag}, ${pn}.length")
+            call_args.push_str("_ptr_${tag}, _len_${tag}")
             cnt += 1
         } else if p.ty.kind == .Record {
             if cnt > 0 { call_args.push_str(", ") }
             let (rsz, ral) = c.c_type_layout(p.ty)
             let align = if ral > 8 { ral } else { 16 }
             let tag = "p${pi}"
-            w.line("const _raw_${tag} = new Uint8Array(${rsz});")
-            w.line("const _dv_${tag} = new DataView(_raw_${tag}.buffer);")
-            emit_ts_c_store_dv(mut w, c, "_dv_${tag}", "0", pn, p.ty)
             w.line("const _ptr_${tag} = ${mod_expr}.exports.blood_alloc(${rsz}, ${align}) >>> 0;")
             w.line("if (_ptr_${tag} === 0) throw new Error(\"Plasma WASM allocation failed\");")
             w.line("_allocs.push([_ptr_${tag}, ${rsz}]);")

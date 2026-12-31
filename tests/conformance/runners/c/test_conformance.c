@@ -72,6 +72,17 @@ static void *handoff_add_worker(void *arg) {
     return NULL;
 }
 
+static void *shared_add_read_worker(void *arg) {
+    handoff_arg *ha = (handoff_arg *)arg;
+    for (int i = 0; i < ha->iters; i++) {
+        (void)conformance_stress_counter_add(ha->h, 1);
+        if ((i & 31) == 0) {
+            (void)conformance_stress_counter_value(ha->h);
+        }
+    }
+    return NULL;
+}
+
 typedef struct {
     int tid;
     int iters;
@@ -297,7 +308,7 @@ int main(void) {
     /* Concurrent same-handle mutation + reads: 4 OS threads x 250 add(1) on shared handle */
     pthread_t cth[4];
     handoff_arg cha = { .h = h, .iters = 250 };
-    for (int i = 0; i < 4; i++) assert(pthread_create(&cth[i], NULL, handoff_add_worker, &cha) == 0);
+    for (int i = 0; i < 4; i++) assert(pthread_create(&cth[i], NULL, shared_add_read_worker, &cha) == 0);
     for (int i = 0; i < 4; i++) pthread_join(cth[i], NULL);
     assert(conformance_stress_counter_value(h) == 2100);
 
