@@ -81,6 +81,11 @@ if command -v tsc >/dev/null 2>&1; then
 else
   note_skip "Web TypeScript tsc --noEmit (tsc not installed)"
 fi
+if (cd "$ROOT/tests/conformance/runners/browser" && node -e 'import("playwright").then(() => process.exit(0)).catch(() => process.exit(1))' 2>/dev/null); then
+  node "$ROOT/scripts/verify_pack_web_browser.mjs" "$PACK/web"
+else
+  note_skip "Web Playwright Chromium smoke test (Playwright not installed)"
+fi
 
 echo "==> 5. Verifying Python abi3 C-extension, unaligned buffer protocol, PEP 427 RECORD digests, wheel install, and negative i8..."
 PYTHONPATH="$PACK/python" python3 -c "

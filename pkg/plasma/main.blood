@@ -351,10 +351,19 @@ priv fn usage_text() -> str {
     """
 }
 
+priv fn write_out_code(text: str, ok_code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("error writing stdout: ${path}")
+            return 1
+        }
+    }
+    ok_code
+}
+
 priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        let _ = try std.sys.Stdio.write_out(usage_text())
-        return 0
+        return write_out_code(usage_text(), 0)
     }
     let cmd = args[0]
     if cmd == "inspect" {
@@ -374,8 +383,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
                 return 1
             }
         }
-        let _ = try std.sys.Stdio.write_out(format_inspect(c))
-        return 0
+        return write_out_code(format_inspect(c), 0)
     }
 
     if cmd == "generate" {
@@ -460,8 +468,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         let msg = std.text.Builder.new()
         msg.push_line("Generated ${files.len()} files for `${c.module_name}` (ABI 0x${c.abi_hash_hex}):")
         for f in files { msg.push_line("  ${f}") }
-        let _ = try std.sys.Stdio.write_out(msg.finish())
-        return 0
+        return write_out_code(msg.finish(), 0)
     }
 
     if cmd == "pack" {
@@ -487,16 +494,14 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         }
         let changes = plasma.diff_contracts(old_c, new_c)
         if changes.is_empty() {
-            let _ = try std.sys.Stdio.write_out("ABI compatible (0 changes, hash 0x${new_c.abi_hash_hex})\n")
-            return 0
+            return write_out_code("ABI compatible (0 changes, hash 0x${new_c.abi_hash_hex})\n", 0)
         }
         let out = std.text.Builder.new()
         for ch in changes {
             out.push_line("[${ch.kind}] ${ch.symbol}: ${ch.detail}")
         }
-        let _ = try std.sys.Stdio.write_out(out.finish())
-        if plasma.has_breaking_changes(changes) { return 1 }
-        return 0
+        let rc: u8 = if plasma.has_breaking_changes(changes) { 1 } else { 0 }
+        return write_out_code(out.finish(), rc)
     }
 
     std.sys.Stdio.eprintln("unknown command: ${cmd}")
@@ -525,8 +530,7 @@ priv fn parse_csv_items(raw: str) -> Option<Vec<str>> {
 
 priv fn run_pack_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     if args.len() < 2 || args[1] == "-h" || args[1] == "--help" {
-        let _ = try std.sys.Stdio.write_out(usage_text())
-        return if args.len() < 2 { 2 } else { 0 }
+        return write_out_code(usage_text(), if args.len() < 2 { 2 } else { 0 })
     }
     let platform = args[1]
     let source_path = "."
@@ -697,8 +701,7 @@ priv fn run_pack_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
             out.push_line("  ! warning: ${warn}")
         }
     }
-    let _ = try std.sys.Stdio.write_out(out.finish())
-    0
+    write_out_code(out.finish(), 0)
 }
 
 pub fn main() -> u8 {
