@@ -803,3 +803,17 @@ test "Issue #6 adversarial validation: OwnedSlice/SoA restrictions, tuple arity 
         """, "optzc_bad2")
     assert bad_opt2_soa.is_err()
 }
+
+/// Parses one or more `.blood` source texts from a package into a single finalized Plasma `Contract`.
+pub fn parse_blood_sources(sources: Vec<str>, fallback_module: str) -> Contract fails { ParseError } {
+    let files: Vec<SourceFile> = []
+    for i in 0..sources.len() {
+        files.push(SourceFile { path: "<source:${i}>", content: sources[i].clone() })
+    }
+    parse_blood_files(files, fallback_module)?
+}
+
+/// Parses a single `.blood` source file into a finalized Plasma `Contract`.
+pub fn parse_blood_source(source: str, fallback_module: str) -> Contract fails { ParseError } {
+    parse_blood_files([SourceFile { path: "<source>", content: source.clone() }], fallback_module)?
+}

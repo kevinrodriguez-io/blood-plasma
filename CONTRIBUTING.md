@@ -6,7 +6,7 @@ For AI coding assistants, see [AGENTS.md](AGENTS.md).
 
 ## Prerequisites
 
-- **Blood `0.0.26`** (pinned in [.github/workflows/ci.yml](.github/workflows/ci.yml); install helper: [scripts/ci_install_blood.sh](scripts/ci_install_blood.sh)).
+- **Blood `0.0.28`** (pinned in [.github/workflows/ci.yml](.github/workflows/ci.yml); install helper: [scripts/ci_install_blood.sh](scripts/ci_install_blood.sh)).
 - **Matched LLVM `clang` + `wasm-ld`** for `wasm32-unknown-unknown` builds ([docs/getting-started/installation.md](docs/getting-started/installation.md)).
 - Target toolchains only for the languages you touch (Swift 6, OpenJDK 22 + Kotlin 2.1.0, .NET 9/10, Go 1.23+, Rust 1.97+, Python 3.11+, Node.js 24, `wasmtime`, `binaryen`, Playwright).
 

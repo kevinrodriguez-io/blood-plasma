@@ -211,6 +211,7 @@ export class PulseModule {
     this.defaults = defaults;
     this._memBuf = null;
     this._trapI32 = null;
+    this._retired = false;
     this.exports.__wasm_call_ctors?.();
     const _tpFn = this.exports.__blood_last_trap_ptr;
     const _tp = typeof _tpFn === "function" ? (_tpFn() >>> 0) : 0;
@@ -260,6 +261,12 @@ export class PulseModule {
     return this._trapI32;
   }
 
+  _assertAlive() {
+    if (this._retired) {
+      throw new Error("Blood Plasma WASM instance retired after trap; discard and call load() again");
+    }
+  }
+
   _clearWasmTrap() {
     const tv = this._syncTrapView();
     if (tv !== null && this._trapPtr + 16 <= tv.byteLength) {
@@ -277,6 +284,7 @@ export class PulseModule {
     const msgPtrOrSite = tv[idx + 2] >>> 0;
     const msgLen = tv[idx + 3] >>> 0;
     tv[idx] = 0;
+    this._retired = true;
     let msg;
     if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= tv.byteLength) {
       msg = textDecoder.decode(new Uint8Array(this.exports.memory.buffer, msgPtrOrSite, msgLen));
@@ -295,6 +303,7 @@ export class PulseModule {
   }
 
   _callWasm(fn) {
+    this._assertAlive();
     this._clearWasmTrap();
     try {
       const res = fn();
@@ -305,11 +314,13 @@ export class PulseModule {
       if (err instanceof PlasmaTrapError) throw err;
       const trap = this._readWasmTrap();
       if (trap !== null) throw trap;
+      if (err instanceof WebAssembly.RuntimeError) this._retired = true;
       throw err;
     }
   }
 
   callWire(sym, input, handle, vtPtrs = []) {
+    this._assertAlive();
     const e = this.exports;
     const outCap = 4096;
     const inLen = input.length;
@@ -355,23 +366,27 @@ export class PulseModule {
         e.pulse_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
       } catch (err) {
-        if (!spillHandled) { spillHandled = true; e.pulse_buf_free(spill); }
+        if (err instanceof WebAssembly.RuntimeError) this._retired = true;
+        if (!this._retired && !spillHandled) { spillHandled = true; e.pulse_buf_free(spill); }
         throw err;
-      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } finally { if (!this._retired && bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
-      if (metaPtr !== 0 && !spillHandled) {
-        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
-        if (leakedSpill !== 0n) e.pulse_buf_free(leakedSpill);
+      if (!this._retired) {
+        if (metaPtr !== 0 && !spillHandled) {
+          const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+          if (leakedSpill !== 0n) e.pulse_buf_free(leakedSpill);
+        }
+        if (inPtr !== 0) e.blood_free(inPtr, inLen);
+        if (outPtr !== 0) e.blood_free(outPtr, outCap);
+        if (metaPtr !== 0) e.blood_free(metaPtr, 16);
       }
-      if (inPtr !== 0) e.blood_free(inPtr, inLen);
-      if (outPtr !== 0) e.blood_free(outPtr, outCap);
-      if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
   }
 
   /** Tier 0 direct register call: computes weighted priority score (0..100). */
   priorityScore(urgency, impact) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -381,6 +396,7 @@ export class PulseModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -394,6 +410,7 @@ export class PulseModule {
    */
   checkedUrgency(urgency) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -403,6 +420,7 @@ export class PulseModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -420,6 +438,7 @@ export class PulseModule {
       dv_0.setFloat64((_bi * 24) + 16, samples[_bi].load, true);
     }
     let ptr_0 = 0;
+    this._assertAlive();
     try {
       if (raw_0.length > 0) {
         ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
@@ -428,7 +447,9 @@ export class PulseModule {
       }
       return this._callWasm(() => this.exports.pulse_summarize_samples(ptr_0, samples.length));
     } finally {
-      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      if (!this._retired) {
+        if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      }
     }
   }
 
@@ -460,13 +481,14 @@ export class PulseModule {
  */
 export class PulseBoard {
   constructor(mod, handle) { this.mod = mod; this.handle = handle; }
-  close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.mod._callWasm(() => this.mod.exports.pulse_pulse_board_drop(h)); } }
+  close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.pulse_pulse_board_drop(h)); } }
   watch() { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.pulse_pulse_board_watch(this.handle))); }
   watchTryNext(watchHandle) { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.pulse_watch_try_next(watchHandle))); }
   unwatch(watchHandle) { this.mod._callWasm(() => this.mod.exports.pulse_pulse_board_unwatch(this.handle, watchHandle)); }
   /** Tier 0 direct handle read: returns current board revision. */
   revision() {
     const _m = this.mod;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -476,6 +498,7 @@ export class PulseBoard {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -485,6 +508,7 @@ export class PulseBoard {
   /** Tier 0 direct handle read: returns total task count. */
   taskCount() {
     const _m = this.mod;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -494,6 +518,7 @@ export class PulseBoard {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();

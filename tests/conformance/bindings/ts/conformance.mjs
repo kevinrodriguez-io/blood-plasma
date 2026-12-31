@@ -280,6 +280,7 @@ export class ConformanceModule {
     this.defaults = defaults;
     this._memBuf = null;
     this._trapI32 = null;
+    this._retired = false;
     this.exports.__wasm_call_ctors?.();
     const _tpFn = this.exports.__blood_last_trap_ptr;
     const _tp = typeof _tpFn === "function" ? (_tpFn() >>> 0) : 0;
@@ -329,6 +330,12 @@ export class ConformanceModule {
     return this._trapI32;
   }
 
+  _assertAlive() {
+    if (this._retired) {
+      throw new Error("Blood Plasma WASM instance retired after trap; discard and call load() again");
+    }
+  }
+
   _clearWasmTrap() {
     const tv = this._syncTrapView();
     if (tv !== null && this._trapPtr + 16 <= tv.byteLength) {
@@ -346,6 +353,7 @@ export class ConformanceModule {
     const msgPtrOrSite = tv[idx + 2] >>> 0;
     const msgLen = tv[idx + 3] >>> 0;
     tv[idx] = 0;
+    this._retired = true;
     let msg;
     if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= tv.byteLength) {
       msg = textDecoder.decode(new Uint8Array(this.exports.memory.buffer, msgPtrOrSite, msgLen));
@@ -364,6 +372,7 @@ export class ConformanceModule {
   }
 
   _callWasm(fn) {
+    this._assertAlive();
     this._clearWasmTrap();
     try {
       const res = fn();
@@ -374,11 +383,13 @@ export class ConformanceModule {
       if (err instanceof PlasmaTrapError) throw err;
       const trap = this._readWasmTrap();
       if (trap !== null) throw trap;
+      if (err instanceof WebAssembly.RuntimeError) this._retired = true;
       throw err;
     }
   }
 
   callWire(sym, input, handle, vtPtrs = []) {
+    this._assertAlive();
     const e = this.exports;
     const outCap = 4096;
     const inLen = input.length;
@@ -424,22 +435,26 @@ export class ConformanceModule {
         e.conformance_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
       } catch (err) {
-        if (!spillHandled) { spillHandled = true; e.conformance_buf_free(spill); }
+        if (err instanceof WebAssembly.RuntimeError) this._retired = true;
+        if (!this._retired && !spillHandled) { spillHandled = true; e.conformance_buf_free(spill); }
         throw err;
-      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } finally { if (!this._retired && bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
-      if (metaPtr !== 0 && !spillHandled) {
-        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
-        if (leakedSpill !== 0n) e.conformance_buf_free(leakedSpill);
+      if (!this._retired) {
+        if (metaPtr !== 0 && !spillHandled) {
+          const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+          if (leakedSpill !== 0n) e.conformance_buf_free(leakedSpill);
+        }
+        if (inPtr !== 0) e.blood_free(inPtr, inLen);
+        if (outPtr !== 0) e.blood_free(outPtr, outCap);
+        if (metaPtr !== 0) e.blood_free(metaPtr, 16);
       }
-      if (inPtr !== 0) e.blood_free(inPtr, inLen);
-      if (outPtr !== 0) e.blood_free(outPtr, outCap);
-      if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
   }
 
   echoBool(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -449,6 +464,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -458,6 +474,7 @@ export class ConformanceModule {
 
   echoI8(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -467,6 +484,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -476,6 +494,7 @@ export class ConformanceModule {
 
   echoU8(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -485,6 +504,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -494,6 +514,7 @@ export class ConformanceModule {
 
   echoI16(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -503,6 +524,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -512,6 +534,7 @@ export class ConformanceModule {
 
   echoU16(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -521,6 +544,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -530,6 +554,7 @@ export class ConformanceModule {
 
   echoI32(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -539,6 +564,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -548,6 +574,7 @@ export class ConformanceModule {
 
   echoU32(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -557,6 +584,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -566,6 +594,7 @@ export class ConformanceModule {
 
   echoI64(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -575,6 +604,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -584,6 +614,7 @@ export class ConformanceModule {
 
   echoU64(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -593,6 +624,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -602,6 +634,7 @@ export class ConformanceModule {
 
   echoF32(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -611,6 +644,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -620,6 +654,7 @@ export class ConformanceModule {
 
   echoF64(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -629,6 +664,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -638,6 +674,7 @@ export class ConformanceModule {
 
   echoPriority(p) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -647,6 +684,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -657,6 +695,7 @@ export class ConformanceModule {
   /** Exposes exact IEEE-754 bit pattern of an `f32` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals). */
   f32Bits(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -666,6 +705,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -676,6 +716,7 @@ export class ConformanceModule {
   /** Exposes exact IEEE-754 bit pattern of an `f64` across FFI (proves `-0.0`, `NaN`, `±Inf`, subnormals). */
   f64Bits(v) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -685,6 +726,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -708,18 +750,21 @@ export class ConformanceModule {
     dv_0.setFloat64(40, x.vF64, true);
     dv_0.setUint32(48, x.priority, true);
     let ptr_0 = 0;
+    this._assertAlive();
     try {
       _retPtr = this.exports.blood_alloc(56, 16) >>> 0;
       if (_retPtr === 0) throw new Error("Plasma WASM allocation failed (sret)");
       ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
       if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
       new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
-      this.exports.conformance_echo_extremes(_retPtr, ptr_0);
+      this._callWasm(() => this.exports.conformance_echo_extremes(_retPtr, ptr_0));
       const _rdv = new DataView(this.exports.memory.buffer);
       return { vI8: _rdv.getInt8((_retPtr) + 0), vU8: _rdv.getUint8((_retPtr) + 1), vI16: _rdv.getInt16((_retPtr) + 2, true), vU16: _rdv.getUint16((_retPtr) + 4, true), vI32: _rdv.getInt32((_retPtr) + 8, true), vU32: _rdv.getUint32((_retPtr) + 12, true), vI64: _rdv.getBigInt64((_retPtr) + 16, true), vU64: _rdv.getBigUint64((_retPtr) + 24, true), vF32: _rdv.getFloat32((_retPtr) + 32, true), vF64: _rdv.getFloat64((_retPtr) + 40, true), priority: _rdv.getUint32((_retPtr) + 48, true) };
     } finally {
-      if (_retPtr !== 0) this.exports.blood_free(_retPtr, 56);
-      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      if (!this._retired) {
+        if (_retPtr !== 0) this.exports.blood_free(_retPtr, 56);
+        if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      }
     }
   }
 
@@ -732,6 +777,7 @@ export class ConformanceModule {
       dv_0.setFloat64(((_bi * 32) + 16) + 8, xs[_bi].inner.weight, true);
     }
     let ptr_0 = 0;
+    this._assertAlive();
     try {
       if (raw_0.length > 0) {
         ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
@@ -740,7 +786,9 @@ export class ConformanceModule {
       }
       return this._callWasm(() => this.exports.conformance_sum_outer_padded(ptr_0, xs.length));
     } finally {
-      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      if (!this._retired) {
+        if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      }
     }
   }
 
@@ -757,6 +805,7 @@ export class ConformanceModule {
       dv_1.setFloat64(_bi * 8, b[_bi], true);
     }
     let ptr_1 = 0;
+    this._assertAlive();
     try {
       if (raw_0.length > 0) {
         ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
@@ -770,8 +819,10 @@ export class ConformanceModule {
       }
       return this._callWasm(() => this.exports.conformance_dot_f64_slices(ptr_0, a.length, ptr_1, b.length));
     } finally {
-      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
-      if (ptr_1 !== 0) this.exports.blood_free(ptr_1, raw_1.length);
+      if (!this._retired) {
+        if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+        if (ptr_1 !== 0) this.exports.blood_free(ptr_1, raw_1.length);
+      }
     }
   }
 
@@ -833,6 +884,7 @@ export class ConformanceModule {
    */
   triggerTrapDirect(kind) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -842,6 +894,7 @@ export class ConformanceModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -876,9 +929,10 @@ export class ConformanceModule {
  */
 export class StressCounter {
   constructor(mod, handle) { this.mod = mod; this.handle = handle; }
-  close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.mod._callWasm(() => this.mod.exports.conformance_stress_counter_drop(h)); } }
+  close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.conformance_stress_counter_drop(h)); } }
   value() {
     const _m = this.mod;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -888,6 +942,7 @@ export class StressCounter {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -896,6 +951,7 @@ export class StressCounter {
   }
   add(delta) {
     const _m = this.mod;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -905,6 +961,7 @@ export class StressCounter {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();

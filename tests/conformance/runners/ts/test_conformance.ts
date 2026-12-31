@@ -203,12 +203,16 @@ for (let i = 0; i < 500; i++) {
 }
 
 // 5. WASM trap propagation (Blood Plasma trap firewall -> PlasmaTrapError)
+// On Blood 0.0.27+, a freestanding wasm32 trap retires the instance; verify fail-closed re-entry
+// and recovery on a fresh instance.
 assert.equal(mod.triggerTrapWire(0, "ok"), "ok:ok");
 assert.throws(
   () => mod.triggerTrapWire(1, "boom"),
   (err: unknown) => err instanceof PlasmaTrapError && err.code !== 0,
 );
-assert.equal(mod.triggerTrapWire(0, "recovered"), "ok:recovered");
+assert.throws(() => mod.triggerTrapWire(0, "retired"), /retired after trap/);
+const recoveredMod = await ConformanceModule.load(wasmBytes);
+assert.equal(recoveredMod.triggerTrapWire(0, "recovered"), "ok:recovered");
 
 // 6. Browser ESM (`conformance.mjs`) smoke verification on live WASM32
 const esmMod = await ConformanceModuleEsm.load(wasmBytes);

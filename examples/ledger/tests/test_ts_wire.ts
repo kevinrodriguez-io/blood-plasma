@@ -222,63 +222,96 @@ assert.equal(acct.deposit(50n, "wasm-watch"), 1750n);
 assert.ok(acct.watchTryNext(wh) > 0n);
 acct.unwatch(wh);
 
-// 4b. Intentional Blood traps in WASM32 surface as catchable PlasmaTrapError via __blood_last_trap_ptr
-assert.throws(
-  () => mod.addCents(0x7fffffffffffffffn, 1n),
-  (e: unknown) =>
-    e instanceof PlasmaTrapError &&
-    e.code === 1 &&
-    e.trapMessage.includes("integer_overflow"),
-);
-assert.throws(
-  () => mod.checkedPositive(0n),
-  (e: unknown) =>
-    e instanceof PlasmaTrapError &&
-    e.code === 5 &&
-    e.trapMessage.includes("requires_violation"),
-);
-assert.equal(mod.checkedPositive(23n), 23n);
-assert.throws(
-  () => acct.noteAt(999n),
-  (e: unknown) =>
-    e instanceof PlasmaTrapError &&
-    e.code === 4 &&
-    e.trapMessage.includes("bounds_check"),
-);
-assert.equal(acct.noteAt(0n), "payroll");
-assert.equal(mod.lastTrap(), null);
+// 4b. Intentional Blood traps in WASM32 surface as catchable PlasmaTrapError via __blood_last_trap_ptr.
+// On Blood 0.0.27+, a freestanding wasm32 trap retires that instance; verify each trap on a fresh
+// instance, confirm finally cleanup does not mask PlasmaTrapError, and confirm re-entry fails closed.
+const loadTrapMod = () =>
+  LedgerModule.load(wasmBytes, {
+    auditSink: {
+      feeOverride: (a: bigint) => a / 10n,
+      onTx: (o: string, d: bigint) => `trap:${o}:${d}`,
+    },
+  });
+
+{
+  const tm = await loadTrapMod();
+  assert.throws(
+    () => tm.addCents(0x7fffffffffffffffn, 1n),
+    (e: unknown) =>
+      e instanceof PlasmaTrapError &&
+      e.code === 1 &&
+      e.trapMessage.includes("integer_overflow"),
+  );
+  assert.equal(tm.lastTrap(), null);
+  assert.throws(() => tm.checkedPositive(23n), /retired after trap/);
+}
+{
+  const tm = await loadTrapMod();
+  assert.throws(
+    () => tm.checkedPositive(0n),
+    (e: unknown) =>
+      e instanceof PlasmaTrapError &&
+      e.code === 5 &&
+      e.trapMessage.includes("requires_violation"),
+  );
+  assert.throws(() => tm.addCents(1n, 2n), /retired after trap/);
+}
+{
+  const tm = await loadTrapMod();
+  const ta = tm.createLedger("TrapAcct", 100n);
+  ta.deposit(10n, "payroll");
+  assert.equal(ta.noteAt(0n), "payroll");
+  assert.throws(
+    () => ta.noteAt(999n),
+    (e: unknown) =>
+      e instanceof PlasmaTrapError &&
+      e.code === 4 &&
+      e.trapMessage.includes("bounds_check"),
+  );
+  assert.throws(() => ta.noteAt(0n), /retired after trap/);
+  ta.close(); // no-op on retired instance (must not throw)
+}
 
 // Async and stream producer traps on WASM32 surface as catchable PlasmaTrapError
-await assert.rejects(
-  () => mod.fetchQuoteAsync("__TRAP__", 0n),
-  (e: unknown) =>
-    e instanceof PlasmaTrapError &&
-    e.code === 1 &&
-    e.trapMessage.includes("integer_overflow"),
-);
-await assert.rejects(
-  async () => {
-    for await (const _c of mod.streamTicks("__TRAP__", 2, 0n, { capacity: 4 })) {
-      // drains until trap
-    }
-  },
-  (e: unknown) =>
-    e instanceof PlasmaTrapError &&
-    e.code === 1 &&
-    e.trapMessage.includes("integer_overflow"),
-);
+{
+  const tm = await loadTrapMod();
+  await assert.rejects(
+    () => tm.fetchQuoteAsync("__TRAP__", 0n),
+    (e: unknown) =>
+      e instanceof PlasmaTrapError &&
+      e.code === 1 &&
+      e.trapMessage.includes("integer_overflow"),
+  );
+}
+{
+  const tm = await loadTrapMod();
+  await assert.rejects(
+    async () => {
+      for await (const _c of tm.streamTicks("__TRAP__", 2, 0n, { capacity: 4 })) {
+        // drains until trap
+      }
+    },
+    (e: unknown) =>
+      e instanceof PlasmaTrapError &&
+      e.code === 1 &&
+      e.trapMessage.includes("integer_overflow"),
+  );
+}
 
-// Mutating service-method trap poisons handle -> Plasma FFI error 8 + clean close()
-const doomed = mod.createLedger("DoomedSvc", 100n);
-assert.throws(
-  () => doomed.depositAudited(0x7fffffffffffffffn, "ov"),
-  (e: unknown) =>
-    e instanceof PlasmaTrapError &&
-    e.code === 1 &&
-    e.trapMessage.includes("integer_overflow"),
-);
-assert.throws(() => doomed.noteAt(0n), /Plasma FFI error 8/);
-doomed.close();
+// Mutating service-method trap retires the WASM instance and fails closed on subsequent calls
+{
+  const tm = await loadTrapMod();
+  const doomed = tm.createLedger("DoomedSvc", 100n);
+  assert.throws(
+    () => doomed.depositAudited(0x7fffffffffffffffn, "ov"),
+    (e: unknown) =>
+      e instanceof PlasmaTrapError &&
+      e.code === 1 &&
+      e.trapMessage.includes("integer_overflow"),
+  );
+  assert.throws(() => doomed.noteAt(0n), /retired after trap/);
+  doomed.close();
+}
 
 // 4c. Issue #18 regression: standalone Direct-callback throw must NOT leak _directCbThrown to poison an unrelated object method error
 const fresh18 = mod.createLedger("Fresh18", 100n);

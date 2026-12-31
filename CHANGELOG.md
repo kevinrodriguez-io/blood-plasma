@@ -4,6 +4,14 @@ All notable changes to Blood Plasma are documented here. Format follows [Keep a 
 
 ## [Unreleased]
 
+### Changed
+- Updated pinned Blood toolchain from `0.0.26` to `0.0.28` (`package.lock` `verify` dependency, CI SHA-256 pins, and documentation).
+- Guarded generated TypeScript/Browser ESM WASM32 bindings against Blood `0.0.27+` instance retirement on trap so `finally` cleanup does not mask `PlasmaTrapError` and subsequent calls fail closed until reloaded.
+- Moved test-only `parse_blood_source` and `parse_blood_sources` helpers from `pkg/plasma/parse.blood` to `pkg/plasma/parser_tests.blood` for Blood `0.0.27+` `unwired_export` lint compliance.
+
+### Fixed
+- Fixed directory-symlink replacement in `scripts/ci_install_blood.sh` (`ln -sf` -> `ln -sfn`) when upgrading an existing `~/.blood/default` toolchain.
+
 ## [0.1.0] — 2026-12-31
 
 ### Added

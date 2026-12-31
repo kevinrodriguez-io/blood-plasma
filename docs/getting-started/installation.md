@@ -1,6 +1,6 @@
 # Installation
 
-Blood Plasma targets **Blood `0.0.26`** (pinned in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)).
+Blood Plasma targets **Blood `0.0.28`** (pinned in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)).
 
 ## 1. Install the Blood Compiler
 

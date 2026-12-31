@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/kevinrodriguez-io/blood-plasma/actions/workflows/ci.yml"><img src="https://github.com/kevinrodriguez-io/blood-plasma/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/blood-0.0.26-dc2626" alt="Blood 0.0.26" />
+  <img src="https://img.shields.io/badge/blood-0.0.28-dc2626" alt="Blood 0.0.28" />
   <img src="https://img.shields.io/badge/targets-9%20%2B%20WIT-0ea5e9" alt="9 Targets + WIT" />
   <a href="docs/index.md"><img src="https://img.shields.io/badge/docs-guide%20%26%20spec-8b5cf6" alt="Documentation" /></a>
 </p>
@@ -124,7 +124,7 @@ See the full 5-runtime showcase in **[Pulse (`apps/pulse/`)](apps/pulse/README.m
 
 ## Quickstart
 
-Requires **Blood `0.0.26`** (pinned in CI; see [ci_install_blood.sh](scripts/ci_install_blood.sh)). For `wasm32`, install matched LLVM `clang` + `lld` (`wasm-ld`)—details in [Installation](docs/getting-started/installation.md).
+Requires **Blood `0.0.28`** (pinned in CI; see [ci_install_blood.sh](scripts/ci_install_blood.sh)). For `wasm32`, install matched LLVM `clang` + `lld` (`wasm-ld`)—details in [Installation](docs/getting-started/installation.md).
 
 ### Use Blood Plasma in your own Blood package
 

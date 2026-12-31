@@ -58,6 +58,7 @@ Runtime hooks stay target-scoped:
   - `blood_free(ptr, size)`
   - `__blood_last_trap_ptr()`
   - `blood_last_trap_code()`
+  - On Blood `0.0.27+`, a trap permanently retires that `wasm32` instance (only `__blood_last_trap_ptr()` stays readable; `blood_alloc`/`blood_free` and framed exports reject re-entry until the host instantiates a fresh module).
 
 ## Per-Module Support Entrypoints
 
