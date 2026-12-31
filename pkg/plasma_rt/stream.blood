@@ -718,7 +718,7 @@ pub fn observable_unwatch<T: std.Storable + std.Portable + std.Shareable>(obj_ha
 //   without deadlocking or poisoning `cell`.
 // - Mutating and `needs { Service }` methods unwrap `Shared<T>` inside `cell` via
 //   `shared_try_unwrap_exclusive` (O(1) zero-copy when uncontended; when readers are active,
-//   parks on `readers.done` channel with 0% busy-spin and NEVER locks any reader stripe,
+//   parks on `readers.done` semaphore with 0% busy-spin and NEVER locks any reader stripe,
 //   so a concurrent reader trap can never cascade-poison `cell` or leave `st.value == .None`).
 // - Mutating / service traps poison `cell` or `service_guard` (`Mutex.is_poisoned()` natively;
 //   `Mutex.is_locked()` + 62-bit `OBJ_FLAG_CB_UNIT` counter on single-threaded WASM32),
@@ -866,7 +866,10 @@ pub fn reader_enter(rt: std.sync.Shared<ReaderTracker>) -> (i64, Option<std.sync
         }
         // All 8 stripes are simultaneously busy with live parallel readers: register waiter,
         // re-check once to prevent lost wakeups, then park up to 1 ms on the semaphore.
-        std.sync.Shared.with(rt, { t => t.waiters.fetch_add(1u64, .SeqCst) })
+        std.sync.Shared.with(rt, { t =>
+            t.waiters.fetch_add(1u64, .SeqCst)
+            std.sync.fence(.SeqCst)
+        })
         for off in 0..8u64 {
             let slot = (start + off) & 7u64
             let res = reader_try_reserve_slot(rt, slot)
@@ -886,13 +889,18 @@ pub fn reader_enter(rt: std.sync.Shared<ReaderTracker>) -> (i64, Option<std.sync
 priv fn reader_notify_waiters(rt: std.sync.Shared<ReaderTracker>) {
     std.sync.Shared.with(rt, { t =>
         std.sync.fence(.SeqCst)
-        if t.waiters.load(.SeqCst) > 0u64 && t.done.available_permits() == 0u64 {
-            t.done.release(1u64)
+        let w = t.waiters.load(.SeqCst)
+        if w > 0u64 {
+            let avail = t.done.available_permits()
+            if avail < w {
+                t.done.release(w - avail)
+            }
         }
     })
 }
 
 /// Releases a CAS-reserved reader stripe AFTER its `Shared.with_mutex` returned normally.
+/// Waiters are woken once in `reader_finish_read` right after `Shared.release(move arc)`.
 pub fn reader_leave_stripe(rt: std.sync.Shared<ReaderTracker>, slot: i64) {
     if slot < 0 { return }
     std.sync.Shared.with(rt, { t =>
@@ -907,13 +915,14 @@ pub fn reader_leave_stripe(rt: std.sync.Shared<ReaderTracker>, slot: i64) {
             _ => t.b7.store(0u64, .Release)
         }
     })
-    reader_notify_waiters(rt)
 }
 
 /// Completes a read-only call AFTER `Shared.release(move arc)`: wakes any parked writer
 /// (or 9th+ reader) immediately via `done`, and releases the tracker reference.
 pub fn reader_finish_read(move rt: std.sync.Shared<ReaderTracker>) {
-    reader_notify_waiters(rt)
+    if !(std.os.target() is .Wasm) {
+        reader_notify_waiters(rt)
+    }
     reader_tracker_release(move rt)
 }
 
@@ -1072,7 +1081,10 @@ pub fn shared_try_unwrap_exclusive<T: std.Storable + std.Portable + std.Shareabl
                 if std.os.target() is .Wasm || reader_any_poisoned(readers) {
                     return .Err(move still_shared)
                 }
-                std.sync.Shared.with(readers, { t => t.waiters.fetch_add(1u64, .SeqCst) })
+                std.sync.Shared.with(readers, { t =>
+                    t.waiters.fetch_add(1u64, .SeqCst)
+                    std.sync.fence(.SeqCst)
+                })
                 match std.sync.Shared.try_unwrap(move still_shared) {
                     .Ok(v) => {
                         std.sync.Shared.with(readers, { t => t.waiters.fetch_sub(1u64, .Release) })
