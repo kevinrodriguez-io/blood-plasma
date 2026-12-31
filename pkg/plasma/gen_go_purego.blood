@@ -101,6 +101,10 @@ pub fn gen_go_mod(module_path: str, purego: bool, purego_version: str) -> str {
 
 /// Generates Unix shared-library open/close helpers (`open_unix.go`) with `//go:build unix`
 /// so `purego.Dlopen` / `purego.RTLD_*` never break Windows cross-compilation.
+/// `closeSharedLib` intentionally keeps the loaded Blood `cdylib` mapped for the lifetime
+/// of the process because the embedded Blood runtime registers `pthread` TLS destructors,
+/// `pthread_atfork`/`atexit` hooks, and detached `std.tasks` worker threads that would fault
+/// if the shared object were unmapped via `dlclose`.
 pub fn gen_go_purego_open_unix(pkg_name: str) -> str {
     let w = CodeWriter.new("\t")
     w.line("//go:build unix")
@@ -115,14 +119,18 @@ pub fn gen_go_purego_open_unix(pkg_name: str) -> str {
     w.close("}")
     w.blank()
     w.open("func closeSharedLib(h uintptr) error {")
-    w.line("if h == 0 { return nil }")
-    w.line("return purego.Dlclose(h)")
+    w.line("// Keep the Blood cdylib mapped for process lifetime; runtime TLS/atexit hooks")
+    w.line("// and detached std.tasks worker threads must not jump into unmapped .text pages.")
+    w.line("_ = h")
+    w.line("return nil")
     w.close("}")
     w.finish()
 }
 
 /// Generates Windows DLL open/close helpers (`open_windows.go`) with `//go:build windows`
-/// using Go stdlib `syscall.LoadLibrary` / `syscall.FreeLibrary` (`CGO_ENABLED=0` compatible).
+/// using Go stdlib `syscall.LoadLibrary` (`CGO_ENABLED=0` compatible).
+/// `closeSharedLib` intentionally keeps the loaded Blood DLL mapped for the lifetime of the
+/// process to avoid unloading runtime TLS/`atexit` hooks or detached worker threads.
 pub fn gen_go_purego_open_windows(pkg_name: str) -> str {
     let w = CodeWriter.new("\t")
     w.line("//go:build windows")
@@ -138,8 +146,10 @@ pub fn gen_go_purego_open_windows(pkg_name: str) -> str {
     w.close("}")
     w.blank()
     w.open("func closeSharedLib(h uintptr) error {")
-    w.line("if h == 0 { return nil }")
-    w.line("return syscall.FreeLibrary(syscall.Handle(h))")
+    w.line("// Keep the Blood DLL mapped for process lifetime; runtime TLS/atexit hooks")
+    w.line("// and detached std.tasks worker threads must not jump into unmapped code pages.")
+    w.line("_ = h")
+    w.line("return nil")
     w.close("}")
     w.finish()
 }

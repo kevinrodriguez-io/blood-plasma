@@ -230,6 +230,7 @@ pub fn elem_type_key(t: TypeRef) -> str {
     }
 }
 
+@derive(Copy)
 priv struct TypeFlags {
     has_owned_slices: bool
     has_soa: bool

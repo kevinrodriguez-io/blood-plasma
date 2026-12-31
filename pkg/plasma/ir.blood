@@ -628,12 +628,12 @@ priv fn topo_sort_records(mut records: Vec<RecordDef>) {
         progress = false
         for i in 0..n {
             if emitted[i] { continue }
-            let deps_ready = true
-            for f in records[i].fields {
+            let deps_ready = for f in records[i].fields {
                 if !type_record_deps_emitted(f.ty, records, emitted, i) {
-                    deps_ready = false
-                    break
+                    break false
                 }
+            } else {
+                true
             }
             if deps_ready {
                 emitted[i] = true
@@ -895,13 +895,13 @@ pub fn Contract.finalize(mut c: Contract) {
     // 1b. Detect recursive records & enums (e.g. `enum Expr { Add { lhs: Box<Expr>, rhs: Box<Expr> } }`)
     let rec_snap = c.clone()
     for i in 0..c.records.len() {
-        let is_rec = false
-        for f in c.records[i].fields {
+        let is_rec = for f in c.records[i].fields {
             let vis: Vec<str> = []
             if type_reaches_name(rec_snap, f.ty, c.records[i].name, mut vis) {
-                is_rec = true
-                break
+                break true
             }
+        } else {
+            false
         }
         c.records[i].is_recursive = is_rec
     }

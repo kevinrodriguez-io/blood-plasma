@@ -370,6 +370,8 @@ test "new packaging backends emit sound Panama FFM, Python abi3 + .pyi, Go pureg
         }
     }
     assert panama.contains("Arena.ofShared()")
+    assert panama.contains("SymbolLookup.libraryLookup(libraryPath, Arena.global())")
+    assert !panama.contains("libArena")
     assert panama.contains("tryAcquireLib()")
     assert panama.contains("acquireLib()")
     assert panama.contains("releaseLib()")
@@ -446,9 +448,9 @@ test "new packaging backends emit sound Panama FFM, Python abi3 + .pyi, Go pureg
     assert pgo.contains("context.AfterFunc(")
     assert pgo.contains("extractWire(")
     let open_unix = plasma.gen_go_purego_open_unix("ledger")
-    assert open_unix.contains("//go:build unix") && open_unix.contains("purego.Dlopen")
+    assert open_unix.contains("//go:build unix") && open_unix.contains("purego.Dlopen") && !open_unix.contains("Dlclose")
     let open_win = plasma.gen_go_purego_open_windows("ledger")
-    assert open_win.contains("//go:build windows") && open_win.contains("syscall.LoadLibrary")
+    assert open_win.contains("//go:build windows") && open_win.contains("syscall.LoadLibrary") && !open_win.contains("FreeLibrary")
 
     // 6. Kotlin Android loadLibrary preloads lib<pfx>_plasma (Review #18)
     let kt = plasma.gen_kotlin(c)

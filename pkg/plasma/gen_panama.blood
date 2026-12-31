@@ -89,9 +89,9 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
     }
 
     private void releaseLib() {
-        if (activeOps.decrementAndGet() == 0) {
-            libArena.close();
-        }
+        // Keep the Blood cdylib mapped in Arena.global() for process lifetime; runtime TLS/atexit
+        // hooks and detached std.tasks worker threads must not jump into unmapped .text pages.
+        activeOps.decrementAndGet();
     }
 
     private void checkTrap(long spill) throws Throwable {
@@ -493,7 +493,7 @@ const PANAMA_TRANSPORT_TMPL: str = r#"
                 if (closing) return;
                 closing = true;
                 wh = watchHandle;
-                // Retain owner ref in pendingOps until unwatchFn completes so libArena stays alive
+                // Retain owner ref in pendingOps until unwatchFn completes so owner stays alive
             }
             try {
                 if (wh != 0L) {
@@ -550,7 +550,6 @@ pub fn gen_java_panama_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     for e in m.c.errors { emit_panama_error_codec(mut w, e) }
 
     // Native symbol fields & MethodHandles
-    w.line("private final Arena libArena;")
     w.line("private final AtomicInteger activeOps = new AtomicInteger(1);")
     w.line("private final AtomicBoolean closed = new AtomicBoolean(false);")
     w.line("private final Linker linker;")
@@ -592,12 +591,11 @@ pub fn gen_java_panama_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     }
     w.blank()
 
-    // Constructor: loads native shared lib with zero C glue & verifies ABI hash
+    // Constructor: loads native shared lib with zero C glue & verifies ABI hash.
+    // Uses Arena.global() so Blood's embedded runtime stays mapped for process lifetime.
     w.open("public ${m.mod_pascal}Panama(Path libraryPath) {")
-    w.line("this.libArena = Arena.ofShared();")
-    w.open("try {")
     w.line("this.linker = Linker.nativeLinker();")
-    w.line("this.lookup = SymbolLookup.libraryLookup(libraryPath, this.libArena);")
+    w.line("this.lookup = SymbolLookup.libraryLookup(libraryPath, Arena.global());")
     w.line("this.mhAbiHash = downcall(\"${m.sym_abi_hash}\", FunctionDescriptor.of(ValueLayout.JAVA_LONG));")
     w.line("this.mhWireVersion = downcall(\"${m.sym_wire_version}\", FunctionDescriptor.of(ValueLayout.JAVA_INT));")
     w.line("this.mhTrapCode = downcall(\"${trap_pfx}_last_trap_code\", FunctionDescriptor.of(ValueLayout.JAVA_INT));")
@@ -635,11 +633,6 @@ pub fn gen_java_panama_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
         }
     }
     w.line("verifyAbi();")
-    w.dedent()
-    w.open("} catch (Throwable t) {")
-    w.line("this.libArena.close();")
-    w.line("throw t;")
-    w.close("}")
     w.close("}")
     w.blank()
 

@@ -231,7 +231,7 @@ fi
 
 echo ""
 echo "==> [10/10] Headless Chromium Browser WASM32 (Playwright)"
-if (cd "$RUNNERS/browser" && node -e 'import("playwright").then(() => process.exit(0)).catch(() => process.exit(1))' 2>/dev/null); then
+if (cd "$RUNNERS/browser" && node -e 'Promise.all([import("playwright"), import("node:fs")]).then(([{ chromium }, { existsSync }]) => process.exit(existsSync(chromium.executablePath()) ? 0 : 1)).catch(() => process.exit(1))' 2>/dev/null); then
     node "$RUNNERS/browser/test_browser_wasm.mjs"
 elif [ "$STRICT" -eq 1 ]; then
     echo "FAIL: Playwright not installed in --strict mode" >&2
