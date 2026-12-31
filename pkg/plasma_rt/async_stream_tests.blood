@@ -633,3 +633,248 @@ test "62-bit callback nesting counter tracks nested cb_enter/cb_leave without pr
     assert cb_status_take(cb) == 0u32
     obj_flags_release(move flags)
 }
+
+linear struct BurstBlockerArg {
+    handle: u64
+    in_bar: std.sync.Shared<std.sync.Barrier>
+    rel_bar: std.sync.Shared<std.sync.Barrier>
+    ok_count: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+linear struct BurstOverflowArg {
+    handle: u64
+    ov_bar: std.sync.Shared<std.sync.Barrier>
+    ok_count: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+linear struct BurstWriterArg {
+    handle: u64
+    writer_ok: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+test "10 concurrent readers plus overlapping writer exercise ReaderTracker burst wakeup" {
+    let h = handle_new_shared_obj<u64>(777u64)
+    assert h != 0
+    let in_bar = std.sync.Shared.new(std.sync.Barrier.new(9u64))
+    let rel_bar = std.sync.Shared.new(std.sync.Barrier.new(9u64))
+    let ov_bar = std.sync.Shared.new(std.sync.Barrier.new(3u64))
+    let ok_cnt = std.sync.Shared.new_atomic<u64>(0u64)
+    let w_ok = std.sync.Shared.new_atomic<u64>(0u64)
+
+    let threads: Vec<std.sys.Thread<()>> = []
+    let spawn_ok = true
+    for _t in 0..8u64 {
+        let arg = BurstBlockerArg {
+            handle: h
+            in_bar: std.sync.Shared.share(in_bar)
+            rel_bar: std.sync.Shared.share(rel_bar)
+            ok_count: std.sync.Shared.share(ok_cnt)
+        }
+        let sp = provide { std.sys.Threads.Live } {
+            std.sys.Thread.spawn(move arg, { move a =>
+                let BurstBlockerArg { handle, in_bar, rel_bar, ok_count } = move a
+                let (st, opt) = shared_obj_read_unpack(shared_obj_acquire_read<u64>(handle))
+                if st == STATUS_OK {
+                    match move opt {
+                        .Some(pair) => {
+                            let (arc, rt) = move pair
+                            let (slot, guard) = reader_enter(rt)
+                            let got = match move guard {
+                                .Some(rg) => {
+                                    let v = std.sync.Shared.with_mutex(rg, { mut _ =>
+                                        let _ = std.sync.Shared.with(in_bar, { b => b.wait() })
+                                        let _ = std.sync.Shared.with(rel_bar, { b => b.wait() })
+                                        std.sync.Shared.with(arc, { x => x })
+                                    })
+                                    obj_unit_guard_release(move rg)
+                                    reader_leave_stripe(rt, slot)
+                                    v
+                                }
+                                .None => {
+                                    let _ = std.sync.Shared.with(in_bar, { b => b.wait() })
+                                    let _ = std.sync.Shared.with(rel_bar, { b => b.wait() })
+                                    std.sync.Shared.with(arc, { x => x })
+                                }
+                            }
+                            if got == 777u64 {
+                                std.sync.Shared.with(ok_count, { c => let _ = c.fetch_add(1u64, .AcqRel) })
+                            }
+                            std.sync.Shared.release(move arc)
+                            reader_finish_read(move rt)
+                        }
+                        .None => {
+                            let _ = std.sync.Shared.with(in_bar, { b => b.wait() })
+                            let _ = std.sync.Shared.with(rel_bar, { b => b.wait() })
+                        }
+                    }
+                } else {
+                    match move opt {
+                        .Some(pair) => {
+                            let (arc, rt) = move pair
+                            std.sync.Shared.release(move arc)
+                            reader_finish_read(move rt)
+                        }
+                        .None => {}
+                    }
+                    let _ = std.sync.Shared.with(in_bar, { b => b.wait() })
+                    let _ = std.sync.Shared.with(rel_bar, { b => b.wait() })
+                }
+                std.sync.Shared.release(move in_bar)
+                std.sync.Shared.release(move rel_bar)
+                std.sync.Shared.release_atomic(move ok_count)
+            })
+        }
+        match sp {
+            .Ok(th) => threads.push(move th)
+            .Err(se) => {
+                let std.sys.Thread.SpawnError { arg: a, error: _ } = move se
+                let BurstBlockerArg { handle: _, in_bar, rel_bar, ok_count } = move a
+                std.sync.Shared.release(move in_bar)
+                std.sync.Shared.release(move rel_bar)
+                std.sync.Shared.release_atomic(move ok_count)
+                spawn_ok = false
+            }
+        }
+    }
+
+    // All 8 stripes are now simultaneously occupied inside `in_bar`.
+    if spawn_ok {
+        let _ = std.sync.Shared.with(in_bar, { b => b.wait() })
+    }
+
+    for _t in 0..2u64 {
+        let arg = BurstOverflowArg {
+            handle: h
+            ov_bar: std.sync.Shared.share(ov_bar)
+            ok_count: std.sync.Shared.share(ok_cnt)
+        }
+        let sp = provide { std.sys.Threads.Live } {
+            std.sys.Thread.spawn(move arg, { move a =>
+                let BurstOverflowArg { handle, ov_bar, ok_count } = move a
+                let (st, opt) = shared_obj_read_unpack(shared_obj_acquire_read<u64>(handle))
+                // Hold `Shared<u64>` before signaling main so the overlapping writer parks in `try_unwrap`.
+                let _ = std.sync.Shared.with(ov_bar, { b => b.wait() })
+                if st == STATUS_OK {
+                    match move opt {
+                        .Some(pair) => {
+                            let (arc, rt) = move pair
+                            let (slot, guard) = reader_enter(rt)
+                            let got = match move guard {
+                                .Some(rg) => {
+                                    let v = std.sync.Shared.with_mutex(rg, { mut _ =>
+                                        std.sync.Shared.with(arc, { x => x })
+                                    })
+                                    obj_unit_guard_release(move rg)
+                                    reader_leave_stripe(rt, slot)
+                                    v
+                                }
+                                .None => std.sync.Shared.with(arc, { x => x })
+                            }
+                            if got == 777u64 {
+                                std.sync.Shared.with(ok_count, { c => let _ = c.fetch_add(1u64, .AcqRel) })
+                            }
+                            std.sync.Shared.release(move arc)
+                            reader_finish_read(move rt)
+                        }
+                        .None => {}
+                    }
+                } else {
+                    match move opt {
+                        .Some(pair) => {
+                            let (arc, rt) = move pair
+                            std.sync.Shared.release(move arc)
+                            reader_finish_read(move rt)
+                        }
+                        .None => {}
+                    }
+                }
+                std.sync.Shared.release(move ov_bar)
+                std.sync.Shared.release_atomic(move ok_count)
+            })
+        }
+        match sp {
+            .Ok(th) => threads.push(move th)
+            .Err(se) => {
+                let std.sys.Thread.SpawnError { arg: a, error: _ } = move se
+                let BurstOverflowArg { handle: _, ov_bar, ok_count } = move a
+                std.sync.Shared.release(move ov_bar)
+                std.sync.Shared.release_atomic(move ok_count)
+                spawn_ok = false
+            }
+        }
+    }
+
+    if spawn_ok {
+        let _ = std.sync.Shared.with(ov_bar, { b => b.wait() })
+    }
+
+    let warg = BurstWriterArg {
+        handle: h
+        writer_ok: std.sync.Shared.share(w_ok)
+    }
+    let wsp = provide { std.sys.Threads.Live } {
+        std.sys.Thread.spawn(move warg, { move a =>
+            let BurstWriterArg { handle, writer_ok } = move a
+            let (tst, topt) = shared_obj_take_unpack(shared_obj_take<u64>(handle))
+            match move topt {
+                .Some(pair) => {
+                    let (cell, v) = move pair
+                    if tst == STATUS_OK {
+                        if v == 777u64 {
+                            std.sync.Shared.with(writer_ok, { c => c.store(1u64, .Release) })
+                        }
+                        shared_obj_put<u64>(move cell, v + 1u64)
+                    } else {
+                        shared_obj_put<u64>(move cell, v)
+                    }
+                }
+                .None => {}
+            }
+            std.sync.Shared.release_atomic(move writer_ok)
+        })
+    }
+    match wsp {
+        .Ok(th) => threads.push(move th)
+        .Err(se) => {
+            let std.sys.Thread.SpawnError { arg: a, error: _ } = move se
+            let BurstWriterArg { handle: _, writer_ok } = move a
+            std.sync.Shared.release_atomic(move writer_ok)
+            spawn_ok = false
+        }
+    }
+
+    // Give the 2 overflow readers and overlapping writer time to park on `waiters` (w >= 2).
+    let pause = std.sync.Semaphore.new(0u64)
+    let _ = pause.acquire_timeout(1u64, std.time.nanos(5_000_000u64))
+
+    // Release all 8 blocking readers in a burst.
+    if spawn_ok {
+        let _ = std.sync.Shared.with(rel_bar, { b => b.wait() })
+    }
+    for th in move threads {
+        std.sys.Thread.join(move th)
+    }
+
+    let passed = std.sync.Shared.with(ok_cnt, { c => c.load(.Acquire) })
+    let w_passed = std.sync.Shared.with(w_ok, { c => c.load(.Acquire) })
+    std.sync.Shared.release(move in_bar)
+    std.sync.Shared.release(move rel_bar)
+    std.sync.Shared.release(move ov_bar)
+    std.sync.Shared.release_atomic(move ok_cnt)
+    std.sync.Shared.release_atomic(move w_ok)
+    assert spawn_ok
+    assert passed == 10u64
+    assert w_passed == 1u64
+
+    let (tst, topt) = shared_obj_take_unpack(shared_obj_take<u64>(h))
+    assert tst == STATUS_OK
+    match move topt {
+        .Some(pair) => {
+            let (cell, v) = move pair
+            assert v == 778u64
+            shared_obj_put<u64>(move cell, v)
+        }
+        .None => assert false
+    }
+    assert handle_drop_shared_obj<u64>(h) == true
+}
