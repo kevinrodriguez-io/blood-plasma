@@ -271,17 +271,14 @@ jobs:
           blood pkg fetch
           mkdir -p target
           blood bench benches/core/bench_native.blood --samples 5 --warmup-ms 20 --min-ms 20 | tee target/blood_bench.log
-          CROSS_CPU_ARGS=()
-          if [ "${RUNNER_OS}" = "Linux" ]; then
-            CROSS_CPU_ARGS+=(--cross-cpu-max-ratio 4.0 --cross-cpu-spill-ratio 8.0)
-          fi
           bash benches/run_benchmarks.sh \
             --check-regression \
             --check-invariants \
             --baseline "benches/baselines/ci-${{ matrix.os }}.json" \
             --max-ratio 2.5 \
+            --cross-cpu-max-ratio 4.0 \
+            --cross-cpu-spill-ratio 8.0 \
             --strict \
-            ${CROSS_CPU_ARGS[@]+"${CROSS_CPU_ARGS[@]}"} \
             --blood-bench-log target/blood_bench.log
           cat target/bench_results_ci.md >> "$GITHUB_STEP_SUMMARY"
 
