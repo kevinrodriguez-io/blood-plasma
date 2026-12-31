@@ -6,7 +6,6 @@
   <a href="https://github.com/kevinrodriguez-io/blood-plasma/actions/workflows/ci.yml"><img src="https://github.com/kevinrodriguez-io/blood-plasma/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/blood-0.0.26-dc2626" alt="Blood 0.0.26" />
-  <img src="https://img.shields.io/badge/wasm32-45.1%20KiB%20gzip--9-22c55e" alt="WASM32 45.1 KiB gzip-9" />
   <img src="https://img.shields.io/badge/targets-9%20%2B%20WIT-0ea5e9" alt="9 Targets + WIT" />
   <a href="docs/index.md"><img src="https://img.shields.io/badge/docs-guide%20%26%20spec-8b5cf6" alt="Documentation" /></a>
 </p>
