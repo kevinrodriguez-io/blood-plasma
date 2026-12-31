@@ -75,7 +75,7 @@ assert.equal(await mod.fetchQuoteAsync('BTC', 0n), 'QUOTE:BTC@0ms');
 console.log('PASS: Web npm package (.mjs + browser-safe loadDefault)');
 "
 if command -v tsc >/dev/null 2>&1; then
-  tsc --noEmit --target es2022 --module esnext --moduleResolution bundler "$PACK/web/ledger.ts"
+  tsc --noEmit --strict --target es2022 --lib es2022,esnext.disposable,dom --module esnext --moduleResolution bundler "$PACK/web/ledger.ts"
   echo "PASS: Web TypeScript tsc --noEmit"
 else
   note_skip "Web TypeScript tsc --noEmit (tsc not installed)"
