@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & Specs
+    url: https://github.com/kevinrodriguez-io/blood-plasma/blob/main/docs/index.md
+    about: Getting started guides, target references, PWF v1 spec, and CLI docs.
+  - name: Upstream Blood RFC 0001
+    url: https://github.com/kevinrodriguez-io/blood-plasma/blob/main/docs/rfcs/0001-upstream-blood-meta-export.md
+    about: Compiler metadata and @export proposals tracking anomalyco/blood.

@@ -1,0 +1,36 @@
+name: Feature Request
+description: Propose a new binding feature, target improvement, CLI flag, or RFC topic.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to build, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the desired API, annotation, CLI flag, or generated binding behavior.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Annotations / @derive(plasma_rt.*)
+        - Tier 0 / Tier 1 / PWF v1 ABI
+        - Codegen (target backend)
+        - plasma pack / distribution
+        - CLI / plasma check-abi
+        - Upstream Blood compiler ask (RFC 0001)
+        - Docs / examples
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered / context
+      description: Optional notes, links to related issues, or upstream Blood constraints.

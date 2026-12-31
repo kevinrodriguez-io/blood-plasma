@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a bug in plasma CLI, plasma_rt, generated bindings, or packaging.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use private reporting described in [SECURITY.md](../../SECURITY.md).
+  - type: input
+    id: blood-version
+    attributes:
+      label: Blood Plasma & Blood version
+      placeholder: "e.g. main @ 3d271aa, blood 0.0.26"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS, architecture & target toolchain(s)
+      placeholder: "e.g. macOS 15 arm64, Swift 6.0.3, Node 24, wasm-opt 119"
+    validations:
+      required: true
+  - type: dropdown
+    id: targets
+    attributes:
+      label: Affected target(s)
+      multiple: true
+      options:
+        - plasma CLI / parser / IR
+        - plasma_rt runtime / PWF v1 wire
+        - plasma pack
+        - C / C++
+        - Rust
+        - Swift 6 / SwiftUI
+        - Kotlin / Android / Compose / KMP
+        - TypeScript / JS / WASM32 / WIT
+        - Python (ctypes / abi3)
+        - C# (.NET)
+        - Go (cgo / purego)
+        - Docs / CI
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal contract & reproduction steps
+      description: Paste a minimal `.blood` snippet and the exact command(s) to reproduce.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / logs
+      render: text
