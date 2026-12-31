@@ -1308,6 +1308,9 @@ priv fn emit_purego_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObjec
                 w.close("}")
             } else if md.pass_mode != .Wire {
                 w.open("func (lib *${m.mod_pascal}Lib) ${ctor_fn}(${ps}) *${lo.name} {")
+                if purego_has_struct_val(md.pass_mode, md.params, md.ret, false, false) {
+                    w.line("if lib.fn_${md.c_symbol} == nil { panic(\"Blood Plasma purego struct-by-value calls are only supported on darwin; use cgo or Wire mode on \" + runtime.GOOS) }")
+                }
                 emit_purego_svc_setup(mut w, "lib", lm.svcs, true)
                 emit_purego_direct_call(mut w, "lib", md.c_symbol, md.params, lm.svcs, "", md.ret, lo.name)
                 w.close("}")

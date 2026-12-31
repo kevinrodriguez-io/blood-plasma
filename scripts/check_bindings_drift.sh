@@ -27,6 +27,10 @@ fi
     --out "$ROOT/apps/pulse/bindings" --targets "$TARGETS" --wit \
     --blood-out "$ROOT/apps/pulse/core/pulse_plasma_ffi.blood" >/dev/null
 
+"$PLASMA" generate "$ROOT/examples/rich_ffi/rich.blood" \
+    --out "$ROOT/examples/rich_ffi/bindings" --targets "$TARGETS" --wit \
+    --blood-out "$ROOT/examples/rich_ffi/rich_plasma_ffi.blood" >/dev/null
+
 git -C "$ROOT" diff --exit-code -- \
     tests/conformance/bindings \
     fixtures/conformance/conformance_plasma_ffi.blood \
@@ -35,7 +39,9 @@ git -C "$ROOT" diff --exit-code -- \
     examples/ledger/bindings \
     examples/ledger/ledger_plasma_ffi.blood \
     apps/pulse/bindings \
-    apps/pulse/core/pulse_plasma_ffi.blood
+    apps/pulse/core/pulse_plasma_ffi.blood \
+    examples/rich_ffi/bindings \
+    examples/rich_ffi/rich_plasma_ffi.blood
 
 DIRTY_OR_UNTRACKED="$(git -C "$ROOT" status --porcelain -- \
     tests/conformance/bindings \
@@ -45,7 +51,9 @@ DIRTY_OR_UNTRACKED="$(git -C "$ROOT" status --porcelain -- \
     examples/ledger/bindings \
     examples/ledger/ledger_plasma_ffi.blood \
     apps/pulse/bindings \
-    apps/pulse/core/pulse_plasma_ffi.blood)"
+    apps/pulse/core/pulse_plasma_ffi.blood \
+    examples/rich_ffi/bindings \
+    examples/rich_ffi/rich_plasma_ffi.blood)"
 
 if [ -n "$DIRTY_OR_UNTRACKED" ]; then
     echo "FAIL: unexpected untracked or modified generated files detected:" >&2
