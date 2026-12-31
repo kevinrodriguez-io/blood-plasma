@@ -271,18 +271,47 @@ else
 fi
 
 if command -v kotlinc >/dev/null 2>&1; then
-  if [ -f "$PACK/android/maven/ledger-plasma-0.1.0.aar" ]; then
-    unzip -tq "$PACK/android/maven/ledger-plasma-0.1.0.aar"
-    python3 -c "
-import zipfile, io
-with zipfile.ZipFile('$PACK/android/maven/ledger-plasma-0.1.0.aar') as aar:
-    with zipfile.ZipFile(io.BytesIO(aar.read('classes.jar'))) as jar:
-        assert any(n.endswith('.class') for n in jar.namelist()), 'empty classes.jar'
-print('PASS: Android AAR classes.jar bytecode verified')
-"
+  AAR="$PACK/android/maven/ledger-plasma-0.1.0.aar"
+  if [ -f "$AAR" ]; then
+    unzip -tq "$AAR"
+    test -f "${AAR}.sha256"
+    python3 - "$AAR" <<'PY'
+import hashlib, io, pathlib, sys, zipfile
+aar_path = pathlib.Path(sys.argv[1])
+expected_sha = pathlib.Path(f"{aar_path}.sha256").read_text(encoding="utf-8").strip().split()[0]
+actual_sha = hashlib.sha256(aar_path.read_bytes()).hexdigest()
+assert actual_sha == expected_sha, f"AAR sha256 mismatch: {actual_sha} != {expected_sha}"
+with zipfile.ZipFile(aar_path) as aar:
+    names = set(aar.namelist())
+    for req in (
+        "AndroidManifest.xml",
+        "R.txt",
+        "proguard.txt",
+        "classes.jar",
+        "jni/arm64-v8a/libledger_plasma.so",
+        "jni/arm64-v8a/libledger_jni.so",
+    ):
+        assert req in names, f"missing {req} in AAR: {sorted(names)}"
+    with zipfile.ZipFile(io.BytesIO(aar.read("classes.jar"))) as jar:
+        classes = set(jar.namelist())
+        for req_cls in (
+            "blood/ledger/LedgerPlasma.class",
+            "blood/ledger/Ledger.class",
+            "blood/ledger/LedgerKt.class",
+            "META-INF/ledger_plasma.kotlin_module",
+        ):
+            assert req_cls in classes, f"missing {req_cls}: {sorted(classes)[:30]}"
+print("PASS: Android AAR structure, SHA-256 digest, JNI libs, and classes.jar bytecode verified")
+PY
+  elif [ -n "${KOTLINX_COROUTINES_JAR:-}" ]; then
+    echo "FAIL: KOTLINX_COROUTINES_JAR is set ($KOTLINX_COROUTINES_JAR) but $AAR was not produced" >&2
+    exit 1
   else
     note_skip "Android standalone AAR classes.jar (requires KOTLINX_COROUTINES_JAR or Gradle)"
   fi
+elif [ -n "${KOTLINX_COROUTINES_JAR:-}" ]; then
+  echo "FAIL: KOTLINX_COROUTINES_JAR is set ($KOTLINX_COROUTINES_JAR) but kotlinc is not on PATH" >&2
+  exit 1
 else
   note_skip "Android standalone kotlinc AAR bytecode compile (kotlinc not installed)"
 fi

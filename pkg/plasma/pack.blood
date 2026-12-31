@@ -611,7 +611,7 @@ pub fn pack_android(c: Contract, cfg: PackConfig)
         .Some(k) => k
         .None => "kotlinc"
     }
-    let kt_args: Vec<str> = [kt_path.clone(), "-d", classes_jar.clone()]
+    let kt_args: Vec<str> = [kt_path.clone(), "-module-name", "${pfx}_plasma", "-d", classes_jar.clone()]
     if !coroutines_jar.is_empty() {
         kt_args.push("-cp")
         kt_args.push(coroutines_jar.clone())
