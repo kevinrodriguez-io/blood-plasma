@@ -326,7 +326,7 @@ find_package(LedgerPlasma REQUIRED)
 add_executable(app test_cpp.cpp)
 target_link_libraries(app PRIVATE LedgerPlasma::LedgerPlasma)
 EOF
-  cp "$ROOT/examples/ledger/tests/test_cpp.cpp" "$PACK/cpp_consumer/test_cpp.cpp"
+  sed 's|#include "ledger.hpp"|#include <ledger/ledger.hpp>|' "$ROOT/examples/ledger/tests/test_cpp.cpp" > "$PACK/cpp_consumer/test_cpp.cpp"
   cmake -S "$PACK/cpp_consumer" -B "$PACK/cpp_consumer_build" -DCMAKE_PREFIX_PATH="$PACK/cpp_inst"
   cmake --build "$PACK/cpp_consumer_build"
   "$PACK/cpp_consumer_build/app"

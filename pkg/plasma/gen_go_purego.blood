@@ -335,7 +335,11 @@ pub fn gen_go_purego_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
     for lf in m.functions {
         let fld = purego_fn_field(lf.def.c_symbol, lf.is_async, lf.uses_stream_sink)
         let sym = if lf.is_async { "${lf.def.c_symbol}_start" } else if lf.uses_stream_sink { "${lf.def.c_symbol}_subscribe" } else { lf.def.c_symbol.clone() }
-        w.line("purego.RegisterLibFunc(&lib.${fld}, h, \"${sym}\")")
+        if purego_has_struct_val(lf.def.pass_mode, lf.def.params, lf.def.ret, lf.is_async, lf.uses_stream_sink) {
+            w.line("if runtime.GOOS == \"darwin\" { purego.RegisterLibFunc(&lib.${fld}, h, \"${sym}\") }")
+        } else {
+            w.line("purego.RegisterLibFunc(&lib.${fld}, h, \"${sym}\")")
+        }
     }
     for lo in m.objects {
         w.line("purego.RegisterLibFunc(&lib.fn_${lo.drop_sym}, h, \"${lo.drop_sym}\")")
@@ -346,7 +350,11 @@ pub fn gen_go_purego_with_rt_prefix(c: Contract, rt_prefix: str) -> str {
         for lm in lo.methods {
             let fld = purego_fn_field(lm.def.c_symbol, lm.is_async, lm.uses_stream_sink)
             let sym = if lm.is_async { "${lm.def.c_symbol}_start" } else if lm.uses_stream_sink { "${lm.def.c_symbol}_subscribe" } else { lm.def.c_symbol.clone() }
-            w.line("purego.RegisterLibFunc(&lib.${fld}, h, \"${sym}\")")
+            if purego_has_struct_val(lm.def.pass_mode, lm.def.params, lm.def.ret, lm.is_async, lm.uses_stream_sink) {
+                w.line("if runtime.GOOS == \"darwin\" { purego.RegisterLibFunc(&lib.${fld}, h, \"${sym}\") }")
+            } else {
+                w.line("purego.RegisterLibFunc(&lib.${fld}, h, \"${sym}\")")
+            }
         }
     }
     if m.has_services {
@@ -532,6 +540,15 @@ priv fn purego_ffi_scalar(t: TypeRef) -> str {
         .Object => "uint64"
         _ => purego_type(t)
     }
+}
+
+priv fn purego_has_struct_val(mode: PassMode, params: Vec<ParamDef>, ret: TypeRef, is_async: bool, is_stream_sink: bool) -> bool {
+    if is_async || is_stream_sink || mode == .Wire { return false }
+    if ret.kind == .Record { return true }
+    for p in params {
+        if p.ty.kind == .Record { return true }
+    }
+    false
 }
 
 priv fn purego_fn_field(c_sym: str, is_async: bool, is_stream_sink: bool) -> str {
@@ -1048,6 +1065,9 @@ priv fn emit_purego_fn(mut w: CodeWriter, m: LoweredModule, lf: LoweredFn) {
     }
     if f.pass_mode != .Wire {
         w.open("func (lib *${m.mod_pascal}Lib) ${fname}(${ps}) ${rt} {")
+        if purego_has_struct_val(f.pass_mode, f.params, f.ret, false, false) {
+            w.line("if lib.fn_${f.c_symbol} == nil { panic(\"Blood Plasma purego struct-by-value calls are only supported on darwin; use cgo or Wire mode on \" + runtime.GOOS) }")
+        }
         emit_purego_svc_setup(mut w, "lib", lf.svcs, true)
         emit_purego_direct_call(mut w, "lib", f.c_symbol, f.params, lf.svcs, "", f.ret, "")
         w.close("}")
@@ -1321,6 +1341,9 @@ priv fn emit_purego_object(mut w: CodeWriter, m: LoweredModule, lo: LoweredObjec
             let rt = purego_type(md.ret)
             if md.pass_mode != .Wire {
                 w.open("func (o *${lo.name}) ${to_pascal(md.name)}(${ps}) ${rt} {")
+                if purego_has_struct_val(md.pass_mode, md.params, md.ret, false, false) {
+                    w.line("if o.lib.fn_${md.c_symbol} == nil { panic(\"Blood Plasma purego struct-by-value calls are only supported on darwin; use cgo or Wire mode on \" + runtime.GOOS) }")
+                }
                 emit_purego_svc_setup(mut w, "o.lib", lm.svcs, true)
                 emit_purego_direct_call(mut w, "o.lib", md.c_symbol, md.params, lm.svcs, "o.handle.Load()", md.ret, "")
                 w.close("}")
