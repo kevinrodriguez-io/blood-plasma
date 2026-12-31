@@ -2,28 +2,28 @@
 
 ![Blood Plasma cross-language latency chart](chart.svg)
 
-## Primary Run — Darwin `arm64` (`Apple M2 Pro (Virtual)`)
+## Primary Run — Darwin `arm64` (`Apple M1 (Virtual)`)
 
-_Measured on `Apple M2 Pro (Virtual)` (Darwin `arm64`) with `blood 0.0.26 (#26b18274, store vintage #33f2e756)` (`--release` `-O3`), median of **21 timed rounds** (`p95` = 20th/21 sorted round, end-to-end encode + FFI + decode across all runners)._
+_Measured on `Apple M1 (Virtual)` (Darwin `arm64`) with `blood 0.0.26 (#26b18274, store vintage #33f2e756)` (`--release` `-O3`), median of **21 timed rounds** (`p95` = 20th/21 sorted round, end-to-end encode + FFI + decode across all runners)._
 
-**WASM32 Binary Size (`plasma_bench_plasma.wasm`, zero imports):** `128.8 KiB` raw / **`47.9 KiB` gzip-9** (`49,034` bytes)
+**WASM32 Binary Size (`plasma_bench_plasma.wasm`, zero imports):** `122.2 KiB` raw / **`45.1 KiB` gzip-9** (`46,201` bytes)
 
 | Benchmark | C11 (End-to-End) | Rust | Swift 6 | Kotlin/JNI | C# (.NET) | Go (cgo) | Python 3 | Node WASM32 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Tier 0: `add_cents(a, b)` (register i64) | **4.86 ns** | 15.1 ns | 30.9 ns | 25.3 ns | 23.1 ns | 78.0 ns | 753.0 ns | 37.8 ns |
-| Tier 1: `sum_candles` (1,000 `@repr(C)` POD structs) | 996.1 ns | 983.2 ns | 1.88 µs | 3.48 µs | 1.02 µs | 1.10 µs | 431.06 µs | 7.30 µs |
-| Tier 1: `sum_candles` (10,000 `@repr(C)` POD structs) | 10.46 µs | 10.24 µs | 33.16 µs | 31.24 µs | 10.10 µs | 10.28 µs | 4.73 ms | 73.55 µs |
-| Tier 1: `sum_soa_columns` (1,000 `std.SoA` f64 columns) | 967.3 ns | 930.4 ns | 969.5 ns | 3.04 µs | 1.01 µs | 1.11 µs | 134.05 µs | 5.65 µs |
-| Tier 1: `sum_soa_columns` (10,000 `std.SoA` f64 columns) | 10.23 µs | 10.67 µs | 10.42 µs | 30.98 µs | 10.09 µs | 10.16 µs | 1.39 ms | 42.73 µs |
-| Tier 1: `SoaCandleBook.sum_spread` (10,000 in-Blood `std.SoA`) | 10.75 µs | 10.80 µs | 10.44 µs | 10.34 µs | 10.56 µs | 10.71 µs | 11.24 µs | 9.52 µs |
-| Tier 2: `echo_small_str` (16 B string, 4 KiB inline scratch) | 90.8 ns | 201.5 ns | 605.3 ns | 242.7 ns | 318.2 ns | 856.2 ns | 3.16 µs | 1.22 µs |
-| Tier 2: `build_snapshot` (medium struct, 8 tags + `Option`) | 463.1 ns | 610.8 ns | 1.60 µs | 506.7 ns | 1.10 µs | 1.25 µs | 8.16 µs | 2.89 µs |
-| Tier 2: `build_spill_payload` (64 KiB `std.hot` spill + drain) | 38.55 µs | 15.26 µs | 10.80 µs | 26.35 µs | 22.94 µs | 18.25 µs | 26.78 µs | 25.88 µs |
+| Tier 0: `add_cents(a, b)` (register i64) | **5.11 ns** | 15.6 ns | 27.9 ns | 26.2 ns | 30.4 ns | 92.2 ns | 746.6 ns | 44.8 ns |
+| Tier 1: `sum_candles` (1,000 `@repr(C)` POD structs) | 1.23 µs | 1.32 µs | 2.91 µs | 6.33 µs | 1.30 µs | 1.26 µs | 588.57 µs | 10.85 µs |
+| Tier 1: `sum_candles` (10,000 `@repr(C)` POD structs) | 13.01 µs | 12.67 µs | 36.51 µs | 47.75 µs | 13.97 µs | 11.52 µs | 6.02 ms | 147.45 µs |
+| Tier 1: `sum_soa_columns` (1,000 `std.SoA` f64 columns) | 1.15 µs | 1.21 µs | 1.02 µs | 3.64 µs | 1.43 µs | 1.22 µs | 162.75 µs | 8.27 µs |
+| Tier 1: `sum_soa_columns` (10,000 `std.SoA` f64 columns) | 12.41 µs | 12.31 µs | 11.10 µs | 35.73 µs | 13.18 µs | 12.60 µs | 1.67 ms | 75.21 µs |
+| Tier 1: `SoaCandleBook.sum_spread` (10,000 in-Blood `std.SoA`) | 13.39 µs | 13.72 µs | 12.10 µs | 12.68 µs | 14.73 µs | 12.25 µs | 12.07 µs | 10.94 µs |
+| Tier 2: `echo_small_str` (16 B string, 4 KiB inline scratch) | 109.8 ns | 262.8 ns | 568.7 ns | 268.0 ns | 486.2 ns | 923.6 ns | 3.33 µs | 2.05 µs |
+| Tier 2: `build_snapshot` (medium struct, 8 tags + `Option`) | 625.1 ns | 852.9 ns | 2.22 µs | 638.1 ns | 1.52 µs | 1.25 µs | 10.36 µs | 4.63 µs |
+| Tier 2: `build_spill_payload` (64 KiB `std.hot` spill + drain) | 44.75 µs | 20.61 µs | 17.98 µs | 38.18 µs | 48.52 µs | 24.63 µs | 32.03 µs | 35.65 µs |
 
 ### Methodology & 3-Tier Architecture Notes
 
 - **Tier 0 (`Direct`)**: register-passed scalars (`add_cents`) with zero buffer allocation or serialization.
-- **Tier 1 (`Blittable` / `std.SoA`)**: contiguous `@repr(C)` POD struct slices (`sum_candles`), contiguous `std.SoA` f64 column slices (`sum_soa_columns`), and stateful in-Blood `SoaCandleBook` handles (`sum_spread`, 9.52 µs–11.24 µs for 10,000 rows even from Python and Node WASM32 because data stays in Blood memory).
+- **Tier 1 (`Blittable` / `std.SoA`)**: contiguous `@repr(C)` POD struct slices (`sum_candles`), contiguous `std.SoA` f64 column slices (`sum_soa_columns`), and stateful in-Blood `SoaCandleBook` handles (`sum_spread`, 10.94 µs–14.73 µs for 10,000 rows even from Python and Node WASM32 because data stays in Blood memory).
 - **Tier 2 (`PWF v1` Wire)**: every runner performs full end-to-end wire encode, Blood FFI call, and output decode (including allocating & decoding all snapshot fields and 64 KiB `std.hot` spill drains).
 - **Reproduce locally**: `bash benches/run_benchmarks.sh` (JSON in `benches/results.json`, full dual-OS + `p95` report in `benches/RESULTS.md`, chart in `benches/chart.svg`, native in-process Blood baseline via `blood bench benches/core/bench_native.blood`).
 
@@ -31,38 +31,38 @@ _Measured on `Apple M2 Pro (Virtual)` (Darwin `arm64`) with `blood 0.0.26 (#26b1
 
 | Benchmark | C11 (End-to-End) | Rust | Swift 6 | Kotlin/JNI | C# (.NET) | Go (cgo) | Python 3 | Node WASM32 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Tier 0: `add_cents(a, b)` (register i64) | **5.19 ns** | 15.6 ns | 31.8 ns | 26.8 ns | 25.5 ns | 86.7 ns | 763.0 ns | 55.8 ns |
-| Tier 1: `sum_candles` (1,000 `@repr(C)` POD structs) | 1.12 µs | 1.15 µs | 1.92 µs | 8.83 µs | 1.07 µs | 1.12 µs | 451.02 µs | 10.11 µs |
-| Tier 1: `sum_candles` (10,000 `@repr(C)` POD structs) | 10.85 µs | 11.40 µs | 35.24 µs | 41.11 µs | 10.78 µs | 10.53 µs | 5.89 ms | 160.96 µs |
-| Tier 1: `sum_soa_columns` (1,000 `std.SoA` f64 columns) | 1.08 µs | 1.04 µs | 1.01 µs | 3.49 µs | 1.06 µs | 1.11 µs | 144.49 µs | 15.31 µs |
-| Tier 1: `sum_soa_columns` (10,000 `std.SoA` f64 columns) | 10.53 µs | 16.14 µs | 10.99 µs | 34.38 µs | 10.23 µs | 10.42 µs | 1.46 ms | 69.84 µs |
-| Tier 1: `SoaCandleBook.sum_spread` (10,000 in-Blood `std.SoA`) | 11.28 µs | 14.91 µs | 10.98 µs | 10.92 µs | 10.72 µs | 10.94 µs | 11.39 µs | 9.87 µs |
-| Tier 2: `echo_small_str` (16 B string, 4 KiB inline scratch) | 94.0 ns | 250.7 ns | 618.8 ns | 301.9 ns | 418.1 ns | 907.2 ns | 3.21 µs | 1.34 µs |
-| Tier 2: `build_snapshot` (medium struct, 8 tags + `Option`) | 518.0 ns | 653.4 ns | 1.62 µs | 607.0 ns | 1.23 µs | 1.29 µs | 8.31 µs | 3.46 µs |
-| Tier 2: `build_spill_payload` (64 KiB `std.hot` spill + drain) | 42.54 µs | 18.76 µs | 10.89 µs | 39.31 µs | 26.69 µs | 19.61 µs | 27.47 µs | 30.46 µs |
+| Tier 0: `add_cents(a, b)` (register i64) | **8.31 ns** | 20.8 ns | 35.2 ns | 55.3 ns | 46.5 ns | 96.4 ns | 792.1 ns | 94.2 ns |
+| Tier 1: `sum_candles` (1,000 `@repr(C)` POD structs) | 2.02 µs | 1.83 µs | 4.46 µs | 14.81 µs | 1.51 µs | 1.96 µs | 975.13 µs | 22.57 µs |
+| Tier 1: `sum_candles` (10,000 `@repr(C)` POD structs) | 15.21 µs | 19.54 µs | 39.54 µs | 199.34 µs | 16.77 µs | 12.22 µs | 8.69 ms | 218.00 µs |
+| Tier 1: `sum_soa_columns` (1,000 `std.SoA` f64 columns) | 1.53 µs | 1.47 µs | 1.25 µs | 6.12 µs | 1.82 µs | 1.35 µs | 226.98 µs | 14.08 µs |
+| Tier 1: `sum_soa_columns` (10,000 `std.SoA` f64 columns) | 14.14 µs | 14.77 µs | 13.48 µs | 52.19 µs | 17.09 µs | 15.52 µs | 2.21 ms | 105.97 µs |
+| Tier 1: `SoaCandleBook.sum_spread` (10,000 in-Blood `std.SoA`) | 17.84 µs | 17.83 µs | 14.94 µs | 14.46 µs | 19.30 µs | 13.63 µs | 16.10 µs | 13.79 µs |
+| Tier 2: `echo_small_str` (16 B string, 4 KiB inline scratch) | 135.4 ns | 537.6 ns | 894.2 ns | 375.5 ns | 845.8 ns | 1.24 µs | 3.77 µs | 2.59 µs |
+| Tier 2: `build_snapshot` (medium struct, 8 tags + `Option`) | 1.30 µs | 1.24 µs | 4.18 µs | 1.14 µs | 2.34 µs | 1.48 µs | 22.30 µs | 7.00 µs |
+| Tier 2: `build_spill_payload` (64 KiB `std.hot` spill + drain) | 53.24 µs | 28.93 µs | 27.27 µs | 98.42 µs | 76.05 µs | 30.88 µs | 40.74 µs | 48.04 µs |
 
-## Linux Baseline — Linux `x86_64` (`INTEL(R) XEON(R) PLATINUM 8573C`)
+## Linux Baseline — Linux `x86_64` (`AMD EPYC 9V74 80-Core Processor`)
 
-_Measured on `INTEL(R) XEON(R) PLATINUM 8573C` (Linux `x86_64`) with `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` (`--release` `-O3`), median of **21 timed rounds** (`p95` = 20th/21 sorted round, end-to-end encode + FFI + decode across all runners)._
+_Measured on `AMD EPYC 9V74 80-Core Processor` (Linux `x86_64`) with `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` (`--release` `-O3`), median of **21 timed rounds** (`p95` = 20th/21 sorted round, end-to-end encode + FFI + decode across all runners)._
 
-**WASM32 Binary Size (`plasma_bench_plasma.wasm`, zero imports):** `130.7 KiB` raw / **`48.7 KiB` gzip-9** (`49,915` bytes)
+**WASM32 Binary Size (`plasma_bench_plasma.wasm`, zero imports):** `124.0 KiB` raw / **`45.9 KiB` gzip-9** (`47,002` bytes)
 
 | Benchmark | C11 (End-to-End) | Rust | Swift 6 | Kotlin/JNI | C# (.NET) | Go (cgo) | Python 3 | Node WASM32 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Tier 0: `add_cents(a, b)` (register i64) | **7.13 ns** | 12.4 ns | 23.6 ns | 18.0 ns | 32.2 ns | 112.5 ns | 924.5 ns | 52.6 ns |
-| Tier 1: `sum_candles` (1,000 `@repr(C)` POD structs) | 528.1 ns | 535.1 ns | 1.68 µs | 4.09 µs | 620.5 ns | 648.1 ns | 554.51 µs | 7.80 µs |
-| Tier 1: `sum_candles` (10,000 `@repr(C)` POD structs) | 5.58 µs | 5.59 µs | 24.03 µs | 47.88 µs | 5.82 µs | 5.71 µs | 6.33 ms | 56.44 µs |
-| Tier 1: `sum_soa_columns` (1,000 `std.SoA` f64 columns) | 537.8 ns | 541.3 ns | 555.1 ns | 3.94 µs | 633.0 ns | 653.5 ns | 217.06 µs | 4.62 µs |
-| Tier 1: `sum_soa_columns` (10,000 `std.SoA` f64 columns) | 5.60 µs | 5.60 µs | 5.63 µs | 32.63 µs | 5.95 µs | 5.76 µs | 2.21 ms | 34.69 µs |
-| Tier 1: `SoaCandleBook.sum_spread` (10,000 in-Blood `std.SoA`) | 5.79 µs | 5.81 µs | 5.85 µs | 5.85 µs | 6.21 µs | 5.99 µs | 6.69 µs | 5.93 µs |
-| Tier 2: `echo_small_str` (16 B string, 4 KiB inline scratch) | 57.8 ns | 128.1 ns | 416.2 ns | 164.8 ns | 546.1 ns | 1.14 µs | 5.34 µs | 2.27 µs |
-| Tier 2: `build_snapshot` (medium struct, 8 tags + `Option`) | 351.8 ns | 463.6 ns | 1.45 µs | 482.1 ns | 1.17 µs | 1.57 µs | 12.22 µs | 4.22 µs |
-| Tier 2: `build_spill_payload` (64 KiB `std.hot` spill + drain) | 26.23 µs | 10.55 µs | 11.60 µs | 27.13 µs | 47.64 µs | 27.00 µs | 20.65 µs | 17.39 µs |
+| Tier 0: `add_cents(a, b)` (register i64) | **6.67 ns** | 10.9 ns | 18.3 ns | 18.3 ns | 33.7 ns | 81.3 ns | 969.7 ns | 47.9 ns |
+| Tier 1: `sum_candles` (1,000 `@repr(C)` POD structs) | 796.6 ns | 796.1 ns | 1.87 µs | 3.94 µs | 845.0 ns | 896.2 ns | 529.56 µs | 9.43 µs |
+| Tier 1: `sum_candles` (10,000 `@repr(C)` POD structs) | 8.17 µs | 8.17 µs | 18.36 µs | 33.55 µs | 8.21 µs | 8.28 µs | 6.23 ms | 58.05 µs |
+| Tier 1: `sum_soa_columns` (1,000 `std.SoA` f64 columns) | 797.9 ns | 798.2 ns | 802.4 ns | 3.89 µs | 844.7 ns | 892.4 ns | 201.81 µs | 5.34 µs |
+| Tier 1: `sum_soa_columns` (10,000 `std.SoA` f64 columns) | 8.16 µs | 8.17 µs | 8.19 µs | 29.55 µs | 8.22 µs | 8.33 µs | 2.04 ms | 38.00 µs |
+| Tier 1: `SoaCandleBook.sum_spread` (10,000 in-Blood `std.SoA`) | 8.36 µs | 8.37 µs | 8.38 µs | 8.40 µs | 8.40 µs | 8.48 µs | 9.30 µs | 8.42 µs |
+| Tier 2: `echo_small_str` (16 B string, 4 KiB inline scratch) | 55.7 ns | 133.9 ns | 384.9 ns | 148.6 ns | 273.6 ns | 1.02 µs | 4.90 µs | 2.10 µs |
+| Tier 2: `build_snapshot` (medium struct, 8 tags + `Option`) | 321.8 ns | 425.1 ns | 1.37 µs | 441.9 ns | 1.15 µs | 1.35 µs | 11.93 µs | 3.80 µs |
+| Tier 2: `build_spill_payload` (64 KiB `std.hot` spill + drain) | 42.13 µs | 27.15 µs | 9.90 µs | 19.43 µs | 65.66 µs | 27.18 µs | 17.89 µs | 15.94 µs |
 
 ### Methodology & 3-Tier Architecture Notes
 
 - **Tier 0 (`Direct`)**: register-passed scalars (`add_cents`) with zero buffer allocation or serialization.
-- **Tier 1 (`Blittable` / `std.SoA`)**: contiguous `@repr(C)` POD struct slices (`sum_candles`), contiguous `std.SoA` f64 column slices (`sum_soa_columns`), and stateful in-Blood `SoaCandleBook` handles (`sum_spread`, 5.79 µs–6.69 µs for 10,000 rows even from Python and Node WASM32 because data stays in Blood memory).
+- **Tier 1 (`Blittable` / `std.SoA`)**: contiguous `@repr(C)` POD struct slices (`sum_candles`), contiguous `std.SoA` f64 column slices (`sum_soa_columns`), and stateful in-Blood `SoaCandleBook` handles (`sum_spread`, 8.36 µs–9.30 µs for 10,000 rows even from Python and Node WASM32 because data stays in Blood memory).
 - **Tier 2 (`PWF v1` Wire)**: every runner performs full end-to-end wire encode, Blood FFI call, and output decode (including allocating & decoding all snapshot fields and 64 KiB `std.hot` spill drains).
 - **Reproduce locally**: `bash benches/run_benchmarks.sh` (JSON in `benches/results.json`, full dual-OS + `p95` report in `benches/RESULTS.md`, chart in `benches/chart.svg`, native in-process Blood baseline via `blood bench benches/core/bench_native.blood`).
 
@@ -70,15 +70,15 @@ _Measured on `INTEL(R) XEON(R) PLATINUM 8573C` (Linux `x86_64`) with `blood 0.0.
 
 | Benchmark | C11 (End-to-End) | Rust | Swift 6 | Kotlin/JNI | C# (.NET) | Go (cgo) | Python 3 | Node WASM32 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Tier 0: `add_cents(a, b)` (register i64) | **7.31 ns** | 12.6 ns | 24.4 ns | 24.1 ns | 63.4 ns | 115.7 ns | 940.9 ns | 145.4 ns |
-| Tier 1: `sum_candles` (1,000 `@repr(C)` POD structs) | 529.4 ns | 538.1 ns | 1.69 µs | 11.92 µs | 1.02 µs | 682.9 ns | 567.87 µs | 22.48 µs |
-| Tier 1: `sum_candles` (10,000 `@repr(C)` POD structs) | 5.60 µs | 5.63 µs | 25.17 µs | 124.93 µs | 6.19 µs | 5.92 µs | 6.83 ms | 113.28 µs |
-| Tier 1: `sum_soa_columns` (1,000 `std.SoA` f64 columns) | 541.2 ns | 543.4 ns | 559.8 ns | 4.77 µs | 643.0 ns | 698.4 ns | 219.93 µs | 12.12 µs |
-| Tier 1: `sum_soa_columns` (10,000 `std.SoA` f64 columns) | 5.61 µs | 5.61 µs | 5.69 µs | 73.79 µs | 6.01 µs | 6.49 µs | 2.33 ms | 59.21 µs |
-| Tier 1: `SoaCandleBook.sum_spread` (10,000 in-Blood `std.SoA`) | 5.87 µs | 5.83 µs | 5.87 µs | 5.93 µs | 6.27 µs | 6.34 µs | 6.90 µs | 6.49 µs |
-| Tier 2: `echo_small_str` (16 B string, 4 KiB inline scratch) | 58.7 ns | 159.3 ns | 418.4 ns | 604.6 ns | 714.8 ns | 1.39 µs | 5.91 µs | 3.12 µs |
-| Tier 2: `build_snapshot` (medium struct, 8 tags + `Option`) | 357.7 ns | 470.0 ns | 1.45 µs | 1.32 µs | 3.78 µs | 1.90 µs | 13.54 µs | 5.05 µs |
-| Tier 2: `build_spill_payload` (64 KiB `std.hot` spill + drain) | 30.68 µs | 10.68 µs | 11.79 µs | 33.15 µs | 70.01 µs | 30.57 µs | 20.90 µs | 23.36 µs |
+| Tier 0: `add_cents(a, b)` (register i64) | **6.92 ns** | 11.0 ns | 18.3 ns | 20.6 ns | 52.4 ns | 84.1 ns | 976.7 ns | 88.1 ns |
+| Tier 1: `sum_candles` (1,000 `@repr(C)` POD structs) | 799.4 ns | 799.3 ns | 1.87 µs | 13.33 µs | 846.9 ns | 941.2 ns | 556.75 µs | 17.98 µs |
+| Tier 1: `sum_candles` (10,000 `@repr(C)` POD structs) | 8.20 µs | 8.18 µs | 18.45 µs | 97.19 µs | 8.30 µs | 8.31 µs | 6.46 ms | 148.04 µs |
+| Tier 1: `sum_soa_columns` (1,000 `std.SoA` f64 columns) | 799.7 ns | 801.5 ns | 805.8 ns | 4.38 µs | 857.5 ns | 926.7 ns | 202.96 µs | 9.58 µs |
+| Tier 1: `sum_soa_columns` (10,000 `std.SoA` f64 columns) | 8.17 µs | 8.18 µs | 8.21 µs | 31.35 µs | 8.25 µs | 8.57 µs | 2.16 ms | 68.13 µs |
+| Tier 1: `SoaCandleBook.sum_spread` (10,000 in-Blood `std.SoA`) | 8.40 µs | 8.40 µs | 8.41 µs | 8.44 µs | 8.42 µs | 8.76 µs | 9.32 µs | 8.55 µs |
+| Tier 2: `echo_small_str` (16 B string, 4 KiB inline scratch) | 56.5 ns | 135.6 ns | 388.6 ns | 340.2 ns | 342.1 ns | 1.22 µs | 5.87 µs | 2.44 µs |
+| Tier 2: `build_snapshot` (medium struct, 8 tags + `Option`) | 327.9 ns | 433.1 ns | 1.38 µs | 681.8 ns | 1.23 µs | 1.55 µs | 12.14 µs | 4.37 µs |
+| Tier 2: `build_spill_payload` (64 KiB `std.hot` spill + drain) | 42.70 µs | 27.21 µs | 9.96 µs | 20.49 µs | 67.52 µs | 51.01 µs | 18.04 µs | 18.86 µs |
 
 ## Benchmark Gates Enforced in CI
 

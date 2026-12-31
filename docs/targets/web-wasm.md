@@ -8,7 +8,7 @@
 
 - Zero-transpile erasable TypeScript (`.ts`) validated with `tsc --noEmit --strict` in CI, plus browser-safe `.mjs` with no top-level `node:` imports.
 - Zero external WASM imports unless your contract uses `needs { Service }` (`env.plasma_cb_*` imports).
-- Compact binary size: `plasma_bench_plasma.wasm` is `128.8 KiB` raw / **`47.9 KiB` gzip-9**.
+- Compact binary size: `plasma_bench_plasma.wasm` is `122.2 KiB` raw / **`45.1 KiB` gzip-9**.
 - Linear-memory scratch management via instance-scoped `blood_alloc` / `blood_free`, with trap detection via `__blood_last_trap_ptr`.
 - Standard **WIT** (`.wit`) output validated by `wasm-tools component wit` in CI, plus optional WASI Preview 2 component assembly (`--component`).
 - Async functions accept `{ signal?: AbortSignal }`; objects support `Symbol.dispose`.

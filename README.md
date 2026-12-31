@@ -6,7 +6,7 @@
   <a href="https://github.com/kevinrodriguez-io/blood-plasma/actions/workflows/ci.yml"><img src="https://github.com/kevinrodriguez-io/blood-plasma/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/blood-0.0.26-dc2626" alt="Blood 0.0.26" />
-  <img src="https://img.shields.io/badge/wasm32-47.9%20KiB%20gzip--9-22c55e" alt="WASM32 47.9 KiB gzip-9" />
+  <img src="https://img.shields.io/badge/wasm32-45.1%20KiB%20gzip--9-22c55e" alt="WASM32 45.1 KiB gzip-9" />
   <img src="https://img.shields.io/badge/targets-9%20%2B%20WIT-0ea5e9" alt="9 Targets + WIT" />
   <a href="docs/index.md"><img src="https://img.shields.io/badge/docs-guide%20%26%20spec-8b5cf6" alt="Documentation" /></a>
 </p>
@@ -196,26 +196,26 @@ All 9 primary targets and WIT are lowered from one canonical `Contract` IR. Clic
 ![Blood Plasma cross-language FFI latency chart](benches/chart.svg)
 
 <!-- PLASMA_BENCHMARKS_START -->
-_Measured on `Apple M2 Pro (Virtual)` (Darwin `arm64`) with `blood 0.0.26 (#26b18274, store vintage #33f2e756)` (`--release` `-O3`), median of **21 timed rounds** (`p95` = 20th/21 sorted round, end-to-end encode + FFI + decode across all runners)._
+_Measured on `Apple M1 (Virtual)` (Darwin `arm64`) with `blood 0.0.26 (#26b18274, store vintage #33f2e756)` (`--release` `-O3`), median of **21 timed rounds** (`p95` = 20th/21 sorted round, end-to-end encode + FFI + decode across all runners)._
 
-**WASM32 Binary Size (`plasma_bench_plasma.wasm`, zero imports):** `128.8 KiB` raw / **`47.9 KiB` gzip-9** (`49,034` bytes)
+**WASM32 Binary Size (`plasma_bench_plasma.wasm`, zero imports):** `122.2 KiB` raw / **`45.1 KiB` gzip-9** (`46,201` bytes)
 
 | Benchmark | C11 (End-to-End) | Rust | Swift 6 | Kotlin/JNI | C# (.NET) | Go (cgo) | Python 3 | Node WASM32 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Tier 0: `add_cents(a, b)` (register i64) | **4.86 ns** | 15.1 ns | 30.9 ns | 25.3 ns | 23.1 ns | 78.0 ns | 753.0 ns | 37.8 ns |
-| Tier 1: `sum_candles` (1,000 `@repr(C)` POD structs) | 996.1 ns | 983.2 ns | 1.88 µs | 3.48 µs | 1.02 µs | 1.10 µs | 431.06 µs | 7.30 µs |
-| Tier 1: `sum_candles` (10,000 `@repr(C)` POD structs) | 10.46 µs | 10.24 µs | 33.16 µs | 31.24 µs | 10.10 µs | 10.28 µs | 4.73 ms | 73.55 µs |
-| Tier 1: `sum_soa_columns` (1,000 `std.SoA` f64 columns) | 967.3 ns | 930.4 ns | 969.5 ns | 3.04 µs | 1.01 µs | 1.11 µs | 134.05 µs | 5.65 µs |
-| Tier 1: `sum_soa_columns` (10,000 `std.SoA` f64 columns) | 10.23 µs | 10.67 µs | 10.42 µs | 30.98 µs | 10.09 µs | 10.16 µs | 1.39 ms | 42.73 µs |
-| Tier 1: `SoaCandleBook.sum_spread` (10,000 in-Blood `std.SoA`) | 10.75 µs | 10.80 µs | 10.44 µs | 10.34 µs | 10.56 µs | 10.71 µs | 11.24 µs | 9.52 µs |
-| Tier 2: `echo_small_str` (16 B string, 4 KiB inline scratch) | 90.8 ns | 201.5 ns | 605.3 ns | 242.7 ns | 318.2 ns | 856.2 ns | 3.16 µs | 1.22 µs |
-| Tier 2: `build_snapshot` (medium struct, 8 tags + `Option`) | 463.1 ns | 610.8 ns | 1.60 µs | 506.7 ns | 1.10 µs | 1.25 µs | 8.16 µs | 2.89 µs |
-| Tier 2: `build_spill_payload` (64 KiB `std.hot` spill + drain) | 38.55 µs | 15.26 µs | 10.80 µs | 26.35 µs | 22.94 µs | 18.25 µs | 26.78 µs | 25.88 µs |
+| Tier 0: `add_cents(a, b)` (register i64) | **5.11 ns** | 15.6 ns | 27.9 ns | 26.2 ns | 30.4 ns | 92.2 ns | 746.6 ns | 44.8 ns |
+| Tier 1: `sum_candles` (1,000 `@repr(C)` POD structs) | 1.23 µs | 1.32 µs | 2.91 µs | 6.33 µs | 1.30 µs | 1.26 µs | 588.57 µs | 10.85 µs |
+| Tier 1: `sum_candles` (10,000 `@repr(C)` POD structs) | 13.01 µs | 12.67 µs | 36.51 µs | 47.75 µs | 13.97 µs | 11.52 µs | 6.02 ms | 147.45 µs |
+| Tier 1: `sum_soa_columns` (1,000 `std.SoA` f64 columns) | 1.15 µs | 1.21 µs | 1.02 µs | 3.64 µs | 1.43 µs | 1.22 µs | 162.75 µs | 8.27 µs |
+| Tier 1: `sum_soa_columns` (10,000 `std.SoA` f64 columns) | 12.41 µs | 12.31 µs | 11.10 µs | 35.73 µs | 13.18 µs | 12.60 µs | 1.67 ms | 75.21 µs |
+| Tier 1: `SoaCandleBook.sum_spread` (10,000 in-Blood `std.SoA`) | 13.39 µs | 13.72 µs | 12.10 µs | 12.68 µs | 14.73 µs | 12.25 µs | 12.07 µs | 10.94 µs |
+| Tier 2: `echo_small_str` (16 B string, 4 KiB inline scratch) | 109.8 ns | 262.8 ns | 568.7 ns | 268.0 ns | 486.2 ns | 923.6 ns | 3.33 µs | 2.05 µs |
+| Tier 2: `build_snapshot` (medium struct, 8 tags + `Option`) | 625.1 ns | 852.9 ns | 2.22 µs | 638.1 ns | 1.52 µs | 1.25 µs | 10.36 µs | 4.63 µs |
+| Tier 2: `build_spill_payload` (64 KiB `std.hot` spill + drain) | 44.75 µs | 20.61 µs | 17.98 µs | 38.18 µs | 48.52 µs | 24.63 µs | 32.03 µs | 35.65 µs |
 
 ### Methodology & 3-Tier Architecture Notes
 
 - **Tier 0 (`Direct`)**: register-passed scalars (`add_cents`) with zero buffer allocation or serialization.
-- **Tier 1 (`Blittable` / `std.SoA`)**: contiguous `@repr(C)` POD struct slices (`sum_candles`), contiguous `std.SoA` f64 column slices (`sum_soa_columns`), and stateful in-Blood `SoaCandleBook` handles (`sum_spread`, 9.52 µs–11.24 µs for 10,000 rows even from Python and Node WASM32 because data stays in Blood memory).
+- **Tier 1 (`Blittable` / `std.SoA`)**: contiguous `@repr(C)` POD struct slices (`sum_candles`), contiguous `std.SoA` f64 column slices (`sum_soa_columns`), and stateful in-Blood `SoaCandleBook` handles (`sum_spread`, 10.94 µs–14.73 µs for 10,000 rows even from Python and Node WASM32 because data stays in Blood memory).
 - **Tier 2 (`PWF v1` Wire)**: every runner performs full end-to-end wire encode, Blood FFI call, and output decode (including allocating & decoding all snapshot fields and 64 KiB `std.hot` spill drains).
 - **Reproduce locally**: `bash benches/run_benchmarks.sh` (JSON in `benches/results.json`, full dual-OS + `p95` report in `benches/RESULTS.md`, chart in `benches/chart.svg`, native in-process Blood baseline via `blood bench benches/core/bench_native.blood`).
 <!-- PLASMA_BENCHMARKS_END -->
