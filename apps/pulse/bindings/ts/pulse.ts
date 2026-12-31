@@ -553,7 +553,7 @@ export class PulseBoard {
   [Symbol.dispose](): void { this.close(); }
   watch(): bigint { return BigInt.asUintN(64, this.mod._callWasm(() => (this.mod.exports.pulse_pulse_board_watch as (h: bigint) => bigint)(this.handle))); }
   watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.pulse_watch_try_next(watchHandle))); }
-  unwatch(watchHandle: bigint): void { this.mod._callWasm(() => (this.mod.exports.pulse_pulse_board_unwatch as (h: bigint, wh: bigint) => number)(this.handle, watchHandle)); }
+  unwatch(watchHandle: bigint): void { if (!this.mod._retired) this.mod._callWasm(() => (this.mod.exports.pulse_pulse_board_unwatch as (h: bigint, wh: bigint) => number)(this.handle, watchHandle)); }
   /** Tier 0 direct handle read: returns current board revision. */
   revision(): bigint {
     const _m = this.mod;

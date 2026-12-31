@@ -127,14 +127,17 @@ export class BenchCandleSoA {
     this.col_close = col_close;
   }
   get ts() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("BenchCandleSoA has been closed");
     return new BigInt64Array(this.mod.exports.memory.buffer, this.col_ts, this.length);
   }
   get open() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("BenchCandleSoA has been closed");
     return new Float64Array(this.mod.exports.memory.buffer, this.col_open, this.length);
   }
   get close() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("BenchCandleSoA has been closed");
     return new Float64Array(this.mod.exports.memory.buffer, this.col_close, this.length);
   }
@@ -146,7 +149,7 @@ export class BenchCandleSoA {
     };
   }
   dispose() {
-    if (this.handle !== 0n) { this.mod.exports.plasma_bench_bench_candle_soa_drop(this.handle); this.handle = 0n; }
+    if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.plasma_bench_bench_candle_soa_drop(h)); }
   }
 }
 if (typeof Symbol !== "undefined" && Symbol.dispose) { BenchCandleSoA.prototype[Symbol.dispose] = BenchCandleSoA.prototype.dispose; }

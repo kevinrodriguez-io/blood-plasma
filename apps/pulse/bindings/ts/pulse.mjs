@@ -484,7 +484,7 @@ export class PulseBoard {
   close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.pulse_pulse_board_drop(h)); } }
   watch() { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.pulse_pulse_board_watch(this.handle))); }
   watchTryNext(watchHandle) { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.pulse_watch_try_next(watchHandle))); }
-  unwatch(watchHandle) { this.mod._callWasm(() => this.mod.exports.pulse_pulse_board_unwatch(this.handle, watchHandle)); }
+  unwatch(watchHandle) { if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.pulse_pulse_board_unwatch(this.handle, watchHandle)); }
   /** Tier 0 direct handle read: returns current board revision. */
   revision() {
     const _m = this.mod;

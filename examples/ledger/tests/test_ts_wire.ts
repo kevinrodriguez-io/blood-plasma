@@ -285,9 +285,10 @@ const loadTrapMod = () =>
 }
 {
   const tm = await loadTrapMod();
+  const ac = new AbortController();
   await assert.rejects(
     async () => {
-      for await (const _c of tm.streamTicks("__TRAP__", 2, 0n, { capacity: 4 })) {
+      for await (const _c of tm.streamTicks("__TRAP__", 2, 0n, { capacity: 4, signal: ac.signal })) {
         // drains until trap
       }
     },
@@ -296,21 +297,46 @@ const loadTrapMod = () =>
       e.code === 1 &&
       e.trapMessage.includes("integer_overflow"),
   );
+  ac.abort(); // must not crash Node EventTarget or throw unreachable
+}
+// Open stream with active AbortSignal: trap retires instance, abort() & gen.return() stay safe no-ops
+{
+  const tm = await loadTrapMod();
+  const ac = new AbortController();
+  const gen = tm.streamTicks("OPEN", 5, 0n, { capacity: 8, signal: ac.signal });
+  const first = await gen.next();
+  assert.equal(first.done, false);
+  assert.throws(
+    () => tm.addCents(0x7fffffffffffffffn, 1n),
+    (e: unknown) =>
+      e instanceof PlasmaTrapError &&
+      e.code === 1 &&
+      e.trapMessage.includes("integer_overflow"),
+  );
+  ac.abort();
+  assert.equal((await gen.return(undefined)).done, true);
 }
 
-// Mutating service-method trap retires the WASM instance and fails closed on subsequent calls
+// Mutating service-method trap retires the WASM instance; unwatch/close in finally stay safe no-ops
 {
   const tm = await loadTrapMod();
   const doomed = tm.createLedger("DoomedSvc", 100n);
+  const wh = doomed.watch();
   assert.throws(
-    () => doomed.depositAudited(0x7fffffffffffffffn, "ov"),
+    () => {
+      try {
+        doomed.depositAudited(0x7fffffffffffffffn, "ov");
+      } finally {
+        doomed.unwatch(wh);
+        doomed.close();
+      }
+    },
     (e: unknown) =>
       e instanceof PlasmaTrapError &&
       e.code === 1 &&
       e.trapMessage.includes("integer_overflow"),
   );
   assert.throws(() => doomed.noteAt(0n), /retired after trap/);
-  doomed.close();
 }
 
 // 4c. Issue #18 regression: standalone Direct-callback throw must NOT leak _directCbThrown to poison an unrelated object method error

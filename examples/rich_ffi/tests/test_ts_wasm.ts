@@ -250,4 +250,28 @@ assert.throws(
   assert.throws(() => dec_expr(new PlasmaWireReader(dw.finish())), /depth/i);
 }
 
+// 10. Blood 0.0.27+ WASM32 trap retirement: OwnedSlice/SoA views fail closed, close()/using stay safe no-ops
+{
+  const tm = await RichModule.load(wasmBytes);
+  const ramp = tm.makeF64Ramp(4);
+  const parts = tm.makeParticles(4);
+  assert.throws(
+    () => {
+      using scopedRamp = tm.makeF64Ramp(2);
+      using scopedParts = tm.makeParticles(2);
+      try {
+        tm._callWasm(() => (tm.exports.rich_weighted_x_sum as (...a: unknown[]) => number)(0, 2, 0, 1, 0, 2));
+      } finally {
+        assert.throws(() => ramp.view(), /retired after trap/);
+        assert.throws(() => parts.x, /retired after trap/);
+        assert.throws(() => scopedRamp.view(), /retired after trap/);
+        assert.throws(() => scopedParts.x, /retired after trap/);
+        ramp.close();
+        parts.close();
+      }
+    },
+    (e: unknown) => e instanceof Error && e.name === "PlasmaTrapError",
+  );
+}
+
 console.log("PASS: TypeScript WASM32 Issue #6 live test (0 imports, live memory.buffer OwnedSlice & non-scalar std.SoA, Record packing, UUID/Timestamp/depth guards)!");

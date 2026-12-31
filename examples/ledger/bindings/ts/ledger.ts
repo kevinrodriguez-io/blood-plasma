@@ -859,7 +859,7 @@ export class LedgerModule {
     const cap = options?.capacity ?? 64;
     const sub = this.callStreamSubscribe("ledger_stream_ticks_subscribe", w.finish(), cap);
     if (sub === 0n) return;
-    const onAbort = () => { this.exports.ledger_stream_close(sub); };
+    const onAbort = () => { if (!this._retired) this.exports.ledger_stream_close(sub); };
     options?.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       while (true) {
@@ -872,8 +872,10 @@ export class LedgerModule {
       }
     } finally {
       options?.signal?.removeEventListener("abort", onAbort);
-      this.exports.ledger_stream_close(sub);
-      this.exports.ledger_stream_free(sub);
+      if (!this._retired) {
+        this.exports.ledger_stream_close(sub);
+        this.exports.ledger_stream_free(sub);
+      }
     }
   }
 
@@ -903,7 +905,7 @@ export class Ledger {
   [Symbol.dispose](): void { this.close(); }
   watch(): bigint { return BigInt.asUintN(64, this.mod._callWasm(() => (this.mod.exports.ledger_ledger_watch as (h: bigint) => bigint)(this.handle))); }
   watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.ledger_watch_try_next(watchHandle))); }
-  unwatch(watchHandle: bigint): void { this.mod._callWasm(() => (this.mod.exports.ledger_ledger_unwatch as (h: bigint, wh: bigint) => number)(this.handle, watchHandle)); }
+  unwatch(watchHandle: bigint): void { if (!this.mod._retired) this.mod._callWasm(() => (this.mod.exports.ledger_ledger_unwatch as (h: bigint, wh: bigint) => number)(this.handle, watchHandle)); }
   /** Tier 0 direct handle read: returns current balance in cents. */
   balance(): bigint {
     const _m = this.mod;
@@ -987,8 +989,10 @@ export class Ledger {
     } catch (err) {
       if (this.mod._directCbThrown) {
         this.mod._directCbThrown = false;
-        const _pf = this.mod.exports["ledger_ledger_drop_poison"];
-        if (typeof _pf === "function") (_pf as (h: bigint) => void)(this.handle);
+        if (!this.mod._retired) {
+          const _pf = this.mod.exports["ledger_ledger_drop_poison"];
+          if (typeof _pf === "function") (_pf as (h: bigint) => void)(this.handle);
+        }
       }
       throw err;
     } finally {

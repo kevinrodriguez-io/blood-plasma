@@ -165,6 +165,7 @@ export class PlasmaOwnedSlice<A extends ArrayBufferView> {
     this.mod = mod; this.ptr = ptr; this.length = length; this.capacity = capacity; this.handle = handle; this.dropSym = dropSym; this.makeView = makeView;
   }
   view(): A {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("PlasmaOwnedSlice has been closed");
     return this.makeView(this.mod.exports.memory.buffer, this.ptr, this.length);
   }
@@ -173,7 +174,7 @@ export class PlasmaOwnedSlice<A extends ArrayBufferView> {
     return v.slice();
   }
   close(): void {
-    if (this.handle !== 0n) { (this.mod.exports[this.dropSym] as (h: bigint) => number)(this.handle); this.handle = 0n; this.ptr = 0; }
+    if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.ptr = 0; if (!this.mod._retired) this.mod._callWasm(() => (this.mod.exports[this.dropSym] as (h: bigint) => number)(h)); }
   }
   [Symbol.dispose](): void { this.close(); }
 }
@@ -286,16 +287,19 @@ export class ParticleSoA {
   }
   /** X coordinate in meters. */
   get x(): Float64Array {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("ParticleSoA has been closed");
     return new Float64Array(this.mod.exports.memory.buffer, this.col_x, this.length);
   }
   /** Y coordinate in meters. */
   get y(): Float64Array {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("ParticleSoA has been closed");
     return new Float64Array(this.mod.exports.memory.buffer, this.col_y, this.length);
   }
   /** Particle mass in kilograms. */
   get mass(): Float32Array {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("ParticleSoA has been closed");
     return new Float32Array(this.mod.exports.memory.buffer, this.col_mass, this.length);
   }
@@ -307,7 +311,7 @@ export class ParticleSoA {
     };
   }
   close(): void {
-    if (this.handle !== 0n) { (this.mod.exports.rich_particle_soa_drop as (h: bigint) => number)(this.handle); this.handle = 0n; }
+    if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => (this.mod.exports.rich_particle_soa_drop as (h: bigint) => number)(h)); }
   }
   [Symbol.dispose](): void { this.close(); }
 }
@@ -344,16 +348,19 @@ export class EntitySoA {
   }
   /** Entity position vector. */
   get pos(): Uint8Array {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("EntitySoA has been closed");
     return new Uint8Array(this.mod.exports.memory.buffer, this.col_pos, this.length * 16);
   }
   /** Entity severity tag. */
   get severity(): Uint32Array {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("EntitySoA has been closed");
     return new Uint32Array(this.mod.exports.memory.buffer, this.col_severity, this.length);
   }
   /** Entity numeric identifier. */
   get id(): Uint32Array {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("EntitySoA has been closed");
     return new Uint32Array(this.mod.exports.memory.buffer, this.col_id, this.length);
   }
@@ -365,7 +372,7 @@ export class EntitySoA {
     };
   }
   close(): void {
-    if (this.handle !== 0n) { (this.mod.exports.rich_entity_soa_drop as (h: bigint) => number)(this.handle); this.handle = 0n; }
+    if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => (this.mod.exports.rich_entity_soa_drop as (h: bigint) => number)(h)); }
   }
   [Symbol.dispose](): void { this.close(); }
 }
