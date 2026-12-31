@@ -353,8 +353,8 @@ priv fn usage_text() -> str {
 
 priv fn write_out_code(text: str, ok_code: u8) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(text) catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("error writing stdout: ${path}")
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error writing stdout: ${std.text.show(kind)}")
             return 1
         }
     }

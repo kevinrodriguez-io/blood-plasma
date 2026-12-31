@@ -33,6 +33,10 @@ const html = `<!doctype html>
 <script type="module">
 import { LedgerModule, PLASMA_ABI_HASH } from "/ledger.mjs";
 async function run() {
+  const modDefault = await LedgerModule.loadDefault({
+    auditSink: { feeOverride: (a) => a / 20n, onTx: (o, d) => "default:" + o + ":" + d },
+  });
+  if (modDefault.addCents(20n, 22n) !== 42n) throw new Error("loadDefault addCents");
   const mod = await LedgerModule.loadUrl("/ledger_plasma.wasm", {
     auditSink: { feeOverride: (a) => a / 20n, onTx: (o, d) => "browser:" + o + ":" + d },
   });
@@ -82,8 +86,9 @@ const server = createServer((req, res) => {
 
 await new Promise((res) => server.listen(0, "127.0.0.1", res));
 const { port } = server.address();
-const browser = await chromium.launch();
+let browser;
 try {
+  browser = await chromium.launch();
   const page = await browser.newPage();
   const pageErrors = [];
   page.on("pageerror", (e) => pageErrors.push(String(e)));
@@ -94,6 +99,6 @@ try {
   assert.equal(result.ok, true, result.error ?? "unknown browser error");
   console.log("PASS: plasma pack web verified in headless Chromium (Playwright)");
 } finally {
-  await browser.close();
+  await browser?.close();
   server.close();
 }

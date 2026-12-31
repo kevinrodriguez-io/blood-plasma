@@ -168,7 +168,7 @@ pub fn pack_apple(c: Contract, cfg: PackConfig)
         // 4. Assemble `.xcframework` with `xcodebuild -create-xcframework`
         let xcfw_path = std.path.join(out_dir, "${xcfw_name}.xcframework")
         if !cfg.dry_run && fs_exists_ok(xcfw_path) {
-            remove_tree_best_effort(xcfw_path, mut res.warnings)
+            std.sys.Fs.remove_tree(xcfw_path)?
         }
         let xb_args: Vec<str> = ["-create-xcframework"]
         for lib in xcfw_libs {
@@ -212,7 +212,7 @@ pub fn pack_apple(c: Contract, cfg: PackConfig)
             let zip_name = "${xcfw_name}.xcframework.zip"
             let zip_path = std.path.join(out_dir, zip_name)
             if !cfg.dry_run && fs_exists_ok(zip_path) {
-                remove_file_best_effort(zip_path, mut res.warnings)
+                std.sys.Fs.remove(zip_path)?
             }
             match try run_tool("zip", ["-r", "-q", "-y", "-X", zip_name.clone(), "${xcfw_name}.xcframework"], out_dir, [], cfg.dry_run, mut res.commands) {
                 .Ok(_) => {}
@@ -652,7 +652,7 @@ pub fn pack_android(c: Contract, cfg: PackConfig)
     let aar_name = "${artifact}-${ver}.aar"
     let aar_path = std.path.join(maven_dir, aar_name)
     if !cfg.dry_run && fs_exists_ok(aar_path) {
-        remove_file_best_effort(aar_path, mut res.warnings)
+        std.sys.Fs.remove(aar_path)?
     }
     let sorted_aar_entries = sort_str_vec(aar_entries)
     normalize_staged_mtimes(aar_stage, sorted_aar_entries, cfg.dry_run, mut res.warnings)
@@ -1052,7 +1052,7 @@ pub fn pack_python(c: Contract, cfg: PackConfig)
         zip_entries.push("${dist_info_name}/RECORD")
 
         if !cfg.dry_run && fs_exists_ok(whl_path) {
-            remove_file_best_effort(whl_path, mut res.warnings)
+            std.sys.Fs.remove(whl_path)?
         }
         normalize_staged_mtimes(whl_stage, zip_entries, cfg.dry_run, mut res.warnings)
         let zip_args = build_deterministic_zip_args("../dist/${whl_name}", zip_entries)
@@ -1273,7 +1273,7 @@ pub fn pack_csharp(c: Contract, cfg: PackConfig)
                 }
 
                 if !cfg.dry_run && fs_exists_ok(nupkg_path) {
-                    remove_file_best_effort(nupkg_path, mut res.warnings)
+                    std.sys.Fs.remove(nupkg_path)?
                 }
                 let sorted_entries = sort_str_vec(entries)
                 normalize_staged_mtimes(nupkg_stage, sorted_entries, cfg.dry_run, mut res.warnings)
@@ -1768,14 +1768,14 @@ pub fn detect_python_platform_tag(dry_run: bool, mut log_cmds: Vec<str>) -> str 
 priv fn remove_tree_best_effort(path: str, mut warnings: Vec<str>) needs { std.sys.Fs } {
     if !fs_exists_ok(path) { return }
     std.sys.Fs.remove_tree(path) catch {
-        std.sys.IoError { .. } => warnings.push("cleanup failed for directory ${path}")
+        std.sys.IoError { kind, .. } => warnings.push("cleanup failed for directory ${path}: ${std.text.show(kind)}")
     }
 }
 
 priv fn remove_file_best_effort(path: str, mut warnings: Vec<str>) needs { std.sys.Fs } {
     if !fs_exists_ok(path) { return }
     std.sys.Fs.remove(path) catch {
-        std.sys.IoError { .. } => warnings.push("cleanup failed for file ${path}")
+        std.sys.IoError { kind, .. } => warnings.push("cleanup failed for file ${path}: ${std.text.show(kind)}")
     }
 }
 
