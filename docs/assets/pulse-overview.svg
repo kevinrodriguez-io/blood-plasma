@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 320" width="1000" height="320" role="img" aria-labelledby="bp-pulse-title bp-pulse-desc">
+  <title id="bp-pulse-title">Pulse: 5 Runtimes, 1 Shared Blood Core</title>
+  <desc id="bp-pulse-desc">Architecture overview showing pulse_core powering a Node.js WASM server, Browser WASM client, Swift 6 SwiftUI view, Kotlin Compose JNI client, and Rust native worker.</desc>
+  <defs>
+    <linearGradient id="pl-core" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#dc2626" />
+      <stop offset="100%" stop-color="#7f1d1d" />
+    </linearGradient>
+    <marker id="pl-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1 L10 5 L0 9 Z" fill="#64748b" />
+    </marker>
+  </defs>
+  <style>
+    :root { --bg: #ffffff; --panel: #f8fafc; --border: #cbd5e1; --fg: #0f172a; --sub: #64748b; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #0d1117; --panel: #161b22; --border: #30363d; --fg: #e6edf3; --sub: #8b949e; } }
+    text { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .bg { fill: var(--bg); }
+    .card { fill: var(--panel); stroke: var(--border); stroke-width: 1.25; }
+    .fg { fill: var(--fg); }
+    .sub { fill: var(--sub); }
+    .edge { stroke: #64748b; stroke-width: 1.6; fill: none; marker-end: url(#pl-arr); }
+  </style>
+
+  <rect class="bg" x="0" y="0" width="1000" height="320" rx="14" />
+  <text class="fg" x="28" y="34" font-size="16" font-weight="700">Pulse Proof of Fire · 5 Runtimes, 1 Shared Blood Core</text>
+  <text class="sub" x="28" y="54" font-size="12">Architectural overview of apps/pulse/ — every runtime shares identical types, validation, errors, and ABI hash from core/pulse.blood.</text>
+
+  <!-- Central Blood core -->
+  <rect x="378" y="106" width="244" height="148" rx="14" fill="url(#pl-core)" />
+  <text x="500" y="140" text-anchor="middle" font-size="17" font-weight="800" fill="#ffffff">pulse_core</text>
+  <text x="500" y="161" text-anchor="middle" class="mono" font-size="11" fill="#fecaca">apps/pulse/core/pulse.blood</text>
+  <line x1="406" y1="176" x2="594" y2="176" stroke="#ffffff" stroke-opacity="0.25" />
+  <text x="500" y="198" text-anchor="middle" class="mono" font-size="10.5" fill="#fee2e2">PulseBoard (@Observable)</text>
+  <text x="500" y="216" text-anchor="middle" class="mono" font-size="10.5" fill="#fee2e2">MetricSample · PulseError</text>
+  <text x="500" y="236" text-anchor="middle" font-size="10" fill="#fecaca">cdylib (native)  +  pulse_plasma.wasm</text>
+
+  <!-- Connectors -->
+  <path class="edge" d="M378 142 L292 118" />
+  <path class="edge" d="M378 214 L292 238" />
+  <path class="edge" d="M622 130 L708 106" />
+  <line class="edge" x1="622" y1="180" x2="708" y2="180" />
+  <path class="edge" d="M622 230 L708 254" />
+
+  <!-- Left 1: Node.js WASM server -->
+  <rect class="card" x="32" y="80" width="256" height="74" rx="10" />
+  <rect x="32" y="80" width="6" height="74" rx="3" fill="#22c55e" />
+  <text class="fg" x="50" y="106" font-size="13" font-weight="700">1. Node.js WASM Server</text>
+  <text class="mono sub" x="50" y="125" font-size="10.5">server/server.ts · pulse_plasma.wasm</text>
+  <text class="sub" x="50" y="142" font-size="10.5">Shared board state &amp; SSE live updates</text>
+
+  <!-- Left 2: Browser WASM client -->
+  <rect class="card" x="32" y="200" width="256" height="74" rx="10" />
+  <rect x="32" y="200" width="6" height="74" rx="3" fill="#eab308" />
+  <text class="fg" x="50" y="226" font-size="13" font-weight="700">2. Browser WASM Client</text>
+  <text class="mono sub" x="50" y="245" font-size="10.5">web/index.html · pulse.mjs</text>
+  <text class="sub" x="50" y="262" font-size="10.5">Zero-bundler live validation &amp; Tier 1 bench</text>
+
+  <!-- Right 3: Swift 6 / SwiftUI -->
+  <rect class="card" x="712" y="72" width="256" height="68" rx="10" />
+  <rect x="712" y="72" width="6" height="68" rx="3" fill="#fb7185" />
+  <text class="fg" x="730" y="96" font-size="13" font-weight="700">3. Swift 6 + SwiftUI</text>
+  <text class="mono sub" x="730" y="114" font-size="10.5">PulseSwiftUIView.swift · C ABI</text>
+  <text class="sub" x="730" y="130" font-size="10">@Observable @MainActor PulseBoardStore</text>
+
+  <!-- Right 4: Kotlin / Compose -->
+  <rect class="card" x="712" y="148" width="256" height="68" rx="10" />
+  <rect x="712" y="148" width="6" height="68" rx="3" fill="#8b5cf6" />
+  <text class="fg" x="730" y="172" font-size="13" font-weight="700">4. Kotlin / Compose + JNI</text>
+  <text class="mono sub" x="730" y="190" font-size="10.5">PulseComposeScreen.kt · pulse_jni.c</text>
+  <text class="sub" x="730" y="206" font-size="10.5">Sealed PulseError + PulseBoardStore</text>
+
+  <!-- Right 5: Rust native worker -->
+  <rect class="card" x="712" y="224" width="256" height="68" rx="10" />
+  <rect x="712" y="224" width="6" height="68" rx="3" fill="#f97316" />
+  <text class="fg" x="730" y="248" font-size="13" font-weight="700">5. Rust Native Worker</text>
+  <text class="mono sub" x="730" y="266" font-size="10.5">rust-worker/main.rs · libpulse_plasma</text>
+  <text class="sub" x="730" y="282" font-size="10.5">Claims &amp; completes tasks over FFI</text>
+</svg>

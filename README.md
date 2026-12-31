@@ -1,246 +1,199 @@
-# Blood Plasma (`blood-plasma`)
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Blood Plasma — Write your core once in Blood. Ship native SDKs to 9 languages and WebAssembly." width="100%" />
+</p>
 
-A **self-hosted Pure Blood** multi-language FFI bindings generator and native ecosystem packager for the [Blood](https://github.com/anomalyco/blood) ecosystem. It uses a BoltFFI-inspired **3-tier zero-copy ABI**, fixes UniFFI's drift and serialization bottlenecks, emits **zero `std.Unsafe`** in Blood FFI glue, and ships **Swift 6 / SwiftUI**, **Kotlin / Android / Compose / KMP**, and **WebAssembly** as first-class targets.
+<p align="center">
+  <a href="https://github.com/kevinrodriguez-io/blood-plasma/actions/workflows/ci.yml"><img src="https://github.com/kevinrodriguez-io/blood-plasma/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/blood-0.0.26-dc2626" alt="Blood 0.0.26" />
+  <img src="https://img.shields.io/badge/wasm32-47.9%20KiB%20gzip--9-22c55e" alt="WASM32 47.9 KiB gzip-9" />
+  <img src="https://img.shields.io/badge/targets-9%20%2B%20WIT-0ea5e9" alt="9 Targets + WIT" />
+  <a href="docs/index.md"><img src="https://img.shields.io/badge/docs-guide%20%26%20spec-8b5cf6" alt="Documentation" /></a>
+</p>
 
-**Jump to:** [For Humans](#for-humans) · [Quickstart](#quickstart) · [CLI Reference](#cli-reference) · [For Agents](#for-agents) · [Benchmarks](#benchmarks) · [Glossary](#glossary)
+<p align="center">
+  <strong><a href="#quickstart">Quickstart</a></strong> ·
+  <strong><a href="#one-contract-native-everywhere">Showcase</a></strong> ·
+  <strong><a href="#targets">Targets</a></strong> ·
+  <strong><a href="#benchmarks">Benchmarks</a></strong> ·
+  <strong><a href="docs/index.md">Docs</a></strong> ·
+  <strong><a href="CONTRIBUTING.md">Contributing</a></strong> ·
+  <strong><a href="AGENTS.md">Agents</a></strong>
+</p>
+
+A self-hosted Pure Blood multi-language FFI bindings generator and native ecosystem packager for [Blood](https://github.com/anomalyco/blood). Built around a BoltFFI-inspired **3-tier zero-copy ABI**, with a **zero-`std.Unsafe` runtime** (`pkg/plasma_rt`), first-class **Swift 6 / SwiftUI**, **Kotlin / Android / Compose / KMP**, and **WebAssembly**, and CI-diffable IR + WIT contracts.
+
+---
+
+## One Contract, Native Everywhere
+
+Annotate your Blood types and functions with native `@derive(plasma_rt.*)` traits. No `.udl` files and no comment macros—typos, private fields, and borrowing fields fail `blood check` immediately, and doc comments + refinement predicates (`where self > 0 && self <= 65535`) propagate to every target language.
+
+```blood
+@repr(C) @derive(Copy, Eq, Show, plasma_rt.Data)
+pub struct Candle { pub ts: i64, pub open: f64, pub close: f64 }
+
+@derive(Copy, Eq, Show, plasma_rt.Error)
+pub enum LedgerError { InsufficientFunds { available: i64, requested: i64 }, InvalidAmount }
+
+@derive(plasma_rt.Object) @plasma_rt.Object(observable: true)
+pub struct Ledger { priv owner: str, priv balance_cents: i64, priv notes: Vec<str> }
+
+@derive(plasma_rt.Export)
+pub fn sum_candles(candles: [Candle]) -> f64 { /* zero-copy slice */ }
+
+@derive(plasma_rt.Export)
+pub fn Ledger.withdraw(mut l: Ledger, amount: i64, memo: str) -> i64 fails { LedgerError } { /* ... */ }
+```
+
+Then call the generated bindings idiomatically from any host runtime (excerpts from [examples/ledger/](examples/ledger/README.md)):
+
+<details open>
+<summary><strong>Swift 6 / SwiftUI</strong> — typed <code>throws(LedgerError)</code>, zero-copy <code>[Candle]</code>, <code>@Observable</code> stores</summary>
+
+```swift
+try LedgerPlasma.verifyABI()
+let total = sumCandles(candles: [Candle(ts: 1, open: 10.0, close: 12.5)])
+let ledger = try Ledger(owner: "Alice", initialCents: 1000)
+let balance = try ledger.deposit(amount: 500, memo: "payroll")
+```
+</details>
+
+<details>
+<summary><strong>Kotlin / Android / Compose / KMP</strong> — sealed exceptions, <code>AutoCloseable</code>, JNI + Panama FFM</summary>
+
+```kotlin
+val total = sumCandles(listOf(Candle(ts = 1, open = 10.0, close = 12.5)))
+Ledger.create("Alice", 1000).use { ledger ->
+    val balance = ledger.deposit(amount = 500, memo = "payroll")
+}
+```
+</details>
+
+<details>
+<summary><strong>TypeScript / WebAssembly</strong> — zero-transpile erasable <code>.ts</code>, browser <code>.mjs</code>, zero imports unless Service</summary>
+
+```ts
+const mod = await LedgerModule.load(wasmBytes, { auditSink });
+const total = mod.sumCandles([{ ts: 1n, open: 10.0, close: 12.5 }]);
+const acct = mod.createLedger("Grace", 1000n);
+const balance = acct.deposit(500n, "payroll");
+```
+</details>
+
+<details>
+<summary><strong>Python 3.11+</strong> — CPython <code>abi3</code> wheel (or zero-dep <code>ctypes</code>), <code>.pyi</code> stubs, <code>with</code> handles</summary>
+
+```python
+with lib.create_ledger("Dave", 1000) as acct:
+    total = lib.sum_candles([Candle(ts=1, open=10.0, close=12.5)])
+    balance = acct.deposit(500, "payroll")
+```
+</details>
+
+<details>
+<summary><strong>Rust</strong> — <code>#[repr(C)]</code> + <code>offset_of!</code> asserts, <code>Result&lt;T, E&gt;</code>, <code>Drop</code>, <code>Send + Sync</code></summary>
+
+```rust
+ledger_plasma::verify_abi()?;
+let mut acct = ledger_plasma::Ledger::new("Alice", 1000)?;
+let balance = acct.deposit(500, "payroll")?;
+```
+</details>
+
+See the full 5-runtime showcase in **[Pulse (`apps/pulse/`)](apps/pulse/README.md)**: one Blood core driving a Node.js WASM server, browser WASM client, Swift 6 / SwiftUI view, Kotlin / Compose view model, and Rust native worker.
+
+![Pulse 5-runtime architecture overview](docs/assets/pulse-overview.svg)
 
 ---
 
 ## Why Blood Plasma
 
-| UniFFI Limitation | Blood Plasma Design |
+| Challenge in Existing FFI Tools | Blood Plasma Approach |
 |---|---|
-| Separate `.udl` files drift from source; proc-macros hide contracts in opaque binary blobs | **Blood source is truth** via native `@derive(plasma_rt.*)` traits, emitting human-readable, CI-diffable `.plasma.ir.json` + standard **WIT** (`.wit`) |
-| Serializes everything through `RustBuffer` + global handle-map mutex contention | **3-Tier ABI**: Tier 0 register scalars, Tier 1 zero-copy `@repr(C)` POD structs & `[T]` / `std.SoA` slices, Tier 2 compact little-endian `PWF v1` wire format + 4 KiB inline scratch / `std.hot` spill dual path |
-| Requires `unsafe` pointer glue in exported crates | **Zero `std.Unsafe`** in `pkg/plasma_rt/` and generated Blood FFI scaffolding — cross-thread handles, spill buffers, async jobs, and streams use Blood's built-in `std.hot` + `std.sync` |
-| Weak cross-FFI error & callback ergonomics | Maps Blood's **`fails { E }`** to Swift 6 typed `throws(E)`, Kotlin `sealed` exceptions, Rust `Result<T, E>`, Go `(T, error)`, and **`needs { Service }`** to native `@repr(C)` vtables / `wasm32` host imports |
-| Manual mobile UI & packaging boilerplate | Generates **SwiftUI `@Observable @MainActor` stores**, **Kotlin Compose reactive stores**, and ready-to-ship XCFramework, npm/WASM, AAR, KMP, Python `abi3` wheel, Cargo, Go, NuGet, and CMake packages via `plasma pack` |
+| Separate `.udl` files drift from source; proc-macros hide contracts in binary blobs | **Blood source is truth** via `@derive(plasma_rt.*)`, emitting CI-diffable `.plasma.ir.json` and standard **WIT** (`.wit`) |
+| Everything serializes through a byte buffer + global handle mutex | **3-Tier ABI**: Tier 0 register scalars · Tier 1 zero-copy `@repr(C)` POD & `std.SoA` slices · Tier 2 compact little-endian `PWF v1` + 4 KiB inline scratch / `std.hot` spill |
+| `unsafe` pointer glue scattered through exported runtime crates | **Zero `std.Unsafe`** in `pkg/plasma_rt/` and all data/object/async/stream glue (emitted only inside generated `layer S.Foreign` blocks where `extern service` dispatch requires it) |
+| Weak typed errors and host callbacks across FFI | Maps `fails { E }` to Swift 6 `throws(E)`, Kotlin `sealed` exceptions, Rust `Result<T, E>`, Go `(T, error)`, and `needs { Service }` to `@repr(C)` vtables / WASM imports |
+| Hand-rolled mobile UI stores and packaging scripts | Generates **SwiftUI `@Observable @MainActor`** & **Compose** stores plus XCFramework, npm/WASM, AAR, KMP, `abi3` wheel, Cargo, Go, NuGet, and CMake via `plasma pack` |
 
-## How It Works
+![Blood Plasma self-hosted pipeline and 3-tier ABI](docs/assets/architecture.svg)
 
-```mermaid
-flowchart LR
-    Src["Blood Source\n(@derive(plasma_rt.*))"] --> CLI["plasma CLI\n(Pure Blood)"]
-    CLI --> IR[".plasma.ir.json\n(+ check-abi diff)"]
-    CLI --> WIT["WIT (.wit)"]
-    CLI --> Glue["*_plasma_ffi.blood\n(zero std.Unsafe)"]
-    CLI --> Bind["9 Target Bindings\n(+ Panama, abi3, purego, KMP)"]
-    Glue --> Native["Native cdylib / staticlib\n(+ --rt-prefix isolation)"]
-    Glue --> Wasm["wasm32-unknown-unknown\n(zero-import unless Service)"]
-    Native --> Pack["plasma pack\n(XCFramework, AAR, whl, nupkg, ...)"]
-    Wasm --> Pack
-```
-
-No `.udl` files and no comment hacks — Blood Plasma uses Blood's native `std.meta` `@deriver(...)` traits so typos, invalid options, and forbidden `priv`/borrowing fields fail `blood check` immediately:
-
-```blood
-@repr(C) @derive(Copy, Eq, Show, plasma_rt.Data)
-pub struct MetricSample {
-    pub ts_ms: i64
-    pub latency_us: f64
-    pub load: f64
-}
-
-@derive(Copy, Eq, Show, plasma_rt.Error)
-pub enum PulseError {
-    EmptyTitle
-    TaskNotFound { id: u64 }
-}
-
-@derive(plasma_rt.Service)
-pub service AuditSink {
-    fn fee_override(amount_cents: i64) -> i64
-    fn on_tx(owner: str, delta_cents: i64) -> str fails { PulseError }
-}
-
-@derive(plasma_rt.Object)
-@plasma_rt.Object(observable: true)
-pub struct PulseBoard { /* ... */ }
-
-@derive(plasma_rt.Export)
-pub fn summarize_samples(samples: [MetricSample]) -> f64 { /* ... */ }
-
-@derive(plasma_rt.Async)
-pub fn fetch_quote_async(symbol: str, delay_ms: u64) -> str needs { std.tasks.Tasks } fails { PulseError, std.tasks.Cancelled } { /* ... */ }
-
-@derive(plasma_rt.Stream)
-pub fn stream_ticks(symbol: str, count: u32, interval_ms: u64, sink: plasma_rt.StreamSink<MetricSample>) needs { std.tasks.Tasks } { /* ... */ }
-```
-
-> **Note on runtime:** `pkg/plasma_rt` is **not** a separate daemon, VM, or dynamically loaded `.so`/`.dll`. It is statically compiled Pure Blood with zero external dependencies (the benchmark `wasm32` artifact is `128.8 KiB` raw / `47.9 KiB` gzip-9 with zero imports).
+> `pkg/plasma_rt` is **not** a daemon, VM, or separate `.so`/`.dll`—it compiles statically into your Pure Blood artifact with zero external dependencies.
 
 ---
 
-## For Humans
+## Quickstart
 
-### Quickstart
+Requires **Blood `0.0.26`** (pinned in CI; see [ci_install_blood.sh](scripts/ci_install_blood.sh)). For `wasm32`, install matched LLVM `clang` + `lld` (`wasm-ld`)—details in [Installation](docs/getting-started/installation.md).
 
-Requires Blood (`0.0.26` pinned in CI; see [scripts/ci_install_blood.sh](scripts/ci_install_blood.sh)). For `wasm32` builds, install matched LLVM `clang` + `lld` (`wasm-ld`) — [scripts/build_wasm.sh](scripts/build_wasm.sh) auto-discovers Homebrew LLVM on macOS and `clang-18`/`wasm-ld-18` on Linux without changing your default native compiler.
+### Use Blood Plasma in your own Blood package
+
+1. Add `plasma_rt` and export glob patterns in `package.blood`:
+   ```blood
+   Package {
+       name: "my_core"
+       version: "0.1.0"
+       deps: [ Dep { name: "plasma_rt" } ]
+       ffi: Ffi { symbols: ["my_core_*", "plasma_*", "@indirect"] }
+   }
+   ```
+2. Annotate structs, errors, objects, and functions with `@derive(plasma_rt.*)` and run `blood check`.
+3. Generate bindings + Blood glue and package native artifacts:
+   ```sh
+   plasma generate src/lib.blood --out bindings --targets all --wit --blood-out src/my_core_plasma_ffi.blood
+   plasma pack apple . --out dist/apple --zip
+   plasma pack web . --out dist/web
+   ```
+Follow the step-by-step **[First Library Tutorial](docs/getting-started/first-library.md)** for a complete Swift + Web walkthrough.
+
+### Explore and verify this repository
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# 1. Fetch deps, check, lint, and test the entire Pure Blood workspace
+# 1. Fetch, typecheck, lint, test, and build the self-hosted CLI
 blood pkg fetch && blood check && blood lint && blood test
-
-# 2. Build the self-hosted Pure Blood `plasma` CLI
 blood build plasma.cli.main -o target/plasma
 
-# 3. Inspect a Blood contract or check for breaking ABI changes
+# 2. Inspect a contract and run the ABI compatibility checker
 ./target/plasma inspect examples/ledger/ledger.blood
-./target/plasma check-abi old.plasma.ir.json new.plasma.ir.json
+./target/plasma check-abi examples/ledger/bindings/ledger.plasma.ir.json examples/ledger/bindings/ledger.plasma.ir.json
 
-# 4. Build Ledger native dylib & run the 8-language live integration suite
+# 3. Build Ledger (native + wasm32) and run the 8-language integration suite
 blood build ledger --emit cdylib -o target/libledger_plasma.dylib   # .so on Linux
+bash scripts/build_wasm.sh ledger target/ledger_plasma.wasm
 sh scripts/verify_all.sh
 
-# 5. Build Pulse native dylib + wasm32 & run the 5-runtime Proof of Fire
+# 4. Run Pulse (5 runtimes, 1 Blood core) or package all platforms
 blood build pulse_core --emit cdylib -o target/libpulse_plasma.dylib
 bash scripts/build_wasm.sh pulse_core target/pulse_plasma.wasm
 sh apps/pulse/run_proof_of_fire.sh
-
-# 6. One-command native ecosystem packaging (`plasma pack`)
-./target/plasma pack apple examples/ledger --out dist/apple --zip
-./target/plasma pack web examples/ledger --out dist/web
-./target/plasma pack android examples/ledger --out dist/android
-./target/plasma pack kmp examples/ledger --out dist/kmp
-./target/plasma pack python examples/ledger --out dist/python      # abi3 wheel (or --ctypes)
-./target/plasma pack rust examples/ledger --out dist/rust
-./target/plasma pack go examples/ledger --out dist/go              # or add --purego for CGO_ENABLED=0
-./target/plasma pack csharp examples/ledger --out dist/csharp
-./target/plasma pack cpp examples/ledger --out dist/cpp
 sh scripts/verify_pack.sh
 ```
 
-### Target Matrix
-
-All 9 primary targets are generated from a single finalized `Contract` IR (`pkg/plasma/ir.blood` → `pkg/plasma/lower.blood`):
-
-| Target | Generator(s) | Key Features |
-|---|---|---|
-| **Swift / SwiftUI** (Tier 1) | [gen_swift.blood](pkg/plasma/gen_swift.blood) | Direct C ABI (`module.modulemap`), Swift 6 `Sendable` & typed `throws(E)`, `@Observable @MainActor` stores, `AsyncStream<T>`, XCFramework `Package.swift` |
-| **Kotlin / Android / Compose / KMP** (Tier 1) | [gen_kotlin.blood](pkg/plasma/gen_kotlin.blood), [gen_panama.blood](pkg/plasma/gen_panama.blood) | Immutable `data class` & `sealed` errors, `AutoCloseable`, Compose `Store`, zero-JNA generated JNI C bridge (`*_jni.c`), optional JDK 22+ **Panama FFM** zero-C-glue JVM backend, KMP `commonMain`/`androidMain`/`jvmMain`/`iosMain` scaffolding |
-| **TypeScript / JS (WASM)** (Tier 1) | [gen_ts.blood](pkg/plasma/gen_ts.blood), [wit.blood](pkg/plasma/wit.blood) | Zero-transpile erasable `.ts`, `.d.ts`, zero-bundler browser `.mjs`, `wasm32` linear memory (`blood_alloc`/`blood_free`), `Symbol.dispose`, `.wit`, optional WASI Preview 2 component (`--component`) |
-| **Python** | [gen_python.blood](pkg/plasma/gen_python.blood), [gen_python_abi3.blood](pkg/plasma/gen_python_abi3.blood) | Zero-dependency `ctypes` + CPython **`abi3`** C-extension (`--backend abi3`, default in `plasma pack`), PEP 484 / `.pyi` stubs (mypy-checked in CI), `@dataclass(frozen=True, slots=True)`, zero-copy `_C_*` / `memoryview`, `with` context managers |
-| **Rust** | [gen_rust.blood](pkg/plasma/gen_rust.blood) | `#[repr(C)]` PODs + `offset_of!` asserts, zero-copy `&[T]`, `Result<T, E>`, `Future` / streams, RAII `Drop`, `Send + Sync`, Cargo crate + `build.rs` |
-| **C (C11/C23)** | [gen_c.blood](pkg/plasma/gen_c.blood) | Clean `.h` ABI header with `_Static_assert` layout proofs + Clang `module.modulemap` |
-| **C++ (C++20/23)** | [gen_cpp.blood](pkg/plasma/gen_cpp.blood) | Header-only wrapper, `std::span`, `std::string_view`, move-only RAII handles, CMake `find_package` config |
-| **C# (.NET 9+)** | [gen_csharp.blood](pkg/plasma/gen_csharp.blood) | Source-generated `[LibraryImport]`, `readonly record struct`, `ReadOnlySpan<T>`, `stackalloc`, `IDisposable`, NuGet `.nupkg` (tested on .NET 10 in CI) |
-| **Go** | [gen_go.blood](pkg/plasma/gen_go.blood), [gen_go_purego.blood](pkg/plasma/gen_go_purego.blood) | Thin `cgo` + optional cgo-free **`purego`** (`CGO_ENABLED=0`), `(T, error)` idioms, `io.Closer`, zero-copy slice pointers |
-
-### CLI Reference
-
-Built from [pkg/plasma/main.blood](pkg/plasma/main.blood). Exit codes: `0` success (or compatible `check-abi`), `1` parse/config/pack/I/O error or breaking `check-abi` diff, `2` invalid or missing CLI arguments.
-
-```text
-plasma inspect <source.blood | pkg-dir>
-plasma generate <source.blood | pkg-dir> --out <dir>
-                [--targets all|blood,c,cpp,rust,swift,kotlin,ts,python,csharp,go]
-                [--wit | --no-wit] [--blood-out <file.blood>] [--rt-prefix <name>]
-plasma pack <apple|web|android|kmp|python|rust|go|csharp|cpp|all> [<source.blood | pkg-dir>] [options]
-plasma check-abi <old.plasma.ir.json> <new.plasma.ir.json>
-```
-
-Packaging configuration merges in order: **defaults → `package.blood` → `plasma.toml` → CLI flags** ([pack_config.blood](pkg/plasma/pack_config.blood)).
-
-Key `plasma pack` flags:
-- Common: `--out <dir>`, `--config <plasma.toml>`, `--package <name>`, `--release` / `--dev`, `--opt <0|1|2|3|s|z>`, `--strip`, `--dry-run`, `--skip-build`, `--blood <path>`
-- Apple: `--slices <csv>`, `--rt-prefix <name>`, `--sign <identity>`, `--zip`, `--remote-url <url>`
-- Web: `--wasm-opt` / `--no-wasm-opt`, `--wasm-ld <path>`, `--component`, `--npm-name <name>`
-- Android / KMP: `--abis <csv>`, `--ndk <path>`, `--java-home <path>`, `--coroutines-jar <path>`, `--panama` / `--no-panama`, `--jvm-host`
-- Python: `--backend <abi3|ctypes>` (or `--abi3` / `--ctypes`), `--no-wheel`
-- Go / Rust / C++ / C#: `--purego`, `--go-module <path>`, `--link <dylib|shared|static>`, `--rid <rid>`, `--no-nupkg`
-
-### Repository Map
-
-Blood workspace root: [workspace.blood](workspace.blood) (7 member packages):
-
-| Path | Blood Package | Purpose |
-|---|---|---|
-| [pkg/plasma_rt/](pkg/plasma_rt/) | `plasma_rt` | Zero-`std.Unsafe` Pure Blood FFI runtime: `WireWriter`, zero-copy `WireCursor`, `Data`/`Error` codecs, dual-path `finish_out`/`drain_spill`, `std.hot` object handles + 8-stripe parallel reads, `AsyncHandle` + `PlasmaCancel`, `StreamSink` + `NotifyHub` (`@Observable`), `AbiHasher`, and `@deriver` traits |
-| [pkg/plasma/](pkg/plasma/) | `plasma` (`plasma.cli.main`) | Self-hosted CLI, lexer/parser, IR (`@derive(std.Json)`), lowering pass, docgen, WIT emitter, Blood scaffolding generator (`gen_blood.blood`), all 9+ target generators, `plasma.toml` config parser, and native packagers (`pack.blood`) |
-| [examples/ledger/](examples/ledger/) | `ledger` | Showcase library exercising Tier 0/1/2, `fails`, `needs { AuditSink }`, observable `Ledger`, async + cancellation, push streams, and trap propagation across 8 languages |
-| [examples/rich_ffi/](examples/rich_ffi/) | `rich_ffi` | Advanced type coverage: refinement types (`Port`, `Ratio`), `@repr(u32)` enums, `std.Uuid`, `std.url.Url`, `std.time.*`, `Set<T>`, tuples, recursive `Box<Expr>`, multi-error rows, `OwnedSlice<T>`, and `std.SoA` zero-copy views |
-| [apps/pulse/](apps/pulse/) | `pulse_core` (`apps/pulse/core`) | **5-Runtime Proof of Fire**: one Blood core powering a Node.js WASM server, browser WASM web app, Swift 6 / SwiftUI client, Kotlin / Compose + JNI client, and Rust native worker |
-| [fixtures/conformance/](fixtures/conformance/) | `conformance` | Canonical conformance contract (numeric extremes, `@align(16)`, nested structs, tagged enums, services, objects, async, streams) + 10M-iteration native fuzzer (`conformance.fuzz10m.main`) |
-| [benches/core/](benches/core/) | `plasma_bench` | Cross-language & native `blood bench` benchmark core (`add_cents`, AoS, `std.SoA`, `SoaCandleBook`, small string, snapshot, 64 KiB spill) |
-| [tests/conformance/](tests/conformance/) | — | Universal 9-language conformance matrix (`run_conformance.sh`), `test_check_abi.sh`, Playwright browser runner, and checked-in generated bindings |
-| [scripts/](scripts/) | — | `build_wasm.sh`, `blood_wasm_ld.sh`, `check_bindings_drift.sh`, `verify_all.sh`, `verify_issue4.sh`, `verify_issue6.sh`, `verify_pack.sh`, CI installers |
-| [docs/rfcs/](docs/rfcs/) | — | [RFC 0001](docs/rfcs/0001-upstream-blood-meta-export.md) — upstream `anomalyco/blood` `std.meta` `@export` and `blood meta --json` proposal |
-
-### Verification & CI Suites
-
-Mirrors [.github/workflows/ci.yml](.github/workflows/ci.yml) (runs on both `macos-15` and `ubuntu-24.04`):
-
-| Suite | Command | What it proves |
-|---|---|---|
-| Core, lint & unit tests | `blood check && blood lint && blood test` | Typechecks, lints, and runs all Blood unit & `pkg/verify` tests |
-| Wire & `@export` fuzzing | `blood test pkg/plasma_rt/fuzz_tests.blood -k "fuzz:" --fuzz 5000`<br>`blood test fixtures/conformance/conformance_tests.blood -k "fuzz:" --seeds 1:1000`<br>`blood run --release conformance.fuzz10m.main` | Adversarial PWF v1 decoder fuzzing + 10M-iteration release fuzz gate |
-| Binding drift check | `bash scripts/check_bindings_drift.sh` | Verifies zero git diff across all 5 checked-in binding trees & `*_plasma_ffi.blood` files |
-| Ledger (8 languages) | `sh scripts/verify_all.sh` | Live end-to-end tests in C11, C++23, Rust, Swift 6, Python 3, Go (`-race`), JVM/Kotlin JNI (`-Xcheck:jni`), and Node TS |
-| Pulse (5 runtimes) | `sh apps/pulse/run_proof_of_fire.sh` | Node WASM server + Browser client + Swift 6 + Kotlin/JNI + Rust worker on one Blood core |
-| Rich FFI (issue #6) | `sh scripts/verify_issue6.sh` | Requires `rich_ffi` cdylib + `rich_plasma.wasm`; validates refined types, std types, `Box`, multi-errors, `OwnedSlice`, `SoA`, rustdoc, and `wasm-tools component wit` |
-| Stress, ASan/TSan & dual-staticlib (issue #4) | `sh scripts/verify_issue4.sh` | 16-thread `PulseBoard` stress under C++ ASan/TSan, Rust, Swift 6, Go `-race`, JNI `-Xcheck:jni`, plus dual-staticlib Swift linking via `--rt-prefix ledger_rt` & `pulse_rt` |
-| Universal conformance | `bash tests/conformance/run_conformance.sh --strict` | `test_check_abi.sh` + all 9 languages + `tsc --strict` + `wasmtime` ABI verification + headless Chromium Playwright |
-| Packaging | `sh scripts/verify_pack.sh` | End-to-end `plasma pack` checks (plus CI `auditwheel` on Linux and `mypy` on generated Python) |
-| Benchmarks & gates | `bash benches/run_benchmarks.sh --check-regression --check-invariants --baseline benches/baselines/ci-macos-15.json --max-ratio 2.5 --strict` | Enforces latency regression caps, invariants, and WASM size gates (`ci-ubuntu-24.04.json` on Linux) |
-
 ---
 
-## For Agents
+## Targets
 
-Structured reference for AI coding agents working in this repository.
+All 9 primary targets and WIT are lowered from one canonical `Contract` IR. Click any target for setup, idioms, and caveats:
 
-### Source of Truth & Generated Files
-
-**Never hand-edit generated files.** Edit the generator (`pkg/plasma/*.blood`) or contract source (`*.blood`), rebuild `target/plasma`, regenerate, and verify zero drift with `bash scripts/check_bindings_drift.sh`.
-
-| Contract Source (edit) | Generated Blood Glue (regenerate) | Generated Bindings Dir (regenerate) |
+| Target | Backends & Highlights | Guide |
 |---|---|---|
-| `fixtures/conformance/conformance.blood` | `fixtures/conformance/conformance_plasma_ffi.blood` | `tests/conformance/bindings/` |
-| `benches/core/bench_core.blood` | `benches/core/plasma_bench_plasma_ffi.blood` | `benches/bindings/` |
-| `examples/ledger/ledger.blood` | `examples/ledger/ledger_plasma_ffi.blood` | `examples/ledger/bindings/` |
-| `apps/pulse/core/pulse.blood` | `apps/pulse/core/pulse_plasma_ffi.blood` | `apps/pulse/bindings/` |
-| `examples/rich_ffi/rich.blood` | `examples/rich_ffi/rich_plasma_ffi.blood` | `examples/rich_ffi/bindings/` |
-
-### Change Playbook
-
-| Task | Edit | Regenerate | Minimum Verification |
-|---|---|---|---|
-| Modify a target backend (e.g., Swift/TS/Python) | `pkg/plasma/gen_<lang>.blood` | Rebuild `target/plasma`, run `scripts/check_bindings_drift.sh` commands | `blood test`, relevant runner(s), `mypy` (Python) or `tsc --strict` (TS) |
-| Modify ABI lowering, IR, or wire format | `pkg/plasma/ir.blood`, `lower.blood`, `gen_blood.blood`, `pkg/plasma_rt/{wire,codec,buf}.blood` | Regenerate **all 5** trees above | `blood check && blood lint && blood test`, `run_conformance.sh`, `verify_all.sh` |
-| Modify object handles, async, or streams | `pkg/plasma_rt/{lib,handles,async_rt,stream}.blood` | Regenerate if generated call shape changed | `blood test`, `verify_issue4.sh` (ASan/TSan + `-race` + `-Xcheck:jni`) |
-| Modify CLI or packagers | `pkg/plasma/{main,pack,pack_config,gen_pack_manifests}.blood` | — | `blood test pkg/plasma/pack_tests.blood`, `sh scripts/verify_pack.sh` |
-| Modify a showcase/fixture contract | `<pkg>/<name>.blood` | Regenerate that package via `target/plasma generate ... --blood-out ...` | `blood check && blood test`, `check_bindings_drift.sh`, matching `verify_*` script |
-| Update benchmark results | Run `bash benches/run_benchmarks.sh` | Updates `benches/results.json`, `benches/RESULTS.md`, and `PLASMA_BENCHMARKS` block in `README.md` | Keep `<!-- PLASMA_BENCHMARKS_START/END -->` intact |
-
-### Hard Invariants & Footguns
-
-1. **Always build WASM32 via `bash scripts/build_wasm.sh <pkg> <out.wasm>`.** It pairs matched LLVM `clang` + `scripts/blood_wasm_ld.sh` (`--allow-undefined` for `env.plasma_cb_*` imports) and catches LLVM bitcode version skew without polluting native `BLOOD_CC`. Do not rely on raw `blood build --target wasm32-unknown-unknown`.
-2. **Zero `std.Unsafe` in `pkg/plasma_rt/` and generated Blood FFI scaffolding.** (Generated `layer S.Foreign` blocks use `provide { std.Unsafe }` strictly where required by `extern service` dispatch.)
-3. **Zero binding drift.** CI runs `bash scripts/check_bindings_drift.sh`, which runs `git diff --exit-code` and `git status --porcelain` on all 5 generated trees and `*_plasma_ffi.blood` files.
-4. **Preserve `<!-- PLASMA_BENCHMARKS_START -->` and `<!-- PLASMA_BENCHMARKS_END -->` in `README.md`.** `benches/report.py` patches between those markers.
-5. **Dual-staticlib linking requires `--rt-prefix <ident>`.** Linking two Blood staticlibs into one binary collides on `blood_*` runtime symbols unless both `plasma generate --rt-prefix <pfx>` and `blood build --emit staticlib --rt-prefix <pfx>` use matching ASCII C identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
-6. **Runtime embedding hooks stay target-scoped:** native headers declare `<rt_prefix>_thread_enter`, `<rt_prefix>_thread_leave`, `<rt_prefix>_last_trap_code`, `<rt_prefix>_last_trap_msg`, `<rt_prefix>_cdylib_last_trap`; WASM32 uses `blood_alloc`, `blood_free`, `__blood_last_trap_ptr`, `blood_last_trap_code`.
-7. **Status codes (`pkg/plasma_rt/lib.blood`):** `0` `STATUS_OK`, `1` `STATUS_BAD_INPUT`, `2` `STATUS_BAD_HANDLE`, `3` `STATUS_ALLOC_FAILED`, `4` `STATUS_REENTRANT`, `5` `STATUS_CALLBACK_FAILED`, `6` `STATUS_CANCELLED`, `7` `STATUS_PENDING`, `8` `STATUS_POISONED`. Stream poll codes: `0` `EMPTY`, `1` `ITEM`, `2` `CLOSED`, `3` `ERROR`.
-8. **Upstream compiler boundary:** `plasma` currently parses `.blood` source itself and emits sibling `*_plasma_ffi.blood` glue because Blood `0.0.26` does not yet support `@export` on `std.meta.Item.Fn` or `blood meta --json`. Do not try to delete the parser or glue file without those upstream changes — see [RFC 0001](docs/rfcs/0001-upstream-blood-meta-export.md).
-9. **Fast inner loop before full suites:**
-   ```sh
-   blood check && blood test && blood build plasma.cli.main -o target/plasma
-   ./target/plasma generate <file.blood> --out target/gen_check --targets all --wit
-   ```
-   Use `--skip-build` / `--dry-run` on `plasma pack` when cross-toolchains (Xcode, Android NDK, `wasm-opt`, `kotlinc`) are unavailable locally.
-
-### Machine-Readable Inspection & ABI Gates
-
-- `./target/plasma inspect <path>` prints resolved module/namespace, `abi_hash`, aliases, refined types, struct layouts & tier tags, enums, errors, services, functions, and objects.
-- `<dir>/<pfx>.plasma.ir.json` is canonical JSON (`@derive(std.Json)` on `Contract` in [pkg/plasma/ir.blood](pkg/plasma/ir.blood)).
-- `./target/plasma check-abi <old.plasma.ir.json> <new.plasma.ir.json>` emits `[<kind>] <symbol>: <detail>` lines and exits `0` when compatible/additive or `1` on breaking changes.
-- Note: [tests/conformance/run_conformance.sh](tests/conformance/run_conformance.sh) pins exact expected `abi_hash` constants for `wasmtime` checks (`conformance`, `pulse`); intentional ABI changes require regenerating bindings and updating those expected hashes.
+| **Swift / SwiftUI** *(Tier 1)* | Direct C ABI, Swift 6 `Sendable` & typed `throws(E)`, `@Observable @MainActor` stores, `AsyncStream<T>`, XCFramework | [swift.md](docs/targets/swift.md) |
+| **Kotlin / Android / KMP** *(Tier 1)* | Sealed errors, `AutoCloseable`, Compose `Store`, zero-JNA JNI C bridge, JDK 22+ **Panama FFM**, KMP scaffolding | [kotlin.md](docs/targets/kotlin.md) |
+| **TypeScript / JS (WASM)** *(Tier 1)* | Erasable `.ts`, `.d.ts`, browser `.mjs`, `Symbol.dispose`, `.wit`, optional WASI Preview 2 component (`--component`) | [web-wasm.md](docs/targets/web-wasm.md) |
+| **Python 3.11+** | CPython **`abi3`** wheel (default in `pack`) + zero-dep `ctypes`, PEP 484 stubs (`mypy`-checked), `memoryview` | [python.md](docs/targets/python.md) |
+| **Rust** | `#[repr(C)]` + `offset_of!`, `&[T]`, `Result<T, E>`, `Future`/streams, `Drop`, `Send + Sync`, Cargo + `build.rs` | [rust.md](docs/targets/rust.md) |
+| **C / C++** | C11/C23 `.h` with `_Static_assert` + Clang modulemap; header-only C++20/23 `std::span` + RAII + CMake | [c-cpp.md](docs/targets/c-cpp.md) |
+| **C# (.NET 9+)** | Source-generated `[LibraryImport]`, `readonly record struct`, `ReadOnlySpan<T>`, `stackalloc`, NuGet `.nupkg` | [csharp.md](docs/targets/csharp.md) |
+| **Go** | Thin `cgo` + optional cgo-free **`purego`** (`CGO_ENABLED=0`), `(T, error)`, `io.Closer`, zero-copy slice pointers | [go.md](docs/targets/go.md) |
 
 ---
 
 ## Benchmarks
+
+![Blood Plasma cross-language FFI latency chart](benches/chart.svg)
 
 <!-- PLASMA_BENCHMARKS_START -->
 _Measured on `Apple M2 Pro (Virtual)` (Darwin `arm64`) with `blood 0.0.26 (#26b18274, store vintage #33f2e756)` (`--release` `-O3`), median of **21 timed rounds** (`p95` = 20th/21 sorted round, end-to-end encode + FFI + decode across all runners)._
@@ -264,36 +217,26 @@ _Measured on `Apple M2 Pro (Virtual)` (Darwin `arm64`) with `blood 0.0.26 (#26b1
 - **Tier 0 (`Direct`)**: register-passed scalars (`add_cents`) with zero buffer allocation or serialization.
 - **Tier 1 (`Blittable` / `std.SoA`)**: contiguous `@repr(C)` POD struct slices (`sum_candles`), contiguous `std.SoA` f64 column slices (`sum_soa_columns`), and stateful in-Blood `SoaCandleBook` handles (`sum_spread`, 9.52 µs–11.24 µs for 10,000 rows even from Python and Node WASM32 because data stays in Blood memory).
 - **Tier 2 (`PWF v1` Wire)**: every runner performs full end-to-end wire encode, Blood FFI call, and output decode (including allocating & decoding all snapshot fields and 64 KiB `std.hot` spill drains).
-- **Reproduce locally**: `bash benches/run_benchmarks.sh` (JSON in `benches/results.json`, full report in `benches/RESULTS.md`, native in-process Blood baseline via `blood bench benches/core/bench_native.blood`).
+- **Reproduce locally**: `bash benches/run_benchmarks.sh` (JSON in `benches/results.json`, full dual-OS + `p95` report in `benches/RESULTS.md`, chart in `benches/chart.svg`, native in-process Blood baseline via `blood bench benches/core/bench_native.blood`).
 <!-- PLASMA_BENCHMARKS_END -->
 
----
-
-## Roadmap & Upstream RFCs
-
-- [RFC 0001: Upstream Blood Compiler Metadata & `@export` Support for `std.meta`](docs/rfcs/0001-upstream-blood-meta-export.md) — proposes `@export` attributes on `std.meta.Item.Fn` + package-level export hooks and `blood meta --json --target <triple>` so FFI generators can drop external `.blood` parsing and generated `*_plasma_ffi.blood` files.
+See **[benches/RESULTS.md](benches/RESULTS.md)** for full **Darwin `arm64` + Linux `x86_64`** medians, `p95` latencies, and CI regression gates.
 
 ---
 
-## Glossary
+## Documentation
 
-| Term | Definition |
+| Section | Start Here |
 |---|---|
-| **PWF v1 (Plasma Wire Format)** | Compact little-endian binary serialization format used for Tier 2 FFI calls (`WIRE_VERSION = 1`). Encodes primitives in little-endian, lengths/enum tags as `u32`, booleans/option tags/`Ok`-`Err` tags as `u8`, strings/bytes as `u32` length + raw UTF-8/bytes, durations/timestamps/instants as 64-bit nanoseconds, and UUIDs as 16 big-endian bytes, with a max nesting depth of 64 (`MAX_WIRE_DEPTH`). |
-| **3-Tier ABI** | Blood Plasma's `PassMode` classification picking the cheapest safe transport per function: **Tier 0 (`Direct`)** passes scalars, `bool`, unit enums, and `u64` object handles in CPU registers; **Tier 1 (`Blittable`)** passes `@repr(C)` POD structs and contiguous `[T]` / `T.SoA.View` slices zero-copy via `(ptr, len)`; **Tier 2 (`Wire`)** uses PWF v1 for variable-size types, rich enums, `OwnedSlice<T>`/`T.SoA` returns, and any `fails { E }` signature. Each function takes the highest tier among its parameters, return type, and error row. |
-| **4 KiB inline scratch / spill dual path** | Tier 2 return buffer strategy. Payloads ≤ 4,096 bytes copy straight into a caller-provided scratch buffer in one FFI call (`out_handle == 0`). Larger payloads stay in a `std.hot` handle (`out_handle != 0`) and are fetched into an exact-sized buffer via `<pfx>_buf_drain` (or released via `<pfx>_buf_free`). |
-| **`@repr(C)` / POD** | C-compatible struct layout with no hidden tags or heap pointers (**Plain Old Data**), eligible for zero-copy Tier 1 transfer and verified against C/Rust/Swift/Go layout assertions. |
-| **`std.SoA` (Structure of Arrays)** | Blood's columnar storage layout (`@derive(std.SoA)`). Stores each field in its own contiguous array rather than interleaving whole structs (**AoS** / Array of Structures), so loops over a subset of fields only touch those columns. |
-| **`std.hot`** | Blood's built-in handle-box table used to hold linear and cross-thread values (objects, spill buffers, async handles, streams, watchers, `OwnedSlice`, `SoA`) behind opaque `u64` handles without `std.Unsafe`. |
-| **`@deriver` / `@derive(plasma_rt.*)`** | Blood's compile-time `std.meta` derive hooks (`Data`, `Error`, `Object`, `Observable`, `Service`, `Export`, `Async`, `Stream`). Validates FFI contracts and generates wire codecs and layout proofs during `blood check`. |
-| **`fails { E }` / `needs { Service }`** | Blood effect rows: `fails { E }` declares typed errors (mapped to Swift `throws(E)`, Kotlin `sealed` exceptions, Rust `Result<T, E>`, etc.); `needs { Service }` declares host callbacks/capabilities (invoked via `@repr(C)` vtables natively or host imports on `wasm32`). |
-| **`abi_hash` (`AbiHasher`)** | 64-bit FNV-1a fingerprint of the contract checked at runtime via `<pfx>_abi_hash`. Returns `0` if any `@repr(C)` struct, `@repr(u32)` enum, or service vtable layout differs from LLVM's compiled layout. |
-| **`--rt-prefix` / dual-staticlib** | Symbol-prefixing flag for Blood's embedding runtime hooks (`blood_*` → `<pfx>_*`) so multiple Blood static libraries can link into one native binary without symbol collisions. |
-| **`STATUS_*` codes** | Standard `u32` return status codes for Tier 2, async, and callback calls: `0` OK, `1` bad input, `2` bad handle, `3` alloc failed, `4` re-entrant, `5` callback failed, `6` cancelled, `7` pending, `8` poisoned (post-trap object handle). |
-| **`.plasma.ir.json`** | Human-readable, CI-diffable JSON intermediate representation extracted from Blood source before generating target bindings. |
-| **WIT (`.wit`) / Component Model** | **WebAssembly Interface Types** — standard interface definition format for the WebAssembly Component Model, emitted alongside TS/JS bindings (optional `.component.wasm` assembly via `plasma pack web --component`). |
-| **`.udl`** | Separate interface-definition file format used by UniFFI, which can drift from source. Plasma replaces it with Blood source annotations. |
-| **KMP** | **Kotlin Multiplatform** — shared `expect`/`actual` bindings targeting Android (JNI), desktop JVM (JNI / Panama FFM), and iOS (`cinterop`). |
-| **JNI / Panama FFM** | JVM native-call mechanisms: generated zero-JNA C bridges (`*_jni.c`) for Android/JVM, and JDK 22+ Foreign Function & Memory API (`Panama`) for zero-C-glue desktop JVM. |
-| **`abi3` / `purego`** | Optional alternate backends: CPython's version-stable Limited API (`abi3`) and cgo-free Go bindings (`CGO_ENABLED=0` via `purego`). |
-| **Timing units (`ns` / `µs` / `ms`)** | Nanoseconds (`ns`), microseconds (`1 µs = 1,000 ns`), and milliseconds (`1 ms = 1,000 µs = 1,000,000 ns`). Benchmarks store timings in raw `ns` and auto-scale display units (`ns` → `µs` → `ms`). |
+| **Getting Started** | [Installation](docs/getting-started/installation.md) · [First Library Tutorial](docs/getting-started/first-library.md) |
+| **Guides** | [Objects & UI Stores](docs/guides/objects-and-ui-stores.md) · [Errors & Callbacks](docs/guides/errors-and-callbacks.md) · [Async & Streams](docs/guides/async-and-streams.md) · [Packaging](docs/guides/packaging-and-distribution.md) · [Dual Staticlibs](docs/guides/dual-staticlib.md) · [CI ABI Checks](docs/guides/ci-abi-checks.md) |
+| **Reference** | [CLI](docs/reference/cli.md) · [`plasma.toml`](docs/reference/plasma-toml.md) · [Annotations](docs/reference/annotations.md) · [Type Mapping](docs/reference/type-mapping.md) · [Status Codes](docs/reference/status-codes.md) · [Glossary](docs/reference/glossary.md) |
+| **Internals & RFCs** | [Architecture](docs/internals/architecture.md) · [PWF v1 Wire Format](docs/internals/pwf-v1.md) · [Handles & Concurrency](docs/internals/handles-and-concurrency.md) · [WASM32 Toolchain](docs/internals/wasm32-toolchain.md) · [RFC 0001](docs/rfcs/0001-upstream-blood-meta-export.md) |
+| **Examples** | [Ledger](examples/ledger/README.md) · [Rich FFI](examples/rich_ffi/README.md) · [Pulse 5-Runtime Showcase](apps/pulse/README.md) |
+| **Project** | [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [AI Agent Guide (`AGENTS.md`)](AGENTS.md) · [License](LICENSE) |
+
+---
+
+## License
+
+Licensed under the **[Apache License, Version 2.0](LICENSE)**.

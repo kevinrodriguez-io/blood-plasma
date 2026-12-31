@@ -303,37 +303,51 @@ priv fn format_inspect(c: plasma.Contract) -> str {
 
 priv fn usage_text() -> str {
     """
-    Blood Plasma v0.1.0 — Zero-Unsafe Multi-Language FFI Generator & Native Packager for Blood
+    Blood Plasma v0.1.0 — Zero-Unsafe Runtime Multi-Language FFI Generator & Native Packager for Blood
 
     Usage:
       plasma inspect <source.blood | pkg-dir>
-      plasma generate <source.blood | pkg-dir> --out <dir> [--targets all|blood,c,cpp,rust,swift,kotlin,ts,python,csharp,go] [--wit] [--blood-out <file.blood>] [--rt-prefix <name>]
+      plasma generate <source.blood | pkg-dir> --out <dir>
+                      [--targets all|blood,c,cpp,rust,swift,kotlin,ts,python,csharp,go]
+                      [--wit | --no-wit] [--blood-out <file.blood>] [--rt-prefix <name>]
       plasma pack <apple|web|android|kmp|python|rust|go|csharp|cpp|all> [<source.blood | pkg-dir>] [options]
       plasma check-abi <old.plasma.ir.json> <new.plasma.ir.json>
 
-    Pack Options:
-      --out <dir>            Output directory (default: dist/<platform>)
-      --config <plasma.toml> Explicit pack config file (auto-discovers plasma.toml & package.blood)
-      --package <name>       Override Blood package name passed to `blood build`
-      --release | --dev      Build profile (default: --release)
-      --opt <0|1|2|3|s|z>    LLVM optimization level
-      --strip                Strip debug symbols where supported
-      --dry-run              Emit manifests and print planned commands without invoking toolchains
-      --skip-build           Skip native `blood build` / compiler steps (emit manifests only)
-      --blood <path>         Path to `blood` compiler binary
-      --slices <csv>         Apple slices (default: macos-arm64,ios-arm64,ios-sim-arm64,visionos-arm64,visionos-sim-arm64)
-      --sign <identity>      Apple codesign identity for .xcframework
-      --zip                  Zip .xcframework and emit .sha256 checksum
+    Common Pack Options:
+      --out <dir>                 Output directory (default: dist/<platform>)
+      --config <plasma.toml>      Explicit pack config file (auto-discovers plasma.toml & package.blood)
+      --package <name>            Override Blood package name passed to `blood build`
+      --release | --dev           Build profile (default: --release)
+      --opt <0|1|2|3|s|z>         LLVM optimization level
+      --strip | --no-strip        Toggle debug symbol stripping where supported
+      --dry-run                   Emit manifests and print planned commands without invoking toolchains
+      --skip-build | --skip-native Skip native `blood build` / compiler steps (emit manifests only)
+      --blood <path>              Path to `blood` compiler binary
+
+    Target Pack Options:
+      --slices <csv>              Apple slices (default: macos-arm64,ios-arm64,ios-sim-arm64,visionos-arm64,visionos-sim-arm64)
+      --rt-prefix <name>          Runtime symbol prefix C identifier for dual-staticlib isolation
+      --sign <identity>           Apple codesign identity for .xcframework
+      --zip                       Zip .xcframework and emit .sha256 checksum
+      --remote-url <url>          SwiftPM binaryTarget remote URL for zipped .xcframework
       --wasm-opt | --no-wasm-opt  Toggle wasm-opt size optimization (default: enabled if found)
-      --component            Also assemble a WASI Preview 2 component via wasm-tools
-      --abis <csv>           Android ABIs (default: arm64-v8a)
-      --panama | --no-panama Include JDK 22+ Panama FFM zero-C-glue JVM backend (default: enabled)
-      --backend <abi3|ctypes> Python native backend (default: abi3)
-      --no-wheel             Skip PEP 427 .whl assembly for Python
-      --purego               Use cgo-free Go purego backend (CGO_ENABLED=0)
-      --link <dylib|static>  Native link mode for Rust / C++ (default: dylib/shared)
-      --rid <rid>            .NET Runtime Identifier for C# NuGet runtimes/<rid>/native/
-      --no-nupkg             Skip NuGet .nupkg archive assembly for C#
+      --wasm-ld <path>            Explicit path to wasm-ld binary for web builds
+      --component                 Also assemble a WASI Preview 2 component via wasm-tools
+      --npm-name <name>           Override npm package name in generated package.json
+      --abis <csv>                Android ABIs (default: arm64-v8a)
+      --ndk <path>                Explicit Android NDK path
+      --java-home <path>          Explicit JAVA_HOME for JNI / javac steps
+      --coroutines-jar <path>     Path to kotlinx-coroutines-core jar for Kotlin packaging
+      --panama | --no-panama      Include JDK 22+ Panama FFM zero-C-glue JVM backend (default: enabled)
+      --jvm-host                  Include desktop host JVM native library in Android pack output
+      --backend <abi3|ctypes>     Python native backend (default: abi3)
+      --abi3 | --ctypes           Shorthand for --backend abi3 / --backend ctypes
+      --no-wheel                  Skip PEP 427 .whl assembly for Python
+      --purego                    Use cgo-free Go purego backend (CGO_ENABLED=0)
+      --go-module <path>          Override Go module path in generated go.mod
+      --link <dylib|shared|static> Native link mode for Rust / C++ (default: dylib/shared)
+      --rid <rid>                 .NET Runtime Identifier for C# NuGet runtimes/<rid>/native/
+      --no-nupkg                  Skip NuGet .nupkg archive assembly for C#
     """
 }
 
