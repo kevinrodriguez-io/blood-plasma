@@ -732,7 +732,8 @@ pub fn observable_unwatch<T: std.Storable + std.Portable + std.Shareable>(obj_ha
 /// `Mutex.is_poisoned()` (writers never lock stripes, eliminating busy-spins & poison-cascades).
 pub struct ReaderTracker {
     priv next: std.sync.Atomic<u64>
-    priv done: std.sync.Channel<()>
+    priv waiters: std.sync.Atomic<u64>
+    priv done: std.sync.Semaphore
     priv b0: std.sync.Atomic<u64>
     priv b1: std.sync.Atomic<u64>
     priv b2: std.sync.Atomic<u64>
@@ -754,7 +755,8 @@ pub struct ReaderTracker {
 pub fn reader_tracker_new() -> std.sync.Shared<ReaderTracker> {
     std.sync.Shared.new(ReaderTracker {
         next: std.sync.Atomic.new<u64>(0u64)
-        done: std.sync.Channel.new<()>(1u64)
+        waiters: std.sync.Atomic.new<u64>(0u64)
+        done: std.sync.Semaphore.new(0u64)
         b0: std.sync.Atomic.new<u64>(0u64)
         b1: std.sync.Atomic.new<u64>(0u64)
         b2: std.sync.Atomic.new<u64>(0u64)
@@ -777,11 +779,10 @@ pub fn reader_tracker_new() -> std.sync.Shared<ReaderTracker> {
 pub fn reader_tracker_release(move rt: std.sync.Shared<ReaderTracker>) {
     std.sync.Shared.release_with(move rt, { move t =>
         let ReaderTracker {
-            next: _, done,
+            next: _, waiters: _, done: _,
             b0: _, b1: _, b2: _, b3: _, b4: _, b5: _, b6: _, b7: _,
             s0, s1, s2, s3, s4, s5, s6, s7,
         } = move t
-        std.sync.Channel.release(move done)
         obj_unit_guard_release(move s0)
         obj_unit_guard_release(move s1)
         obj_unit_guard_release(move s2)
@@ -863,10 +864,32 @@ pub fn reader_enter(rt: std.sync.Shared<ReaderTracker>) -> (i64, Option<std.sync
                 return (slot.to_i64(), .Some(move g))
             }
         }
-        // All 8 stripes are simultaneously busy with live parallel readers: park until one completes.
-        let _ = std.sync.Shared.with(rt, { t => t.done.recv_timeout(1_000_000u64) })
+        // All 8 stripes are simultaneously busy with live parallel readers: register waiter,
+        // re-check once to prevent lost wakeups, then park up to 1 ms on the semaphore.
+        std.sync.Shared.with(rt, { t => t.waiters.fetch_add(1u64, .SeqCst) })
+        for off in 0..8u64 {
+            let slot = (start + off) & 7u64
+            let res = reader_try_reserve_slot(rt, slot)
+            if move res is .Some(g) {
+                std.sync.Shared.with(rt, { t => t.waiters.fetch_sub(1u64, .Release) })
+                return (slot.to_i64(), .Some(move g))
+            }
+        }
+        let _ = std.sync.Shared.with(rt, { t =>
+            t.done.acquire_timeout(1u64, std.time.nanos(1_000_000u64))
+        })
+        std.sync.Shared.with(rt, { t => t.waiters.fetch_sub(1u64, .Release) })
     }
     (-1i64, .None)
+}
+
+priv fn reader_notify_waiters(rt: std.sync.Shared<ReaderTracker>) {
+    std.sync.Shared.with(rt, { t =>
+        std.sync.fence(.SeqCst)
+        if t.waiters.load(.SeqCst) > 0u64 && t.done.available_permits() == 0u64 {
+            t.done.release(1u64)
+        }
+    })
 }
 
 /// Releases a CAS-reserved reader stripe AFTER its `Shared.with_mutex` returned normally.
@@ -884,14 +907,13 @@ pub fn reader_leave_stripe(rt: std.sync.Shared<ReaderTracker>, slot: i64) {
             _ => t.b7.store(0u64, .Release)
         }
     })
+    reader_notify_waiters(rt)
 }
 
 /// Completes a read-only call AFTER `Shared.release(move arc)`: wakes any parked writer
 /// (or 9th+ reader) immediately via `done`, and releases the tracker reference.
 pub fn reader_finish_read(move rt: std.sync.Shared<ReaderTracker>) {
-    std.sync.Shared.with(rt, { t =>
-        let _ = t.done.try_send(())
-    })
+    reader_notify_waiters(rt)
     reader_tracker_release(move rt)
 }
 
@@ -1050,12 +1072,24 @@ pub fn shared_try_unwrap_exclusive<T: std.Storable + std.Portable + std.Shareabl
                 if std.os.target() is .Wasm || reader_any_poisoned(readers) {
                     return .Err(move still_shared)
                 }
-                let _ = std.sync.Shared.with(readers, { t => t.done.recv_timeout(wait_ns) })
-                if wait_ns < 20_000_000 {
-                    wait_ns = wait_ns * 2
-                    if wait_ns > 20_000_000 { wait_ns = 20_000_000 }
+                std.sync.Shared.with(readers, { t => t.waiters.fetch_add(1u64, .SeqCst) })
+                match std.sync.Shared.try_unwrap(move still_shared) {
+                    .Ok(v) => {
+                        std.sync.Shared.with(readers, { t => t.waiters.fetch_sub(1u64, .Release) })
+                        return .Ok(move v)
+                    }
+                    .Err(still_shared2) => {
+                        let _ = std.sync.Shared.with(readers, { t =>
+                            t.done.acquire_timeout(1u64, std.time.nanos(wait_ns))
+                        })
+                        std.sync.Shared.with(readers, { t => t.waiters.fetch_sub(1u64, .Release) })
+                        if wait_ns < 20_000_000 {
+                            wait_ns = wait_ns * 2
+                            if wait_ns > 20_000_000 { wait_ns = 20_000_000 }
+                        }
+                        cur = move still_shared2
+                    }
                 }
-                cur = move still_shared
             }
         }
     }
