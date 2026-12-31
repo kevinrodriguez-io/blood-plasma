@@ -19,6 +19,8 @@ env:
   BLOOD_SHA256_LINUX_X86_64: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
   KOTLIN_VERSION: "2.1.0"
   KOTLIN_SHA256: "b6698d5728ad8f9edcdd01617d638073191d8a03139cc538a391b4e3759ad297"
+  KOTLINX_COROUTINES_VERSION: "1.9.0"
+  KOTLINX_COROUTINES_SHA256: "ad89c2892235e670f222d819cb3d81188143cb19a05b59df9889ae4269f5c70a"
   WASMTIME_VERSION: "52.0.1"
   WASMTIME_SHA256_DARWIN_ARM64: "3b4db97627b6f58737f9fda994a861a49a38044382eaf357625233361fa57ef3"
   WASMTIME_SHA256_LINUX_X86_64: "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b"
@@ -367,6 +369,28 @@ jobs:
             sudo apt-get install -y binaryen
             npx --prefix tests/conformance/runners/browser playwright install --with-deps chromium
           fi
+
+      - name: Install kotlinx-coroutines-core-jvm ${{ env.KOTLINX_COROUTINES_VERSION }} (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          JAR_DIR="$HOME/.kotlin/lib"
+          JAR_PATH="${JAR_DIR}/kotlinx-coroutines-core-jvm-${KOTLINX_COROUTINES_VERSION}.jar"
+          URL="https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/${KOTLINX_COROUTINES_VERSION}/kotlinx-coroutines-core-jvm-${KOTLINX_COROUTINES_VERSION}.jar"
+          mkdir -p "$JAR_DIR"
+          curl -fsSL "$URL" -o "$JAR_PATH"
+          if command -v shasum >/dev/null 2>&1; then
+            ACTUAL="$(shasum -a 256 "$JAR_PATH" | awk '{print $1}')"
+          else
+            ACTUAL="$(sha256sum "$JAR_PATH" | awk '{print $1}')"
+          fi
+          if [ "$ACTUAL" != "$KOTLINX_COROUTINES_SHA256" ]; then
+            echo "SHA-256 mismatch for kotlinx-coroutines-core-jvm-${KOTLINX_COROUTINES_VERSION}.jar" >&2
+            echo "  expected: $KOTLINX_COROUTINES_SHA256" >&2
+            echo "  actual:   $ACTUAL" >&2
+            exit 1
+          fi
+          echo "KOTLINX_COROUTINES_JAR=$JAR_PATH" >> "$GITHUB_ENV"
 
       - name: Run plasma pack end-to-end verification (Apple, Web, Android/Panama, KMP, Python abi3, Rust, Go cgo+purego, C# NuGet, C++ CMake)
         shell: bash
