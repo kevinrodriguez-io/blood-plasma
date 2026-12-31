@@ -6,8 +6,8 @@
   "blood_version": "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
   "rounds": 21,
   "wasm": {
-    "raw_bytes": 133863,
-    "gzip_bytes": 49915
+    "raw_bytes": 127708,
+    "gzip_bytes": 47311
   },
   "results": {
     "tier0_add_cents": {
