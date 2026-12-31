@@ -31,15 +31,22 @@ public enum PulsePlasma {
         PlasmaThreadLifecycle.shared.unregisterExplicit()
     }
 
-    public static func lastTrap() -> PlasmaTrapError? {
-        let code = blood_last_trap_code()
-        guard code != 0 else { return nil }
+    @inline(never) internal static func readTrapSlow(code: Int32) -> PlasmaTrapError {
         let msg = blood_last_trap_msg().map { String(cString: $0) } ?? "unknown Blood trap"
         return PlasmaTrapError(code: code, message: msg)
     }
 
+    @inline(__always)
+    public static func lastTrap() -> PlasmaTrapError? {
+        let code = blood_last_trap_code()
+        if code == 0 { return nil }
+        return readTrapSlow(code: code)
+    }
+
+    @inline(__always)
     public static func checkTrap() throws(PlasmaTrapError) {
-        if let trap = lastTrap() { throw trap }
+        let code = blood_last_trap_code()
+        if code != 0 { throw readTrapSlow(code: code) }
     }
 
     public static func verifyABI() throws {
@@ -133,6 +140,18 @@ private final class PlasmaThreadLifecycle: @unchecked Sendable {
 
     @inline(__always)
     func ensureRegistered() {
+#if canImport(Darwin) || canImport(Glibc) || canImport(Musl)
+        if keyReady, let ptr = pthread_getspecific(key) {
+            if Unmanaged<PlasmaThreadBox>.fromOpaque(ptr).takeUnretainedValue().registered {
+                return
+            }
+        }
+#endif
+        ensureRegisteredSlow()
+    }
+
+    @inline(never)
+    private func ensureRegisteredSlow() {
         guard let box = currentBox(create: true) else {
             _ = blood_thread_enter()
             return
@@ -201,9 +220,7 @@ public final class PlasmaThreadGuard {
 
 @inline(__always)
 private func plasmaCheckTrap() throws(PlasmaTrapError) {
-    if let trap = PulsePlasma.lastTrap() {
-        throw trap
-    }
+    try PulsePlasma.checkTrap()
 }
 
 public enum PlasmaRuntimeError: Error, Sendable, Equatable, LocalizedError {

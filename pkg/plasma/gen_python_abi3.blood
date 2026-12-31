@@ -1090,6 +1090,8 @@ pub fn gen_python_pyi(c: Contract) -> str {
     w.line("# PEP 561 Type Stubs | ABI Hash: 0x${m.abi_hash_hex}")
     w.line("from __future__ import annotations")
     w.blank()
+    if m.has_duration || m.has_timestamp { w.line("import datetime") }
+    if m.has_uuid { w.line("import uuid") }
     w.line("from dataclasses import dataclass")
     w.line("from enum import IntEnum")
     w.line("from pathlib import Path")

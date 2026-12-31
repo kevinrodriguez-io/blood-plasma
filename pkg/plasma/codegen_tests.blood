@@ -1881,6 +1881,17 @@ test "Issues #18/#19/#20 regressions: TS _directCbThrown scoping, copy-before-al
 
         @derive(plasma_rt.Export)
         pub fn echo_dur(d: std.time.Duration) -> std.time.Duration { d }
+
+        @derive(plasma_rt.Export)
+        pub fn echo_uuid(u: std.Uuid) -> std.Uuid { u }
+
+        @derive(plasma_rt.Object)
+        pub struct PairBox {
+            priv x: i64
+        }
+
+        @derive(plasma_rt.Export)
+        pub fn PairBox.new(p: Pair) -> PairBox { PairBox { x: p.a } }
     """
     let c = plasma.parse_blood_source(src, "fu1820")?
     let ts = plasma.gen_ts(c)
@@ -1902,6 +1913,10 @@ test "Issues #18/#19/#20 regressions: TS _directCbThrown scoping, copy-before-al
     assert pg.contains("cap_0 := 4096; if n_0 < 4096 { cap_0 = int(n_0) }; s_0 := make(map[int64]struct{}, cap_0)")
     assert pg.contains("cap_0 := 4096; if n_0 < 4096 { cap_0 = int(n_0) }; m_0 := make(map[string]int64, cap_0)")
     assert pg.contains("lib.cb_rec_cb_mk = purego.NewCallback(func(ctx uint64, inPtr *byte")
+    assert pg.contains("if lib.fn_fu1820_pair_box_new == nil { panic(\"Blood Plasma purego struct-by-value calls are only supported on darwin; use cgo or Wire mode on \" + runtime.GOOS) }")
+    let pyi = plasma.gen_python_pyi(c)
+    assert pyi.contains("import datetime")
+    assert pyi.contains("import uuid")
     let kt = plasma.gen_kotlin(c)
     assert kt.contains("val ms = d.inWholeMilliseconds")
     assert kt.contains("9_223_372_036_854L")

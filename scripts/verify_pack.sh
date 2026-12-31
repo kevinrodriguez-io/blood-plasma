@@ -75,8 +75,9 @@ assert.equal(await mod.fetchQuoteAsync('BTC', 0n), 'QUOTE:BTC@0ms');
 console.log('PASS: Web npm package (.mjs + browser-safe loadDefault)');
 "
 if command -v tsc >/dev/null 2>&1; then
-  tsc --noEmit --target es2022 --module esnext --moduleResolution bundler "$PACK/web/ledger.ts"
-  echo "PASS: Web TypeScript tsc --noEmit"
+  tsc --noEmit --strict --target es2022 --lib es2022,dom --module esnext --moduleResolution bundler "$PACK/web/ledger.ts"
+  tsc --noEmit --strict --target es2022 --lib es2022,dom --module esnext --moduleResolution bundler "$PACK/web/ledger.d.ts"
+  echo "PASS: Web TypeScript tsc --noEmit (.ts and .d.ts with ES2022 default lib)"
 else
   note_skip "Web TypeScript tsc --noEmit (tsc not installed)"
 fi
@@ -326,7 +327,7 @@ find_package(LedgerPlasma REQUIRED)
 add_executable(app test_cpp.cpp)
 target_link_libraries(app PRIVATE LedgerPlasma::LedgerPlasma)
 EOF
-  cp "$ROOT/examples/ledger/tests/test_cpp.cpp" "$PACK/cpp_consumer/test_cpp.cpp"
+  sed 's|#include "ledger.hpp"|#include <ledger/ledger.hpp>|' "$ROOT/examples/ledger/tests/test_cpp.cpp" > "$PACK/cpp_consumer/test_cpp.cpp"
   cmake -S "$PACK/cpp_consumer" -B "$PACK/cpp_consumer_build" -DCMAKE_PREFIX_PATH="$PACK/cpp_inst"
   cmake --build "$PACK/cpp_consumer_build"
   "$PACK/cpp_consumer_build/app"

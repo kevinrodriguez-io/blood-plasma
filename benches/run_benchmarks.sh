@@ -10,6 +10,8 @@ CHECK_REGRESSION=0
 CHECK_INVARIANTS=0
 STRICT=0
 MAX_RATIO="2.5"
+CROSS_CPU_MAX_RATIO=""
+CROSS_CPU_SPILL_RATIO=""
 BASELINE="$ROOT/benches/results.json"
 BLOOD_BENCH_LOG=""
 
@@ -26,6 +28,14 @@ while [ "$#" -gt 0 ]; do
         --max-ratio)
             shift
             MAX_RATIO="${1:?--max-ratio requires a value}"
+            ;;
+        --cross-cpu-max-ratio)
+            shift
+            CROSS_CPU_MAX_RATIO="${1:?--cross-cpu-max-ratio requires a value}"
+            ;;
+        --cross-cpu-spill-ratio)
+            shift
+            CROSS_CPU_SPILL_RATIO="${1:?--cross-cpu-spill-ratio requires a value}"
             ;;
         --blood-bench-log)
             shift
@@ -164,6 +174,12 @@ if [ "$STRICT" -eq 1 ]; then
 fi
 if [ "$CHECK_REGRESSION" -eq 1 ]; then
     EXTRA_ARGS+=(--check-regression "$BASELINE" --max-ratio "$MAX_RATIO")
+    if [ -n "$CROSS_CPU_MAX_RATIO" ]; then
+        EXTRA_ARGS+=(--cross-cpu-max-ratio "$CROSS_CPU_MAX_RATIO")
+    fi
+    if [ -n "$CROSS_CPU_SPILL_RATIO" ]; then
+        EXTRA_ARGS+=(--cross-cpu-spill-ratio "$CROSS_CPU_SPILL_RATIO")
+    fi
 fi
 if [ "$CHECK_INVARIANTS" -eq 1 ]; then
     EXTRA_ARGS+=(--check-invariants "$BASELINE")

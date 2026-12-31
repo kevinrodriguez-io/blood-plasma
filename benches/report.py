@@ -117,11 +117,23 @@ def build_markdown(data: dict[str, Any]) -> str:
         cells = [fmt_ns(row_map.get(lk, {}).get("median_ns")) for lk, _ in present_langs]
         lines.append(f"| {blabel} | " + " | ".join(cells) + " |")
 
+    book_vals = [
+        m["median_ns"]
+        for m in results.get("tier1_soa_book_10k", {}).values()
+        if isinstance(m.get("median_ns"), (int, float))
+    ]
+    if book_vals:
+        lo_s = fmt_ns(min(book_vals)).replace("**", "")
+        hi_s = fmt_ns(max(book_vals)).replace("**", "")
+        book_note = f"{lo_s}" if lo_s == hi_s else f"{lo_s}–{hi_s}"
+    else:
+        book_note = "~5–11 µs"
+
     lines.append("")
     lines.append("### Methodology & 3-Tier Architecture Notes")
     lines.append("")
     lines.append("- **Tier 0 (`Direct`)**: register-passed scalars (`add_cents`) with zero buffer allocation or serialization.")
-    lines.append("- **Tier 1 (`Blittable` / `std.SoA`)**: contiguous `@repr(C)` POD struct slices (`sum_candles`), contiguous `std.SoA` f64 column slices (`sum_soa_columns`), and stateful in-Blood `SoaCandleBook` handles (`sum_spread`, ~5 µs for 10,000 rows even from Python and Node WASM32 because data stays in Blood memory).")
+    lines.append(f"- **Tier 1 (`Blittable` / `std.SoA`)**: contiguous `@repr(C)` POD struct slices (`sum_candles`), contiguous `std.SoA` f64 column slices (`sum_soa_columns`), and stateful in-Blood `SoaCandleBook` handles (`sum_spread`, {book_note} for 10,000 rows even from Python and Node WASM32 because data stays in Blood memory).")
     lines.append("- **Tier 2 (`PWF v1` Wire)**: every runner performs full end-to-end wire encode, Blood FFI call, and output decode (including allocating & decoding all snapshot fields and 64 KiB `std.hot` spill drains).")
     lines.append("- **Reproduce locally**: `bash benches/run_benchmarks.sh` (JSON in `benches/results.json`, full report in `benches/RESULTS.md`, native in-process Blood baseline via `blood bench benches/core/bench_native.blood`).")
     return "\n".join(lines) + "\n"
@@ -190,7 +202,14 @@ def check_blood_bench_log(log_path: Path, errors: list[str]) -> None:
             errors.append(f"native blood bench {req} too slow: {found[req]} ns > {cap_ns} ns")
 
 
-def check_regression(data: dict[str, Any], baseline_path: Path, max_ratio: float, blood_bench_log: Path | None) -> int:
+def check_regression(
+    data: dict[str, Any],
+    baseline_path: Path,
+    max_ratio: float,
+    blood_bench_log: Path | None,
+    cross_cpu_max_ratio: float | None = None,
+    cross_cpu_spill_ratio: float | None = None,
+) -> int:
     if not baseline_path.exists():
         print(f"FAIL: baseline file missing at {baseline_path}", file=sys.stderr)
         return 1
@@ -198,6 +217,12 @@ def check_regression(data: dict[str, Any], baseline_path: Path, max_ratio: float
     failures: list[str] = []
 
     check_wasm_size(data, base, failures)
+
+    base_cpu = str(base.get("cpu", "")).strip()
+    cur_cpu = str(data.get("cpu", "")).strip()
+    cpu_mismatch = bool(base_cpu and cur_cpu and base_cpu != cur_cpu)
+    if cpu_mismatch:
+        print(f"NOTE: CPU SKU mismatch (current: `{cur_cpu}` vs baseline: `{base_cpu}`)")
 
     base_results = base.get("results", {})
     if not base_results:
@@ -209,6 +234,12 @@ def check_regression(data: dict[str, Any], baseline_path: Path, max_ratio: float
         if not cur_lang_map:
             failures.append(f"missing benchmark '{bkey}' in current run")
             continue
+        effective_ratio = max_ratio
+        if cpu_mismatch:
+            if bkey == "tier2_spill_64k" and cross_cpu_spill_ratio is not None:
+                effective_ratio = max(max_ratio, cross_cpu_spill_ratio)
+            elif cross_cpu_max_ratio is not None:
+                effective_ratio = max(max_ratio, cross_cpu_max_ratio)
         for lang, base_metrics in base_lang_map.items():
             # Allow real kotlin_jni to supersede java_raw_jni baseline or vice versa only if explicitly mapped
             cur_metrics = cur_lang_map.get(lang)
@@ -222,8 +253,8 @@ def check_regression(data: dict[str, Any], baseline_path: Path, max_ratio: float
                 failures.append(f"invalid baseline ref <= 0 for {lang}/{bkey}")
                 continue
             # Tight 4 ns clock-jitter cushion for sub-10ns calls (no 25 ns loophole)
-            if cur > max(ref * max_ratio, ref + 4.0):
-                failures.append(f"{lang}/{bkey}: {cur:.2f} ns vs baseline {ref:.2f} ns ({cur/ref:.2f}x > {max_ratio}x)")
+            if cur > max(ref * effective_ratio, ref + 4.0):
+                failures.append(f"{lang}/{bkey}: {cur:.2f} ns vs baseline {ref:.2f} ns ({cur/ref:.2f}x > {effective_ratio}x)")
 
     if blood_bench_log is not None:
         check_blood_bench_log(blood_bench_log, failures)
@@ -233,7 +264,12 @@ def check_regression(data: dict[str, Any], baseline_path: Path, max_ratio: float
         for f in failures:
             print(f"  - {f}", file=sys.stderr)
         return 1
-    print(f"PASS: benchmark regression gate clean (max_ratio={max_ratio}x, all baseline benchmarks verified)")
+    mode = (
+        f"same-CPU max_ratio={max_ratio}x"
+        if not cpu_mismatch
+        else f"cross-CPU max_ratio={cross_cpu_max_ratio or max_ratio}x, spill={cross_cpu_spill_ratio or max_ratio}x"
+    )
+    print(f"PASS: benchmark regression gate clean ({mode}, all baseline benchmarks verified)")
     return 0
 
 
@@ -314,6 +350,8 @@ def main() -> int:
     ap.add_argument("--strict-kotlin", action="store_true")
     ap.add_argument("--blood-bench-log", type=Path, default=None)
     ap.add_argument("--max-ratio", type=float, default=2.5)
+    ap.add_argument("--cross-cpu-max-ratio", type=float, default=None)
+    ap.add_argument("--cross-cpu-spill-ratio", type=float, default=None)
     args = ap.parse_args()
 
     results: dict[str, dict[str, dict[str, float]]] = {}
@@ -382,7 +420,14 @@ def main() -> int:
         print(f"Updated benchmark table in {args.update_readme}")
 
     if args.check_regression is not None:
-        rc = check_regression(payload, args.check_regression, args.max_ratio, args.blood_bench_log)
+        rc = check_regression(
+            payload,
+            args.check_regression,
+            args.max_ratio,
+            args.blood_bench_log,
+            args.cross_cpu_max_ratio,
+            args.cross_cpu_spill_ratio,
+        )
         if rc != 0:
             return rc
 
