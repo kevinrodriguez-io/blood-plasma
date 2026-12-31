@@ -409,7 +409,7 @@ func dec_board_snapshot(r *wireReader) BoardSnapshot {
 	out.BoardName = r.readStr()
 	out.Revision = r.readU64()
 	if r.enterDepth() {
-		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := int(n_0); if cap_0 > 4096 { cap_0 = 4096 }; s_0 := make([]TaskItem, 0, cap_0)
+		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := 4096; if n_0 < 4096 { cap_0 = int(n_0) }; s_0 := make([]TaskItem, 0, cap_0)
 		for i_0 := uint64(0); i_0 < n_0 && r.err == nil; i_0++ { var el_0 TaskItem
 			el_0 = dec_task_item(r)
 			if r.err == nil { s_0 = append(s_0, el_0) }

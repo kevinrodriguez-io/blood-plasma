@@ -460,13 +460,15 @@ export class LedgerModule {
   callWire(sym: string, input: Uint8Array, handle?: bigint, vtPtrs: readonly number[] = []): Uint8Array {
     const e = this.exports;
     const outCap = 4096;
+    const inLen = input.length;
     let inPtr = 0, outPtr = 0, metaPtr = 0;
     let spillHandled = false;
     try {
-      if (input.length > 0) {
-        inPtr = e.blood_alloc(input.length, 16) >>> 0;
+      if (inLen > 0) {
+        const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;
+        inPtr = e.blood_alloc(inLen, 16) >>> 0;
         if (inPtr === 0) throw new Error("Plasma WASM allocation failed (input)");
-        new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+        new Uint8Array(e.memory.buffer, inPtr, inLen).set(inSrc);
       }
       outPtr = e.blood_alloc(outCap, 16) >>> 0;
       metaPtr = e.blood_alloc(16, 8) >>> 0;
@@ -477,8 +479,8 @@ export class LedgerModule {
       const fn = e[sym] as (...args: unknown[]) => number;
       const st = this._callWasm(() =>
         handle !== undefined
-          ? fn(handle, ...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
-          : fn(...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
+          ? fn(handle, ...vtPtrs, inPtr, inLen, outPtr, outCap, metaPtr, metaPtr + 8)
+          : fn(...vtPtrs, inPtr, inLen, outPtr, outCap, metaPtr, metaPtr + 8)
       );
       const dv = new DataView(e.memory.buffer);
       const written = Number(dv.getBigUint64(metaPtr, true));
@@ -509,7 +511,7 @@ export class LedgerModule {
         const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
         if (leakedSpill !== 0n) e.ledger_buf_free(leakedSpill);
       }
-      if (inPtr !== 0) e.blood_free(inPtr, input.length);
+      if (inPtr !== 0) e.blood_free(inPtr, inLen);
       if (outPtr !== 0) e.blood_free(outPtr, outCap);
       if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
@@ -517,22 +519,24 @@ export class LedgerModule {
 
   callAsyncStart(sym: string, input: Uint8Array, handle?: bigint, vtPtrs: readonly number[] = []): bigint {
     const e = this.exports;
+    const inLen = input.length;
     let inPtr = 0;
     try {
-      if (input.length > 0) {
-        inPtr = e.blood_alloc(input.length, 16) >>> 0;
+      if (inLen > 0) {
+        const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;
+        inPtr = e.blood_alloc(inLen, 16) >>> 0;
         if (inPtr === 0) throw new Error("Plasma WASM allocation failed (async input)");
-        new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+        new Uint8Array(e.memory.buffer, inPtr, inLen).set(inSrc);
       }
       const fn = e[sym] as (...args: unknown[]) => bigint;
       const h = this._callWasm(() =>
         handle !== undefined
-          ? fn(handle, ...vtPtrs, inPtr, input.length)
-          : fn(...vtPtrs, inPtr, input.length)
+          ? fn(handle, ...vtPtrs, inPtr, inLen)
+          : fn(...vtPtrs, inPtr, inLen)
       );
       return BigInt.asUintN(64, h);
     } finally {
-      if (inPtr !== 0) e.blood_free(inPtr, input.length);
+      if (inPtr !== 0) e.blood_free(inPtr, inLen);
     }
   }
 
@@ -593,22 +597,24 @@ export class LedgerModule {
 
   callStreamSubscribe(sym: string, input: Uint8Array, capacity: number, handle?: bigint, vtPtrs: readonly number[] = []): bigint {
     const e = this.exports;
+    const inLen = input.length;
     let inPtr = 0;
     try {
-      if (input.length > 0) {
-        inPtr = e.blood_alloc(input.length, 16) >>> 0;
+      if (inLen > 0) {
+        const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;
+        inPtr = e.blood_alloc(inLen, 16) >>> 0;
         if (inPtr === 0) throw new Error("Plasma WASM allocation failed (stream input)");
-        new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+        new Uint8Array(e.memory.buffer, inPtr, inLen).set(inSrc);
       }
       const fn = e[sym] as (...args: unknown[]) => bigint;
       const h = this._callWasm(() =>
         handle !== undefined
-          ? fn(handle, ...vtPtrs, inPtr, input.length, capacity >>> 0)
-          : fn(...vtPtrs, inPtr, input.length, capacity >>> 0)
+          ? fn(handle, ...vtPtrs, inPtr, inLen, capacity >>> 0)
+          : fn(...vtPtrs, inPtr, inLen, capacity >>> 0)
       );
       return BigInt.asUintN(64, h);
     } finally {
-      if (inPtr !== 0) e.blood_free(inPtr, input.length);
+      if (inPtr !== 0) e.blood_free(inPtr, inLen);
     }
   }
 
@@ -763,15 +769,21 @@ export class LedgerModule {
    * and `AuditSink.on_tx` (Wire + typed `LedgerError` propagation back into Blood).
    */
   auditedTransfer(owner: string, amount: bigint, auditSink?: AuditSink): string {
-    return this._withSvc_audit_sink(auditSink, (vt_audit_sink) => {
-      const w = new PlasmaWireWriter();
-      w.writeStr(owner);
-      w.writeI64(amount);
-      const out = this.callWire("ledger_audited_transfer", w.finish(), undefined, [vt_audit_sink]);
-      const r = new PlasmaWireReader(out);
-      if (r.readU8() !== 0) throw dec_ledger_error(r);
-      return r.readStr();
-    });
+    this._directCbThrown = false;
+    try {
+      return this._withSvc_audit_sink(auditSink, (vt_audit_sink) => {
+        const w = new PlasmaWireWriter();
+        w.writeStr(owner);
+        w.writeI64(amount);
+        const out = this.callWire("ledger_audited_transfer", w.finish(), undefined, [vt_audit_sink]);
+        const r = new PlasmaWireReader(out);
+        this._directCbThrown = false;
+        if (r.readU8() !== 0) throw dec_ledger_error(r);
+        return r.readStr();
+      });
+    } finally {
+      this._directCbThrown = false;
+    }
   }
 
   /**
@@ -919,6 +931,7 @@ export class Ledger {
    * re-entrancy protection (`STATUS_REENTRANT = 4`) while calling into the foreign `AuditSink`.
    */
   depositAudited(amount: bigint, memo: string, auditSink?: AuditSink): string {
+    this.mod._directCbThrown = false;
     try {
       return this.mod._withSvc_audit_sink(auditSink, (vt_audit_sink) => {
         const w = new PlasmaWireWriter();
@@ -926,6 +939,7 @@ export class Ledger {
         w.writeStr(memo);
         const out = this.mod.callWire("ledger_ledger_deposit_audited", w.finish(), this.handle, [vt_audit_sink]);
         const r = new PlasmaWireReader(out);
+        this.mod._directCbThrown = false;
         if (r.readU8() !== 0) throw dec_ledger_error(r);
         return r.readStr();
       });
@@ -936,6 +950,8 @@ export class Ledger {
         if (typeof _pf === "function") (_pf as (h: bigint) => void)(this.handle);
       }
       throw err;
+    } finally {
+      this.mod._directCbThrown = false;
     }
   }
   /**

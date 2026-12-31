@@ -293,13 +293,15 @@ export class PlasmaBenchModule {
   callWire(sym, input, handle, vtPtrs = []) {
     const e = this.exports;
     const outCap = 4096;
+    const inLen = input.length;
     let inPtr = 0, outPtr = 0, metaPtr = 0;
     let spillHandled = false;
     try {
-      if (input.length > 0) {
-        inPtr = e.blood_alloc(input.length, 16) >>> 0;
+      if (inLen > 0) {
+        const inSrc = input.buffer === e.memory.buffer ? input.slice() : input;
+        inPtr = e.blood_alloc(inLen, 16) >>> 0;
         if (inPtr === 0) throw new Error("Plasma WASM allocation failed (input)");
-        new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+        new Uint8Array(e.memory.buffer, inPtr, inLen).set(inSrc);
       }
       outPtr = e.blood_alloc(outCap, 16) >>> 0;
       metaPtr = e.blood_alloc(16, 8) >>> 0;
@@ -310,8 +312,8 @@ export class PlasmaBenchModule {
       const fn = e[sym];
       const st = this._callWasm(() =>
         handle !== undefined
-          ? fn(handle, ...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
-          : fn(...vtPtrs, inPtr, input.length, outPtr, outCap, metaPtr, metaPtr + 8)
+          ? fn(handle, ...vtPtrs, inPtr, inLen, outPtr, outCap, metaPtr, metaPtr + 8)
+          : fn(...vtPtrs, inPtr, inLen, outPtr, outCap, metaPtr, metaPtr + 8)
       );
       const dv = new DataView(e.memory.buffer);
       const written = Number(dv.getBigUint64(metaPtr, true));
@@ -342,7 +344,7 @@ export class PlasmaBenchModule {
         const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
         if (leakedSpill !== 0n) e.plasma_bench_buf_free(leakedSpill);
       }
-      if (inPtr !== 0) e.blood_free(inPtr, input.length);
+      if (inPtr !== 0) e.blood_free(inPtr, inLen);
       if (outPtr !== 0) e.blood_free(outPtr, outCap);
       if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }

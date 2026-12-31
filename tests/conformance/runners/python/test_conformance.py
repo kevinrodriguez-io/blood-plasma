@@ -170,6 +170,18 @@ with lib.create_stress_counter("py", 10) as ctr:
 
     assert ctr.value() == 1010
     assert ctr.label() == "py:1010"
+    # Concurrent same-handle mutation + reads: 4 threads x 250 add(1)
+    def shared_worker() -> None:
+        for i in range(250):
+            ctr.add(1)
+            if (i & 31) == 0:
+                ctr.value()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as shared_pool:
+        sfuts = [shared_pool.submit(shared_worker) for _ in range(4)]
+        for sf in sfuts:
+            sf.result()
+    assert ctr.value() == 2010
     assert ctr.append_note(uni) == 1
     assert ctr.notes() == [uni]
 

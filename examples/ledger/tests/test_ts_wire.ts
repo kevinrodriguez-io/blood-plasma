@@ -55,6 +55,7 @@ const wasmBytes = readFileSync(wasmPath);
 
 let feeCalls = 0;
 let txCalls = 0;
+let throwFeeNext = false;
 let failNext = false;
 let crashNext = false;
 let bigReply = false;
@@ -64,6 +65,10 @@ let sawReentrant = false;
 const auditSink: AuditSink = {
   feeOverride(amountCents: bigint): bigint {
     feeCalls++;
+    if (throwFeeNext) {
+      throwFeeNext = false;
+      throw new Error("standalone direct cb boom");
+    }
     return amountCents / 20n; // 5%
   },
   onTx(owner: string, deltaCents: bigint): string {
@@ -274,6 +279,39 @@ assert.throws(
 );
 assert.throws(() => doomed.noteAt(0n), /Plasma FFI error 8/);
 doomed.close();
+
+// 4c. Issue #18 regression: standalone Direct-callback throw must NOT leak _directCbThrown to poison an unrelated object method error
+const fresh18 = mod.createLedger("Fresh18", 100n);
+throwFeeNext = true;
+assert.throws(() => mod.auditedTransfer("StandaloneThrow", 200n), /standalone direct cb boom/);
+assert.equal((mod as unknown as { _directCbThrown: boolean })._directCbThrown, false);
+failNext = true;
+assert.throws(
+  () => fresh18.depositAudited(10n, "unrelated-err"),
+  (e: unknown) => e instanceof LedgerError && e.detail.kind === "InsufficientFunds",
+);
+failNext = false;
+assert.equal(fresh18.balance(), 100n, "object handle must NOT be poisoned after standalone direct callback throw");
+
+// 4d. Issue #20 regression: callWire with memory.buffer-backed input that forces memory.grow()
+{
+  const gw = new PlasmaWireWriter();
+  gw.writeI64(25n);
+  gw.writeStr("g".repeat(131_072));
+  const payload = gw.finish();
+  const aliasPtr = mod.exports.blood_alloc(payload.length, 16) >>> 0;
+  assert.ok(aliasPtr !== 0);
+  new Uint8Array(mod.exports.memory.buffer, aliasPtr, payload.length).set(payload);
+  const aliasInput = new Uint8Array(mod.exports.memory.buffer, aliasPtr, payload.length);
+  const beforeBuf = mod.exports.memory.buffer;
+  const out = mod.callWire("ledger_ledger_deposit", aliasInput, fresh18.handle);
+  const rr = new PlasmaWireReader(out);
+  assert.equal(rr.readU8(), 0);
+  assert.equal(rr.readI64(), 125n);
+  assert.notEqual(mod.exports.memory.buffer, beforeBuf, "expected blood_alloc to trigger memory.grow()");
+  mod.exports.blood_free(aliasPtr, payload.length);
+}
+fresh18.close();
 
 acct.close();
 

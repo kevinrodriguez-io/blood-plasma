@@ -831,11 +831,11 @@ func dec_event_record(r *wireReader) EventRecord {
 	out.Coord.F0 = r.readI64()
 	out.Coord.F1 = r.readStr()
 	if r.enterDepth() {
-		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := int(n_0); if cap_0 > 4096 { cap_0 = 4096 }; m_0 := make(map[string][]*int64, cap_0)
+		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := 4096; if n_0 < 4096 { cap_0 = int(n_0) }; m_0 := make(map[string][]*int64, cap_0)
 		for i_0 := uint64(0); i_0 < n_0 && r.err == nil; i_0++ { var mk_0 string; var mv_0 []*int64
 			mk_0 = r.readStr()
 			if r.enterDepth() {
-				n_1 := uint64(r.readU32()); if r.err == nil { cap_1 := int(n_1); if cap_1 > 4096 { cap_1 = 4096 }; s_1 := make([]*int64, 0, cap_1)
+				n_1 := uint64(r.readU32()); if r.err == nil { cap_1 := 4096; if n_1 < 4096 { cap_1 = int(n_1) }; s_1 := make([]*int64, 0, cap_1)
 				for i_1 := uint64(0); i_1 < n_1 && r.err == nil; i_1++ { var el_1 *int64
 					if r.readU8() != 0 && r.enterDepth() { var ov_2 int64
 						ov_2 = r.readI64()
@@ -853,7 +853,7 @@ func dec_event_record(r *wireReader) EventRecord {
 		r.leaveDepth()
 	}
 	if r.enterDepth() {
-		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := int(n_0); if cap_0 > 4096 { cap_0 = 4096 }; s_0 := make(map[string]struct{}, cap_0)
+		n_0 := uint64(r.readU32()); if r.err == nil { cap_0 := 4096; if n_0 < 4096 { cap_0 = int(n_0) }; s_0 := make(map[string]struct{}, cap_0)
 		for i_0 := uint64(0); i_0 < n_0 && r.err == nil; i_0++ { var el_0 string
 			el_0 = r.readStr()
 			if r.err == nil { s_0[el_0] = struct{}{} }

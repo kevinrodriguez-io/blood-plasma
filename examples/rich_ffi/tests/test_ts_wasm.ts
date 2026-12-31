@@ -158,6 +158,42 @@ assert.throws(
   });
   assert.ok(Math.abs(esumDirect - 12.0) < 1e-9, `expected 12.0 from direct ents.pos, got ${esumDirect}`);
 
+  // Issue #20 regression: multi-column SoAView where an earlier/later large column forces memory.grow()
+  // while another column aliases WASM memory.buffer (aligned TypedArray AND unaligned Uint8Array)!
+  {
+    const gn = 40_000;
+    const growPtr = mod.exports.blood_alloc(gn * 16 + 1, 16) >>> 0;
+    assert.ok(growPtr !== 0);
+    const unalignedPos = new Uint8Array(mod.exports.memory.buffer, growPtr + 1, gn * 16);
+    unalignedPos.fill(0);
+    const pdv = new DataView(unalignedPos.buffer, unalignedPos.byteOffset, unalignedPos.byteLength);
+    pdv.setFloat64(2 * 16, 42.0, true);
+    const gSev = new Uint32Array(gn);
+    gSev.fill(Severity.Fatal);
+    gSev[2] = Severity.Info;
+    const gId = new Uint32Array(gn);
+    const beforeBuf1 = mod.exports.memory.buffer;
+    const gSum1 = mod.sumActiveEntityX({ pos: unalignedPos, severity: gSev, id: gId });
+    assert.ok(Math.abs(gSum1 - 42.0) < 1e-9, `expected 42.0 after growth, got ${gSum1}`);
+    assert.notEqual(mod.exports.memory.buffer, beforeBuf1, "expected blood_alloc to trigger memory.grow() (unaligned pos)");
+    mod.exports.blood_free(growPtr, gn * 16 + 1);
+
+    const gn2 = 120_000;
+    const massPtr = mod.exports.blood_alloc(gn2 * 4, 16) >>> 0;
+    assert.ok(massPtr !== 0);
+    const alignedMass = new Float32Array(mod.exports.memory.buffer, massPtr, gn2);
+    alignedMass.fill(0);
+    alignedMass[5] = 3.0;
+    const bigX = new Float64Array(gn2);
+    bigX[5] = 7.0;
+    const bigY = new Float64Array(gn2);
+    const beforeBuf2 = mod.exports.memory.buffer;
+    const gSum2 = mod.weightedXSum({ x: bigX, y: bigY, mass: alignedMass });
+    assert.ok(Math.abs(gSum2 - 21.0) < 1e-9, `expected 21.0 after growth, got ${gSum2}`);
+    assert.notEqual(mod.exports.memory.buffer, beforeBuf2, "expected blood_alloc to trigger memory.grow() (aligned mass)");
+    mod.exports.blood_free(massPtr, gn2 * 4);
+  }
+
   // Also test detached Uint8Array copy and plain JS Vec2[] array
   const esumCopy = mod.sumActiveEntityX(ents.copy());
   assert.ok(Math.abs(esumCopy - 12.0) < 1e-9);
