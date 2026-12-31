@@ -439,7 +439,7 @@ thread_local! {
     static PLASMA_THREAD_REG: PlasmaThreadSlot = PlasmaThreadSlot::new();
 }
 
-#[inline]
+#[inline(always)]
 pub fn ensure_thread_registered() {
     let _ = PLASMA_THREAD_REG.try_with(|slot| slot.ensure_entered());
 }
@@ -469,29 +469,39 @@ impl Drop for PlasmaThreadGuard {
     }
 }
 
-/// Reads the current thread's Blood trap state (non-clearing on native targets until the
-/// next Blood FFI call on this thread overwrites TLS). Use `try_*` functions and methods for
-/// non-panicking trap handling; unprefixed wrappers panic on Blood traps.
-pub fn last_trap() -> Option<PlasmaTrapError> {
-    let code = unsafe { ffi::blood_last_trap_code() };
-    if code == 0 {
-        return None;
-    }
+#[cold]
+#[inline(never)]
+fn read_trap_slow(code: i32) -> PlasmaTrapError {
     let msg_ptr = unsafe { ffi::blood_last_trap_msg() };
     let message = if msg_ptr.is_null() {
         "unknown".to_string()
     } else {
         unsafe { CStr::from_ptr(msg_ptr) }.to_string_lossy().into_owned()
     };
-    Some(PlasmaTrapError { code, message })
+    PlasmaTrapError { code, message }
 }
 
-#[inline]
-pub fn check_trap() -> Result<(), PlasmaTrapError> {
-    if let Some(trap) = last_trap() {
-        return Err(trap);
+/// Reads the current thread's Blood trap state (non-clearing on native targets until the
+/// next Blood FFI call on this thread overwrites TLS). Use `try_*` functions and methods for
+/// non-panicking trap handling; unprefixed wrappers panic on Blood traps.
+#[inline(always)]
+pub fn last_trap() -> Option<PlasmaTrapError> {
+    let code = unsafe { ffi::blood_last_trap_code() };
+    if code == 0 {
+        None
+    } else {
+        Some(read_trap_slow(code))
     }
-    Ok(())
+}
+
+#[inline(always)]
+pub fn check_trap() -> Result<(), PlasmaTrapError> {
+    let code = unsafe { ffi::blood_last_trap_code() };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(read_trap_slow(code))
+    }
 }
 
 pub fn verify_abi() -> Result<(), String> {

@@ -133,6 +133,18 @@ private final class PlasmaThreadLifecycle: @unchecked Sendable {
 
     @inline(__always)
     func ensureRegistered() {
+#if canImport(Darwin) || canImport(Glibc) || canImport(Musl)
+        if keyReady, let ptr = pthread_getspecific(key) {
+            if Unmanaged<PlasmaThreadBox>.fromOpaque(ptr).takeUnretainedValue().registered {
+                return
+            }
+        }
+#endif
+        ensureRegisteredSlow()
+    }
+
+    @inline(never)
+    private func ensureRegisteredSlow() {
         guard let box = currentBox(create: true) else {
             _ = blood_thread_enter()
             return
