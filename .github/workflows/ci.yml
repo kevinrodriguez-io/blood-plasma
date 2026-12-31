@@ -357,7 +357,7 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install binaryen (wasm-opt) and TypeScript compiler
+      - name: Install binaryen (wasm-opt), Playwright Chromium, and TypeScript compiler
         shell: bash
         run: |
           set -euo pipefail
@@ -365,8 +365,10 @@ jobs:
           echo "$PWD/tests/conformance/runners/browser/node_modules/.bin" >> "$GITHUB_PATH"
           if [ "${RUNNER_OS}" = "macOS" ]; then
             brew install binaryen
+            npx --prefix tests/conformance/runners/browser playwright install chromium
           else
             sudo apt-get install -y binaryen
+            npx --prefix tests/conformance/runners/browser playwright install --with-deps chromium
           fi
 
       - name: Run plasma pack end-to-end verification (Apple, Web, Android/Panama, KMP, Python abi3, Rust, Go cgo+purego, C# NuGet, C++ CMake)
