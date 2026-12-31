@@ -281,7 +281,7 @@ jobs:
             --baseline "benches/baselines/ci-${{ matrix.os }}.json" \
             --max-ratio 2.5 \
             --strict \
-            "${CROSS_CPU_ARGS[@]}" \
+            ${CROSS_CPU_ARGS[@]+"${CROSS_CPU_ARGS[@]}"} \
             --blood-bench-log target/blood_bench.log
           cat target/bench_results_ci.md >> "$GITHUB_STEP_SUMMARY"
 
