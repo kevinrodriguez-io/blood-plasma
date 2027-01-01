@@ -218,7 +218,7 @@ test "lower_contract pre-computes service vtables, resolved needs, snapshots, an
     assert ts.contains("(_retPtr, ptr_0)")
     assert ts.contains("(ptr_0, a.length, ptr_1, b.length)")
     assert ts.contains("bumpScalar(s: SingleScalar): SingleScalar")
-    assert ts.contains("return { score: BigInt.asUintN(64, (this.exports.core_bump_scalar as (...a: unknown[]) => bigint)(s.score)) };")
+    assert ts.contains("return { score: BigInt.asUintN(64, this._callWasm(() => (this.exports.core_bump_scalar as (...a: unknown[]) => bigint)(s.score))) };")
     let py = gen_python(m.c)
     assert py.contains("_aligned_array(_C_AlignedRow")
     let mjs = gen_js_esm(m.c)

@@ -145,6 +145,7 @@ export class PlasmaOwnedSlice {
     this.mod = mod; this.ptr = ptr; this.length = length; this.capacity = capacity; this.handle = handle; this.dropSym = dropSym; this.makeView = makeView;
   }
   view() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("PlasmaOwnedSlice has been closed");
     return this.makeView(this.mod.exports.memory.buffer, this.ptr, this.length);
   }
@@ -152,7 +153,7 @@ export class PlasmaOwnedSlice {
     return this.view().slice();
   }
   close() {
-    if (this.handle !== 0n) { this.mod.exports[this.dropSym](this.handle); this.handle = 0n; this.ptr = 0; }
+    if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.ptr = 0; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports[this.dropSym](h)); }
   }
 }
 if (typeof Symbol !== "undefined" && Symbol.dispose) { PlasmaOwnedSlice.prototype[Symbol.dispose] = PlasmaOwnedSlice.prototype.close; }
@@ -188,16 +189,19 @@ export class ParticleSoA {
   }
   /** X coordinate in meters. */
   get x() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("ParticleSoA has been closed");
     return new Float64Array(this.mod.exports.memory.buffer, this.col_x, this.length);
   }
   /** Y coordinate in meters. */
   get y() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("ParticleSoA has been closed");
     return new Float64Array(this.mod.exports.memory.buffer, this.col_y, this.length);
   }
   /** Particle mass in kilograms. */
   get mass() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("ParticleSoA has been closed");
     return new Float32Array(this.mod.exports.memory.buffer, this.col_mass, this.length);
   }
@@ -209,7 +213,7 @@ export class ParticleSoA {
     };
   }
   close() {
-    if (this.handle !== 0n) { this.mod.exports.rich_particle_soa_drop(this.handle); this.handle = 0n; }
+    if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.rich_particle_soa_drop(h)); }
   }
 }
 if (typeof Symbol !== "undefined" && Symbol.dispose) { ParticleSoA.prototype[Symbol.dispose] = ParticleSoA.prototype.close; }
@@ -227,16 +231,19 @@ export class EntitySoA {
   }
   /** Entity position vector. */
   get pos() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("EntitySoA has been closed");
     return new Uint8Array(this.mod.exports.memory.buffer, this.col_pos, this.length * 16);
   }
   /** Entity severity tag. */
   get severity() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("EntitySoA has been closed");
     return new Uint32Array(this.mod.exports.memory.buffer, this.col_severity, this.length);
   }
   /** Entity numeric identifier. */
   get id() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("EntitySoA has been closed");
     return new Uint32Array(this.mod.exports.memory.buffer, this.col_id, this.length);
   }
@@ -248,7 +255,7 @@ export class EntitySoA {
     };
   }
   close() {
-    if (this.handle !== 0n) { this.mod.exports.rich_entity_soa_drop(this.handle); this.handle = 0n; }
+    if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.rich_entity_soa_drop(h)); }
   }
 }
 if (typeof Symbol !== "undefined" && Symbol.dispose) { EntitySoA.prototype[Symbol.dispose] = EntitySoA.prototype.close; }
@@ -464,6 +471,7 @@ export class RichModule {
     this.defaults = defaults;
     this._memBuf = null;
     this._trapI32 = null;
+    this._retired = false;
     this.exports.__wasm_call_ctors?.();
     const _tpFn = this.exports.__blood_last_trap_ptr;
     const _tp = typeof _tpFn === "function" ? (_tpFn() >>> 0) : 0;
@@ -513,6 +521,12 @@ export class RichModule {
     return this._trapI32;
   }
 
+  _assertAlive() {
+    if (this._retired) {
+      throw new Error("Blood Plasma WASM instance retired after trap; discard and call load() again");
+    }
+  }
+
   _clearWasmTrap() {
     const tv = this._syncTrapView();
     if (tv !== null && this._trapPtr + 16 <= tv.byteLength) {
@@ -530,6 +544,7 @@ export class RichModule {
     const msgPtrOrSite = tv[idx + 2] >>> 0;
     const msgLen = tv[idx + 3] >>> 0;
     tv[idx] = 0;
+    this._retired = true;
     let msg;
     if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= tv.byteLength) {
       msg = textDecoder.decode(new Uint8Array(this.exports.memory.buffer, msgPtrOrSite, msgLen));
@@ -548,6 +563,7 @@ export class RichModule {
   }
 
   _callWasm(fn) {
+    this._assertAlive();
     this._clearWasmTrap();
     try {
       const res = fn();
@@ -558,11 +574,13 @@ export class RichModule {
       if (err instanceof PlasmaTrapError) throw err;
       const trap = this._readWasmTrap();
       if (trap !== null) throw trap;
+      if (err instanceof WebAssembly.RuntimeError) this._retired = true;
       throw err;
     }
   }
 
   callWire(sym, input, handle, vtPtrs = []) {
+    this._assertAlive();
     const e = this.exports;
     const outCap = 4096;
     const inLen = input.length;
@@ -608,17 +626,20 @@ export class RichModule {
         e.rich_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
       } catch (err) {
-        if (!spillHandled) { spillHandled = true; e.rich_buf_free(spill); }
+        if (err instanceof WebAssembly.RuntimeError) this._retired = true;
+        if (!this._retired && !spillHandled) { spillHandled = true; e.rich_buf_free(spill); }
         throw err;
-      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } finally { if (!this._retired && bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
-      if (metaPtr !== 0 && !spillHandled) {
-        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
-        if (leakedSpill !== 0n) e.rich_buf_free(leakedSpill);
+      if (!this._retired) {
+        if (metaPtr !== 0 && !spillHandled) {
+          const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+          if (leakedSpill !== 0n) e.rich_buf_free(leakedSpill);
+        }
+        if (inPtr !== 0) e.blood_free(inPtr, inLen);
+        if (outPtr !== 0) e.blood_free(outPtr, outCap);
+        if (metaPtr !== 0) e.blood_free(metaPtr, 16);
       }
-      if (inPtr !== 0) e.blood_free(inPtr, inLen);
-      if (outPtr !== 0) e.blood_free(outPtr, outCap);
-      if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
   }
 
@@ -760,6 +781,7 @@ export class RichModule {
           _src_p0_mass = _raw_p0_mass;
         }
       }
+      this._assertAlive();
       if (_src_p0_x !== null) {
         const _blen_p0_x = _src_p0_x.byteLength;
         _ptr_p0_x = this.exports.blood_alloc(_blen_p0_x, 16) >>> 0;
@@ -781,9 +803,9 @@ export class RichModule {
         _allocs.push([_ptr_p0_mass, _blen_p0_mass]);
         new Uint8Array(this.exports.memory.buffer, _ptr_p0_mass, _blen_p0_mass).set(_src_p0_mass);
       }
-      return this.exports.rich_weighted_x_sum(_ptr_p0_x, _cnt_p0_x, _ptr_p0_y, _cnt_p0_y, _ptr_p0_mass, _cnt_p0_mass);
+      return this._callWasm(() => this.exports.rich_weighted_x_sum(_ptr_p0_x, _cnt_p0_x, _ptr_p0_y, _cnt_p0_y, _ptr_p0_mass, _cnt_p0_mass));
     } finally {
-      for (const [_p, _sz] of _allocs) this.exports.blood_free(_p, _sz);
+      if (!this._retired) { for (const [_p, _sz] of _allocs) this.exports.blood_free(_p, _sz); }
     }
   }
 
@@ -874,6 +896,7 @@ export class RichModule {
           _src_p0_id = _raw_p0_id;
         }
       }
+      this._assertAlive();
       if (_src_p0_pos !== null) {
         const _blen_p0_pos = _src_p0_pos.byteLength;
         _ptr_p0_pos = this.exports.blood_alloc(_blen_p0_pos, 16) >>> 0;
@@ -895,9 +918,9 @@ export class RichModule {
         _allocs.push([_ptr_p0_id, _blen_p0_id]);
         new Uint8Array(this.exports.memory.buffer, _ptr_p0_id, _blen_p0_id).set(_src_p0_id);
       }
-      return this.exports.rich_sum_active_entity_x(_ptr_p0_pos, _cnt_p0_pos, _ptr_p0_severity, _cnt_p0_severity, _ptr_p0_id, _cnt_p0_id);
+      return this._callWasm(() => this.exports.rich_sum_active_entity_x(_ptr_p0_pos, _cnt_p0_pos, _ptr_p0_severity, _cnt_p0_severity, _ptr_p0_id, _cnt_p0_id));
     } finally {
-      for (const [_p, _sz] of _allocs) this.exports.blood_free(_p, _sz);
+      if (!this._retired) { for (const [_p, _sz] of _allocs) this.exports.blood_free(_p, _sz); }
     }
   }
 
@@ -914,6 +937,7 @@ export class RichModule {
       dv_1.setFloat64(_bi * 8, xs[_bi], true);
     }
     let ptr_1 = 0;
+    this._assertAlive();
     try {
       ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
       if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
@@ -925,8 +949,10 @@ export class RichModule {
       }
       return this._callWasm(() => this.exports.rich_scale_vec2_and_sum(ptr_0, ptr_1, xs.length));
     } finally {
-      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
-      if (ptr_1 !== 0) this.exports.blood_free(ptr_1, raw_1.length);
+      if (!this._retired) {
+        if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+        if (ptr_1 !== 0) this.exports.blood_free(ptr_1, raw_1.length);
+      }
     }
   }
 

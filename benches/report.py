@@ -521,7 +521,7 @@ def main() -> int:
     ap.add_argument("--md-out", required=True, type=Path)
     ap.add_argument("--chart-out", type=Path, default=None)
     ap.add_argument("--extra-baseline", action="append", default=[], help="LABEL=PATH to append in md-out")
-    ap.add_argument("--blood-version", default="blood 0.0.26")
+    ap.add_argument("--blood-version", default="blood 0.0.28")
     ap.add_argument("--update-readme", type=Path, default=None)
     ap.add_argument("--check-regression", type=Path, default=None)
     ap.add_argument("--check-invariants", type=Path, default=None)

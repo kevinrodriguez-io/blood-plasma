@@ -9,7 +9,7 @@
 - Zero-transpile erasable TypeScript (`.ts`) validated with `tsc --noEmit --strict` in CI, plus browser-safe `.mjs` with no top-level `node:` imports.
 - Zero external WASM imports unless your contract uses `needs { Service }` (`env.plasma_cb_*` imports).
 - Compact WASM32 binary size (see [Benchmarks](../../benches/RESULTS.md) for current measured sizes).
-- Linear-memory scratch management via instance-scoped `blood_alloc` / `blood_free`, with trap detection via `__blood_last_trap_ptr`.
+- Linear-memory scratch management via instance-scoped `blood_alloc` / `blood_free`, with trap detection via `__blood_last_trap_ptr`. After a trap on Blood `0.0.27+`, the freestanding `wasm32` instance is retired: `PlasmaTrapError` is raised without masking cleanup errors, subsequent calls fail closed, and callers should discard the instance and call `load()` again.
 - Standard **WIT** (`.wit`) output validated by `wasm-tools component wit` in CI, plus optional WASI Preview 2 component assembly (`--component`).
 - Async functions accept `{ signal?: AbortSignal }`; objects support `Symbol.dispose`.
 - TSDoc `/** ... */` comments preserved from Blood source.

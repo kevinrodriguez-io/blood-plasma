@@ -127,14 +127,17 @@ export class BenchCandleSoA {
     this.col_close = col_close;
   }
   get ts() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("BenchCandleSoA has been closed");
     return new BigInt64Array(this.mod.exports.memory.buffer, this.col_ts, this.length);
   }
   get open() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("BenchCandleSoA has been closed");
     return new Float64Array(this.mod.exports.memory.buffer, this.col_open, this.length);
   }
   get close() {
+    this.mod._assertAlive();
     if (this.handle === 0n && this.length > 0) throw new Error("BenchCandleSoA has been closed");
     return new Float64Array(this.mod.exports.memory.buffer, this.col_close, this.length);
   }
@@ -146,7 +149,7 @@ export class BenchCandleSoA {
     };
   }
   dispose() {
-    if (this.handle !== 0n) { this.mod.exports.plasma_bench_bench_candle_soa_drop(this.handle); this.handle = 0n; }
+    if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.plasma_bench_bench_candle_soa_drop(h)); }
   }
 }
 if (typeof Symbol !== "undefined" && Symbol.dispose) { BenchCandleSoA.prototype[Symbol.dispose] = BenchCandleSoA.prototype.dispose; }
@@ -192,6 +195,7 @@ export class PlasmaBenchModule {
     this.defaults = defaults;
     this._memBuf = null;
     this._trapI32 = null;
+    this._retired = false;
     this.exports.__wasm_call_ctors?.();
     const _tpFn = this.exports.__blood_last_trap_ptr;
     const _tp = typeof _tpFn === "function" ? (_tpFn() >>> 0) : 0;
@@ -241,6 +245,12 @@ export class PlasmaBenchModule {
     return this._trapI32;
   }
 
+  _assertAlive() {
+    if (this._retired) {
+      throw new Error("Blood Plasma WASM instance retired after trap; discard and call load() again");
+    }
+  }
+
   _clearWasmTrap() {
     const tv = this._syncTrapView();
     if (tv !== null && this._trapPtr + 16 <= tv.byteLength) {
@@ -258,6 +268,7 @@ export class PlasmaBenchModule {
     const msgPtrOrSite = tv[idx + 2] >>> 0;
     const msgLen = tv[idx + 3] >>> 0;
     tv[idx] = 0;
+    this._retired = true;
     let msg;
     if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= tv.byteLength) {
       msg = textDecoder.decode(new Uint8Array(this.exports.memory.buffer, msgPtrOrSite, msgLen));
@@ -276,6 +287,7 @@ export class PlasmaBenchModule {
   }
 
   _callWasm(fn) {
+    this._assertAlive();
     this._clearWasmTrap();
     try {
       const res = fn();
@@ -286,11 +298,13 @@ export class PlasmaBenchModule {
       if (err instanceof PlasmaTrapError) throw err;
       const trap = this._readWasmTrap();
       if (trap !== null) throw trap;
+      if (err instanceof WebAssembly.RuntimeError) this._retired = true;
       throw err;
     }
   }
 
   callWire(sym, input, handle, vtPtrs = []) {
+    this._assertAlive();
     const e = this.exports;
     const outCap = 4096;
     const inLen = input.length;
@@ -336,23 +350,27 @@ export class PlasmaBenchModule {
         e.plasma_bench_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
       } catch (err) {
-        if (!spillHandled) { spillHandled = true; e.plasma_bench_buf_free(spill); }
+        if (err instanceof WebAssembly.RuntimeError) this._retired = true;
+        if (!this._retired && !spillHandled) { spillHandled = true; e.plasma_bench_buf_free(spill); }
         throw err;
-      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } finally { if (!this._retired && bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
-      if (metaPtr !== 0 && !spillHandled) {
-        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
-        if (leakedSpill !== 0n) e.plasma_bench_buf_free(leakedSpill);
+      if (!this._retired) {
+        if (metaPtr !== 0 && !spillHandled) {
+          const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+          if (leakedSpill !== 0n) e.plasma_bench_buf_free(leakedSpill);
+        }
+        if (inPtr !== 0) e.blood_free(inPtr, inLen);
+        if (outPtr !== 0) e.blood_free(outPtr, outCap);
+        if (metaPtr !== 0) e.blood_free(metaPtr, 16);
       }
-      if (inPtr !== 0) e.blood_free(inPtr, inLen);
-      if (outPtr !== 0) e.blood_free(outPtr, outCap);
-      if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
   }
 
   /** Tier 0 direct register call (target: < 2 ns in C/Rust/Swift). */
   addCents(a, b) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -362,6 +380,7 @@ export class PlasmaBenchModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -379,6 +398,7 @@ export class PlasmaBenchModule {
       dv_0.setFloat64((_bi * 24) + 16, candles[_bi].close, true);
     }
     let ptr_0 = 0;
+    this._assertAlive();
     try {
       if (raw_0.length > 0) {
         ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
@@ -387,7 +407,9 @@ export class PlasmaBenchModule {
       }
       return this._callWasm(() => this.exports.plasma_bench_sum_candles(ptr_0, candles.length));
     } finally {
-      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      if (!this._retired) {
+        if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      }
     }
   }
 
@@ -405,6 +427,7 @@ export class PlasmaBenchModule {
       dv_1.setFloat64(_bi * 8, close[_bi], true);
     }
     let ptr_1 = 0;
+    this._assertAlive();
     try {
       if (raw_0.length > 0) {
         ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
@@ -418,8 +441,10 @@ export class PlasmaBenchModule {
       }
       return this._callWasm(() => this.exports.plasma_bench_sum_soa_columns(ptr_0, open.length, ptr_1, close.length));
     } finally {
-      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
-      if (ptr_1 !== 0) this.exports.blood_free(ptr_1, raw_1.length);
+      if (!this._retired) {
+        if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+        if (ptr_1 !== 0) this.exports.blood_free(ptr_1, raw_1.length);
+      }
     }
   }
 
@@ -453,6 +478,7 @@ export class PlasmaBenchModule {
   /** Builds a `std.SoA` columnar book of `count` candles inside Blood. */
   createSoaCandleBook(count) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -462,6 +488,7 @@ export class PlasmaBenchModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -473,10 +500,11 @@ export class PlasmaBenchModule {
 /** Columnar `std.SoA`-backed candle book for Tier-1 SoA column-access benchmarks. */
 export class SoaCandleBook {
   constructor(mod, handle) { this.mod = mod; this.handle = handle; }
-  close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.mod._callWasm(() => this.mod.exports.plasma_bench_soa_candle_book_drop(h)); } }
+  close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.plasma_bench_soa_candle_book_drop(h)); } }
   /** Sums `(close - open)` directly over Blood's `@derive(std.SoA)` columnar storage. */
   sumSpread() {
     const _m = this.mod;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -486,6 +514,7 @@ export class SoaCandleBook {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();

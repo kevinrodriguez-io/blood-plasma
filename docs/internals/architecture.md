@@ -25,4 +25,4 @@ Blood Plasma is a self-hosted Pure Blood pipeline:
 
 ## Current Compiler Boundary
 
-Because Blood `0.0.26` does not yet support `@export` on `std.meta.Item.Fn` or a `blood meta --json` subcommand, `plasma` parses `.blood` source itself and emits a sibling `*_plasma_ffi.blood` file. See [RFC 0001](../rfcs/0001-upstream-blood-meta-export.md) for the upstream proposal that removes both.
+Because Blood `0.0.28` does not yet support `@export` on `std.meta.Item.Fn` or a `blood meta --json` subcommand, `plasma` parses `.blood` source itself and emits a sibling `*_plasma_ffi.blood` file. See [RFC 0001](../rfcs/0001-upstream-blood-meta-export.md) for the upstream proposal that removes both.

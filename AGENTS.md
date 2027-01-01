@@ -60,7 +60,7 @@ sh scripts/verify_pack.sh                # use --dry-run / --skip-build if cross
 - **Never** leave binding drift or doc drift (`scripts/check_bindings_drift.sh` and `scripts/check_docs.py` must both pass).
 - **Never** delete `<!-- PLASMA_BENCHMARKS_START -->` / `<!-- PLASMA_BENCHMARKS_END -->` in `README.md`.
 - **Never** drop `--rt-prefix <ident>` isolation when linking multiple Blood staticlibs (must match `[A-Za-z_][A-Za-z0-9_]*` on both `plasma generate` and `blood build --emit staticlib`).
-- **Never** delete `plasma`'s Pure Blood parser or `*_plasma_ffi.blood` emission while targeting Blood `0.0.26`—see [RFC 0001](docs/rfcs/0001-upstream-blood-meta-export.md).
+- **Never** delete `plasma`'s Pure Blood parser or `*_plasma_ffi.blood` emission while targeting Blood `0.0.28`—see [RFC 0001](docs/rfcs/0001-upstream-blood-meta-export.md).
 - **Always** keep runtime hooks target-scoped: native uses `<rt_prefix>_thread_enter`, `<rt_prefix>_thread_leave`, `<rt_prefix>_last_trap_code`, `<rt_prefix>_last_trap_msg`, `<rt_prefix>_cdylib_last_trap`; WASM32 uses `blood_alloc`, `blood_free`, `__blood_last_trap_ptr`, `blood_last_trap_code`.
 - **Always** update pinned `abi_hash` constants in `tests/conformance/run_conformance.sh` (`wasmtime` checks) when making intentional ABI changes.
 - **Always** keep `STATUS_*` (`0`..`8`), `STREAM_POLL_*` (`0`..`3`), and `MAX_WIRE_DEPTH = 64` synced with [docs/reference/status-codes.md](docs/reference/status-codes.md) and [docs/internals/pwf-v1.md](docs/internals/pwf-v1.md).

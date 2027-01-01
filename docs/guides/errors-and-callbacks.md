@@ -41,8 +41,8 @@ Multiple error types in a single `fails { ParseErr, IoErr }` row (as in [`exampl
 
 Violated `requires` preconditions, slice bounds checks, or integer overflows are caught at the FFI boundary and surfaced as `PlasmaTrapError` (never crashing the host process directly on native):
 - **Native hosts** check `<rt_prefix>_last_trap_code()` and `<rt_prefix>_last_trap_msg()` (plus `<rt_prefix>_cdylib_last_trap()`).
-- **WASM32 hosts** read `__blood_last_trap_ptr` and `blood_last_trap_code`.
-- **Poisoning:** if a mutating method traps while holding an object handle, the handle is marked `OBJ_FLAG_POISONED (2)`. Subsequent Tier 2 calls return `STATUS_POISONED (8)`; Direct-mode calls raise a recoverable `requires_violation` trap.
+- **WASM32 hosts** read `__blood_last_trap_ptr` and `blood_last_trap_code`. On Blood `0.0.27+`, a trap permanently retires that freestanding `wasm32` instance; generated TS/JS bindings skip `blood_free` cleanup on retired instances, fail closed on subsequent calls, and require reloading a fresh instance via `load()` / `loadUrl()`.
+- **Poisoning (native):** if a mutating method traps while holding an object handle, the handle is marked `OBJ_FLAG_POISONED (2)`. Subsequent Tier 2 calls return `STATUS_POISONED (8)`; Direct-mode calls raise a recoverable `requires_violation` trap.
 
 ## 3. Foreign Service Callbacks (`needs { Service }`)
 

@@ -6,7 +6,7 @@ Blood Plasma is a self-hosted Pure Blood FFI bindings generator and native ecosy
 
 | Goal | Read This |
 |---|---|
-| Install Blood `0.0.26` and matched `wasm32` LLVM tools | [Installation](getting-started/installation.md) |
+| Install Blood `0.0.28` and matched `wasm32` LLVM tools | [Installation](getting-started/installation.md) |
 | Build your first Blood library for Swift 6 and Web WASM | [First Library Tutorial](getting-started/first-library.md) |
 | Expose stateful objects and reactive SwiftUI/Compose stores | [Objects & UI Stores](guides/objects-and-ui-stores.md) |
 | Handle typed `fails { E }` errors, traps, and `needs { Service }` callbacks | [Errors & Callbacks](guides/errors-and-callbacks.md) |

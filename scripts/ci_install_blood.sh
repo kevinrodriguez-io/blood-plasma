@@ -37,7 +37,7 @@ BLOOD_BIN="$(find "${TMP_WORK}/extract" -name blood -type f | head -n 1)"
 test -n "${BLOOD_BIN}"
 BLOOD_DIR="$(dirname "${BLOOD_BIN}")"
 cp -R "${BLOOD_DIR}/." "$HOME/.blood/toolchains/v${BLOOD_VERSION}/"
-ln -sf "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
 ln -sf "../default/blood" "$HOME/.blood/bin/blood"
 
 if [ -n "${GITHUB_PATH:-}" ]; then

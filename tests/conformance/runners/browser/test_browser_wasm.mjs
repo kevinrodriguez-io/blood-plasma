@@ -126,7 +126,13 @@ async function run() {
     sawWasmTrap = Boolean(e && e.name === "PlasmaTrapError" && e.code !== 0);
   }
   if (!sawWasmTrap) throw new Error("expected PlasmaTrapError on Blood trap");
-  if (mod.triggerTrapWire(0, "recovered") !== "ok:recovered") throw new Error("post-trap recovery mismatch");
+  let sawRetired = false;
+  try { mod.triggerTrapWire(0, "retired"); } catch (e) {
+    sawRetired = Boolean(e && /retired after trap/.test(String(e.message || e)));
+  }
+  if (!sawRetired) throw new Error("expected retired WASM instance error after trap");
+  const freshMod = await ConformanceModule.loadUrl("/conformance_plasma.wasm");
+  if (freshMod.triggerTrapWire(0, "recovered") !== "ok:recovered") throw new Error("fresh-instance post-trap recovery mismatch");
 
   window.__PLASMA_RESULT = { ok: true, spillLen: spill.length };
 }

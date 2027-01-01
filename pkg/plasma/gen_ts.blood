@@ -292,6 +292,16 @@ _syncTrapView() {
 }
 
 {{#if is_ts}}
+_assertAlive(): void {
+{{else}}
+_assertAlive() {
+{{/if}}
+  if (this._retired) {
+    throw new Error("Blood Plasma WASM instance retired after trap; discard and call load() again");
+  }
+}
+
+{{#if is_ts}}
 _clearWasmTrap(): void {
 {{else}}
 _clearWasmTrap() {
@@ -316,6 +326,7 @@ _readWasmTrap() {
   const msgPtrOrSite = tv[idx + 2] >>> 0;
   const msgLen = tv[idx + 3] >>> 0;
   tv[idx] = 0;
+  this._retired = true;
   {{#if is_ts}}
   let msg: string;
   {{else}}
@@ -346,6 +357,7 @@ _callWasm<T>(fn: () => T): T {
 {{else}}
 _callWasm(fn) {
 {{/if}}
+  this._assertAlive();
   this._clearWasmTrap();
   try {
     const res = fn();
@@ -356,6 +368,7 @@ _callWasm(fn) {
     if (err instanceof PlasmaTrapError) throw err;
     const trap = this._readWasmTrap();
     if (trap !== null) throw trap;
+    if (err instanceof WebAssembly.RuntimeError) this._retired = true;
     throw err;
   }
 }
@@ -365,6 +378,7 @@ callWire(sym: string, input: Uint8Array, handle?: bigint, vtPtrs: readonly numbe
 {{else}}
 callWire(sym, input, handle, vtPtrs = []) {
 {{/if}}
+  this._assertAlive();
   const e = this.exports;
   const outCap = 4096;
   const inLen = input.length;
@@ -414,17 +428,20 @@ callWire(sym, input, handle, vtPtrs = []) {
       e.{{pfx}}_buf_drain(spill, bigPtr, written);
       return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
     } catch (err) {
-      if (!spillHandled) { spillHandled = true; e.{{pfx}}_buf_free(spill); }
+      if (err instanceof WebAssembly.RuntimeError) this._retired = true;
+      if (!this._retired && !spillHandled) { spillHandled = true; e.{{pfx}}_buf_free(spill); }
       throw err;
-    } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+    } finally { if (!this._retired && bigPtr !== 0) e.blood_free(bigPtr, written); }
   } finally {
-    if (metaPtr !== 0 && !spillHandled) {
-      const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
-      if (leakedSpill !== 0n) e.{{pfx}}_buf_free(leakedSpill);
+    if (!this._retired) {
+      if (metaPtr !== 0 && !spillHandled) {
+        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+        if (leakedSpill !== 0n) e.{{pfx}}_buf_free(leakedSpill);
+      }
+      if (inPtr !== 0) e.blood_free(inPtr, inLen);
+      if (outPtr !== 0) e.blood_free(outPtr, outCap);
+      if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
-    if (inPtr !== 0) e.blood_free(inPtr, inLen);
-    if (outPtr !== 0) e.blood_free(outPtr, outCap);
-    if (metaPtr !== 0) e.blood_free(metaPtr, 16);
   }
 }
 {{#if has_async}}
@@ -434,6 +451,7 @@ callAsyncStart(sym: string, input: Uint8Array, handle?: bigint, vtPtrs: readonly
 {{else}}
 callAsyncStart(sym, input, handle, vtPtrs = []) {
 {{/if}}
+  this._assertAlive();
   const e = this.exports;
   const inLen = input.length;
   let inPtr = 0;
@@ -456,7 +474,7 @@ callAsyncStart(sym, input, handle, vtPtrs = []) {
     );
     return BigInt.asUintN(64, h);
   } finally {
-    if (inPtr !== 0) e.blood_free(inPtr, inLen);
+    if (!this._retired && inPtr !== 0) e.blood_free(inPtr, inLen);
   }
 }
 
@@ -467,8 +485,9 @@ async drainAsync(asyncHandle, signal) {
 {{/if}}
   const e = this.exports;
   if (asyncHandle === 0n) throw new Error("Blood Plasma async start failed");
-  if (signal?.aborted) { e.{{pfx}}_async_free(asyncHandle); throw plasmaAbortError(); }
-  const onAbort = () => { e.{{pfx}}_async_cancel(asyncHandle); };
+  if (signal?.aborted) { if (!this._retired) e.{{pfx}}_async_free(asyncHandle); throw plasmaAbortError(); }
+  this._assertAlive();
+  const onAbort = () => { if (!this._retired) e.{{pfx}}_async_cancel(asyncHandle); };
   signal?.addEventListener("abort", onAbort, { once: true });
   const outCap = 4096;
   let outPtr = 0, metaPtr = 0;
@@ -477,6 +496,7 @@ async drainAsync(asyncHandle, signal) {
   try {
     await Promise.resolve();
     if (signal?.aborted) throw plasmaAbortError();
+    this._assertAlive();
     outPtr = e.blood_alloc(outCap, 16) >>> 0;
     metaPtr = e.blood_alloc(16, 8) >>> 0;
     if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (async scratch)");
@@ -504,18 +524,21 @@ async drainAsync(asyncHandle, signal) {
       e.{{pfx}}_buf_drain(spill, bigPtr, written);
       return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
     } catch (err) {
-      if (!spillHandled) { spillHandled = true; e.{{pfx}}_buf_free(spill); }
+      if (err instanceof WebAssembly.RuntimeError) this._retired = true;
+      if (!this._retired && !spillHandled) { spillHandled = true; e.{{pfx}}_buf_free(spill); }
       throw err;
-    } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+    } finally { if (!this._retired && bigPtr !== 0) e.blood_free(bigPtr, written); }
   } finally {
     signal?.removeEventListener("abort", onAbort);
-    if (metaPtr !== 0 && !spillHandled) {
-      const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
-      if (leakedSpill !== 0n) e.{{pfx}}_buf_free(leakedSpill);
+    if (!this._retired) {
+      if (metaPtr !== 0 && !spillHandled) {
+        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+        if (leakedSpill !== 0n) e.{{pfx}}_buf_free(leakedSpill);
+      }
+      if (!consumed) e.{{pfx}}_async_free(asyncHandle);
+      if (outPtr !== 0) e.blood_free(outPtr, outCap);
+      if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
-    if (!consumed) e.{{pfx}}_async_free(asyncHandle);
-    if (outPtr !== 0) e.blood_free(outPtr, outCap);
-    if (metaPtr !== 0) e.blood_free(metaPtr, 16);
   }
 }
 {{/if}}
@@ -526,6 +549,7 @@ callStreamSubscribe(sym: string, input: Uint8Array, capacity: number, handle?: b
 {{else}}
 callStreamSubscribe(sym, input, capacity, handle, vtPtrs = []) {
 {{/if}}
+  this._assertAlive();
   const e = this.exports;
   const inLen = input.length;
   let inPtr = 0;
@@ -548,7 +572,7 @@ callStreamSubscribe(sym, input, capacity, handle, vtPtrs = []) {
     );
     return BigInt.asUintN(64, h);
   } finally {
-    if (inPtr !== 0) e.blood_free(inPtr, inLen);
+    if (!this._retired && inPtr !== 0) e.blood_free(inPtr, inLen);
   }
 }
 
@@ -557,6 +581,7 @@ tryNextStreamFrame(subHandle: bigint): { status: number; frame: Uint8Array | nul
 {{else}}
 tryNextStreamFrame(subHandle) {
 {{/if}}
+  this._assertAlive();
   const e = this.exports;
   const outCap = 4096;
   let outPtr = 0, metaPtr = 0;
@@ -583,16 +608,19 @@ tryNextStreamFrame(subHandle) {
       e.{{pfx}}_buf_drain(spill, bigPtr, written);
       return { status: 1, frame: new Uint8Array(e.memory.buffer, bigPtr, written).slice() };
     } catch (err) {
-      if (!spillHandled) { spillHandled = true; e.{{pfx}}_buf_free(spill); }
+      if (err instanceof WebAssembly.RuntimeError) this._retired = true;
+      if (!this._retired && !spillHandled) { spillHandled = true; e.{{pfx}}_buf_free(spill); }
       throw err;
-    } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+    } finally { if (!this._retired && bigPtr !== 0) e.blood_free(bigPtr, written); }
   } finally {
-    if (metaPtr !== 0 && !spillHandled) {
-      const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
-      if (leakedSpill !== 0n) e.{{pfx}}_buf_free(leakedSpill);
+    if (!this._retired) {
+      if (metaPtr !== 0 && !spillHandled) {
+        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+        if (leakedSpill !== 0n) e.{{pfx}}_buf_free(leakedSpill);
+      }
+      if (outPtr !== 0) e.blood_free(outPtr, outCap);
+      if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
-    if (outPtr !== 0) e.blood_free(outPtr, outCap);
-    if (metaPtr !== 0) e.blood_free(metaPtr, 16);
   }
 }
 {{/if}}
@@ -1099,6 +1127,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         w.line("private readonly _trapIdx: number;")
         w.line("private _memBuf: ArrayBuffer | null = null;")
         w.line("private _trapI32: Int32Array | null = null;")
+        w.line("_retired: boolean = false;")
         if m.has_services {
             w.line("private nextSvcId: bigint = 1n;")
             w.line("private readonly defaults: ${m.mod_pascal}Services;")
@@ -1117,6 +1146,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
         w.line("this.defaults = defaults;")
         w.line("this._memBuf = null;")
         w.line("this._trapI32 = null;")
+        w.line("this._retired = false;")
         if m.has_services {
             w.line("this.nextSvcId = 1n;")
             w.line("this._directCbThrown = false;")
@@ -1182,6 +1212,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             w.open(sig)
             w.line("const impl = svc ?? this.defaults.${ls.camel};")
             w.line("if (!impl) throw new Error(\"Missing required Blood service capability: ${ls.name}\");")
+            w.line("this._assertAlive();")
             w.line("const id = this.nextSvcId++;")
             w.line("const vtPtr = this.exports.blood_alloc(${ls.vt_size}, 8) >>> 0;")
             w.line("if (vtPtr === 0) throw new Error(\"Plasma WASM allocation failed (service vtable)\");")
@@ -1192,7 +1223,7 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             w.dedent()
             w.open("} finally {")
             w.line("this._reg_${ls.snake}.delete(id);")
-            w.line("this.exports.blood_free(vtPtr, ${ls.vt_size});")
+            w.line("if (!this._retired) this.exports.blood_free(vtPtr, ${ls.vt_size});")
             w.close("}")
             w.close("}")
         }
@@ -1332,21 +1363,21 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
             w.line("handle: bigint;")
             w.line("constructor(mod: ${m.mod_pascal}Module, handle: bigint) { this.mod = mod; this.handle = handle; }")
             w.open("close(): void {")
-            w.line("if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.mod._callWasm(() => (this.mod.exports.${lo.drop_sym} as (h: bigint) => number)(h)); }")
+            w.line("if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => (this.mod.exports.${lo.drop_sym} as (h: bigint) => number)(h)); }")
             w.close("}")
             w.line("[Symbol.dispose](): void { this.close(); }")
             if lo.has_watch {
                 w.line("watch(): bigint { return BigInt.asUintN(64, this.mod._callWasm(() => (this.mod.exports.${lo.watch_sym} as (h: bigint) => bigint)(this.handle))); }")
                 w.line("watchTryNext(watchHandle: bigint): bigint { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.${m.sym_watch_try_next}(watchHandle))); }")
-                w.line("unwatch(watchHandle: bigint): void { this.mod._callWasm(() => (this.mod.exports.${lo.unwatch_sym} as (h: bigint, wh: bigint) => number)(this.handle, watchHandle)); }")
+                w.line("unwatch(watchHandle: bigint): void { if (!this.mod._retired) this.mod._callWasm(() => (this.mod.exports.${lo.unwatch_sym} as (h: bigint, wh: bigint) => number)(this.handle, watchHandle)); }")
             }
         } else {
             w.line("constructor(mod, handle) { this.mod = mod; this.handle = handle; }")
-            w.line("close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.mod._callWasm(() => this.mod.exports.${lo.drop_sym}(h)); } }")
+            w.line("close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.${lo.drop_sym}(h)); } }")
             if lo.has_watch {
                 w.line("watch() { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.${lo.watch_sym}(this.handle))); }")
                 w.line("watchTryNext(watchHandle) { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.${m.sym_watch_try_next}(watchHandle))); }")
-                w.line("unwatch(watchHandle) { this.mod._callWasm(() => this.mod.exports.${lo.unwatch_sym}(this.handle, watchHandle)); }")
+                w.line("unwatch(watchHandle) { if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.${lo.unwatch_sym}(this.handle, watchHandle)); }")
             }
         }
         for lm in lo.methods {
@@ -1390,12 +1421,14 @@ priv fn gen_ts_or_js(c: Contract, is_ts: bool) -> str {
                 w.open("} catch (err) {")
                 w.open("if (this.mod._directCbThrown) {")
                 w.line("this.mod._directCbThrown = false;")
+                w.open("if (!this.mod._retired) {")
                 w.line("const _pf = this.mod.exports[\"${lo.drop_sym}_poison\"];")
                 if is_ts {
                     w.line("if (typeof _pf === \"function\") (_pf as (h: bigint) => void)(this.handle);")
                 } else {
                     w.line("if (typeof _pf === \"function\") _pf(this.handle);")
                 }
+                w.close("}")
                 w.close("}")
                 w.line("throw err;")
                 w.dedent()
@@ -1458,12 +1491,14 @@ priv fn emit_ts_async_body(
             w.open("} catch (err) {")
             w.open("if (${mod_expr}._directCbThrown) {")
             w.line("${mod_expr}._directCbThrown = false;")
+            w.open("if (!${mod_expr}._retired) {")
             w.line("const _pf = ${mod_expr}.exports[\"${poison_sym}\"];")
             if is_ts {
                 w.line("if (typeof _pf === \"function\") (_pf as (h: bigint) => void)(this.handle);")
             } else {
                 w.line("if (typeof _pf === \"function\") _pf(this.handle);")
             }
+            w.close("}")
             w.close("}")
             w.line("throw err;")
         }
@@ -1525,12 +1560,14 @@ priv fn emit_ts_sink_stream_body(
             w.open("} catch (err) {")
             w.open("if (${mod_expr}._directCbThrown) {")
             w.line("${mod_expr}._directCbThrown = false;")
+            w.open("if (!${mod_expr}._retired) {")
             w.line("const _pf = ${mod_expr}.exports[\"${poison_sym}\"];")
             if is_ts {
                 w.line("if (typeof _pf === \"function\") (_pf as (h: bigint) => void)(this.handle);")
             } else {
                 w.line("if (typeof _pf === \"function\") _pf(this.handle);")
             }
+            w.close("}")
             w.close("}")
             w.line("throw err;")
         }
@@ -1541,7 +1578,7 @@ priv fn emit_ts_sink_stream_body(
         w.close("})();")
     }
     w.line("if (sub === 0n) return;")
-    w.line("const onAbort = () => { ${mod_expr}.exports.${m.sym_stream_close}(sub); };")
+    w.line("const onAbort = () => { if (!${mod_expr}._retired) ${mod_expr}.exports.${m.sym_stream_close}(sub); };")
     w.line("${opt_name}?.signal?.addEventListener(\"abort\", onAbort, { once: true });")
     w.open("try {")
     w.open("while (true) {")
@@ -1560,8 +1597,10 @@ priv fn emit_ts_sink_stream_body(
     w.dedent()
     w.open("} finally {")
     w.line("${opt_name}?.signal?.removeEventListener(\"abort\", onAbort);")
+    w.open("if (!${mod_expr}._retired) {")
     w.line("${mod_expr}.exports.${m.sym_stream_close}(sub);")
     w.line("${mod_expr}.exports.${m.sym_stream_free}(sub);")
+    w.close("}")
     w.close("}")
 }
 
@@ -1603,6 +1642,7 @@ priv fn emit_ts_call_body(
             "${mod_expr}.exports.${sym}(${args_s})"
         }
         w.line("const _m = ${mod_expr};")
+        w.line("_m._assertAlive();")
         w.line("_m._clearWasmTrap();")
         if ret.kind == .Unit && ctor_cls.is_empty() {
             w.open("try {")
@@ -1612,6 +1652,7 @@ priv fn emit_ts_call_body(
             w.line("if (_err instanceof PlasmaTrapError) throw _err;")
             w.line("const _trap = _m._readWasmTrap();")
             w.line("if (_trap !== null) throw _trap;")
+            w.line("if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;")
             w.line("throw _err;")
             w.close("}")
             w.line("const _trap = _m._readWasmTrap();")
@@ -1625,6 +1666,7 @@ priv fn emit_ts_call_body(
             w.line("if (_err instanceof PlasmaTrapError) throw _err;")
             w.line("const _trap = _m._readWasmTrap();")
             w.line("if (_trap !== null) throw _trap;")
+            w.line("if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;")
             w.line("throw _err;")
             w.close("}")
             w.line("const _trap = _m._readWasmTrap();")
@@ -1702,6 +1744,7 @@ priv fn emit_ts_call_body(
             pcnt += 1
         }
         let call_args = call_parts.finish()
+        w.line("${mod_expr}._assertAlive();")
         w.open("try {")
         if has_sret {
             let ra = if ret_al > 16 { ret_al } else { 16 }
@@ -1739,12 +1782,12 @@ priv fn emit_ts_call_body(
             let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${call_args}))" }
             w.line("${call};")
         } else if has_sret {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${call_args}))" }
             w.line("${call};")
             w.line("const _rdv = new DataView(${mod_expr}.exports.memory.buffer);")
             w.line("return ${ts_c_load_expr(c, "_rdv", "_retPtr", ret, is_ts)};")
         } else if single_ret_leaf is .Some(leaf) {
-            let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(leaf)})(${call_args})" } else { "${mod_expr}.exports.${sym}(${call_args})" }
+            let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(leaf)})(${call_args}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${call_args}))" }
             w.line("return ${ts_wasm_wrap_single_scalar(c, call, ret, is_ts)};")
         } else if ret.kind == .Record {
             let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${call_args}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${call_args}))" }
@@ -1756,9 +1799,11 @@ priv fn emit_ts_call_body(
         }
         w.dedent()
         w.open("} finally {")
+        w.open("if (!${mod_expr}._retired) {")
         for ai in 0..alloc_ptrs.len() {
             w.line("if (${alloc_ptrs[ai]} !== 0) ${mod_expr}.exports.blood_free(${alloc_ptrs[ai]}, ${alloc_lens[ai]});")
         }
+        w.close("}")
         w.close("}")
         return
     }
@@ -1909,6 +1954,7 @@ priv fn emit_ts_blittable_multi(
         }
     }
     // Phase 2: Allocate and copy into WASM memory (never reads caller views after any `blood_alloc`).
+    w.line("${mod_expr}._assertAlive();")
     for pi in 0..params.len() {
         let p = params[pi]
         let pn = to_camel(p.name)
@@ -1960,21 +2006,21 @@ priv fn emit_ts_blittable_multi(
     }
     let ca = call_args.finish()
     if !ctor_cls.is_empty() {
-        let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${ca})" } else { "${mod_expr}.exports.${sym}(${ca})" }
+        let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${ca}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${ca}))" }
         w.line("return new ${ctor_cls}(this, BigInt.asUintN(64, ${call}));")
     } else if ret.kind == .Object {
-        let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${ca})" } else { "${mod_expr}.exports.${sym}(${ca})" }
+        let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => bigint)(${ca}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${ca}))" }
         w.line("return new ${ret.name}(${mod_expr}, BigInt.asUintN(64, ${call}));")
     } else if ret.kind == .Unit {
-        let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${ca})" } else { "${mod_expr}.exports.${sym}(${ca})" }
+        let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => void)(${ca}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${ca}))" }
         w.line("${call};")
     } else {
-        let call = if is_ts { "(${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${ca})" } else { "${mod_expr}.exports.${sym}(${ca})" }
+        let call = if is_ts { "${mod_expr}._callWasm(() => (${mod_expr}.exports.${sym} as (...a: unknown[]) => ${ts_wasm_scalar_ty(ret)})(${ca}))" } else { "${mod_expr}._callWasm(() => ${mod_expr}.exports.${sym}(${ca}))" }
         w.line("return ${ts_wasm_ret_convert(call, ret, is_ts)};")
     }
     w.dedent()
     w.open("} finally {")
-    w.line("for (const [_p, _sz] of _allocs) ${mod_expr}.exports.blood_free(_p, _sz);")
+    w.line("if (!${mod_expr}._retired) { for (const [_p, _sz] of _allocs) ${mod_expr}.exports.blood_free(_p, _sz); }")
     w.close("}")
 }
 
@@ -2070,6 +2116,7 @@ priv fn emit_ts_owned_slice_class(mut w: CodeWriter, mod_pascal: str, is_ts: boo
         w.line("this.mod = mod; this.ptr = ptr; this.length = length; this.capacity = capacity; this.handle = handle; this.dropSym = dropSym; this.makeView = makeView;")
         w.close("}")
         w.open("view(): A {")
+        w.line("this.mod._assertAlive();")
         w.line("if (this.handle === 0n && this.length > 0) throw new Error(\"PlasmaOwnedSlice has been closed\");")
         w.line("return this.makeView(this.mod.exports.memory.buffer, this.ptr, this.length);")
         w.close("}")
@@ -2078,7 +2125,7 @@ priv fn emit_ts_owned_slice_class(mut w: CodeWriter, mod_pascal: str, is_ts: boo
         w.line("return v.slice();")
         w.close("}")
         w.open("close(): void {")
-        w.line("if (this.handle !== 0n) { (this.mod.exports[this.dropSym] as (h: bigint) => number)(this.handle); this.handle = 0n; this.ptr = 0; }")
+        w.line("if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.ptr = 0; if (!this.mod._retired) this.mod._callWasm(() => (this.mod.exports[this.dropSym] as (h: bigint) => number)(h)); }")
         w.close("}")
         w.line("[Symbol.dispose](): void { this.close(); }")
         w.close("}")
@@ -2088,6 +2135,7 @@ priv fn emit_ts_owned_slice_class(mut w: CodeWriter, mod_pascal: str, is_ts: boo
         w.line("this.mod = mod; this.ptr = ptr; this.length = length; this.capacity = capacity; this.handle = handle; this.dropSym = dropSym; this.makeView = makeView;")
         w.close("}")
         w.open("view() {")
+        w.line("this.mod._assertAlive();")
         w.line("if (this.handle === 0n && this.length > 0) throw new Error(\"PlasmaOwnedSlice has been closed\");")
         w.line("return this.makeView(this.mod.exports.memory.buffer, this.ptr, this.length);")
         w.close("}")
@@ -2095,7 +2143,7 @@ priv fn emit_ts_owned_slice_class(mut w: CodeWriter, mod_pascal: str, is_ts: boo
         w.line("return this.view().slice();")
         w.close("}")
         w.open("close() {")
-        w.line("if (this.handle !== 0n) { this.mod.exports[this.dropSym](this.handle); this.handle = 0n; this.ptr = 0; }")
+        w.line("if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.ptr = 0; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports[this.dropSym](h)); }")
         w.close("}")
         w.close("}")
         w.line("if (typeof Symbol !== \"undefined\" && Symbol.dispose) { PlasmaOwnedSlice.prototype[Symbol.dispose] = PlasmaOwnedSlice.prototype.close; }")
@@ -2135,6 +2183,7 @@ priv fn emit_ts_soa_types(mut w: CodeWriter, c: Contract, mod_pascal: str, lsoa:
             let len_expr = if f.ty.kind == .Record && fsz > 1 { "this.length * ${fsz}" } else { "this.length" }
             emit_doc_block(mut w, f.doc)
             w.open("get ${to_camel(f.name)}(): ${ta} {")
+            w.line("this.mod._assertAlive();")
             w.line("if (this.handle === 0n && this.length > 0) throw new Error(\"${lsoa.name}SoA has been closed\");")
             w.line("return new ${ta}(this.mod.exports.memory.buffer, this.col_${f.name}, ${len_expr});")
             w.close("}")
@@ -2152,7 +2201,7 @@ priv fn emit_ts_soa_types(mut w: CodeWriter, c: Contract, mod_pascal: str, lsoa:
         w.close("};")
         w.close("}")
         w.open("${close_fn}(): void {")
-        w.line("if (this.handle !== 0n) { (this.mod.exports.${lsoa.drop_sym} as (h: bigint) => number)(this.handle); this.handle = 0n; }")
+        w.line("if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => (this.mod.exports.${lsoa.drop_sym} as (h: bigint) => number)(h)); }")
         w.close("}")
         w.line("[Symbol.dispose](): void { this.${close_fn}(); }")
     } else {
@@ -2171,6 +2220,7 @@ priv fn emit_ts_soa_types(mut w: CodeWriter, c: Contract, mod_pascal: str, lsoa:
             let len_expr = if f.ty.kind == .Record && fsz > 1 { "this.length * ${fsz}" } else { "this.length" }
             emit_doc_block(mut w, f.doc)
             w.open("get ${to_camel(f.name)}() {")
+            w.line("this.mod._assertAlive();")
             w.line("if (this.handle === 0n && this.length > 0) throw new Error(\"${lsoa.name}SoA has been closed\");")
             w.line("return new ${ta}(this.mod.exports.memory.buffer, this.col_${f.name}, ${len_expr});")
             w.close("}")
@@ -2181,7 +2231,7 @@ priv fn emit_ts_soa_types(mut w: CodeWriter, c: Contract, mod_pascal: str, lsoa:
         w.close("};")
         w.close("}")
         w.open("${close_fn}() {")
-        w.line("if (this.handle !== 0n) { this.mod.exports.${lsoa.drop_sym}(this.handle); this.handle = 0n; }")
+        w.line("if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.${lsoa.drop_sym}(h)); }")
         w.close("}")
     }
     w.close("}")

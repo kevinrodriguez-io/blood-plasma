@@ -10,7 +10,7 @@ body:
     id: blood-version
     attributes:
       label: Blood Plasma & Blood version
-      placeholder: "e.g. main @ 3d271aa, blood 0.0.26"
+      placeholder: "e.g. main @ 3d271aa, blood 0.0.28"
     validations:
       required: true
   - type: input

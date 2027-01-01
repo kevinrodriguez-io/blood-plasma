@@ -187,6 +187,7 @@ export class LedgerModule {
     this.defaults = defaults;
     this._memBuf = null;
     this._trapI32 = null;
+    this._retired = false;
     this.nextSvcId = 1n;
     this._directCbThrown = false;
     this._reg_audit_sink = new Map();
@@ -311,6 +312,7 @@ export class LedgerModule {
   _withSvc_audit_sink(svc, body) {
     const impl = svc ?? this.defaults.auditSink;
     if (!impl) throw new Error("Missing required Blood service capability: AuditSink");
+    this._assertAlive();
     const id = this.nextSvcId++;
     const vtPtr = this.exports.blood_alloc(32, 8) >>> 0;
     if (vtPtr === 0) throw new Error("Plasma WASM allocation failed (service vtable)");
@@ -320,7 +322,7 @@ export class LedgerModule {
       return body(vtPtr);
     } finally {
       this._reg_audit_sink.delete(id);
-      this.exports.blood_free(vtPtr, 32);
+      if (!this._retired) this.exports.blood_free(vtPtr, 32);
     }
   }
 
@@ -332,6 +334,12 @@ export class LedgerModule {
       this._trapI32 = new Int32Array(buf);
     }
     return this._trapI32;
+  }
+
+  _assertAlive() {
+    if (this._retired) {
+      throw new Error("Blood Plasma WASM instance retired after trap; discard and call load() again");
+    }
   }
 
   _clearWasmTrap() {
@@ -351,6 +359,7 @@ export class LedgerModule {
     const msgPtrOrSite = tv[idx + 2] >>> 0;
     const msgLen = tv[idx + 3] >>> 0;
     tv[idx] = 0;
+    this._retired = true;
     let msg;
     if (msgLen > 0 && msgPtrOrSite > 0 && msgPtrOrSite + msgLen <= tv.byteLength) {
       msg = textDecoder.decode(new Uint8Array(this.exports.memory.buffer, msgPtrOrSite, msgLen));
@@ -369,6 +378,7 @@ export class LedgerModule {
   }
 
   _callWasm(fn) {
+    this._assertAlive();
     this._clearWasmTrap();
     try {
       const res = fn();
@@ -379,11 +389,13 @@ export class LedgerModule {
       if (err instanceof PlasmaTrapError) throw err;
       const trap = this._readWasmTrap();
       if (trap !== null) throw trap;
+      if (err instanceof WebAssembly.RuntimeError) this._retired = true;
       throw err;
     }
   }
 
   callWire(sym, input, handle, vtPtrs = []) {
+    this._assertAlive();
     const e = this.exports;
     const outCap = 4096;
     const inLen = input.length;
@@ -429,21 +441,25 @@ export class LedgerModule {
         e.ledger_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
       } catch (err) {
-        if (!spillHandled) { spillHandled = true; e.ledger_buf_free(spill); }
+        if (err instanceof WebAssembly.RuntimeError) this._retired = true;
+        if (!this._retired && !spillHandled) { spillHandled = true; e.ledger_buf_free(spill); }
         throw err;
-      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } finally { if (!this._retired && bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
-      if (metaPtr !== 0 && !spillHandled) {
-        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
-        if (leakedSpill !== 0n) e.ledger_buf_free(leakedSpill);
+      if (!this._retired) {
+        if (metaPtr !== 0 && !spillHandled) {
+          const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+          if (leakedSpill !== 0n) e.ledger_buf_free(leakedSpill);
+        }
+        if (inPtr !== 0) e.blood_free(inPtr, inLen);
+        if (outPtr !== 0) e.blood_free(outPtr, outCap);
+        if (metaPtr !== 0) e.blood_free(metaPtr, 16);
       }
-      if (inPtr !== 0) e.blood_free(inPtr, inLen);
-      if (outPtr !== 0) e.blood_free(outPtr, outCap);
-      if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
   }
 
   callAsyncStart(sym, input, handle, vtPtrs = []) {
+    this._assertAlive();
     const e = this.exports;
     const inLen = input.length;
     let inPtr = 0;
@@ -462,15 +478,16 @@ export class LedgerModule {
       );
       return BigInt.asUintN(64, h);
     } finally {
-      if (inPtr !== 0) e.blood_free(inPtr, inLen);
+      if (!this._retired && inPtr !== 0) e.blood_free(inPtr, inLen);
     }
   }
 
   async drainAsync(asyncHandle, signal) {
     const e = this.exports;
     if (asyncHandle === 0n) throw new Error("Blood Plasma async start failed");
-    if (signal?.aborted) { e.ledger_async_free(asyncHandle); throw plasmaAbortError(); }
-    const onAbort = () => { e.ledger_async_cancel(asyncHandle); };
+    if (signal?.aborted) { if (!this._retired) e.ledger_async_free(asyncHandle); throw plasmaAbortError(); }
+    this._assertAlive();
+    const onAbort = () => { if (!this._retired) e.ledger_async_cancel(asyncHandle); };
     signal?.addEventListener("abort", onAbort, { once: true });
     const outCap = 4096;
     let outPtr = 0, metaPtr = 0;
@@ -479,6 +496,7 @@ export class LedgerModule {
     try {
       await Promise.resolve();
       if (signal?.aborted) throw plasmaAbortError();
+      this._assertAlive();
       outPtr = e.blood_alloc(outCap, 16) >>> 0;
       metaPtr = e.blood_alloc(16, 8) >>> 0;
       if (outPtr === 0 || metaPtr === 0) throw new Error("Plasma WASM allocation failed (async scratch)");
@@ -506,22 +524,26 @@ export class LedgerModule {
         e.ledger_buf_drain(spill, bigPtr, written);
         return new Uint8Array(e.memory.buffer, bigPtr, written).slice();
       } catch (err) {
-        if (!spillHandled) { spillHandled = true; e.ledger_buf_free(spill); }
+        if (err instanceof WebAssembly.RuntimeError) this._retired = true;
+        if (!this._retired && !spillHandled) { spillHandled = true; e.ledger_buf_free(spill); }
         throw err;
-      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } finally { if (!this._retired && bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
       signal?.removeEventListener("abort", onAbort);
-      if (metaPtr !== 0 && !spillHandled) {
-        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
-        if (leakedSpill !== 0n) e.ledger_buf_free(leakedSpill);
+      if (!this._retired) {
+        if (metaPtr !== 0 && !spillHandled) {
+          const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+          if (leakedSpill !== 0n) e.ledger_buf_free(leakedSpill);
+        }
+        if (!consumed) e.ledger_async_free(asyncHandle);
+        if (outPtr !== 0) e.blood_free(outPtr, outCap);
+        if (metaPtr !== 0) e.blood_free(metaPtr, 16);
       }
-      if (!consumed) e.ledger_async_free(asyncHandle);
-      if (outPtr !== 0) e.blood_free(outPtr, outCap);
-      if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
   }
 
   callStreamSubscribe(sym, input, capacity, handle, vtPtrs = []) {
+    this._assertAlive();
     const e = this.exports;
     const inLen = input.length;
     let inPtr = 0;
@@ -540,11 +562,12 @@ export class LedgerModule {
       );
       return BigInt.asUintN(64, h);
     } finally {
-      if (inPtr !== 0) e.blood_free(inPtr, inLen);
+      if (!this._retired && inPtr !== 0) e.blood_free(inPtr, inLen);
     }
   }
 
   tryNextStreamFrame(subHandle) {
+    this._assertAlive();
     const e = this.exports;
     const outCap = 4096;
     let outPtr = 0, metaPtr = 0;
@@ -571,22 +594,26 @@ export class LedgerModule {
         e.ledger_buf_drain(spill, bigPtr, written);
         return { status: 1, frame: new Uint8Array(e.memory.buffer, bigPtr, written).slice() };
       } catch (err) {
-        if (!spillHandled) { spillHandled = true; e.ledger_buf_free(spill); }
+        if (err instanceof WebAssembly.RuntimeError) this._retired = true;
+        if (!this._retired && !spillHandled) { spillHandled = true; e.ledger_buf_free(spill); }
         throw err;
-      } finally { if (bigPtr !== 0) e.blood_free(bigPtr, written); }
+      } finally { if (!this._retired && bigPtr !== 0) e.blood_free(bigPtr, written); }
     } finally {
-      if (metaPtr !== 0 && !spillHandled) {
-        const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
-        if (leakedSpill !== 0n) e.ledger_buf_free(leakedSpill);
+      if (!this._retired) {
+        if (metaPtr !== 0 && !spillHandled) {
+          const leakedSpill = new DataView(e.memory.buffer).getBigUint64(metaPtr + 8, true);
+          if (leakedSpill !== 0n) e.ledger_buf_free(leakedSpill);
+        }
+        if (outPtr !== 0) e.blood_free(outPtr, outCap);
+        if (metaPtr !== 0) e.blood_free(metaPtr, 16);
       }
-      if (outPtr !== 0) e.blood_free(outPtr, outCap);
-      if (metaPtr !== 0) e.blood_free(metaPtr, 16);
     }
   }
 
   /** Tier 0 direct register call: adds two cent amounts. */
   addCents(a, b) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -596,6 +623,7 @@ export class LedgerModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -606,6 +634,7 @@ export class LedgerModule {
   /** Tier 0 direct register call: computes basis-point fee. */
   feeBps(amountCents, bps) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -615,6 +644,7 @@ export class LedgerModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -625,6 +655,7 @@ export class LedgerModule {
   /** Tier 0 direct register call with a Blood `requires` precondition (traps with `requires_violation` when `n <= 0`). */
   checkedPositive(n) {
     const _m = this;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -634,6 +665,7 @@ export class LedgerModule {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -649,13 +681,16 @@ export class LedgerModule {
     dv_0.setFloat64(8, c.open, true);
     dv_0.setFloat64(16, c.close, true);
     let ptr_0 = 0;
+    this._assertAlive();
     try {
       ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
       if (ptr_0 === 0) throw new Error("Plasma WASM allocation failed");
       new Uint8Array(this.exports.memory.buffer, ptr_0, raw_0.length).set(raw_0);
       return this._callWasm(() => this.exports.ledger_candle_mid(ptr_0));
     } finally {
-      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      if (!this._retired) {
+        if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      }
     }
   }
 
@@ -669,6 +704,7 @@ export class LedgerModule {
       dv_0.setFloat64((_bi * 24) + 16, candles[_bi].close, true);
     }
     let ptr_0 = 0;
+    this._assertAlive();
     try {
       if (raw_0.length > 0) {
         ptr_0 = this.exports.blood_alloc(raw_0.length, 16) >>> 0;
@@ -677,7 +713,9 @@ export class LedgerModule {
       }
       return this._callWasm(() => this.exports.ledger_sum_candles(ptr_0, candles.length));
     } finally {
-      if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      if (!this._retired) {
+        if (ptr_0 !== 0) this.exports.blood_free(ptr_0, raw_0.length);
+      }
     }
   }
 
@@ -746,7 +784,7 @@ export class LedgerModule {
     const cap = options?.capacity ?? 64;
     const sub = this.callStreamSubscribe("ledger_stream_ticks_subscribe", w.finish(), cap);
     if (sub === 0n) return;
-    const onAbort = () => { this.exports.ledger_stream_close(sub); };
+    const onAbort = () => { if (!this._retired) this.exports.ledger_stream_close(sub); };
     options?.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       while (true) {
@@ -759,8 +797,10 @@ export class LedgerModule {
       }
     } finally {
       options?.signal?.removeEventListener("abort", onAbort);
-      this.exports.ledger_stream_close(sub);
-      this.exports.ledger_stream_free(sub);
+      if (!this._retired) {
+        this.exports.ledger_stream_close(sub);
+        this.exports.ledger_stream_free(sub);
+      }
     }
   }
 
@@ -782,13 +822,14 @@ export class LedgerModule {
  */
 export class Ledger {
   constructor(mod, handle) { this.mod = mod; this.handle = handle; }
-  close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; this.mod._callWasm(() => this.mod.exports.ledger_ledger_drop(h)); } }
+  close() { if (this.handle !== 0n) { const h = this.handle; this.handle = 0n; if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.ledger_ledger_drop(h)); } }
   watch() { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.ledger_ledger_watch(this.handle))); }
   watchTryNext(watchHandle) { return BigInt.asUintN(64, this.mod._callWasm(() => this.mod.exports.ledger_watch_try_next(watchHandle))); }
-  unwatch(watchHandle) { this.mod._callWasm(() => this.mod.exports.ledger_ledger_unwatch(this.handle, watchHandle)); }
+  unwatch(watchHandle) { if (!this.mod._retired) this.mod._callWasm(() => this.mod.exports.ledger_ledger_unwatch(this.handle, watchHandle)); }
   /** Tier 0 direct handle read: returns current balance in cents. */
   balance() {
     const _m = this.mod;
+    _m._assertAlive();
     _m._clearWasmTrap();
     let _res;
     try {
@@ -798,6 +839,7 @@ export class Ledger {
       if (_err instanceof PlasmaTrapError) throw _err;
       const _trap = _m._readWasmTrap();
       if (_trap !== null) throw _trap;
+      if (_err instanceof WebAssembly.RuntimeError) _m._retired = true;
       throw _err;
     }
     const _trap = _m._readWasmTrap();
@@ -867,8 +909,10 @@ export class Ledger {
     } catch (err) {
       if (this.mod._directCbThrown) {
         this.mod._directCbThrown = false;
-        const _pf = this.mod.exports["ledger_ledger_drop_poison"];
-        if (typeof _pf === "function") _pf(this.handle);
+        if (!this.mod._retired) {
+          const _pf = this.mod.exports["ledger_ledger_drop_poison"];
+          if (typeof _pf === "function") _pf(this.handle);
+        }
       }
       throw err;
     } finally {

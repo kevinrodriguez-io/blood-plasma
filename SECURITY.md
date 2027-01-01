@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Blood Plasma is pre-1.0 software targeting Blood `0.0.26`.
+Blood Plasma is pre-1.0 software targeting Blood `0.0.28`.
 
 | Version / Branch | Supported |
 |---|---|
