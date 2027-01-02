@@ -39,10 +39,26 @@ Multiple error types in a single `fails { ParseErr, IoErr }` row (as in [`exampl
 
 ## 2. Blood Runtime Traps
 
-Violated `requires` preconditions, slice bounds checks, or integer overflows are caught at the FFI boundary and surfaced as `PlasmaTrapError` (never crashing the host process directly on native):
+Blood traps are the runtime equivalent of panics — unrecoverable failures where a frame unwinds or aborts without running normal error returns. Traps are triggered by:
+
+- Explicit `assert` failures
+- `requires` precondition violations (`requires_violation`)
+- Slice or index out-of-bounds accesses (`bounds_check`)
+- Checked integer overflows (`integer_overflow`)
+- Malformed raw direct-mode ABI calls (for example, passing a null pointer with a non-zero length)
+
+By contrast, typed `fails { E }` errors, FFI-entry refinement checks, and wire decode / depth-limit rejections (`STATUS_BAD_INPUT`, `MAX_WIRE_DEPTH = 64`) do **not** trap and leave handles and WASM instances healthy.
+
+At the FFI boundary, traps surface as `PlasmaTrapError` (never crashing the host process directly on native):
 - **Native hosts** check `<rt_prefix>_last_trap_code()` and `<rt_prefix>_last_trap_msg()` (plus `<rt_prefix>_cdylib_last_trap()`).
-- **WASM32 hosts** read `__blood_last_trap_ptr` and `blood_last_trap_code`. On Blood `0.0.27+`, a trap permanently retires that freestanding `wasm32` instance; generated TS/JS bindings skip `blood_free` cleanup on retired instances, fail closed on subsequent calls, and require reloading a fresh instance via `load()` / `loadUrl()`.
-- **Poisoning (native):** if a mutating method traps while holding an object handle, the handle is marked `OBJ_FLAG_POISONED (2)`. Subsequent Tier 2 calls return `STATUS_POISONED (8)`; Direct-mode calls raise a recoverable `requires_violation` trap.
+- **WASM32 hosts** read `__blood_last_trap_ptr` (and `blood_last_trap_code` while the instance is live). On Blood `0.0.27+`, any trap permanently retires that entire freestanding `wasm32` instance—every live object, watch handle, open stream, `PlasmaOwnedSlice`, and `SoA` view belonging to it is invalidated. Generated TS/JS bindings skip teardown calls (`blood_free`, `*_buf_free`, `*_async_free`, `stream_close`/`stream_free`, `unwatch`, `*_poison`, and `close()`/`dispose()`) on retired instances so `finally`, `using`, and `AbortSignal` cleanup do not mask `PlasmaTrapError`, and fail closed on subsequent calls and `.view()` / SoA column getters. See [WASM32 Traps and Instance Recovery](../targets/web-wasm.md#traps-and-instance-recovery) for the reload pattern and multi-tenant isolation guidance.
+- **Poisoning (native):** if a mutating method traps while holding an object handle, the handle is marked `OBJ_FLAG_POISONED (2)`. Subsequent Tier 2 calls return `STATUS_POISONED (8)`; Direct-mode calls raise a recoverable `requires_violation` trap. Other handles in the same native library stay usable.
+
+### Avoiding Accidental Traps on Untrusted Input
+
+- Return expected domain failures (invalid arguments, out-of-range indices, arithmetic overflow on user inputs) through `fails { E }` instead of `assert`, `requires`, or unchecked indexing/arithmetic.
+- Use refinement types (for example `where self > 0 && self <= 65535`) so invalid values are rejected cleanly at FFI entry with `STATUS_BAD_INPUT (1)`.
+- On WASM32, treat `PlasmaTrapError` as a fatal bug/panic for that instance: report it, drop all handles from that instance, and instantiate a fresh module.
 
 ## 3. Foreign Service Callbacks (`needs { Service }`)
 
